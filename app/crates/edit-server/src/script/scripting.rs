@@ -430,7 +430,7 @@ async fn build_once(
         fields.put("clips", Value::Array(clips));
         fields.put("proposals", json!([]));
         fields.remove("runFailed");
-        if fields.get("builtAt").is_none_or(Value::is_null) {
+        if fields.child("builtAt").is_null() {
             fields.put("builtAt", json!(crate::files::now_ms()));
         }
         let muted = audit::with_mute_notes(script);
@@ -465,7 +465,7 @@ async fn build_once(
     let recut =
         (store::words(&brief.script) == store::words(&saved)).then_some(super::exact::Build {
             plan: built.plan,
-            revision: saved.get("revision").cloned().unwrap_or_default(),
+            revision: saved.value_or_null("revision"),
             peaks: brief.peaks,
         });
     let refining = Instant::now();
@@ -877,7 +877,7 @@ pub(super) fn resume(app: &Arc<App>, data: &Path, id: &str) -> bool {
     };
     let at = saved.unsigned("at").unwrap_or_default();
     if status.get("resume").is_some()
-        || status.get("running") != Some(&Value::Bool(true))
+        || !status.is_true("running")
         || status
             .unsigned("startedAt")
             .is_none_or(|started| started > at)

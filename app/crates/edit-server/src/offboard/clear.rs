@@ -615,7 +615,7 @@ impl Clearing {
                         state.get("dirty"),
                         None | Some(Value::Null | Value::Bool(false))
                     )
-                    && state.get("attempt").is_none_or(Value::is_null)
+                    && state.child("attempt").is_null()
             });
             let written = std::fs::symlink_metadata(&path)
                 .ok()

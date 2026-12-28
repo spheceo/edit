@@ -404,9 +404,10 @@ fn ears_ids(project: &Project, select: Option<&Value>) -> Result<BTreeSet<String
 #[allow(clippy::cast_precision_loss)]
 async fn measure(call: &ToolCall, project: &Project, operations: &[Value]) -> Sides {
     let mut wanted: BTreeMap<String, crate::ears::Spans> = BTreeMap::new();
-    for op in operations.iter().filter(|op| {
-        op.string("op") == Some("both_ears") && op.get("side").is_none_or(Value::is_null)
-    }) {
+    for op in operations
+        .iter()
+        .filter(|op| op.string("op") == Some("both_ears") && op.child("side").is_null())
+    {
         let Ok(ids) = ears_ids(project, op.get("select")) else {
             continue;
         };
@@ -556,7 +557,7 @@ fn operation_on(
                 }
             })?;
             let mut partners = Vec::new();
-            if args.get("unlinked") != Some(&Value::Bool(true)) {
+            if !args.is_true("unlinked") {
                 let mut shifted = BTreeSet::new();
                 for (link, shift, before, after) in moved {
                     if !shifted.insert(link.clone()) {
@@ -578,7 +579,7 @@ fn operation_on(
         }
         "delete" => {
             let mut ids=selected(project,args.get("select"))?;
-            if args.get("unlinked") != Some(&Value::Bool(true)) {
+            if !args.is_true("unlinked") {
                 let links: BTreeSet<String> = project
                     .clips
                     .iter()

@@ -52,10 +52,10 @@ fn joined(names: &[String]) -> String {
 /// How a channel is named to its agent.
 pub(crate) fn channel_name(channel: &Value) -> String {
     let title = channel.text("title");
-    if channel.boolean("masked") == Some(true) {
+    if channel.is_true("masked") {
         return format!("{title}, on YouTube");
     }
-    if channel.get("youtubeId").is_none_or(Value::is_null) {
+    if channel.child("youtubeId").is_null() {
         return format!("{title} (a new channel, not on YouTube yet)");
     }
     let handle = channel.text("handle");
@@ -140,14 +140,12 @@ fn channel_text(app: &App, project: &Project, key: &str) -> String {
         None => format!(" Its edit style, in the team's words: {}.", said(&style)),
         Some(group) => {
             let others: Vec<String> = group
-                .items("channels")
-                .iter()
-                .filter_map(Value::as_str)
+                .string_items("channels")
                 .filter(|one| *one != key)
                 .filter_map(|one| app.channels.channel_of(Some(one)))
                 .filter(|one| one.boolean("archived") != Some(true))
                 .map(|one| {
-                    let compilations = if one.boolean("compilation") == Some(true) {
+                    let compilations = if one.is_true("compilation") {
                         " (compilations)"
                     } else {
                         ""

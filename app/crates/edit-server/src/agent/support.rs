@@ -147,8 +147,8 @@ impl Support {
         let mut inner = Inner::default();
         if let Some(saved) = crate::files::optional_json::<Value>(&file) {
             inner.build = saved.owned_string("build");
-            inner.stored = saved.boolean("stored") == Some(true);
-            inner.unverified = saved.boolean("unverified") == Some(true);
+            inner.stored = saved.is_true("stored");
+            inner.unverified = saved.is_true("unverified");
             if let Some(state) = saved.get("state") {
                 let phase = state.string("phase").unwrap_or("idle");
                 if PHASES.contains(&phase) {
@@ -716,7 +716,7 @@ impl Support {
         let status: Value = serde_json::from_str(auth.trim()).unwrap_or(Value::Null);
         self.check(
             "Saved sign-in",
-            status.boolean("loggedIn") == Some(true),
+            status.is_true("loggedIn"),
             status.string("authMethod").unwrap_or("unknown"),
         );
         let (ok, auth_failed, error) = self.probe(&binary, cancel, claude::environment()).await;

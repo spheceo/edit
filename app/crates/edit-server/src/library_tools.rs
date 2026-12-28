@@ -1497,8 +1497,8 @@ fn template_publication(
             format!("{name} already exists here (latest version {expected}). Use another name with as, or base_version {expected} only to deliberately publish the next version of this design.")
         });
     }
-    let intentional_variation = args.string("for") == Some("channel")
-        && args.get("allow_override") == Some(&Value::Bool(true));
+    let intentional_variation =
+        args.string("for") == Some("channel") && args.is_true("allow_override");
     if own.is_none_or(|item| item.archived) && !intentional_variation {
         if let Some(item) = named.filter(|item| !item.archived).find(|item| {
             library::own_place_of(&item.key)

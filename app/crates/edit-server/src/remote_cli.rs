@@ -152,13 +152,13 @@ async fn sign_in(asked: &Asked) -> Result<Signed, String> {
     let cloud = Arc::new(crate::cloud::Cloud::new(Arc::clone(&relay), &asked.home));
     accounts.renew().await;
     let status = accounts.status_json();
-    if status.get("signed_in") != Some(&Value::Bool(true)) {
+    if !status.is_true("signed_in") {
         return Err(format!(
             "nobody is signed in to {}: sign in to Edit there (or give --home)",
             asked.home.display()
         ));
     }
-    if status.get("admin") != Some(&Value::Bool(true)) {
+    if !status.is_true("admin") {
         let who = status
             .child("person")
             .string("email")
@@ -542,11 +542,7 @@ async fn run(asked: Asked) -> Result<(), String> {
             )
             .await?;
             let data: Value = serde_json::from_str(&text).or_message()?;
-            let lines: Vec<&str> = data
-                .items("lines")
-                .iter()
-                .filter_map(Value::as_str)
-                .collect();
+            let lines: Vec<&str> = data.string_items("lines").collect();
             println!("{}", lines.join("\n"));
             eprintln!(
                 "remote: {} matched ({} shown)",

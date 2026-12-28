@@ -649,17 +649,13 @@ pub async fn resolve_carried(app: &App, project: Option<&str>) -> Result<(), Str
         .collect();
     for note in due {
         let id = note.string("id").unwrap_or_default().to_owned();
-        let version = note
-            .child("pending")
-            .get("version")
-            .cloned()
-            .unwrap_or(Value::Null);
+        let version = note.child("pending").value_or_null("version");
         let fps = app
             .store
             .load(note_project(&note))
             .await
             .map_or(30.0, |live| live.project.fps());
-        let fix = note.get("fix").cloned().unwrap_or_default();
+        let fix = note.value_or_null("fix");
         let ranges: Vec<Value> = fix
             .items("ranges")
             .iter()
@@ -789,7 +785,7 @@ fn open_notes(app: &App, project: &str) -> (Vec<Value>, Vec<Value>) {
                 && is_root(note)
                 && !from_app(note)
                 && note.string("status") == Some("open")
-                && note.get("fix").is_none_or(Value::is_null)
+                && note.child("fix").is_null()
                 && intent(note) != Some("fyi")
         })
         .cloned()
@@ -989,7 +985,7 @@ pub fn fix_message(
                 );
             }
             let mut said: Vec<String> = Vec::new();
-            if asks.get("general") == Some(&Value::Bool(true)) {
+            if asks.is_true("general") {
                 said.push("about the whole video, no one moment".to_owned());
             }
             if let Some(code) = language {
@@ -1212,7 +1208,7 @@ pub async fn adopt(app: &App, project: &str) -> Result<Option<Value>, String> {
         .await
         .map_or(30.0, |live| live.project.fps());
     let versions: Vec<Value> = review.items("versions").iter()
-        .filter(|one| one.get("n").is_some_and(Value::is_number) && one.get("deleted") != Some(&Value::Bool(true)))
+        .filter(|one| one.get("n").is_some_and(Value::is_number) && !one.is_true("deleted"))
         .map(|one| {
             let meta = one.get("meta").cloned().unwrap_or_else(|| json!({}));
             json!({
@@ -1630,7 +1626,7 @@ fn keeps_summary(
     let Some(summary) = now.and_then(|now| now.summary.as_deref()) else {
         return Ok(());
     };
-    if summary == next || args.get("replace") == Some(&Value::Bool(true)) || caller.in_app {
+    if summary == next || args.is_true("replace") || caller.in_app {
         return Ok(());
     }
     Err(format!("{note} is done already, saying: \"{summary}\". Nothing was changed. To write over it: replace: true (from a shell, edit feedback … --replace); what it says now is kept in its history."))
@@ -2048,7 +2044,7 @@ pub async fn pull(
                 open
             } else {
                 open.into_iter()
-                    .filter(|note| note.get("unfixed").is_none_or(Value::is_null))
+                    .filter(|note| note.child("unfixed").is_null())
                     .collect()
             };
             if wanted.is_empty() {
@@ -2073,13 +2069,7 @@ pub async fn pull(
                             &json!({ "noteIds": ids, "by": app.machine, "machine": crate::accounts::machine_id(), "manual": true }),
                         )
                         .await?;
-                    claimed.extend(
-                        answer
-                            .items("claimed")
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned),
-                    );
+                    claimed.extend(answer.string_items("claimed").map(str::to_owned));
                 }
                 let count = wanted.len();
                 mine = wanted
@@ -2212,7 +2202,7 @@ async fn peek_feedback(app: &Arc<App>, project: &str, again: bool) -> Result<Str
         open
     } else {
         open.into_iter()
-            .filter(|note| note.get("unfixed").is_none_or(Value::is_null))
+            .filter(|note| note.child("unfixed").is_null())
             .collect()
     };
     let fixing = notes
@@ -2321,8 +2311,8 @@ async fn follow_fix(app: &Arc<App>, project: &str, ids: &[String]) -> Result<(),
                 .and_then(|notes| notes.get(id.as_str()))
                 .is_some_and(|note| {
                     note.string("status") == Some("open")
-                        && note.get("fix").is_none_or(Value::is_null)
-                        && note.get("unfixed").is_none_or(Value::is_null)
+                        && note.child("fix").is_null()
+                        && note.child("unfixed").is_null()
                 })
         })
         .cloned()

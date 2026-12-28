@@ -772,10 +772,7 @@ fn done_edits(rows: &Value, now: u64) -> HashSet<String> {
         .flatten()
         .filter_map(|row| {
             let at = row.number("at")?;
-            if row.get("done") != Some(&Value::Bool(true))
-                || at <= 0.0
-                || now.saturating_sub(at as u64) < LET_GO_MS
-            {
+            if !row.is_true("done") || at <= 0.0 || now.saturating_sub(at as u64) < LET_GO_MS {
                 return None;
             }
             // A done script keeps its whole key (`script:<id>`), which no project's id looks like.
@@ -1135,9 +1132,9 @@ fn script_candidate(dir: &Path, relative: &str, now: u64) -> Option<(String, Opt
         .find_map(|row| {
             let used = row.unsigned("usedAt");
             if row.string("path") == Some(relative)
-                && row.boolean("landed") == Some(true)
-                && row.boolean("up") == Some(true)
-                && row.boolean("piece") == Some(true)
+                && row.is_true("landed")
+                && row.is_true("up")
+                && row.is_true("piece")
                 && used.is_none_or(|at| now.saturating_sub(at) > 3_600_000)
             {
                 Some((row.owned_string("key")?, used))

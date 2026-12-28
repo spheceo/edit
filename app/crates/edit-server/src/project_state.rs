@@ -298,7 +298,7 @@ fn import_of(app: &App, project: &Project) -> Value {
 /// Who holds each cloud project's lock, by id (`None`: the cloud can't be read now, or it's off).
 async fn holders_now(app: &Arc<App>) -> Holders {
     let listed = crate::cloud_projects::list(app).await;
-    if listed.get("on") != Some(&Value::Bool(true)) {
+    if !listed.is_true("on") {
         return None;
     }
     if let Some(error) = listed.string("error") {
@@ -311,10 +311,7 @@ async fn holders_now(app: &Arc<App>) -> Holders {
             .filter_map(|row| {
                 Some((
                     row.owned_string("id")?,
-                    (
-                        row.owned_string("holder"),
-                        row.get("here") == Some(&Value::Bool(true)),
-                    ),
+                    (row.owned_string("holder"), row.is_true("here")),
                 ))
             })
             .collect(),
@@ -859,8 +856,8 @@ fn script_note_named(app: &App, id: &str) -> ApiResult<Option<(String, String)>>
 /// The ids of the notes `id` names: that one, else those it starts (6 characters or more).
 fn named_notes<'a>(notes: impl Iterator<Item = &'a Value>, id: &str) -> Vec<String> {
     let roots: Vec<&str> = notes
-        .filter(|note| note.get("parentId").is_none_or(Value::is_null))
-        .filter(|note| note.get("deleted") != Some(&Value::Bool(true)))
+        .filter(|note| note.child("parentId").is_null())
+        .filter(|note| !note.is_true("deleted"))
         .filter_map(|note| note.string("id"))
         .collect();
     if roots.contains(&id) {
@@ -978,7 +975,7 @@ pub async fn feedback_of(app: &Arc<App>, id: &str) -> ApiResult<Vec<Value>> {
         .collect();
     let mut out: Vec<Value> = notes
         .iter()
-        .filter(|note| note.get("reply_to").is_none_or(Value::is_null))
+        .filter(|note| note.child("reply_to").is_null())
         .map(|note| {
             let frame = note.number("frame");
             let status = note.string("status").unwrap_or("open");
@@ -1033,7 +1030,7 @@ pub async fn feedback_of(app: &Arc<App>, id: &str) -> ApiResult<Vec<Value>> {
                         "text": note.text("text"),
                         "status": status,
                         "replies": [],
-                        "fix": note.child("fix").get("summary").cloned().unwrap_or(Value::Null),
+                        "fix": note.child("fix").value_or_null("summary"),
                         "earlier": earlier_of(&state, &key),
                     }));
                 }
@@ -1164,7 +1161,7 @@ async fn cloud_scripts(app: &App) -> Option<Vec<Value>> {
     match crate::script::cloud::convex(app, "query", "scripts:listScripts", json!({})).await {
         Ok(crate::script::cloud::Answer::Ok(Value::Array(rows))) => Some(
             rows.into_iter()
-                .filter(|row| row.get("deletedAt").is_none_or(Value::is_null))
+                .filter(|row| row.child("deletedAt").is_null())
                 .collect(),
         ),
         _ => None,
@@ -1509,10 +1506,10 @@ pub async fn script_feedback(app: &Arc<App>, reference: &str) -> ApiResult<Value
     let id = row.string("id").unwrap_or_default().to_owned();
     let data = script_store::data_dir(app.store.home());
     let all = blocking(move || script_notes(&data, &id)).await?;
-    let deleted = |note: &Value| note.get("deleted") == Some(&Value::Bool(true));
+    let deleted = |note: &Value| note.is_true("deleted");
     let notes: Vec<Value> = all
         .iter()
-        .filter(|note| note.get("parentId").is_none_or(Value::is_null) && !deleted(note))
+        .filter(|note| note.child("parentId").is_null() && !deleted(note))
         .map(|note| {
             let anchor = note.get("anchor").filter(|anchor| anchor.is_object());
             let id = note.value_or_null("id");
@@ -1602,7 +1599,7 @@ async fn script_mark(app: &Arc<App>, reference: &str, given: &Value) -> ApiResul
         .find(|note| note.string("id") == Some(note_id.as_str()))
         .cloned()
         .unwrap_or(Value::Null);
-    if !reviews::is_open(&note) && given.get("replace") != Some(&Value::Bool(true)) {
+    if !reviews::is_open(&note) && !given.is_true("replace") {
         return Err(ApiError::conflict(format!(
             "That note is done already: \"{}\" (--replace marks it again).",
             note.text("fixSummary")

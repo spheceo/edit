@@ -97,11 +97,11 @@ pub fn title_of(channel: &Value) -> &str {
 }
 
 pub fn archived_of(channel: &Value) -> bool {
-    channel.get("archived") == Some(&Value::Bool(true))
+    channel.is_true("archived")
 }
 
 pub fn masked(channel: &Value) -> bool {
-    channel.get("masked") == Some(&Value::Bool(true))
+    channel.is_true("masked")
 }
 
 /// The style a channel's edits are made in: the one set on its page, else its narration's (the editor's recording
@@ -246,11 +246,7 @@ impl Channels {
     /// A group as it's called: its channels' names together (those put away left out unless that's all).
     pub fn group_name(&self, group: &Value) -> String {
         let kept = self.kept.lock();
-        let listed: Vec<&str> = group
-            .items("channels")
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
+        let listed: Vec<&str> = group.string_items("channels").collect();
         let put_away = |key: &str| {
             kept.known
                 .iter()

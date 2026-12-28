@@ -374,7 +374,7 @@ fn project_lines(app: &App, projects: &[crate::store::ProjectSummary]) -> Vec<St
         .iter()
         .map(|summary| {
             let status = app.cloud_projects.status(&summary.id);
-            let where_ = if status.get("cloud") == Some(&Value::Bool(true)) {
+            let where_ = if status.is_true("cloud") {
                 let sync = status.string("sync").unwrap_or("?");
                 match status.string("message") {
                     Some(message) if !message.is_empty() => format!("cloud {sync} ({message})"),
@@ -472,7 +472,7 @@ pub async fn report(app: &App, why: &str) -> String {
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let perms: Vec<String> = status.strings("perms");
     let email = app.accounts.email().unwrap_or_else(|| "nobody".to_owned());
-    let admin = if status.get("admin") == Some(&Value::Bool(true)) {
+    let admin = if status.is_true("admin") {
         " (admin)"
     } else {
         ""
@@ -521,7 +521,7 @@ pub async fn report(app: &App, why: &str) -> String {
         ),
     ]);
     for check in &setup {
-        let ok = check.get("ok") == Some(&Value::Bool(true));
+        let ok = check.is_true("ok");
         let title = check.text("title");
         out.push(format!("{}: {title}", if ok { "ok" } else { "NOT READY" }));
     }
@@ -654,7 +654,7 @@ pub async fn resume(app: &Arc<App>, id: &str) -> Result<String, String> {
     };
     let mut done = Vec::new();
     let status = app.cloud_projects.status(id);
-    if app.cloud_projects.on() && status.get("cloud") != Some(&Value::Bool(true)) {
+    if app.cloud_projects.on() && !status.is_true("cloud") {
         crate::cloud_projects::move_to_cloud(app, id, true)
             .await
             .map_err(|refused| format!("{refused:?}"))?;
@@ -869,10 +869,7 @@ pub fn watch_idle(app: &Arc<App>) {
                 continue;
             };
             let latest = status.text("latest");
-            if status.get("enabled") != Some(&Value::Bool(true))
-                || latest.is_empty()
-                || latest == current_build()
-            {
+            if !status.is_true("enabled") || latest.is_empty() || latest == current_build() {
                 let _ = std::fs::remove_file(idle_intent(&app));
                 diag::info!(
                     "remote",

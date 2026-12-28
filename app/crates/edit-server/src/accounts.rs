@@ -1080,7 +1080,7 @@ impl Accounts {
             state.access = Some(access.to_owned());
             state.expires = now + lasts;
             state.perms = found.strings("perms");
-            state.admin = found.get("admin") == Some(&Value::Bool(true));
+            state.admin = found.is_true("admin");
             state.person = Some(Person {
                 sub: text("sub").unwrap_or_default(),
                 email: from_user("email")

@@ -47,7 +47,7 @@ async fn asked(request: Request) -> (Option<String>, bool) {
         return (None, false);
     };
     let name = body.nonempty("name").map(str::to_owned);
-    (name, body.get("force") == Some(&Value::Bool(true)))
+    (name, body.is_true("force"))
 }
 
 async fn list(Target(app, id): Target) -> Reply {

@@ -431,7 +431,7 @@ fn data_of(result: &Map<String, Value>) -> Result<Map<String, Value>, String> {
             });
         }
     }
-    if result.boolean("isError") == Some(true) {
+    if result.is_true("isError") {
         let message = parsed
             .as_ref()
             .and_then(|one| one.get("message").or_else(|| one.get("error")))

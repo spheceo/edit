@@ -373,7 +373,7 @@ async fn acquire(app: &Arc<App>, id: &str, holder: &str, force: bool) {
             return;
         }
     };
-    if answer.boolean("acquired") == Some(true) {
+    if answer.is_true("acquired") {
         if let Some(token) = answer.string("token") {
             locks.with(id, |lock| {
                 lock.state = State::Held;
@@ -441,7 +441,7 @@ async fn renew(app: &Arc<App>, id: &str, holder: &str) -> Result<(), String> {
             return Ok(());
         }
     };
-    if answer.boolean("renewed") == Some(true) {
+    if answer.is_true("renewed") {
         let now = locks.now();
         locks.with(id, |lock| {
             lock.renewed_at = Some(now);

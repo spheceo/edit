@@ -340,15 +340,11 @@ pub fn current(script: &Value, format: &Format, shown: Words) -> String {
 }
 
 fn selected(focus: &Value) -> Vec<&str> {
-    focus
-        .items("selected")
-        .iter()
-        .filter_map(Value::as_str)
-        .collect()
+    focus.string_items("selected").collect()
 }
 
 fn pointed(focus: &Value) -> bool {
-    focus.get("pointed") == Some(&json!(true))
+    focus.is_true("pointed")
 }
 
 /// What the producer has in front of them.
@@ -724,7 +720,7 @@ impl<'a> Work<'a> {
 
     /// The items an edit's `ids` name, by their own ids.
     fn named(&self, edit: &Value, what: &str) -> Result<HashSet<String>, String> {
-        let names: Vec<&str> = edit.items("ids").iter().filter_map(Value::as_str).collect();
+        let names: Vec<&str> = edit.string_items("ids").collect();
         if names.is_empty() {
             return Err(format!("Name the items to {what}."));
         }
@@ -1306,7 +1302,7 @@ fn carried_out(
         }
     };
     let lesson = plan.get("lesson").filter(|one| one.is_object()).cloned();
-    if plan.get("startOver") == Some(&json!(true)) {
+    if plan.is_true("startOver") {
         // Asked to start over: answered, and left to the producer to confirm.
         return Ok(Revised {
             clips: store::clips(script).to_vec(),
@@ -1323,7 +1319,7 @@ fn carried_out(
     let marked = selected(ask.focus);
     let scope = (pointed(ask.focus) && !marked.is_empty()).then(|| Scope {
         pointed: marked,
-        beyond: plan.get("beyond") == Some(&json!(true)),
+        beyond: plan.is_true("beyond"),
     });
     // Fixes for review notes the turn pulled are written straight in.
     let direct = ask.direct || ask.tools.is_some_and(|(_, session)| session.pulled_any());

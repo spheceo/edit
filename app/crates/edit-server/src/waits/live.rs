@@ -189,7 +189,7 @@ impl Live<'_> {
             ));
         }
         let job = app.script.jobs.status(&data, id).unwrap_or_default();
-        if job.get("running") == Some(&Value::Bool(true)) {
+        if job.is_true("running") {
             return Outcome::pending(
                 string(&job, "stage")
                     .filter(|s| !s.is_empty())

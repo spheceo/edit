@@ -152,7 +152,7 @@ pub fn range(start: f64, end: f64, parts: &[Value]) -> String {
         .then(|| parts.get(super::tidy::part_at(parts, start)))
         .flatten();
     let offset = part.map_or(0.0, |one| one.number_or_zero("startMs"));
-    let audio = if part.is_some_and(|one| one.get("audio") == Some(&json!(true))) {
+    let audio = if part.is_some_and(|one| one.is_true("audio")) {
         "Audio "
     } else {
         ""
@@ -261,7 +261,7 @@ pub fn target_ms(script: &Value) -> Option<[f64; 3]> {
         "" => "interrogation",
         kind => kind,
     };
-    if script.get("compilation") == Some(&json!(true)) {
+    if script.is_true("compilation") {
         let cases = case_count(store::parts(script)).max(1) as f64;
         return (kind == "courtroom").then(|| minutes(8.0 * cases, 10.0 * cases, 12.0 * cases));
     }
@@ -284,7 +284,7 @@ pub fn outline(script: &Value, blocks: &[Value]) -> Vec<Value> {
     let parts = store::parts(script);
     let has = |out: &[Value], id: &str| out.iter().any(|kept| kept.text("blockId") == id);
     if parts.len() > 1 {
-        let compilation = script.get("compilation") == Some(&json!(true));
+        let compilation = script.is_true("compilation");
         let combined =
             script.text("kind") == "courtroom" && !compilation && script.text("channel").is_empty();
         let opening = if combined {

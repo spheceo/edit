@@ -1266,7 +1266,7 @@ async fn learn_now(
         ..Turn::default()
     };
     let (asks, ask_cost) = asked(app, job, turn, "Claude didn't read the ask. Ask again.").await?;
-    if asks.get("learn") != Some(&json!(true)) {
+    if !asks.is_true("learn") {
         return Ok(None);
     }
     if !skills::teacher(app) {

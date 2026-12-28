@@ -315,7 +315,7 @@ async fn native_sources(Target(app, id): Target) -> Reply {
         ))
     })
     .await??;
-    if value.get("coming") == Some(&Value::Bool(true)) {
+    if value.is_true("coming") {
         tokio::spawn(async move {
             let _ = crate::cloud_media::prefetch_native(&app, &id).await;
         });

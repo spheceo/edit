@@ -416,7 +416,7 @@ fn share_details(job: Job, newest_one: Option<&Value>, edit_now: Option<&str>) -
     let going = job.live();
     let published = job.args.get("published").filter(|one| one.is_object());
     let error = job.error.or(job.given_up);
-    let replace = job.args.get("replace") == Some(&Value::Bool(true));
+    let replace = job.args.is_true("replace");
     let newest = newest_one.map_or(0, n_of);
     let same = !replace
         && published.is_none()
@@ -430,7 +430,7 @@ fn share_details(job: Job, newest_one: Option<&Value>, edit_now: Option<&str>) -
                 "version": published.value_or_null("version"),
                 "replace": replace,
             });
-            if published.get("unchanged") == Some(&Value::Bool(true)) {
+            if published.is_true("unchanged") {
                 target.put_if_object("unchanged", json!(true));
             }
             target
@@ -501,9 +501,7 @@ pub fn frame_now(project: &Project, version: Option<&Value>, ms: f64) -> i64 {
 /// A fix's stretches on the timeline now: its clips where they are, else where they were.
 fn bands_now(project: &Project, fix: &Value) -> Value {
     let mut spans: Vec<(i64, i64)> = fix
-        .items("clips")
-        .iter()
-        .filter_map(Value::as_str)
+        .string_items("clips")
         .filter_map(|id| project.clip(id))
         .map(|clip| (clip.start, clip.end()))
         .collect();
@@ -1632,7 +1630,7 @@ async fn export_step(
     }
     let extra = Extra {
         share: true,
-        replace: args.get("replace") == Some(&Value::Bool(true)),
+        replace: args.is_true("replace"),
         watermark,
         language: Some(own).filter(|own| own != ORIGINAL),
         ..Extra::default()
@@ -2017,8 +2015,8 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         return Ok(Published {
             url: published.string("url").unwrap_or_default().to_owned(),
             version: published.signed("version").unwrap_or(0),
-            replaced: published.get("replaced") == Some(&Value::Bool(true)),
-            unchanged: published.get("unchanged") == Some(&Value::Bool(true)),
+            replaced: published.is_true("replaced"),
+            unchanged: published.is_true("unchanged"),
         });
     }
     let resumed = share_job(app, project).is_some_and(|job| job.attempts > 0);
@@ -2055,8 +2053,8 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
             .is_some_and(|at| at != chosen.finished_ms),
         STALE,
     )?;
-    let mut replace = args.get("replace") == Some(&Value::Bool(true));
-    let uploaded = args.contains_key("folder") && args.get("uploaded") == Some(&Value::Bool(true));
+    let mut replace = args.is_true("replace");
+    let uploaded = args.contains_key("folder") && args.is_true("uploaded");
     // A version is gone over only while no one has a note on it: asked again with the notes heard now.
     if replace && !uploaded {
         let unheard = poll(app).await.err();
@@ -2149,7 +2147,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
     crate::drives::require(&exported).await?;
     let sent = ready_ahead(app, project, &own).await?;
     let made = copy.exists() && poster.exists();
-    if !(args.get("checked") == Some(&Value::Bool(true)) && made) {
+    if !(args.is_true("checked") && made) {
         app.reviews.say(project, "making the review copy");
         let mut reset = Map::new();
         reset.put("checked", false);
@@ -2202,7 +2200,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
     if others.is_empty() && !args.contains_key("languageFailures") {
         entries.clear();
     }
-    let uploaded = uploaded && made && args.get("checked") == Some(&Value::Bool(true));
+    let uploaded = uploaded && made && args.is_true("checked");
     still_current(app, project, &args)?;
     if !uploaded {
         app.reviews.say(project, "uploading");
@@ -2321,7 +2319,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
                 }),
             )
             .await?;
-        if switched.get("needsVersion") != Some(&Value::Bool(true)) {
+        if !switched.is_true("needsVersion") {
             crate::export_speeds::note_publish(
                 &home,
                 seconds,
@@ -2673,7 +2671,7 @@ async fn published_before(app: &App, project: &str, id: &str) -> Option<(String,
         .ok()?;
     let found = review.array("versions")?.iter().find(|one| {
         one.get("n").is_some_and(Value::is_i64)
-            && one.get("deleted") != Some(&Value::Bool(true))
+            && !one.is_true("deleted")
             && one.child("meta").string("share") == Some(id)
     })?;
     Some((
@@ -3792,7 +3790,7 @@ fn with_language_full(
         .find(|one| {
             one.string("code")
                 .is_some_and(|own| own.eq_ignore_ascii_case(code))
-                && one.get("original") != Some(&Value::Bool(true))
+                && !one.is_true("original")
                 && one
                     .string("key")
                     .and_then(|own| own.rsplit_once('/'))
@@ -3825,7 +3823,7 @@ async fn language_full(
     let languages = versions
         .into_iter()
         .flatten()
-        .find(|one| n_of(one) == version && one.get("deleted") != Some(&Value::Bool(true)))
+        .find(|one| n_of(one) == version && !one.is_true("deleted"))
         .and_then(|one| one.get("meta")?.get("languages"));
     match with_language_full(languages, code, key) {
         Ok(None) => Ok(()),
@@ -3911,14 +3909,14 @@ pub fn heard(
         return fresh;
     };
     for one in given {
-        if !one.is_object() || one.get("fromApp") == Some(&Value::Bool(true)) {
+        if !one.is_object() || one.is_true("fromApp") {
             continue;
         }
         let id = one.string("noteId").or_else(|| one.string("id"));
         let (Some(id), Some(project)) = (id, one.string("sourceId")) else {
             continue;
         };
-        if one.get("deleted") == Some(&Value::Bool(true)) {
+        if one.is_true("deleted") {
             notes.remove(id);
             continue;
         }
@@ -3975,7 +3973,7 @@ pub fn heard(
                 asks.insert(name.to_owned(), list.clone());
             }
         }
-        if one.get("general") == Some(&Value::Bool(true)) {
+        if one.is_true("general") {
             asks.put("general", true);
         }
         if let Some(language) = one.nonempty("language") {
@@ -4224,8 +4222,8 @@ async fn reconcile_round(app: &Arc<App>, round: Option<&crate::outages::Round<'_
             .filter(|one| {
                 let id = one.string("noteId");
                 id.is_some_and(|id| known.get("notes").and_then(|notes| notes.get(id)).is_none())
-                    && one.get("fromApp") != Some(&Value::Bool(true))
-                    && one.get("deleted") != Some(&Value::Bool(true))
+                    && !one.is_true("fromApp")
+                    && !one.is_true("deleted")
                     && is_root(one)
                     && one.string("status") == Some("open")
             })
@@ -4557,7 +4555,7 @@ pub async fn remove_link(app: &Arc<App>, project: &str) -> Result<Value, String>
     forget(app, project);
     let _ = tokio::fs::remove_dir_all(app.store.home().join("cache").join("reviews").join(project))
         .await;
-    let removed = answer.get("removed") == Some(&Value::Bool(true));
+    let removed = answer.is_true("removed");
     let count = |name: &str| answer.unsigned(name).unwrap_or(0);
     let name = app
         .store

@@ -301,7 +301,7 @@ pub(super) fn resume(app: &Arc<App>, data: &Path, id: &str) -> bool {
     let Some(status) = crate::files::optional_json::<Value>(dir.join("build.json")) else {
         return false;
     };
-    if status.get("running") != Some(&Value::Bool(true)) {
+    if !status.is_true("running") {
         return false;
     }
     let Some(mut saved) = status
@@ -377,8 +377,7 @@ pub(super) fn legacy(app: &Arc<App>, listed: crate::jobs::Job) -> Result<(), Str
         Ok(raw) => {
             let status: Value = serde_json::from_slice(&raw).map_err(|_| CHANGED)?;
             if status.get("resume").is_some()
-                || (status.get("running") != Some(&Value::Bool(true))
-                    && status.text("error") != super::jobs::INTERRUPTED)
+                || (!status.is_true("running") && status.text("error") != super::jobs::INTERRUPTED)
                 || status
                     .unsigned("startedAt")
                     .is_none_or(|at| at > listed.started_ms)
@@ -437,7 +436,7 @@ fn from_bun(work: &Value, kept: &Value, script: &Value) -> Result<Task, String> 
     asked.files = files("files")?;
     asked.kind = work.owned_string("format");
     asked.review = work.boolean("review").unwrap_or(true);
-    asked.focus = work.get("focus").cloned().unwrap_or_default();
+    asked.focus = work.value_or_null("focus");
     if let Some(built) = kept.get("built") {
         let report = built.string("report").ok_or(CHANGED)?.to_owned();
         let cost = built.number("cost").ok_or(CHANGED)?;

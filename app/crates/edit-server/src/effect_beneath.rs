@@ -495,7 +495,7 @@ fn said_key(text: Option<&str>) -> Option<String> {
 /// Whether a mark says its video was made over a graphic still on its clear picture.
 fn over_stand_in(text: Option<&str>) -> bool {
     text.and_then(|text| serde_json::from_str::<Value>(text).ok())
-        .is_some_and(|mark| mark.get("over_stand_in") == Some(&Value::Bool(true)))
+        .is_some_and(|mark| mark.is_true("over_stand_in"))
 }
 
 /// Whether a mark says what's beneath now (`key`), taking one made elsewhere (see the top).

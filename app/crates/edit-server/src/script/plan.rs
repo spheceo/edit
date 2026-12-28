@@ -180,7 +180,7 @@ pub fn evidence(script: &Value, research: Option<&Value>, case_names: &[String])
     let parts = store::parts(script);
     let labels = script.items("labels");
     let many = parts.len() > 1;
-    let compilation = script.get("compilation") == Some(&json!(true));
+    let compilation = script.is_true("compilation");
     let unit = if compilation { "Video" } else { "Recording" };
     let hearings = labels
         .iter()
@@ -291,11 +291,7 @@ pub fn evidence(script: &Value, research: Option<&Value>, case_names: &[String])
         lines.join("\n"),
         legend.join("; ")
     );
-    let suspects: Vec<&str> = script
-        .items("suspects")
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
+    let suspects: Vec<&str> = script.string_items("suspects").collect();
     text.extend(edit_formats::list_note!(
         suspects,
         ", ",
@@ -636,7 +632,7 @@ pub fn compile(
             .iter()
             .position(|role| *role == "case-opening")
             .and_then(narration);
-        let undated = plan.get("undated") == Some(&json!(true));
+        let undated = plan.is_true("undated");
         if text.is_some_and(|text| !dated(text)) && !undated {
             return Err(Refusal {
                 said: "A FOIA case opening begins on its verified date, then who and where: \"On December 1, 2024, a passerby in Panama City, Florida, …\" or \"On March 3, 2023, deputies in Pompano Beach, Florida, …\". Nothing was saved. Find the date in the footage or the case's article and start the case opening with \"On [Month Day, Year],\". When no source gives the date, never guess one: call finish again with your report saying so, and the case opening is kept without it.".to_owned(),

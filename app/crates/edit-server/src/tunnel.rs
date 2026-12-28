@@ -1135,7 +1135,7 @@ pub fn verify(
     };
     Ok(Claims {
         sub,
-        admin: payload.get("admin") == Some(&Value::Bool(true)),
+        admin: payload.is_true("admin"),
         name: text("name"),
         email: text("email"),
         exp,
@@ -1691,7 +1691,7 @@ async fn admin(app: &Arc<App>, by: &str, body: &Map<String, Value>) -> Response 
             }
             "restart" => {
                 hold_asked(app, body)?;
-                if body.get("now") == Some(&Value::Bool(true)) {
+                if body.is_true("now") {
                     tell("Restarting Edit now.");
                     diag::info!("tunnel", "admin {by}: restarting now");
                     crate::update::restart_soon(
@@ -1711,7 +1711,7 @@ async fn admin(app: &Arc<App>, by: &str, body: &Map<String, Value>) -> Response 
                 diag::info!("tunnel", "admin {by}: installing update");
                 // An agent turn or a script's build under way is waited for before Edit starts again (#195), unless
                 // the admin said now.
-                let now = body.get("now") == Some(&Value::Bool(true));
+                let now = body.is_true("now");
                 let waiting = crate::update::turns_running(app);
                 crate::update::install(app, if now { crate::update::at_once() } else { None })
                     .await?;

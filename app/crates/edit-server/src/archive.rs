@@ -365,7 +365,7 @@ fn said(app: &App, id: &str, job: &Value) {
         .back_jobs
         .lock()
         .insert(id.to_owned(), job.clone());
-    if job.get("quiet") == Some(&json!(true)) {
+    if job.is_true("quiet") {
         return;
     }
     app.store

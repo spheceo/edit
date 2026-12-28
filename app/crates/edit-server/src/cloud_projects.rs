@@ -918,8 +918,8 @@ pub fn cloud_shape(given: &Value) -> crate::kinds::Shape {
             .get("style")
             .and_then(|style| serde_json::from_value(style.clone()).ok())
             .unwrap_or_default(),
-        subtitles: given.get("subtitles") == Some(&Value::Bool(true)),
-        footage_only: given.get("footageOnly") == Some(&Value::Bool(true)),
+        subtitles: given.is_true("subtitles"),
+        footage_only: given.is_true("footageOnly"),
         channel: given.owned_string("channel"),
     }
 }
@@ -1539,7 +1539,7 @@ pub async fn remote_acquire(
         quick,
     )
     .await?;
-    if answer.get("acquired") == Some(&Value::Bool(true)) {
+    if answer.is_true("acquired") {
         let token = answer
             .owned_string("token")
             .filter(|token| !token.is_empty());
@@ -1564,7 +1564,7 @@ async fn remote_renew(app: &App, id: &str, token: &str) -> Result<Renewed, Conve
         within,
     )
     .await?;
-    if answer.get("renewed") == Some(&Value::Bool(true)) {
+    if answer.is_true("renewed") {
         return Ok(Renewed::Yes);
     }
     let live = answer
@@ -1631,7 +1631,7 @@ async fn remote_delete(app: &App, id: &str, token: Option<&str>) -> Result<bool,
         None => json!({ "projectId": id }),
     };
     let answer = convex_call(app, "mutation", "edit:deleteProject", args, quick).await?;
-    Ok(answer.get("deleted") == Some(&Value::Bool(true)))
+    Ok(answer.is_true("deleted"))
 }
 
 const PENDING_PROXY: &str = "pending_proxy";

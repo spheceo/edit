@@ -382,7 +382,7 @@ pub async fn list(app: &Arc<App>) -> Result<Vec<Value>, String> {
     let gone = crate::script::cloud::being_deleted(&data);
     let mut out: Vec<Value> = rows
         .iter()
-        .filter(|row| row.get("deletedAt").is_none_or(Value::is_null))
+        .filter(|row| row.child("deletedAt").is_null())
         .filter(|row| !gone.contains(row.text("scriptId")))
         .filter(|row| !row.text("scriptId").is_empty())
         .map(|row| {
@@ -512,7 +512,7 @@ fn carry_names(app: &App, script: &str, project: &str) {
                     .collect::<String>();
                 let summary = a.text("summary");
                 let body = std::iter::once(summary)
-                    .chain(a.items("facts").iter().filter_map(Value::as_str))
+                    .chain(a.string_items("facts"))
                     .join_text("\n");
                 Some(json!({
                     "id":id, "url":url, "title":a.text("title"), "outlet":a.text("outlet"),
@@ -705,7 +705,7 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
     let count = parsed.blocks.len();
     let title = given.text("title").to_owned();
     let compilation = asked.boolean("compilation");
-    let hold = asked.get("hold") == Some(&Value::Bool(true));
+    let hold = asked.is_true("hold");
     // Kept with the project before its import starts, so an edit is never made without the message that starts it.
     let prompt = asked.trimmed("prompt").map(str::to_owned);
     let (maker, name, script) = (Arc::clone(app), title.clone(), id.to_owned());

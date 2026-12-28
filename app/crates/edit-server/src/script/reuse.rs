@@ -642,7 +642,7 @@ fn pick_schema() -> Value {
 
 /// Whether `part` is a reused case's footage whose moments nobody has picked.
 fn unpicked(part: &Value) -> bool {
-    part.get("reuse").is_some() && part.get("highlights").is_none_or(Value::is_null)
+    part.get("reuse").is_some() && part.child("highlights").is_null()
 }
 
 /// The script with its reused cases' moments picked, before Claude's turn on it; a failure leaves them out.

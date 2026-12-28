@@ -586,7 +586,7 @@ impl Bridge {
                     return;
                 };
                 let state = words(event.get("state"));
-                let by_agent = event.get("by_agent") == Some(&Value::Bool(true));
+                let by_agent = event.is_true("by_agent");
                 let waiting = words(event.get("waiting"));
                 let now = format!("{state}:{waiting}");
                 let was = self.last_export.insert(id.clone(), now.clone());
@@ -671,7 +671,7 @@ impl Bridge {
                 if event.string("event") != Some("status") {
                     return;
                 }
-                if event.get("running") == Some(&Value::Bool(true)) {
+                if event.is_true("running") {
                     feed.publish_about(
                         "agent",
                         "the agent's turn started",
@@ -757,7 +757,7 @@ impl Bridge {
             }
             "account" => {
                 let account = event.value_or_null("account");
-                let now = account.get("signed_in") == Some(&Value::Bool(true));
+                let now = account.is_true("signed_in");
                 if self.signed_in.is_some_and(|was| was != now) {
                     let text = if now {
                         let email = account

@@ -623,7 +623,7 @@ pub async fn read_chat(
     }
     let name = project.string("name").unwrap_or(id).to_owned();
     let Some((kept, from)) = found else {
-        if project.get("here") == Some(&Value::Bool(true)) {
+        if project.is_true("here") {
             if or_empty {
                 return Ok((project, "here", None, Vec::new()));
             }
@@ -802,7 +802,7 @@ pub async fn taught_to(app: &Arc<App>, channel_key: &str) -> ApiResult<Value> {
                 .position(|lane| Some(*lane) == one.string("lane"))
                 .unwrap_or(0)
         };
-        let archived = |one: &Value| one.get("archived") == Some(&Value::Bool(true));
+        let archived = |one: &Value| one.is_true("archived");
         lane(b)
             .cmp(&lane(a))
             .then(archived(a).cmp(&archived(b)))
@@ -1071,7 +1071,7 @@ async fn notes_read(app: &Arc<App>, id: &str, since: u64) -> Vec<String> {
     {
         if note.string("project") != Some(id)
             || note.get("parentId").is_some_and(|parent| !parent.is_null())
-            || note.get("fromApp") == Some(&Value::Bool(true))
+            || note.is_true("fromApp")
         {
             continue;
         }
@@ -1264,9 +1264,7 @@ pub fn check_prompt(
     let put_away: Vec<&str> = taught
         .items("lessons")
         .iter()
-        .filter(|one| {
-            one.string("lane") == Some("edit") && one.get("archived") == Some(&Value::Bool(true))
-        })
+        .filter(|one| one.string("lane") == Some("edit") && one.is_true("archived"))
         .filter_map(|one| one.string("name"))
         .collect();
     let pieces: Vec<String> = taught
@@ -1331,7 +1329,7 @@ pub fn check_prompt(
                             cut(answer, 300)
                         ))
                 ),
-                None if one.get("asked") == Some(&Value::Bool(true)) => " — asked".to_owned(),
+                None if one.is_true("asked") => " — asked".to_owned(),
                 None => " — not asked yet".to_owned(),
             };
             format!(
@@ -1393,9 +1391,9 @@ pub fn check_prompt(
 /// An edit lesson in use: not put away, shadowed or dormant, with words.
 fn active_edit(lesson: &Value) -> bool {
     lesson.string("lane") == Some("edit")
-        && lesson.get("archived") != Some(&Value::Bool(true))
-        && lesson.get("shadowed") != Some(&Value::Bool(true))
-        && lesson.get("dormant") != Some(&Value::Bool(true))
+        && !lesson.is_true("archived")
+        && !lesson.is_true("shadowed")
+        && !lesson.is_true("dormant")
 }
 
 /// The model's findings kept as said: a lesson it names that isn't taught left unnamed, a line not in its lesson as
@@ -1523,10 +1521,9 @@ pub fn missing_effect_findings(taught: &Value) -> Vec<Value> {
                 .iter()
                 .filter(|one| one.string("name") == Some(name.as_str()))
                 .collect();
-            let usable = found.iter().any(|one| {
-                one.get("archived") != Some(&Value::Bool(true))
-                    && one.get("shadowed") != Some(&Value::Bool(true))
-            });
+            let usable = found
+                .iter()
+                .any(|one| !one.is_true("archived") && !one.is_true("shadowed"));
             if usable {
                 continue;
             }
@@ -1538,9 +1535,7 @@ pub fn missing_effect_findings(taught: &Value) -> Vec<Value> {
             if !seen.insert(key) {
                 continue;
             }
-            let archived = found
-                .iter()
-                .any(|one| one.get("archived") == Some(&Value::Bool(true)));
+            let archived = found.iter().any(|one| one.is_true("archived"));
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let changed = lesson.number_or_zero("changed_ms").max(0.0) as u64;
             out.push(json!({
@@ -1752,10 +1747,10 @@ async fn add_lesson_route(Target(app, channel): Target, request: Request) -> Rep
     };
     if explicit.is_none() {
         let taught = taught_to(&app, &channel).await?;
-        let taken = taught.items("lessons").iter().any(|one| {
-            one.string("name") == Some(name.as_str())
-                && one.get("archived") != Some(&Value::Bool(true))
-        });
+        let taken = taught
+            .items("lessons")
+            .iter()
+            .any(|one| one.string("name") == Some(name.as_str()) && !one.is_true("archived"));
         if taken {
             return Err(bad(format!(
                 "{name} is already a lesson of this channel: give name to choose another, or change that one"

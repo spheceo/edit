@@ -29,7 +29,7 @@ pub fn has(id: &str, given: Option<&HashSet<String>>) -> bool {
 /// The kind of work a script (or its row) is.
 pub fn work_of(script: &Value) -> &'static str {
     let kind = script.string("kind").unwrap_or("interrogation");
-    if script.boolean("compilation") == Some(true) {
+    if script.is_true("compilation") {
         return match kind {
             "courtroom" => COURTROOM_COMPILATION,
             "foia" => FOIA_COMPILATION,

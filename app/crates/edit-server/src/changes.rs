@@ -493,13 +493,7 @@ fn summary(forward: &Value) -> String {
         .object("set")
         .map(|set| set.keys().cloned().collect())
         .unwrap_or_default();
-    fields.extend(
-        forward
-            .items("unset")
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_owned),
-    );
+    fields.extend(forward.string_items("unset").map(str::to_owned));
     if !fields.is_empty() {
         parts.push(fields.join(", "));
     }
@@ -542,7 +536,7 @@ fn clips_changed(before: &Value, forward: &Value) -> (Vec<String>, Vec<(i64, i64
         clips.push(id.to_owned());
         spans.extend(clip_span(item));
     }
-    for removed in list.items("remove").iter().filter_map(Value::as_str) {
+    for removed in list.string_items("remove") {
         spans.extend(was.get(removed).and_then(|old| clip_span(old)));
     }
     (clips, spans)

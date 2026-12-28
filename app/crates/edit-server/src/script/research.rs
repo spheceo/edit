@@ -151,9 +151,7 @@ async fn find_case(
     )
     .await?;
     let queries: Vec<String> = asked
-        .items("queries")
-        .iter()
-        .filter_map(Value::as_str)
+        .string_items("queries")
         .map(str::trim)
         .filter(|query| !query.is_empty())
         .map(|query| query.chars().take(150).collect())
@@ -222,9 +220,7 @@ async fn find_case(
             continue;
         };
         let facts: Vec<String> = item
-            .items("facts")
-            .iter()
-            .filter_map(Value::as_str)
+            .string_items("facts")
             .map(|fact| fact.chars().take(300).collect())
             .take(12)
             .collect();
@@ -254,12 +250,8 @@ async fn find(app: &App, script: &Value) -> Result<Value, String> {
         .enumerate()
         .filter(|(_, part)| part.get("reuse").is_none())
         .collect();
-    if script.get("compilation") != Some(&json!(true)) || cases.len() < 2 {
-        let named = script
-            .items("suspects")
-            .iter()
-            .filter_map(Value::as_str)
-            .join_text(", ");
+    if !script.is_true("compilation") || cases.len() < 2 {
+        let named = script.string_items("suspects").join_text(", ");
         let (articles, queries) = find_case(
             app,
             title,
@@ -349,7 +341,7 @@ pub fn kept_for_build(dir: &Path) -> Option<Value> {
             found
                 .items("read")
                 .iter()
-                .any(|one| one.get("incidentReport") == Some(&json!(true)))
+                .any(|one| one.is_true("incidentReport"))
         });
     reported.then(|| json!({"articles": [], "queries": [], "at": now_ms(), "problem": REPORTED}))
 }

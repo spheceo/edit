@@ -256,7 +256,7 @@ impl Draft {
                 }
             }
             "remove_items" => {
-                let ids: Vec<&str> = args.items("ids").iter().filter_map(Value::as_str).collect();
+                let ids: Vec<&str> = args.string_items("ids").collect();
                 for id in &ids {
                     position(state, id)?;
                 }

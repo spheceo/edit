@@ -111,7 +111,7 @@ pub async fn on(app: &App) -> bool {
             let said: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             match said.get("voices") {
                 Some(Value::String(voices)) => voices == "pyannote",
-                _ => said.get("diarize") == Some(&Value::Bool(true)),
+                _ => said.is_true("diarize"),
             }
         }
         _ => false,

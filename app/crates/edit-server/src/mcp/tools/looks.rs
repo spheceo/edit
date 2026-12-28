@@ -106,7 +106,7 @@ pub(super) fn place(p: &mut Project, op: &str, args: &Args) -> Result<Value, Str
             start,
             n,
             words(args.get("strength")) == Some("light"),
-            args.get("soft_edges") == Some(&Value::Bool(true)),
+            args.is_true("soft_edges"),
             words(args.get("tag")),
         )?,
         "red_quote" => {
@@ -362,7 +362,7 @@ pub(super) fn board(
         &mut made,
         json!({"type":"adjustment","name":"Evidence board · vignette","start":start,"duration":total,"fade_in":12,"fade_out":12,"grade":{"vignette":0.38}}),
     )?;
-    if args.get("illustrative") == Some(&Value::Bool(true)) {
+    if args.is_true("illustrative") {
         add(
             p,
             &mut made,

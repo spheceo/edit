@@ -538,7 +538,7 @@ pub fn sweep_renders(home: &Path, now: u64, dry_run: bool) -> (u64, u64) {
             let own = items
                 .iter()
                 .find(|one| one.string("effect") == Some(effect.as_str()));
-            if own.is_some_and(|own| own.get("cloud").is_none_or(Value::is_null)) {
+            if own.is_some_and(|own| own.child("cloud").is_null()) {
                 continue;
             }
             if !dry_run {

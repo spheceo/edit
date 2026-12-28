@@ -158,9 +158,7 @@ pub fn claim(script: &Value, parts: &[Value], part: &Value) -> Option<u64> {
             .items("brief")
             .iter()
             .zip(1_u64..)
-            .find(|(input, source)| {
-                input.get("left") != Some(&json!(true)) && !taken(*source) && !coming(*source)
-            })
+            .find(|(input, source)| !input.is_true("left") && !taken(*source) && !coming(*source))
             .map(|(_, source)| source)
     })
 }
@@ -254,7 +252,7 @@ pub fn told(script: &Value) -> String {
                 .iter()
                 .map(|(start, end)| format!("[{}–{}]", clock(*start), clock(*end)))
                 .collect();
-            let place = if input.get("left") == Some(&json!(true)) {
+            let place = if input.is_true("left") {
                 "the producer went on without it".to_owned()
             } else if footage.is_empty() && old_folder(script, input) {
                 "a Drive folder".to_owned()
@@ -266,7 +264,7 @@ pub fn told(script: &Value) -> String {
             format!("{source}. {title}: {place}")
         })
         .collect();
-    let what = if script.get("compilation") == Some(&json!(true)) {
+    let what = if script.is_true("compilation") {
         "the new cases this script was asked to cover, each by its source number"
     } else {
         "the footage this script was asked to tell, by its source number"
@@ -279,7 +277,7 @@ pub fn told(script: &Value) -> String {
 /// What the script lacks as anyone can see from it: a case of the brief with no footage, or none of its narration.
 pub fn gaps(script: &Value) -> Vec<Value> {
     let clips = store::clips(script);
-    if script.get("compilation") != Some(&json!(true)) {
+    if !script.is_true("compilation") {
         return if clips.iter().any(|clip| !store::is_cut_in(clip)) {
             Vec::new()
         } else {
@@ -292,7 +290,7 @@ pub fn gaps(script: &Value) -> Vec<Value> {
     }
     let mut out = Vec::new();
     for (input, source) in brief(script).iter().zip(1_u64..) {
-        if input.get("left") == Some(&json!(true)) || old_folder(script, input) {
+        if input.is_true("left") || old_folder(script, input) {
             continue;
         }
         let title = title_of(input, source);
@@ -384,7 +382,7 @@ pub fn standing(script: &Value) -> Vec<Value> {
         .iter()
         // Said once: the check's own reason for a case tells more than Rust's.
         .filter(|gap| {
-            gap.get("source").is_none_or(Value::is_null)
+            gap.child("source").is_null()
                 || !kept
                     .iter()
                     .any(|one| lacking(one) && one.get("source") == gap.get("source"))

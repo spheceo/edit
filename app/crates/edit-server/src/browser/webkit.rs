@@ -427,7 +427,7 @@ impl WebKitPage {
             seek,
             landed,
         )?;
-        Ok(answer.boolean("restack") == Some(true))
+        Ok(answer.is_true("restack"))
     }
 
     /// The chunk's H.264 MP4 made by the helper itself (a Mac's: VideoToolbox); `Ok(true)`: a frame of a plain chunk
@@ -456,15 +456,14 @@ impl WebKitPage {
             seek,
             landed,
         )?;
-        Ok(answer.boolean("restack") == Some(true))
+        Ok(answer.is_true("restack"))
     }
 
     /// Whether the page leaves anything see-through now.
     pub fn probe_alpha(&self, wait: Duration) -> Result<bool, String> {
         Ok(self
             .ask_one(json!({ "op": "alpha" }), wait)?
-            .boolean("alpha")
-            == Some(true))
+            .is_true("alpha"))
     }
 
     pub fn closed(&self) -> bool {

@@ -57,7 +57,7 @@ pub fn queue(app: &Arc<App>, id: &str, given: &Value) {
         "start",
         json!(given.get("start") == Some(&Value::Bool(true))),
     );
-    if given.get("hold") == Some(&Value::Bool(true)) {
+    if given.is_true("hold") {
         entry.put("hold", true);
     }
     for key in ["prompt", "card"] {
@@ -109,12 +109,12 @@ async fn settle_one(app: &Arc<App>, id: &str) {
         return;
     }
     // Not written yet (still importing, or the build failed and waits for a retry): kept queued.
-    if script.text("status") != "ready" || script.get("builtAt").is_none_or(Value::is_null) {
+    if script.text("status") != "ready" || script.child("builtAt").is_null() {
         return;
     }
     let title = script.text("title").to_owned();
-    let hold = queued.get("hold") == Some(&Value::Bool(true));
-    let prompt = (queued.get("start") == Some(&Value::Bool(true))).then(|| {
+    let hold = queued.is_true("hold");
+    let prompt = (queued.is_true("start")).then(|| {
         queued
             .string("prompt")
             .unwrap_or(crate::agent::first_prompt::START)

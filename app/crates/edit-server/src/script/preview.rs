@@ -1890,8 +1890,7 @@ async fn look_up(app: &App, url: &str) -> Result<(String, String, u64), String> 
         .items("versions")
         .iter()
         .filter(|one| {
-            one.get("deleted") != Some(&json!(true))
-                && one.pointer("/meta/fullKey").is_some_and(Value::is_string)
+            !one.is_true("deleted") && one.pointer("/meta/fullKey").is_some_and(Value::is_string)
         })
         .collect();
     let approved = row.pointer("/approved/version").and_then(Value::as_u64);

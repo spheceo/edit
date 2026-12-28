@@ -226,7 +226,7 @@ async fn add(State(app): State<Arc<App>>, request: Request) -> Reply {
         .number("until")
         .filter(|until| *until > now as f64)
         .map(|until| until as u64);
-    let notify = given.get("notify") == Some(&Value::Bool(true));
+    let notify = given.is_true("notify");
     let made = Arc::clone(&app);
     let (watch, answer) = blocking(move || {
         let watch = waits::add_watch(&made, spec, notify, until);

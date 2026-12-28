@@ -171,13 +171,13 @@ fn completed(dir: &Path, mut script: Value) -> Value {
     // A script joined before its recordings kept their links gets them from the import's own list.
     let missing_url = parts(&script)
         .iter()
-        .any(|part| part.get("url").is_none_or(Value::is_null));
+        .any(|part| part.child("url").is_null());
     if missing_url {
         if let Some(links) = part_links(dir, &script) {
             if let Some(parts) = script.get_mut("parts").and_then(Value::as_array_mut) {
                 for (part, link) in parts.iter_mut().zip(links) {
                     if let Some(fields) = part.as_object_mut() {
-                        if fields.get("url").is_none_or(Value::is_null) {
+                        if fields.child("url").is_null() {
                             fields.put("url", json!(link));
                         }
                     }

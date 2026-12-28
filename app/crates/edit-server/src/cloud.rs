@@ -282,7 +282,7 @@ fn as_u64(value: Option<&Value>) -> Option<u64> {
 }
 
 pub fn parse_head(answer: &Map<String, Value>) -> Option<Head> {
-    if answer.get("exists") != Some(&Value::Bool(true)) {
+    if !answer.is_true("exists") {
         return None;
     }
     Some(Head {
@@ -1043,9 +1043,7 @@ impl Cloud {
         };
         let mut seen = HashSet::new();
         let keys: Vec<_> = answer
-            .items("keys")
-            .iter()
-            .filter_map(Value::as_str)
+            .string_items("keys")
             .chain(listed.iter().map(|item| item.key.as_str()))
             .filter(|key| {
                 key.starts_with(prefix) && seen.insert(*key) && check_upload_key(key).is_ok()
@@ -1489,7 +1487,7 @@ impl Cloud {
                 &json!({ "key": done.key, "uploadId": done.upload_id, "parts": parts }),
             )
             .await?;
-        if completed.get("exists") == Some(&Value::Bool(true)) {
+        if completed.is_true("exists") {
             return Err(ServiceError::Refused {
                 service: "R2".to_owned(),
                 status: 412,

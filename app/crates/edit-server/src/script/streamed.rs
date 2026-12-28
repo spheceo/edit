@@ -488,7 +488,7 @@ pub async fn own_copy(app: &App, id: &str) -> Option<String> {
         .query("edit:getMedia", &json!({"source": format!("youtube:{id}")}))
         .await
         .ok()?;
-    if record.get("originalReady") != Some(&json!(true)) {
+    if !record.is_true("originalReady") {
         return None;
     }
     let key = record.string("originalKey")?;
@@ -512,7 +512,7 @@ pub async fn from_youtube(
         .query("edit:getMedia", &json!({"source": source}))
         .await?;
     let known_key = record.owned_string("originalKey");
-    if record.get("originalReady") == Some(&json!(true)) {
+    if record.is_true("originalReady") {
         if let Some(key) = &known_key {
             let url = app
                 .cloud

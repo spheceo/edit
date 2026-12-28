@@ -116,7 +116,7 @@ async fn watermark(Target(app, id): Target, request: Request) -> Reply {
     let media = args
         .string("media")
         .ok_or_else(|| bad("name one footage item with --media"))?;
-    let span = serde_json::from_value(args.get("span").cloned().unwrap_or_default())
+    let span = serde_json::from_value(args.value_or_null("span"))
         .map_err(|_| bad("span must be [start, end] in seconds"))?;
     let with_astra = args.is_true("astra");
     let overlays = args
@@ -138,7 +138,7 @@ async fn detect(Target(app, id): Target, request: Request) -> Reply {
     // Any body at all: one that isn't an object reads as none.
     let body: Map<String, Value> = args_of(request).await.unwrap_or_default();
     let media = body.owned_string("media");
-    let force = body.boolean("force") == Some(true);
+    let force = body.is_true("force");
     let items = blocking(move || clean::detect_project_media(&app, &id, media.as_deref(), force))
         .await?
         .map_err(bad)?;

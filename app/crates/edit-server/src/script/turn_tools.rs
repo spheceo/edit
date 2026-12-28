@@ -174,7 +174,7 @@ async fn call(
         }
         "pull_feedback" => {
             session.reading(Read::Notes)?;
-            if args.get("done") == Some(&json!(true)) {
+            if args.is_true("done") {
                 done_feedback(app, session).await?
             } else {
                 pull_feedback(app, session).await?
@@ -264,7 +264,7 @@ async fn use_style(
         })?;
     // The channel's default first (a teacher's): refused, the script is left as it was.
     let mut made = String::new();
-    if args.get("default") == Some(&json!(true)) {
+    if args.is_true("default") {
         // Kept where it takes: a channel's own style, or a channel with its own default, is that channel's.
         let given = lanes::default_scope(app, channel, &found.name).map(|scope| json!(scope));
         let reason = args
@@ -295,9 +295,7 @@ async fn use_style(
 
 async fn find_images(app: &App, session: &Session, args: &Value) -> Result<Vec<Content>, String> {
     let queries: Vec<&str> = args
-        .items("queries")
-        .iter()
-        .filter_map(Value::as_str)
+        .string_items("queries")
         .map(str::trim)
         .filter(|query| !query.is_empty())
         .take(6)

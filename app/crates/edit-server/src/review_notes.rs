@@ -74,11 +74,11 @@ pub(crate) fn all(state: &Value) -> impl Iterator<Item = &Value> {
 }
 
 pub fn is_root(note: &Value) -> bool {
-    note.get("parentId").is_none_or(Value::is_null)
+    note.child("parentId").is_null()
 }
 
 pub(crate) fn from_app(note: &Value) -> bool {
-    note.get("fromApp") == Some(&Value::Bool(true))
+    note.is_true("fromApp")
 }
 
 #[derive(Default)]

@@ -243,7 +243,7 @@ async fn pull_changes(Target(app, id): Target) -> Reply {
 
 async fn pull(Target(app, id): Target, request: Request) -> Reply {
     let given = loose(request).await;
-    let apply = given.get("apply") == Some(&json!(true));
+    let apply = given.is_true("apply");
     let report = project_script::pull(&app, &id, apply).await.map_err(bad)?;
     Ok(Json(report).into_response())
 }
@@ -254,7 +254,7 @@ async fn footage(Target(app, id): Target, request: Request) -> Reply {
     let given = loose(request).await;
     let file = given.text("file").to_owned();
     may_write(&app, &id).await?.map_err(bad)?;
-    if given.get("skip") == Some(&json!(true)) {
+    if given.is_true("skip") {
         project_script::skip_footage(&app, &id, &file).map_err(bad)?;
     } else if let Some(url) = given.string("url") {
         project_script::replace_footage(&app, &id, &file, url).map_err(bad)?;

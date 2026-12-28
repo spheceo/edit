@@ -19,7 +19,6 @@ use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use parking_lot::Mutex;
-use serde_json::Value;
 
 use super::chunks::{Capture, Encoded, Hand};
 use crate::effects::{Frame, PIXELS};
@@ -104,7 +103,7 @@ fn ask(hand: &Hand<'_>, mail: &Mailbox<'_>, index: u64, again: bool) -> Result<S
     let said = crate::browser::answered(hand.page, &expression, time, *waits)?;
     let word = |key: &str| said.owned_string(key);
     Ok(Said {
-        same: !again && said.get("same") == Some(&Value::Bool(true)),
+        same: !again && said.is_true("same"),
         dom: word("dom").ok_or_else(|| word("why").unwrap_or_default()),
     })
 }

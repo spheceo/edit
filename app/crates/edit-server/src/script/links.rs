@@ -593,7 +593,7 @@ async fn share_original(
             .await
             .map_err(|failure| failure.message())
     };
-    if record.get("originalReady") != Some(&json!(true)) {
+    if !record.is_true("originalReady") {
         if record.is_null() {
             put(json!({ "source": source, "name": name, "originalKey": key, "size": size }))
                 .await?;

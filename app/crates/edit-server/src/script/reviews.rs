@@ -739,9 +739,9 @@ pub async fn poll(app: &App, data: &Path) -> Result<bool, String> {
     if notes.is_empty() && at == cursor {
         return Ok(moved);
     }
-    let scan = notes.iter().any(|one| {
-        one.get("scriptId").is_none_or(Value::is_null) && links.get(one.text("reviewId")).is_none()
-    });
+    let scan = notes
+        .iter()
+        .any(|one| one.child("scriptId").is_null() && links.get(one.text("reviewId")).is_none());
     let scanned = if scan {
         scan_links(app, data)
     } else {
@@ -753,7 +753,7 @@ pub async fn poll(app: &App, data: &Path) -> Result<bool, String> {
         let mut changed = false;
         for given in notes {
             let id = given.text("id").to_owned();
-            if given.get("deleted") == Some(&json!(true)) {
+            if given.is_true("deleted") {
                 let all = field(known, "notes");
                 let before = all.len();
                 all.retain(|kept_id, kept| *kept_id != id && kept.text("parentId") != id);

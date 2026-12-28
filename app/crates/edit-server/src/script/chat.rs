@@ -92,7 +92,7 @@ fn role_of(turn: &Value) -> &str {
 }
 
 fn failed(turn: &Value) -> bool {
-    turn.boolean("failed") == Some(true)
+    turn.is_true("failed")
 }
 
 /// The producer's request, said once: a job carried on after a restart (`resumed`) said it already when it was cut

@@ -517,7 +517,7 @@ pub(crate) fn resume_revision(app: &Arc<App>, data: &Path, id: &str) -> bool {
     let Some(mut status) = crate::files::optional_json::<Value>(dir.join("build.json")) else {
         return false;
     };
-    if status.get("running") != Some(&Value::Bool(true)) {
+    if !status.is_true("running") {
         return false;
     }
     if app.script.jobs.running(id) {

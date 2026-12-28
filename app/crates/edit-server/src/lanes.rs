@@ -180,11 +180,9 @@ fn group_text(app: &App, channel: &str, word: &str) -> String {
     let Some(group) = app.channels.group_of(channel) else {
         return String::new();
     };
-    let compiles = |one: &Value| one.get("compilation") == Some(&Value::Bool(true));
+    let compiles = |one: &Value| one.is_true("compilation");
     let others: Vec<String> = group
-        .items("channels")
-        .iter()
-        .filter_map(Value::as_str)
+        .string_items("channels")
         .filter(|key| *key != channel)
         .filter_map(|key| app.channels.channel_of(Some(key)))
         .filter(|one| !channels::archived_of(one))
@@ -996,7 +994,7 @@ async fn forget(app: &Arc<App>, place: &Place, args: &Value) -> Result<String, S
     let key = found.item_key();
     let own = own_lesson(&found, channel, lane);
     // A group's lesson goes for every channel in it: only when that's asked.
-    if !own && args.get("group") != Some(&Value::Bool(true)) {
+    if !own && !args.is_true("group") {
         return Err(format!("{skill} here is its group's, shared by every channel in the group: put it away with group: true only if the person means all of them; say so to them first."));
     }
     // One of that name further out (its group's, under this channel's own) takes its place: said, never "gone".

@@ -238,7 +238,7 @@ async fn videos(Target(app, key): Target, uri: Uri) -> Reply {
         return Err(not_found(format!("no channel {key}")));
     };
     let Some(youtube) = channel.string("youtubeId") else {
-        let why = if channel.get("masked") == Some(&Value::Bool(true)) {
+        let why = if channel.is_true("masked") {
             format!(
                 "{}'s videos aren't shown to your account.",
                 title_of(&channel)
@@ -471,7 +471,7 @@ async fn restore(Target(app, key): Target) -> Reply {
     if !archived_of(&channel) {
         return Ok(ok(json!({ "channel": channel })));
     }
-    if channel.get("masked") == Some(&Value::Bool(true)) {
+    if channel.is_true("masked") {
         return Err(ApiError::forbidden(
             "Only someone who sees this channel in full can bring it back: ask an admin.",
         ));
@@ -534,11 +534,7 @@ async fn make_group(State(app): State<Arc<App>>, _: Teacher, body: Body) -> Repl
         json!({ "channels": keys, "from": from }),
     )
     .await?;
-    let made: Vec<&str> = group
-        .items("channels")
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
+    let made: Vec<&str> = group.string_items("channels").collect();
     diag::info!(
         "channels",
         "group {} made of {}, from {from}'s style",
@@ -870,7 +866,7 @@ async fn mark_activity(State(app): State<Arc<App>>, body: Body) -> Reply {
             .cloud
             .mutation("edit:markActivity", &args)
             .await
-            .is_ok_and(|answer| answer.get("missing") != Some(&Value::Bool(true)));
+            .is_ok_and(|answer| !answer.is_true("missing"));
     Ok(ok(json!({ "ok": marked })))
 }
 
@@ -923,7 +919,7 @@ async fn later(State(app): State<Arc<App>>) -> Reply {
         .filter_map(|row| {
             let key = row.string("key").filter(|key| later_key(key))?;
             let at = row.get("at").filter(|at| at.is_number())?;
-            if row.get("done") != Some(&Value::Bool(true)) {
+            if !row.is_true("done") {
                 return None;
             }
             let by = row

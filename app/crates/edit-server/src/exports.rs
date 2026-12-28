@@ -1617,7 +1617,7 @@ pub struct Asked {
 /// A request saved before its timeline could be taken.
 pub fn graphics_wait(job: &Job) -> bool {
     job.kind == "export"
-        && job.args.get("graphics") == Some(&Value::Bool(true))
+        && job.args.is_true("graphics")
         && job.args.get("options").is_some_and(Value::is_object)
         && job.args.get("output").is_some_and(Value::is_string)
 }
@@ -2348,8 +2348,7 @@ fn cancel_queued(app: &Arc<App>, id: &str) {
 pub fn cancel_waiting(app: &App, id: &str) -> bool {
     let key = key_of("export", id, "");
     let waits = |job: &Job| {
-        let alone =
-            job.args.get("share") != Some(&Value::Bool(true)) && !crate::ranges::is_batch(job);
+        let alone = !job.args.is_true("share") && !crate::ranges::is_batch(job);
         job.live() && (graphics_wait(job) || (alone && job.state == State::Waiting))
     };
     let Some(job) = app.jobs.get(&key).filter(waits) else {
@@ -3635,7 +3634,7 @@ pub fn resume(app: &Arc<App>, job: &Job, mark: Option<Mark>) -> Result<(), Resum
         return Err(Resume::Gone("the project is gone".to_owned()));
     };
     let home = app.store.home();
-    if job.args.get("share") == Some(&Value::Bool(true)) {
+    if job.args.is_true("share") {
         let owner = app.jobs.get(&key_of("share", &job.project, ""));
         if owner.is_some_and(|owner| owner.live()) {
             drop_left_snapshot(app, &job.project, &job.args);

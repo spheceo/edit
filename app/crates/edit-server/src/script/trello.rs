@@ -255,7 +255,7 @@ impl Trello {
     ) -> Option<String> {
         let live: Vec<&Value> = channels
             .iter()
-            .filter(|one| one.get("archived") != Some(&json!(true)))
+            .filter(|one| !one.is_true("archived"))
             .collect();
         let key = |one: &Value| one.text("key").to_owned();
         let only = |found: Vec<&Value>| match found.as_slice() {

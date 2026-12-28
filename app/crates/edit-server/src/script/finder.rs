@@ -678,9 +678,7 @@ async fn plan_for(
     }
     let mut queries: Vec<String> = Vec::new();
     for query in answer
-        .items("queries")
-        .iter()
-        .filter_map(Value::as_str)
+        .string_items("queries")
         .map(|query| query.trim().chars().take(150).collect::<String>())
         .filter(|query| !query.is_empty())
     {
@@ -697,11 +695,11 @@ async fn plan_for(
         .filter(|count| count.is_finite())
         .map_or(DEFAULT_ADDS, |count| count.trunc().max(1.0) as usize);
     Ok(Plan {
-        find: answer.get("find") == Some(&json!(true)) && !queries.is_empty(),
+        find: answer.is_true("find") && !queries.is_empty(),
         count: asked.clamp(1, MOST_ADDS),
         queries,
         looking: answer.text("looking").trim().to_owned(),
-        place: answer.get("place") == Some(&json!(true)),
+        place: answer.is_true("place"),
     })
 }
 

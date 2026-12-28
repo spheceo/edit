@@ -720,7 +720,7 @@ fn waiting_line(job: &crate::jobs::Job) -> String {
 fn table_rows(app: &App) -> HashMap<String, Activity> {
     let mut rows = HashMap::new();
     for job in app.jobs.list_kind("export") {
-        if job.args.get("share") == Some(&Value::Bool(true))
+        if job.args.is_true("share")
             || crate::ranges::is_batch(&job)
             || !(matches!(job.state, State::Waiting | State::Failed)
                 || (job.live() && crate::exports::graphics_wait(&job)))

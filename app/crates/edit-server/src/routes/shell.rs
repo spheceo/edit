@@ -94,7 +94,7 @@ async fn setup(State(app): State<Arc<App>>) -> Reply {
     let chrome = chrome.await.unwrap_or(false);
     // Claude Code as the agent panel sees it (agent.rs `status`, claude.rs).
     let agent = crate::agent::status(&app).await;
-    let ready = agent.boolean("ready") == Some(true);
+    let ready = agent.is_true("ready");
     let logged_out = agent.string("state") == Some("logged_out");
     Ok(Json(json!({ "checks": [
         {

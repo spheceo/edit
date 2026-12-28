@@ -199,7 +199,7 @@ pub fn host_agents(app: &App) -> Value {
             let status = turn_status(app, &project);
             let since = status.unsigned("since");
             let last = status.owned_string("last");
-            let waiting = status.boolean("waiting") == Some(true);
+            let waiting = status.is_true("waiting");
             let turn = app
                 .agent
                 .turn_use(&project)

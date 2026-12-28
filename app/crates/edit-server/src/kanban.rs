@@ -45,7 +45,7 @@ fn given(args: &Value, name: &str) -> bool {
 pub fn means_own(name: &str, args: &Value) -> bool {
     match name {
         READ => {
-            args.get("boards") != Some(&json!(true))
+            !args.is_true("boards")
                 && !["link", "board", "find"]
                     .iter()
                     .any(|field| given(args, field))

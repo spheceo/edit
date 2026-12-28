@@ -570,7 +570,7 @@ async fn proposals(Target(app, id): Target, Given(body): Given) -> Reply {
             ));
         }
         let ids = text_list(&body, "proposals");
-        let accept = body.get("accept") == Some(&json!(true));
+        let accept = body.is_true("accept");
         let script =
             edits::resolve_proposals(&app.script, data, id, revision(&body), &ids, accept)?;
         Ok(app.script.detail(app, data, script))
@@ -597,12 +597,7 @@ async fn chat_clear(Target(app, id): Target) -> Reply {
 async fn reset(Target(app, id): Target, Given(body): Given) -> Reply {
     on_script(app, id, move |app, data, id| {
         not_while_claude(app, id)?;
-        let script = edits::reset_script(
-            &app.script,
-            data,
-            id,
-            body.get("accept") == Some(&json!(true)),
-        )?;
+        let script = edits::reset_script(&app.script, data, id, body.is_true("accept"))?;
         Ok(app.script.detail(app, data, script))
     })
     .await
@@ -677,7 +672,7 @@ async fn docs_export(Target(app, id): Target, Given(body): Given) -> Reply {
         &app.script,
         &data,
         &id,
-        body.get("draft") == Some(&json!(true)),
+        body.is_true("draft"),
         &field_text(&body, "docx"),
     )
     .await
@@ -1117,9 +1112,7 @@ async fn unlinked(Given(body): Given) -> Reply {
 /// `{srcs}`: what Edit.app's window player reads the page's recordings from (only scripts this person may see).
 async fn window_sources(State(app): State<Arc<App>>, Given(body): Given) -> Reply {
     let srcs = body
-        .items("srcs")
-        .iter()
-        .filter_map(Value::as_str)
+        .string_items("srcs")
         .take(200)
         .map(str::to_owned)
         .collect::<Vec<_>>();

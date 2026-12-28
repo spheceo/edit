@@ -402,7 +402,7 @@ struct Made {
 }
 
 async fn made_of(app: &App, body: &Value) -> ApiResult<Made> {
-    let test = body.get("person") != Some(&json!(true));
+    let test = !body.is_true("person");
     let trello = body.nonempty("trello").map(str::to_owned);
     let channel = match body.get("channel") {
         None | Some(Value::Null) => None,
@@ -608,7 +608,7 @@ pub async fn from_compilation(app: &Arc<App>, body: &Value) -> ApiResult<Value> 
         .iter()
         .map(|one| one.as_str().map_or_else(|| one.to_string(), str::to_owned))
         .collect();
-    let one_case = body.get("case") == Some(&json!(true));
+    let one_case = body.is_true("case");
     // The cases it names without a link (one case has none of its own).
     let unlinked: Vec<String> = body
         .items("unlinked")
@@ -1990,7 +1990,7 @@ async fn compilation_items(app: &App, dir: &Path, script: &Value) -> Result<Vec<
             .and_then(|v| v.unsigned("after"))
             .unwrap_or(item.index as u64)
     });
-    let one_case = script.get("compilation") != Some(&json!(true));
+    let one_case = !script.is_true("compilation");
     if items.is_empty() || (one_case && items.len() < 2) {
         return Err(Failure::of(
             Kind::Person,
@@ -2298,7 +2298,7 @@ async fn pipeline(
             // Each one's tries carried from the run before: writing waits only through their quick tries (missing.rs).
             let before: Vec<Value> = script.items("missing").to_vec();
             let missing = super::missing::carried(&before, missing, now_ms());
-            let one_case = kind == "compilation" && script.get("compilation") != Some(&json!(true));
+            let one_case = kind == "compilation" && !script.is_true("compilation");
             let first_error = missing
                 .first()
                 .map(|one| format!("{}: {}", one.text("title"), one.text("error")))

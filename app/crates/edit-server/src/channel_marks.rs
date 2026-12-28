@@ -733,10 +733,7 @@ pub fn offer_for(
     let known = app.channels.known();
     let shown =
         |one: &DrivePicture, name: &str| json!({ "id": one.id, "code": one.code, "name": name });
-    let visible = |one: &&Value| {
-        one.get("archived") != Some(&Value::Bool(true))
-            && one.get("masked") != Some(&Value::Bool(true))
-    };
+    let visible = |one: &&Value| !one.is_true("archived") && !one.is_true("masked");
     let by_name = |a: &Value, b: &Value| {
         let name = |one: &Value| one.text("name").to_owned();
         name(a).cmp(&name(b))

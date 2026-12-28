@@ -117,7 +117,7 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
         if live.project.script.is_none() {
             return Err(Resume::Gone("the project has no script".to_owned()));
         }
-        let recut = job.args.get("recut") == Some(&Value::Bool(true));
+        let recut = job.args.is_true("recut");
         crate::project_script::start_with(&app, &job.project, recut, job.args.get("import"));
         Ok(())
     })])
@@ -2094,7 +2094,7 @@ async fn follow_on(
             Ok(done)
         });
         match result {
-            Ok(done) if done.get("narration_held") == Some(&Value::Bool(true)) => after_line(
+            Ok(done) if done.is_true("narration_held") => after_line(
                 app,
                 id,
                 "voiceover",

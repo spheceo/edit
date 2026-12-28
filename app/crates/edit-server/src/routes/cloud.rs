@@ -265,7 +265,7 @@ async fn statuses(State(app): State<Arc<App>>) -> Reply {
         let exported_new: std::collections::HashSet<String> = super::exports::exports_here(&app)
             .into_iter()
             .filter(|row| {
-                row.boolean("whole") == Some(true)
+                row.is_true("whole")
                     && row.number("finished_ms").unwrap_or_default() > viewed as f64
             })
             .filter_map(|row| row.owned_string("project"))
@@ -285,7 +285,7 @@ async fn statuses(State(app): State<Arc<App>>) -> Reply {
                 crate::agent::slots::working_line(
                     status.unsigned("since"),
                     status.string("last"),
-                    status.boolean("waiting") == Some(true),
+                    status.is_true("waiting"),
                     at,
                 )
             });

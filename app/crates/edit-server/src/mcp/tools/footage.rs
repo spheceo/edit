@@ -569,7 +569,7 @@ pub fn clean_args(args: &Value) -> Result<crate::clean::Args, String> {
             };
             let method = rec.string("method");
             let subs = rec.string("kind") == Some("subs")
-                || rec.get("subs") == Some(&Value::Bool(true))
+                || rec.is_true("subs")
                 || method.is_some_and(|method| method.eq_ignore_ascii_case("subs"));
             let mut one = Map::new();
             one.put("bbox", json!(bbox));
@@ -645,7 +645,7 @@ pub fn clean_args(args: &Value) -> Result<crate::clean::Args, String> {
     if let Some(encoder) = string("encoder") {
         out.put("encoder", json!(clean_encoder(encoder)?));
     }
-    if args.get("reset") == Some(&Value::Bool(true)) {
+    if args.is_true("reset") {
         out.put("reset", true);
     }
     out.put_value(

@@ -314,7 +314,7 @@ pub fn building(
 pub fn latest_build(releases: &[Value], name: &str) -> Option<Value> {
     let mut newest: Option<&Value> = None;
     for release in releases {
-        if release.get("draft") == Some(&Value::Bool(true)) {
+        if release.is_true("draft") {
             continue;
         }
         let Some(published) = release.string("published_at") else {

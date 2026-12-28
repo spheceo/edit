@@ -1088,10 +1088,10 @@ pub async fn models(app: &Arc<App>, refresh: bool) -> Result<Value, String> {
     let mut rows = models::rows(&found.models);
     rows.extend(models::unlisted_rows(&found.models));
     let (opencode, codex) = optional_status(app).await;
-    if opencode.boolean("ready") == Some(true) {
+    if opencode.is_true("ready") {
         rows.extend(models::opencode_rows());
     }
-    if codex.boolean("ready") == Some(true) {
+    if codex.is_true("ready") {
         rows.extend(models::codex_rows());
     }
     Ok(json!({

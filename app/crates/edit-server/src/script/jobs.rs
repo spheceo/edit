@@ -104,7 +104,7 @@ impl Running {
     /// Its state, with what Claude is doing while it runs (live.rs).
     fn shown(&self) -> Value {
         let mut status = self.status.clone();
-        if status.get("running") == Some(&json!(true)) {
+        if status.is_true("running") {
             store::object(&mut status).insert("turn".to_owned(), self.turn.lock().shown());
         }
         status
@@ -131,7 +131,7 @@ impl Job {
         };
         if !Arc::ptr_eq(&job.stop, &self.stop)
             || self.is_stopped()
-            || job.status.get("running") != Some(&Value::Bool(true))
+            || !job.status.is_true("running")
         {
             return;
         }
@@ -257,7 +257,7 @@ fn stage_in(jobs: &Mutex<HashMap<String, Running>>, id: &str, text: &str) {
     let Some(job) = all.get_mut(id) else {
         return;
     };
-    if job.status.get("running") != Some(&json!(true)) {
+    if !job.status.is_true("running") {
         return;
     }
     let fresh = job.status.string("stage") != Some(text) && !text.contains('%');
@@ -286,7 +286,7 @@ impl Jobs {
         if let Some(fields) = kept.as_object_mut() {
             fields.remove("resume");
         }
-        if kept.get("running") != Some(&json!(true)) {
+        if !kept.is_true("running") {
             return Some(kept);
         }
         Some(interrupted(&kept))
@@ -309,8 +309,7 @@ impl Jobs {
                 || status
                     .unsigned("startedAt")
                     .is_none_or(|at| at > listed.started_ms)
-                || (status.get("running") != Some(&Value::Bool(true))
-                    && status.text("error") != INTERRUPTED)
+                || (!status.is_true("running") && status.text("error") != INTERRUPTED)
             {
                 return;
             }
@@ -338,7 +337,7 @@ impl Jobs {
         else {
             return;
         };
-        if kept.get("running") == Some(&json!(true)) {
+        if kept.is_true("running") {
             keep(data, id, &interrupted(&kept));
         }
     }
@@ -348,7 +347,7 @@ impl Jobs {
         self.jobs
             .lock()
             .get(id)
-            .is_some_and(|job| job.status.get("running") == Some(&json!(true)))
+            .is_some_and(|job| job.status.is_true("running"))
     }
 
     /// The jobs running now: each script's id, title and status.
@@ -356,7 +355,7 @@ impl Jobs {
         self.jobs
             .lock()
             .iter()
-            .filter(|(_, job)| job.status.get("running") == Some(&json!(true)))
+            .filter(|(_, job)| job.status.is_true("running"))
             .map(|(id, job)| (id.clone(), job.title.clone(), job.status.clone()))
             .collect()
     }
@@ -368,10 +367,7 @@ impl Jobs {
     /// Stops a script's job: an error when it's already finishing.
     pub fn stop(&self, id: &str) -> Result<(), String> {
         let mut all = self.jobs.lock();
-        let Some(job) = all
-            .get_mut(id)
-            .filter(|job| job.status.get("running") == Some(&Value::Bool(true)))
-        else {
+        let Some(job) = all.get_mut(id).filter(|job| job.status.is_true("running")) else {
             return Ok(());
         };
         job.stop_now(id)
@@ -392,7 +388,7 @@ impl Jobs {
                 target
                     .as_ref()
                     .is_some_and(|flag| Arc::ptr_eq(flag, &j.stop))
-                    && j.status.get("running") == Some(&Value::Bool(true))
+                    && j.status.is_true("running")
             }) {
                 job.stop_now(&id)?;
             }
@@ -413,7 +409,7 @@ impl Jobs {
         let ended = {
             let mut all = self.jobs.lock();
             match all.get_mut(id) {
-                Some(job) if job.status.get("running") == Some(&json!(true)) => {
+                Some(job) if job.status.is_true("running") => {
                     let _ = job.stop_now(id);
                     job.ended.clone()
                 }
@@ -471,10 +467,7 @@ impl Jobs {
         let turn = Arc::new(Mutex::new(Turn::begin()));
         {
             let mut all = self.jobs.lock();
-            if all
-                .get(id)
-                .is_some_and(|job| job.status.get("running") == Some(&json!(true)))
-            {
+            if all.get(id).is_some_and(|job| job.status.is_true("running")) {
                 return Err("Claude is already writing this script.".to_owned());
             }
             let mut saved = status.clone();

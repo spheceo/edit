@@ -62,7 +62,7 @@ fn busy(app: &App) -> Vec<String> {
         .script
         .progress()
         .iter()
-        .filter(|one| one.get("queued") != Some(&json!(true)))
+        .filter(|one| !one.is_true("queued"))
         .filter_map(|one| one.owned_string("id"))
         .collect();
     scripts.extend(
@@ -272,7 +272,7 @@ async fn projects(State(app): State<Arc<App>>, uri: Uri) -> Reply {
                 .and_then(|row| row.unsigned("modified_ms"))
                 .unwrap_or(0)
                 .max(updated);
-            let edited_on = if item.get("updated_here") == Some(&Value::Bool(true)) {
+            let edited_on = if item.is_true("updated_here") {
                 json!("here")
             } else {
                 item.get("updated_by")
@@ -377,8 +377,7 @@ async fn cancel_job(State(app): State<Arc<App>>, body: Body) -> Reply {
             crate::script::imports::stop(&worker, &data, &script, "cancelled from the edit command")
         })
         .await??;
-        let ran = stopped.get("import") == Some(&json!(true))
-            || stopped.get("claude") == Some(&json!(true));
+        let ran = stopped.is_true("import") || stopped.is_true("claude");
         app.jobs.note_person_cancel(&asked);
         if !ran && app.jobs.get(&asked).is_none() {
             return Ok(Json(json!({ "cancelled": asked, "ended": true })).into_response());
@@ -388,10 +387,10 @@ async fn cancel_job(State(app): State<Arc<App>>, body: Body) -> Reply {
             "{asked} cancelled from the edit command: the script is stopped"
         );
         let mut kept = Vec::new();
-        if stopped.get("import") == Some(&json!(true)) {
+        if stopped.is_true("import") {
             kept.push("its import stopped; Retry on the script starts it again");
         }
-        if stopped.get("claude") == Some(&json!(true)) {
+        if stopped.is_true("claude") {
             kept.push("Claude stopped on it; what it saved is kept");
         }
         return Ok(

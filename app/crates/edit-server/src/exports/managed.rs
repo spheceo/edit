@@ -84,7 +84,7 @@ fn seconds(meta: &std::fs::Metadata) -> u64 {
 
 fn same(was: &Value, now: &Value) -> bool {
     let number = |of: &Value, name: &str| of.unsigned(name);
-    if was.get("drive") != Some(&Value::Bool(true)) {
+    if !was.is_true("drive") {
         return was == now;
     }
     number(was, "bytes") == number(now, "bytes")

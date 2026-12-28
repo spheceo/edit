@@ -109,10 +109,7 @@ fn in_use(taught: &Value, field: &str) -> Vec<Value> {
     taught
         .items(field)
         .iter()
-        .filter(|one| {
-            one.get("archived") != Some(&Value::Bool(true))
-                && one.get("shadowed") != Some(&Value::Bool(true))
-        })
+        .filter(|one| !one.is_true("archived") && !one.is_true("shadowed"))
         .cloned()
         .collect()
 }

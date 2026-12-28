@@ -362,7 +362,7 @@ pub(crate) fn format_of(script: &Value) -> Format {
         } else {
             kind.to_owned()
         },
-        compilation: script.get("compilation") == Some(&json!(true)),
+        compilation: script.is_true("compilation"),
         when: when_style(script.text("title")),
         taught,
     }
@@ -730,7 +730,7 @@ fn pace_flags(
     let parts = store::parts(script);
     let sound_only = |clip: &Value| {
         parts.iter().any(|part| {
-            part.get("audio") == Some(&json!(true))
+            part.is_true("audio")
                 && clip.number_or_zero("startMs") >= part.number_or_zero("startMs")
                 && clip.number_or_zero("startMs")
                     < part.number_or_zero("startMs") + part.number_or_zero("durationMs")
@@ -1112,7 +1112,7 @@ pub fn heading(script: &Value) -> String {
     };
     let suspects: Vec<String> = script.strings("suspects");
     let title = script.text("title");
-    if script.get("compilation") == Some(&json!(true)) || suspects.is_empty() {
+    if script.is_true("compilation") || suspects.is_empty() {
         format!("{series}{title}")
     } else {
         format!("{series}{} - {title}", suspects.join(" & "))
@@ -1131,7 +1131,7 @@ fn asset_count(script: &Value) -> usize {
         .map(|part| part.text("url"))
         .filter(|url| link(url))
         .collect();
-    if script.get("compilation") == Some(&json!(true)) {
+    if script.is_true("compilation") {
         return urls.len();
     }
     if script.text("sourceKind") == "compilation" && parts.len() > 1 {
@@ -1176,7 +1176,7 @@ pub(super) fn pages_for(script: &Value, clips: &[Value]) -> u64 {
         }
     };
     let hidden = !when_style(script.text("title"));
-    let compilation = script.get("compilation") == Some(&json!(true));
+    let compilation = script.is_true("compilation");
     let courtroom = courtroom_now(script);
     let running = courtroom && !compilation;
     let mut seen_start = false;

@@ -120,7 +120,7 @@ impl Overthought {
                 false
             }
             "user" => {
-                let synthetic = message.boolean("isSynthetic") == Some(true);
+                let synthetic = message.is_true("isSynthetic");
                 let limit = message
                     .child("message")
                     .items("content")

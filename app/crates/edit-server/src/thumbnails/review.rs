@@ -435,7 +435,7 @@ pub async fn share(app: &Arc<App>, id: &str) -> Result<String, Failure> {
     let there: Vec<(i64, String)> = given
         .items("versions")
         .iter()
-        .filter(|one| one.get("deleted") != Some(&Value::Bool(true)))
+        .filter(|one| !one.is_true("deleted"))
         .filter_map(|one| {
             let n = one.get("n").and_then(crate::team_docs::number)?;
             Some((n, one.owned_string("key")?))

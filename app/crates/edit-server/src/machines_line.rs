@@ -945,7 +945,7 @@ impl Actor {
                 }
             }
             "hello" => {
-                let feed = message.get("feed") == Some(&Value::Bool(true));
+                let feed = message.is_true("feed");
                 self.shown(|shown| shown.feed = feed);
                 if feed && self.reopened {
                     self.told(None);

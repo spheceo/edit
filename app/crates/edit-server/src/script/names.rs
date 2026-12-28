@@ -40,11 +40,7 @@ fn sources(script: &Value, research: Option<&Value>) -> Vec<Source> {
         .collect();
     let articles = research.and_then(|one| one.array("articles"));
     for article in articles.into_iter().flatten() {
-        let facts: Vec<&str> = article
-            .items("facts")
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
+        let facts: Vec<&str> = article.string_items("facts").collect();
         let text = format!("{}\n{}", article.text("summary"), facts.join("\n"));
         if !text.trim().is_empty() {
             out.push(Source {

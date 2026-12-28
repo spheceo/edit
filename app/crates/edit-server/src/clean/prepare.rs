@@ -90,7 +90,7 @@ pub(crate) fn script(app: &Arc<App>, dir: &Path, script: &Value, stop: Arc<Atomi
         let done = || {
             stop.load(Ordering::Acquire)
                 || !crate::script_auto_edit::waiting(app.store.home(), &id)
-                    .is_some_and(|entry| entry.get("start") == Some(&Value::Bool(true)))
+                    .is_some_and(|entry| entry.is_true("start"))
         };
         if done() {
             return;

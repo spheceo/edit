@@ -50,7 +50,7 @@ fn read_kept(app: &App) -> Vec<String> {
 pub fn standing(app: &App) -> Value {
     let status = update::snapshot(app);
     let latest = status.text("latest");
-    let enabled = status.get("enabled") == Some(&Value::Bool(true));
+    let enabled = status.is_true("enabled");
     let mut state = json!({
         "enabled": enabled,
         "available": (enabled && !latest.is_empty() && latest != current_build()).then_some(latest),
@@ -83,7 +83,7 @@ pub async fn ask(app: &Arc<App>, pause: bool) -> Result<Value, String> {
         .map_err(|error| format!("couldn't look for an update just now: {error}"))?;
     let latest = status.text("latest").to_owned();
     let no = |now: String| Ok(json!({ "updating": false, "build": current_build(), "now": now }));
-    if status.get("enabled") != Some(&Value::Bool(true)) {
+    if !status.is_true("enabled") {
         return no("This Edit runs from its source, so it doesn't update itself.".to_owned());
     }
     if latest.is_empty() || latest == current_build() {

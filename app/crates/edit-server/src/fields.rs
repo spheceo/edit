@@ -159,6 +159,14 @@ pub(crate) trait Fields {
         self.field(key)?.as_array()
     }
 
+    /// Borrow text from mixed arrays without cloning or first allocating a list.
+    fn string_items(&self, key: &str) -> impl Iterator<Item = &str>
+    where
+        Self: Sized,
+    {
+        self.items(key).iter().filter_map(Value::as_str)
+    }
+
     /// A tolerant list of strings. Do not use for positional data or validated inputs.
     fn strings(&self, key: &str) -> Vec<String> {
         self.items(key)

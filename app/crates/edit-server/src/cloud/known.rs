@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use md5::Md5;
 use parking_lot::Mutex;
-use serde_json::{json, Value};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::{blocking, Cloud, CloudError, ServiceError};
@@ -335,7 +335,7 @@ impl Cloud {
             .await;
         match asked {
             Ok(answer) => {
-                if answer.get("gone") == Some(&Value::Bool(true)) {
+                if answer.is_true("gone") {
                     self.forget_known(&known.key).await;
                     return None;
                 }

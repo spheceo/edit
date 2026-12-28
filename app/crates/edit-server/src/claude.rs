@@ -223,11 +223,7 @@ pub fn result_error(result: &Value) -> Option<String> {
     if subtype == Some("success") && result.boolean("is_error") != Some(true) {
         return None;
     }
-    let errors: Vec<&str> = result
-        .items("errors")
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
+    let errors: Vec<&str> = result.string_items("errors").collect();
     if !errors.is_empty() {
         return Some(errors.join("; "));
     }

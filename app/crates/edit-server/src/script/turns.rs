@@ -399,7 +399,7 @@ pub(super) async fn exact_cast(
     let words = tidy::words_of(script);
     let lines = exact_lines(&words, spans, voices);
     let kept = dir.join("exact");
-    let cast = script.get("speakers").cloned().unwrap_or_default();
+    let cast = script.value_or_null("speakers");
     for (i, chunk) in lines.chunks(BATCH).enumerate() {
         let start = i * BATCH;
         let rows = chunk

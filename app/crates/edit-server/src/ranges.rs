@@ -165,7 +165,7 @@ pub fn row_of(id: &str) -> String {
 
 /// Whether `job` is a batch of marked stretches (carried on by `carry_on`, never as a lone export).
 pub fn is_batch(job: &Job) -> bool {
-    job.kind == "export" && job.args.get("batch") == Some(&Value::Bool(true))
+    job.kind == "export" && job.args.is_true("batch")
 }
 
 fn kept_of(job: &Job) -> Option<Kept> {

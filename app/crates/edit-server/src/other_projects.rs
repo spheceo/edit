@@ -328,10 +328,7 @@ fn script_chat(dir: &std::path::Path) -> Vec<Exchange> {
         if chat::pulled_feedback(&turn) {
             out.pop();
             open = false;
-        } else if turn.get("failed") != Some(&json!(true))
-            && !said.is_empty()
-            && turn.get("workedMs").is_some()
-        {
+        } else if !turn.is_true("failed") && !said.is_empty() && turn.get("workedMs").is_some() {
             if let Some(last) = out.last_mut() {
                 last.answer = Some(said);
             }
@@ -503,12 +500,7 @@ pub async fn pointed_at(app: &App, note: &str, own: &str) -> Result<Vec<(Other, 
         .with_schema(schema),
     )
     .await?;
-    let ids: Vec<&str> = answer
-        .items("ids")
-        .iter()
-        .filter_map(Value::as_str)
-        .take(NOTE_PROJECTS)
-        .collect();
+    let ids: Vec<&str> = answer.string_items("ids").take(NOTE_PROJECTS).collect();
     candidates
         .into_iter()
         .filter(|one| ids.contains(&one.id.as_str()))

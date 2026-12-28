@@ -216,7 +216,7 @@ fn edit(
     write: bool,
     inventory: Option<&BTreeSet<String>>,
 ) -> Result<String, String> {
-    let implicit = write && args.get("values").is_none_or(Value::is_null);
+    let implicit = write && args.child("values").is_null();
     let legacy = |why: String| {
         if implicit && !managed(dir) {
             Ok(format!("Using the original files without settings. {why}"))

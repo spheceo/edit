@@ -1411,7 +1411,7 @@ async fn round(app: &Arc<App>, data: &Path, pull: bool) -> Result<usize, Problem
         let rows = cloud_scripts(app, data).await?;
         let listed_live: Vec<&Value> = rows
             .iter()
-            .filter(|row| row.get("deletedAt").is_none_or(Value::is_null))
+            .filter(|row| row.child("deletedAt").is_null())
             .collect();
         {
             let mut status = sync.status.lock();
@@ -1460,7 +1460,7 @@ async fn round(app: &Arc<App>, data: &Path, pull: bool) -> Result<usize, Problem
                     *until > now_ms()
                         && *rev == row.number_or_zero("rev") as i64
                         && *key == scalar(row.get("bodyKey"))
-                        && row.get("deletedAt").is_none_or(Value::is_null)
+                        && row.child("deletedAt").is_null()
                 })
                 && !sync.wanted.lock().contains(&id)
                 && !store::script_dir(data, &id).is_ok_and(|dir| dir.join("script.json").is_file())
@@ -2361,7 +2361,7 @@ async fn saved_since(app: &App, id: &str, row: &Value) -> Result<Option<Value>, 
         return Ok(None);
     }
     if listed.number_or_zero("rev") <= row.number_or_zero("rev")
-        && listed.get("deletedAt").is_none_or(Value::is_null)
+        && listed.child("deletedAt").is_null()
     {
         return Ok(None);
     }

@@ -414,7 +414,7 @@ pub(super) async fn resume_cut(
     let peaks = scripting::peaks_of(dir, script, job).await?;
     let build = Build {
         plan: plan_of(script).unwrap_or(Value::Null),
-        revision: script.get("revision").cloned().unwrap_or_default(),
+        revision: script.value_or_null("revision"),
         peaks,
     };
     let heard = spans.iter().map(|[a, b]| b - a).sum::<f64>() / 1000.;

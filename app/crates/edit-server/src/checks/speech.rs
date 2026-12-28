@@ -582,12 +582,8 @@ fn unsubtitled(view: &View, heard: &Heard) -> Vec<Value> {
         } else {
             0.0
         };
-        let mut labels: Vec<&str> = Vec::new();
-        for event in &events {
-            if !labels.contains(&event.label.as_str()) {
-                labels.push(&event.label);
-            }
-        }
+        let labels: Vec<_> =
+            crate::distinct(events.iter().map(|event| event.label.as_str())).collect();
         let mostly_sound = share >= 0.5 && !labels.is_empty();
         // Every word unsure under a sound event isn't speech at all.
         if mostly_sound && low == gap.words.len() {

@@ -243,6 +243,46 @@ impl<T, E: std::fmt::Display> ResultMessage<T> for Result<T, E> {
     }
 }
 
+/// Small lists accumulated one choice at a time keep their initial order and any existing entries.
+pub(crate) fn push_unique<T: PartialEq>(items: &mut Vec<T>, value: T) {
+    if !items.contains(&value) {
+        items.push(value);
+    }
+}
+
+/// Merge a borrowed list without cloning entries already present.
+pub(crate) fn extend_unique<'a, T: PartialEq + Clone + 'a>(
+    items: &mut Vec<T>,
+    values: impl IntoIterator<Item = &'a T>,
+) {
+    for value in values {
+        if !items.contains(value) {
+            items.push(value.clone());
+        }
+    }
+}
+
+/// Walk a batch in first-seen order, with one lookup per item.
+pub(crate) fn distinct<T: Copy + Eq + std::hash::Hash>(
+    values: impl IntoIterator<Item = T>,
+) -> impl Iterator<Item = T> {
+    let mut seen = std::collections::HashSet::new();
+    values.into_iter().filter(move |value| seen.insert(*value))
+}
+
+#[test]
+fn list_merges_preserve_order_and_existing_repeats() {
+    let mut current = vec!["a", "b", "a"];
+    extend_unique(&mut current, &["c", "a", "d", "d"]);
+    push_unique(&mut current, "b");
+    push_unique(&mut current, "e");
+    assert_eq!(current, ["a", "b", "a", "c", "d", "e"]);
+    assert_eq!(
+        distinct(current).collect::<Vec<_>>(),
+        ["a", "b", "c", "d", "e"]
+    );
+}
+
 /// A validation failure carries the same words to the server, the tools
 /// and the caller. Allocate the error only when the input was refused.
 pub(crate) fn reject_if(invalid: bool, message: &'static str) -> Result<(), String> {

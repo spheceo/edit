@@ -490,11 +490,7 @@ pub fn merge_options(prev: Option<&Options>, next: &Args) -> Options {
     }
     let prior = prev.filter(|_| !reset);
     let mut guides = prior.map_or_else(Vec::new, |p| p.items("guides").to_vec());
-    for guide in next.items("guides") {
-        if !guides.contains(guide) {
-            guides.push(guide.clone());
-        }
-    }
+    crate::extend_unique(&mut guides, next.items("guides"));
     if !guides.is_empty() {
         out.insert("guides".into(), Value::Array(guides));
     }
@@ -1973,9 +1969,7 @@ pub fn unshown(
     let mut out = options.clone();
     let mut keep_all: Vec<String> = Vec::new();
     for one in keep.into_iter().chain(left) {
-        if !keep_all.contains(&one) {
-            keep_all.push(one);
-        }
+        crate::push_unique(&mut keep_all, one);
     }
     out.insert("keep".to_owned(), json!(keep_all));
     out.insert("custom_regions".to_owned(), Value::Array(kept_regions));
@@ -2495,9 +2489,7 @@ pub fn after_clean(
                                 if let Some(taking) = project.media_mut(&new) {
                                     let mut all = taking.replaced.clone().unwrap_or_default();
                                     for id in gone.into_iter().chain([old.clone()]) {
-                                        if !all.contains(&id) {
-                                            all.push(id);
-                                        }
+                                        crate::push_unique(&mut all, id);
                                     }
                                     taking.replaced = Some(all);
                                 }
@@ -2713,11 +2705,10 @@ pub fn adopt_cleaned(
                 if let Some(copy) = project.media_mut(&new_id) {
                     let mut replaced = copy.replaced.clone().unwrap_or_default();
                     for old in prior.iter().filter(|one| dropped.contains(&one.id)) {
-                        for id in old.replaced.iter().flatten().chain([&old.id]) {
-                            if !replaced.contains(id) {
-                                replaced.push(id.clone());
-                            }
-                        }
+                        crate::extend_unique(
+                            &mut replaced,
+                            old.replaced.iter().flatten().chain([&old.id]),
+                        );
                     }
                     copy.replaced = Some(replaced);
                 }

@@ -1973,9 +1973,7 @@ pub(crate) async fn edit_sounds(
         let mut names: Vec<String> = Vec::new();
         for one in given {
             let name = library_name(Some(one), "an intro sound's name")?;
-            if !names.contains(&name) {
-                names.push(name);
-            }
+            crate::push_unique(&mut names, name);
         }
         let sounds = skills::for_place(&library::list(app, "sound", false).await?, places);
         let mut bad = Vec::new();

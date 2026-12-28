@@ -827,11 +827,7 @@ fn attribute(
     for entry in entries.iter_mut() {
         let mut owners: Vec<String> = entry.project.iter().cloned().collect();
         let mut add = |ids: Option<&HashSet<String>>| {
-            for id in ids.into_iter().flatten() {
-                if !owners.contains(id) {
-                    owners.push(id.clone());
-                }
-            }
+            crate::extend_unique(&mut owners, ids.into_iter().flatten());
         };
         add(used.path_projects.get(&entry.path));
         if let Some(relative) = entry.path.strip_prefix(&cloud_dir) {

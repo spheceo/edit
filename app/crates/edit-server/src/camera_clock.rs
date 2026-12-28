@@ -994,9 +994,7 @@ async fn narrow(
         for index in 0..count {
             let frame = (lo as f64 + ((index + 1) * (hi - lo)) as f64 / (count + 1) as f64 + 0.5)
                 .floor() as i64;
-            if !inside.contains(&frame) {
-                inside.push(frame);
-            }
+            crate::push_unique(&mut inside, frame);
         }
         file.read(&inside).await?;
         let (mut new_lo, mut new_hi) = (lo, hi);

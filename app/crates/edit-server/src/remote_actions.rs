@@ -756,9 +756,7 @@ pub fn busy_with(app: &App) -> Vec<String> {
     // An agent turn someone may be watching as it's written (a queued message or a retry about to go counts), and a
     // script Claude works on (#195).
     for turn in crate::update::turns_running(app) {
-        if !out.contains(&turn) {
-            out.push(turn);
-        }
+        crate::push_unique(&mut out, turn);
     }
     out
 }

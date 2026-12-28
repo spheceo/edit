@@ -2444,7 +2444,7 @@ fn unique_sources(given: Vec<Source>) -> (Vec<Source>, Vec<super::sources::Dropp
 
 /// How much a script holds, for the import dialog's preview.
 pub fn summary(parsed: &Parsed) -> Value {
-    let mut files: Vec<&str> = Vec::new();
+    let mut files = HashSet::new();
     let (mut footage_count, mut narration, mut whole) = (0_u64, 0_u64, 0_u64);
     let mut seconds = 0.0;
     let mut finished: Vec<String> = Vec::new();
@@ -2455,9 +2455,7 @@ pub fn summary(parsed: &Parsed) -> Value {
                     .strip_suffix(", played as it is")
                     .unwrap_or(name)
                     .to_owned();
-                if !finished.contains(&name) {
-                    finished.push(name);
-                }
+                crate::push_unique(&mut finished, name);
             }
         }
         match block {
@@ -2474,9 +2472,7 @@ pub fn summary(parsed: &Parsed) -> Value {
                 } else {
                     seconds += end - start;
                 }
-                if !files.contains(&file.as_str()) {
-                    files.push(file);
-                }
+                files.insert(file.as_str());
             }
             ScriptBlock::Narration { .. } => {
                 narration += 1;

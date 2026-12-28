@@ -88,9 +88,7 @@ pub fn take_slot(app: &Arc<App>, project: &str, cap: usize, memory: Level) -> Re
     }
     let mut all: Vec<String> = running.clone();
     for one in app.agent.slots_taken() {
-        if !all.contains(&one) {
-            all.push(one);
-        }
+        crate::push_unique(&mut all, one);
     }
     // A turn waiting on renders doesn't count against the cap; the lent turns it allows do.
     let busy = all

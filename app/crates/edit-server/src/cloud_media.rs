@@ -3671,11 +3671,7 @@ pub fn watch_keys(dir: &Path) -> Vec<String> {
 fn add_watch_keys(dir: &Path, keys: &[String]) {
     let had = watch_keys(dir);
     let mut all = had.clone();
-    for key in keys {
-        if !all.contains(key) {
-            all.push(key.clone());
-        }
-    }
+    crate::extend_unique(&mut all, keys);
     if all.len() == had.len() {
         return;
     }

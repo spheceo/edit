@@ -304,9 +304,7 @@ fn people(script: &Value) -> Vec<Vec<String>> {
         if ROLES.contains(&first.to_lowercase().as_str()) {
             continue;
         }
-        if !out.contains(&parts) {
-            out.push(parts);
-        }
+        crate::push_unique(&mut out, parts);
     }
     out
 }
@@ -548,9 +546,7 @@ fn name_flags(script: &Value, cut_ins: &[CutIn<'_>], flags: &mut Vec<String>) {
                     continue;
                 }
                 let full = name.join(" ");
-                if !late_names.contains(&full) {
-                    late_names.push(full);
-                }
+                crate::push_unique(&mut late_names, full);
             }
         }
     }
@@ -634,9 +630,7 @@ pub(crate) fn text_flags(
             let opening = low.get(..4).unwrap_or(&low).join(" ");
             if !openings.insert(opening.clone()) {
                 let repeated = format!("\"{opening}…\"");
-                if !twice.contains(&repeated) {
-                    twice.push(repeated);
-                }
+                crate::push_unique(&mut twice, repeated);
             }
         }
         if compilation && line.role == "case-opening" && !has_date(&low) {
@@ -1350,9 +1344,7 @@ pub fn with_mute_notes(script: &mut Value) -> usize {
                 .filter(|char| char.is_alphabetic() || *char == '\'')
                 .collect();
             let bare = format!("\"{}\"", bare.to_lowercase());
-            if !named.contains(&bare) {
-                named.push(bare);
-            }
+            crate::push_unique(&mut named, bare);
         }
         let times: Vec<String> = words
             .iter()

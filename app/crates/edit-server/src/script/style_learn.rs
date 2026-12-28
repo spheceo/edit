@@ -77,9 +77,7 @@ fn is(pattern: &Pattern, text: &str) -> bool {
 fn urls(text: &str) -> Vec<&str> {
     let mut out: Vec<&str> = Vec::new();
     for one in URL_IN_TEXT.iter().flat_map(|links| links.find_iter(text)) {
-        if !out.contains(&one.as_str()) {
-            out.push(one.as_str());
-        }
+        crate::push_unique(&mut out, one.as_str());
     }
     out
 }
@@ -944,9 +942,7 @@ pub(crate) struct Learned {
 
 fn only_first(missed: &mut Vec<String>) {
     let said = format!("Only the first {MOST_REFERENCES} references were read.");
-    if !missed.contains(&said) {
-        missed.push(said);
-    }
+    crate::push_unique(missed, said);
 }
 
 /// The references to read: a channel's link as its most viewed recent long videos, each video once, five at most.
@@ -959,9 +955,7 @@ async fn expanded(
     let mut out: Vec<Reference> = Vec::new();
     for reference in given {
         let Reference::Channel(url) = &reference else {
-            if !out.contains(&reference) {
-                out.push(reference);
-            }
+            crate::push_unique(&mut out, reference);
             continue;
         };
         // Once the references to read are all there, a later channel isn't asked for its videos.
@@ -996,9 +990,7 @@ async fn expanded(
         }
         for video in long.into_iter().take(CHANNEL_VIDEOS) {
             let one = Reference::Video(video.text("id").to_owned());
-            if !out.contains(&one) {
-                out.push(one);
-            }
+            crate::push_unique(&mut out, one);
         }
     }
     if out.len() > MOST_REFERENCES {

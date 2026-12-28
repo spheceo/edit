@@ -1021,12 +1021,7 @@ pub async fn caption_speakers(
         ClipColor::Yellow,
         ClipColor::Blue,
     ];
-    let mut speakers: Vec<String> = Vec::new();
-    for plan in &plans {
-        if !speakers.contains(&plan.who) {
-            speakers.push(plan.who.clone());
-        }
-    }
+    let mut speakers = HashMap::new();
     let style = captions::caption_style(
         project.settings.width,
         project.settings.height,
@@ -1038,6 +1033,9 @@ pub async fn caption_speakers(
     // Each caption laid out before the project is written.
     let mut made: Vec<(Clip, bool)> = Vec::new();
     for plan in &plans {
+        // Assign the color even to a line we later skip, as it still counts in speaker order.
+        let next_color = speakers.len();
+        let position = *speakers.entry(plan.who.as_str()).or_insert(next_color);
         let Some(one) = lines.get(plan.line) else {
             continue;
         };
@@ -1116,10 +1114,6 @@ pub async fn caption_speakers(
         {
             *first = 0.0;
         }
-        let position = speakers
-            .iter()
-            .position(|who| *who == plan.who)
-            .unwrap_or(0);
         let mut caption_style = style.clone();
         caption_style.max_width = Some(laid.max_width);
         caption_style.color = one

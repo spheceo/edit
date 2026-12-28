@@ -811,9 +811,7 @@ pub fn note_project(app: &App, given: &str) -> ApiResult<Value> {
     let mut projects: Vec<&str> = Vec::new();
     for note in &starting {
         if let Some(project) = note.string("project") {
-            if !projects.contains(&project) {
-                projects.push(project);
-            }
+            crate::push_unique(&mut projects, project);
         }
     }
     match projects.as_slice() {

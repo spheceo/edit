@@ -351,9 +351,7 @@ pub fn described(tool: &str, args: &Value) -> (String, String, Option<String>) {
             ]
             .concat()
             {
-                if !all.contains(&name) {
-                    all.push(name);
-                }
+                crate::push_unique(&mut all, name);
             }
             let said: Vec<Option<&Value>> = lessons
                 .iter()
@@ -1057,9 +1055,7 @@ pub fn project_summary_of(project: &Project) -> String {
     let mut effects: Vec<&str> = Vec::new();
     for media in &project.media {
         if let Some(effect) = media.effect.as_deref().filter(|effect| !effect.is_empty()) {
-            if !effects.contains(&effect) {
-                effects.push(effect);
-            }
+            crate::push_unique(&mut effects, effect);
         }
     }
     if !effects.is_empty() {

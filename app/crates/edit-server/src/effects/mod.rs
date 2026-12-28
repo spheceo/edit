@@ -214,13 +214,7 @@ pub static ANIMATION: LazyLock<String> = LazyLock::new(|| {
 
 /// Edit's own families (`FONTS`).
 pub fn own_families() -> Vec<&'static str> {
-    let mut families: Vec<&'static str> = Vec::new();
-    for font in FONTS {
-        if !families.contains(&font.family) {
-            families.push(font.family);
-        }
-    }
-    families
+    crate::distinct(FONTS.iter().map(|font| font.family)).collect()
 }
 
 crate::re!(NAME, r"^[a-z0-9][a-z0-9-]{0,39}$");

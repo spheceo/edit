@@ -834,9 +834,7 @@ fn remove_files(dir: &Path, paths: &[String]) -> Result<Vec<String>, String> {
                 "there's no {one} in the effect's folder: nothing was taken out"
             ));
         }
-        if !selected.contains(&path) {
-            selected.push(path);
-        }
+        crate::push_unique(&mut selected, path);
     }
     let mut gone = Vec::new();
     for path in &selected {

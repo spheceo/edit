@@ -176,9 +176,7 @@ pub async fn name_voices(
             speakers.entry(id).or_insert_with(|| json!(label));
         }
         for one in named {
-            if !suspects.contains(&one) {
-                suspects.push(one);
-            }
+            crate::push_unique(&mut suspects, one);
         }
     }
     let compilation = script.get("compilation") == Some(&json!(true));

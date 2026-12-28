@@ -290,9 +290,7 @@ pub fn timeline_transcript(app: &App, project: &Project) -> String {
         };
         let Some(transcript) = hearing::transcript_of(app, &source.path) else {
             let named = hearing::unheard_name(&source.name, &app.media.status(&source.path));
-            if !missing.contains(&named) {
-                missing.push(named);
-            }
+            crate::push_unique(&mut missing, named);
             continue;
         };
         let from = *source_in;

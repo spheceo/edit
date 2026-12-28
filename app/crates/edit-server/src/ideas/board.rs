@@ -530,9 +530,7 @@ fn collect(text: &str, out: &mut Parsed) {
     };
     for link in re.find_iter(text) {
         let url = link.as_str().trim_end_matches(['.', ',']).to_owned();
-        if !out.links.contains(&url) {
-            out.links.push(url);
-        }
+        crate::push_unique(&mut out.links, url);
     }
 }
 

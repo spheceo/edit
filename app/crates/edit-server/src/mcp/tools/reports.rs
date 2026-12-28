@@ -47,9 +47,7 @@ pub async fn read_render_log(call: ToolCall) -> Answer {
     let project = call.app.store.get(&call.project);
     let mut names = vec![call.project.clone()];
     if let Some(name) = project.as_ref().map(|live| live.project.name.clone()) {
-        if !names.contains(&name) {
-            names.push(name);
-        }
+        crate::push_unique(&mut names, name);
     }
     let grep = match &effect {
         Some(effect) => regex::escape(effect),

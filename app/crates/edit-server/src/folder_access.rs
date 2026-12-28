@@ -345,9 +345,7 @@ impl FolderAccess {
         let mut names: Vec<String> = Vec::new();
         for root in roots {
             let name = format!("“{}”", basename(root));
-            if !names.contains(&name) {
-                names.push(name);
-            }
+            crate::push_unique(&mut names, name);
         }
         let what = match names.as_slice() {
             [] => "a folder".to_owned(),
@@ -377,9 +375,7 @@ impl FolderAccess {
         let mut roots: Vec<String> = Vec::new();
         for path in paths {
             if let Some(root) = self.root_of(path) {
-                if !roots.contains(&root) {
-                    roots.push(root);
-                }
+                crate::push_unique(&mut roots, root);
             }
         }
         roots

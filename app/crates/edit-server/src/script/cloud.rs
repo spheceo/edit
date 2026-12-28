@@ -755,11 +755,7 @@ pub fn left_in_cloud(data: &Path, id: &str, names: &[String]) {
         .get(id)
         .and_then(|names| serde_json::from_value(names.clone()).ok())
         .unwrap_or_default();
-    for name in names {
-        if !had.contains(name) {
-            had.push(name.clone());
-        }
-    }
+    crate::extend_unique(&mut had, names);
     all.insert(id.to_owned(), json!(had));
     save_queue(&storage_path(data), &Value::Object(all));
 }

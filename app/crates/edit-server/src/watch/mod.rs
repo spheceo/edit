@@ -2091,9 +2091,7 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
                     others.sort_unstable();
                     let mut people: Vec<usize> = Vec::new();
                     for person in [disputed.before, disputed.after].into_iter().chain(others) {
-                        if !people.contains(&person) {
-                            people.push(person);
-                        }
+                        crate::push_unique(&mut people, person);
                     }
                     let candidates: Vec<bridges::Candidate> =
                         people.into_iter().filter_map(described).collect();

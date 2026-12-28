@@ -259,9 +259,7 @@ fn heavy(still: &[(&Clip, Rect)]) -> Vec<Value> {
         run.span.1 = *to;
         run.covered = run.covered.max(share);
         for (clip, _) in on {
-            if !run.clips.contains(&clip.id.as_str()) {
-                run.clips.push(&clip.id);
-            }
+            crate::push_unique(&mut run.clips, clip.id.as_str());
         }
     }
     runs.into_iter()

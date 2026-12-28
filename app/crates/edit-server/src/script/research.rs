@@ -169,9 +169,7 @@ async fn find_case(
                     .filter(|hit| !SKIP.iter().any(|site| host(&hit.url).ends_with(site)))
                     .take(6)
                 {
-                    if !urls.contains(&hit.url) {
-                        urls.push(hit.url);
-                    }
+                    crate::push_unique(&mut urls, hit.url);
                 }
             }
             Err(error) => problem = Some(error),

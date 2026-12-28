@@ -136,9 +136,7 @@ pub fn links_in(text: &str) -> Vec<String> {
             Some(id) => format!("https://www.youtube.com/watch?v={id}"),
             None => link.to_owned(),
         };
-        if !out.contains(&key) {
-            out.push(key);
-        }
+        crate::push_unique(&mut out, key);
     }
     out
 }

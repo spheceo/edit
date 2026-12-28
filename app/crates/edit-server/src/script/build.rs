@@ -466,9 +466,7 @@ impl Draft {
                 (one.variants, &mut state.name_variants),
             ] {
                 for one in found {
-                    if !all.contains(&one) {
-                        all.push(one);
-                    }
+                    crate::push_unique(all, one);
                 }
             }
         }

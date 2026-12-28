@@ -167,9 +167,7 @@ pub fn one_spelling(text: &str, names: &[String]) -> Spelled {
             let seen = format!("{given} {surname}");
             if close_enough(given, first) {
                 let fix = format!("{seen} → {full}");
-                if !done.fixed.contains(&fix) {
-                    done.fixed.push(fix);
-                }
+                crate::push_unique(&mut done.fixed, fix);
                 seen_as.insert(seen.to_lowercase(), ());
                 return full.clone();
             }

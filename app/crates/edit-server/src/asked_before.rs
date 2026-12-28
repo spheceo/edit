@@ -297,9 +297,7 @@ async fn put_away(app: &App, channels: &[String]) -> Vec<(String, String)> {
     let mut places = Vec::new();
     for channel in channels {
         for place in skills::places_of(channel, "edit") {
-            if !places.contains(&place) {
-                places.push(place);
-            }
+            crate::push_unique(&mut places, place);
         }
     }
     let items = library::list(app, "skill", true).await.unwrap_or_default();

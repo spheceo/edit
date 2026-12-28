@@ -615,12 +615,7 @@ pub fn check_feedback(app: &App, spec: &Spec, now: u64) -> Outcome {
         .map(|note| note.created_at.max(note.updated_at))
         .max()
         .unwrap_or(0);
-    let mut authors: Vec<&str> = Vec::new();
-    for note in &roots {
-        if !authors.contains(&note.author.as_str()) {
-            authors.push(note.author.as_str());
-        }
-    }
+    let authors: Vec<_> = crate::distinct(roots.iter().map(|note| note.author.as_str())).collect();
     let named: Vec<&str> = authors
         .iter()
         .copied()

@@ -41,9 +41,7 @@ impl Cli {
             .into_iter()
             .chain(installed)
         {
-            if !out.contains(&path) {
-                out.push(path);
-            }
+            crate::push_unique(&mut out, path);
         }
         out
     }

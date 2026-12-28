@@ -577,9 +577,7 @@ pub async fn import_broll(call: ToolCall) -> Answer {
     let mut sources: Vec<String> = Vec::new();
     for range in &videos {
         if let Some(id) = crate::script::sources::video_id(&range.url) {
-            if !sources.contains(&id) {
-                sources.push(id);
-            }
+            crate::push_unique(&mut sources, id);
         }
     }
     // In flight for `wait {for: ["import"]}`: YouTube takes one to four minutes a video.

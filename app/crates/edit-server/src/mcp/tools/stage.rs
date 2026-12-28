@@ -185,14 +185,8 @@ fn rev_of(call: &ToolCall) -> Option<u64> {
 
 /// The library sounds named, each fetched once, three at a time (library.ts `prepareSounds`).
 async fn prepare_sounds(call: &ToolCall, ids: &[String]) -> Result<(), String> {
-    let mut unique: Vec<&String> = Vec::new();
-    for id in ids {
-        if !unique.contains(&id) {
-            unique.push(id);
-        }
-    }
     let mut sounds = Vec::new();
-    for id in unique {
+    for id in crate::distinct(ids) {
         sounds.push(crate::library::find(&call.app, id).await?);
     }
     let work = sounds

@@ -1744,11 +1744,7 @@ impl Inner {
     /// Holds `kinds` back from now (added to what's held).
     pub fn hold(&self, kinds: &[String]) -> Vec<String> {
         let mut next = self.held();
-        for kind in kinds {
-            if !next.contains(kind) {
-                next.push(kind.clone());
-            }
-        }
+        crate::extend_unique(&mut next, kinds);
         let note = json!({ "kinds": next, "at": now_ms() });
         if let Err(error) = write_atomic(&self.held_file(), note.to_string().as_bytes()) {
             diag::warn!("jobs", "couldn't hold the work back: {error}");

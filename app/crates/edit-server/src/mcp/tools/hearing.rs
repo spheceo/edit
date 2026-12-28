@@ -7,6 +7,7 @@
 
 use crate::fields::{Fields as _, ObjectField as _};
 use edit_formats::JoinText as _;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +20,7 @@ use crate::hearing;
 use crate::hearing_log as log;
 use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::media::Stage;
-use crate::transcribe::{hears_all, Transcript, Word};
+use crate::transcribe::{hears_all, Transcript, Word, WordTimes};
 use crate::App;
 
 /// serde_json's `as_f64`.
@@ -162,25 +163,48 @@ pub async fn words_of(app: &Arc<App>, media: &Media) -> Result<Transcript, Strin
 }
 
 /// Who a word's voice is: its name when the transcript names it, else Scribe's number.
-fn speaker_of(transcript: &Transcript, word: &Word) -> Option<String> {
-    let voice = word.speaker.as_ref()?;
-    Some(
-        transcript
-            .speakers
-            .get(voice)
-            .cloned()
-            .unwrap_or_else(|| voice.clone()),
-    )
+fn speaker_of<'a>(transcript: &'a Transcript, word: &'a Word) -> Option<&'a str> {
+    let voice = word.speaker.as_deref()?;
+    Some(transcript.speakers.get(voice).map_or(voice, String::as_str))
+}
+
+struct Spoken<'a> {
+    start: f64,
+    end: f64,
+    voice: Option<&'a str>,
+    text: &'a str,
+}
+
+/// Phrases break on a new speaker or more than 0.8 s of silence.
+/// The timeline has point timestamps, so it measures between starts.
+fn phrases<'a>(
+    words: &'a [Spoken<'a>],
+) -> impl Iterator<Item = (f64, f64, Option<&'a str>, String)> + 'a {
+    words
+        .chunk_by(|a, b| a.voice == b.voice && b.start - a.end <= 0.8)
+        .filter_map(|line| {
+            let first = line.first()?;
+            Some((
+                first.start,
+                line.last()?.end,
+                first.voice,
+                line.iter().map(|w| w.text).join_text(" "),
+            ))
+        })
+}
+
+fn who(voice: Option<&str>) -> String {
+    voice.map_or_else(String::new, |name| format!(" ({name})"))
 }
 
 /// What's said in a media file between `from` and `to` (its own seconds), as phrases with their times and who says
 /// them, or word by word (`words`).
 pub fn media_words(media: &Media, said: &Transcript, from: f64, to: f64, words: bool) -> String {
-    let in_span: Vec<&Word> = said
+    let mut in_span = said
         .words
         .iter()
-        .filter(|word| word.start >= from && word.start < to)
-        .collect();
+        .filter(|w| w.start >= from && w.start < to)
+        .peekable();
     let nothing = || {
         format!(
             "nothing is said in {} between {}s and {}s",
@@ -189,12 +213,11 @@ pub fn media_words(media: &Media, said: &Transcript, from: f64, to: f64, words: 
             fixed(to, 1)
         )
     };
+    if in_span.peek().is_none() {
+        return nothing();
+    }
     if words {
-        if in_span.is_empty() {
-            return nothing();
-        }
         return in_span
-            .iter()
             .map(|word| {
                 format!(
                     "{}–{} {}",
@@ -205,39 +228,24 @@ pub fn media_words(media: &Media, said: &Transcript, from: f64, to: f64, words: 
             })
             .join_text("\n");
     }
+    let spoken: Vec<_> = in_span
+        .map(|w| Spoken {
+            start: w.start,
+            end: w.end,
+            voice: speaker_of(said, w),
+            text: &w.text,
+        })
+        .collect();
     let mut out = String::new();
-    let mut phrase: Option<(f64, Option<String>, String, f64)> = None;
-    let flush = |phrase: &mut Option<(f64, Option<String>, String, f64)>, out: &mut String| {
-        if let Some((start, speaker, words, end)) = phrase.take() {
-            let who = speaker.map_or_else(String::new, |speaker| format!(" ({speaker})"));
-            out.push_str(&format!(
-                "[{}–{}s]{who} {words}\n",
-                fixed(start, 2),
-                fixed(end, 2)
-            ));
-        }
-    };
-    for word in in_span {
-        let speaker = speaker_of(said, word);
-        let breaks = match &phrase {
-            None => true,
-            Some((_, current, _, end)) => word.start - end > 0.8 || *current != speaker,
-        };
-        if breaks {
-            flush(&mut phrase, &mut out);
-            phrase = Some((word.start, speaker, word.text.clone(), word.end));
-        } else if let Some((_, _, words, end)) = phrase.as_mut() {
-            words.push(' ');
-            words.push_str(&word.text);
-            *end = word.end;
-        }
+    for (start, end, voice, text) in phrases(&spoken) {
+        out.push_str(&format!(
+            "[{}–{}s]{} {text}\n",
+            fixed(start, 2),
+            fixed(end, 2),
+            who(voice)
+        ));
     }
-    flush(&mut phrase, &mut out);
-    if out.is_empty() {
-        nothing()
-    } else {
-        out
-    }
+    out
 }
 
 pub async fn media_transcript(call: ToolCall) -> Answer {
@@ -270,54 +278,42 @@ pub async fn media_transcript(call: ToolCall) -> Answer {
 /// pause or a change of voice (`timelineTranscript`). Reads files: blocking.
 pub fn timeline_transcript(app: &App, project: &Project) -> String {
     let fps = project.fps();
-    let mut words: Vec<(f64, String, Option<String>)> = Vec::new();
-    let mut missing: Vec<String> = Vec::new();
-    for clip in &project.clips {
-        let Some((media, source_in, speed)) = clip.audio_source() else {
-            continue;
-        };
-        if project.track(&clip.track).is_some_and(|track| track.muted) {
-            continue;
-        }
-        let Some(source) = project.media(media) else {
-            continue;
-        };
-        let Some(transcript) = hearing::transcript_of(app, &source.path) else {
-            let named = hearing::unheard_name(&source.name, &app.media.status(&source.path));
+    let sources = crate::media::Sources::new(project);
+    let mut by_path = HashMap::new();
+    for sound in sources.playing() {
+        let path = sound.media.path.as_str();
+        by_path
+            .entry(path)
+            .or_insert_with(|| hearing::transcript_of(app, path));
+    }
+    let mut times = HashMap::new();
+    let mut words = Vec::new();
+    let mut missing = Vec::new();
+    for sound in sources.playing() {
+        let source = sound.media;
+        let path = source.path.as_str();
+        let Some(transcript) = by_path.get(path).and_then(Option::as_ref) else {
+            let named = hearing::unheard_name(&source.name, &app.media.status(path));
             crate::push_unique(&mut missing, named);
             continue;
         };
-        let from = source_in;
-        let to = from + (clip.duration as f64 / fps) * speed;
-        for word in &transcript.words {
-            if !(word.start >= from && word.start < to) {
-                continue;
-            }
-            let at = clip.start as f64 / fps + (word.start - from) / speed;
-            words.push((at, word.text.clone(), speaker_of(&transcript, word)));
+        let index = times
+            .entry(path)
+            .or_insert_with(|| WordTimes::new(&transcript.words));
+        for word in index.starting(sound.from, sound.from + sound.seconds()) {
+            let at = sound.clip.start as f64 / fps + (word.start - sound.from) / sound.speed;
+            words.push(Spoken {
+                start: at,
+                end: at,
+                voice: speaker_of(transcript, word),
+                text: &word.text,
+            });
         }
     }
-    words.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut out = String::new();
-    let mut last: Option<(f64, Option<String>)> = None;
-    for (at, word, speaker) in words {
-        let breaks = match &last {
-            None => true,
-            Some((before, who)) => at - before > 0.8 || *who != speaker,
-        };
-        if breaks {
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(&format!("[{}s]", fixed(at, 2)));
-            if let Some(speaker) = &speaker {
-                out.push_str(&format!(" ({speaker})"));
-            }
-        }
-        out.push(' ');
-        out.push_str(&word);
-        last = Some((at, speaker));
-    }
+    words.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let mut out = phrases(&words)
+        .map(|(at, _, voice, text)| format!("[{}s]{} {text}", fixed(at, 2), who(voice)))
+        .join_text("\n");
     if out.is_empty() {
         out = "No transcribed speech on the timeline.".to_owned();
     }
@@ -610,45 +606,30 @@ struct Heard {
 
 /// Words into lines: one voice, no gap over 0.8 s.
 fn lines_of(transcript: &Transcript, from: f64, to: f64) -> Vec<(f64, f64, String, String)> {
-    let who = |word: &Word| {
-        let voice = word.speaker.clone().unwrap_or_default();
-        transcript.speakers.get(&voice).cloned().unwrap_or_else(|| {
+    let words: Vec<_> = transcript
+        .words
+        .iter()
+        .filter(|w| w.end > from && w.start < to)
+        .map(|w| Spoken {
+            start: w.start,
+            end: w.end,
+            voice: Some(w.speaker.as_deref().unwrap_or_default()),
+            text: &w.text,
+        })
+        .collect();
+    let mut lines = Vec::new();
+    for (start, end, voice, text) in phrases(&words) {
+        let voice = voice.unwrap_or_default();
+        let who = transcript.speakers.get(voice).cloned().unwrap_or_else(|| {
             if voice.is_empty() {
                 "someone".to_owned()
             } else {
                 voice.replacen("speaker_", "voice ", 1)
             }
-        })
-    };
-    let mut out = Vec::new();
-    let mut run: Vec<&Word> = Vec::new();
-    let flush = |run: &mut Vec<&Word>, out: &mut Vec<(f64, f64, String, String)>| {
-        if let (Some(first), Some(last)) = (run.first(), run.last()) {
-            out.push((
-                first.start,
-                last.end,
-                who(first),
-                run.iter().map(|word| word.text.as_str()).join_text(" "),
-            ));
-        }
-        run.clear();
-    };
-    for word in transcript
-        .words
-        .iter()
-        .filter(|word| word.end > from && word.start < to)
-    {
-        if let Some(last) = run.last() {
-            if word.speaker.as_deref().unwrap_or("") != last.speaker.as_deref().unwrap_or("")
-                || word.start - last.end > 0.8
-            {
-                flush(&mut run, &mut out);
-            }
-        }
-        run.push(word);
+        });
+        lines.push((start, end, who, text));
     }
-    flush(&mut run, &mut out);
-    out
+    lines
 }
 
 fn runs(levels: &[f64], from: f64, least: usize, test: impl Fn(f64) -> bool) -> Vec<(f64, f64)> {
@@ -908,6 +889,33 @@ pub async fn listen(call: ToolCall) -> Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spoken_phrases_split_at_a_voice_change_or_a_gap_longer_than_eight_tenths() {
+        let word = |start, voice| Spoken {
+            start,
+            end: start,
+            voice,
+            text: "word",
+        };
+        let lines = [
+            word(0., Some("Sam")),
+            word(0.8, Some("Sam")),
+            word(0.9, None),
+            word(0.9, None),
+            word(1.71, None),
+            word(1.72, Some("Sam")),
+        ];
+        assert_eq!(
+            phrases(&lines).collect::<Vec<_>>(),
+            [
+                (0., 0.8, Some("Sam"), "word word".into()),
+                (0.9, 0.9, None, "word word".into()),
+                (1.71, 1.71, None, "word".into()),
+                (1.72, 1.72, Some("Sam"), "word".into()),
+            ]
+        );
+    }
 
     #[test]
     fn creator_warnings_only_cover_hits_overlapping_the_caption() {

@@ -21,6 +21,7 @@
  * a page player that never drew.
  */
 
+import { Listeners } from "../lib/listeners";
 import { note, recordTiming } from "../lib/diagnostics";
 import { nativeAvailable, nativePreview } from "../lib/nativePreview";
 import { windowSources } from "./api";
@@ -72,7 +73,7 @@ export class EitherPlayer implements Player {
   private triedDown = 0;
   /** When the window's player was last taken on: one that drew a minute starts the count again. */
   private windowSince = 0;
-  private listeners = new Set<() => void>();
+  private readonly status = new Listeners();
 
   constructor(clips: Item[], private playhead: Playhead) {
     this.clips = clips;
@@ -105,16 +106,7 @@ export class EitherPlayer implements Player {
     return this.inner?.buffering ?? false;
   }
 
-  onStatus = (listener: () => void) => {
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
-  };
-
-  private emit() {
-    for (const listener of this.listeners) listener();
-  }
+  onStatus = this.status.subscribe;
 
   // ---- Choosing ----
 
@@ -249,7 +241,7 @@ export class EitherPlayer implements Player {
     this.lostRunning++;
     clearTimeout(this.again);
     this.again = setTimeout(() => this.choose(true), Math.min(30_000, 2_000 * 2 ** (this.lostRunning - 1)));
-    this.emit();
+    this.status.emit();
   }
 
   /** `next` takes the cut over from the player before it, at the same moment, playing if it was. */
@@ -263,7 +255,7 @@ export class EitherPlayer implements Player {
     this.down = null;
     this.triedDown = 0;
     if (window !== null) this.windowSince = Date.now();
-    this.off = next.onStatus(() => this.emit());
+    this.off = next.onStatus(() => this.status.emit());
     next.setSource(this.src, this.mediaMs);
     next.setRate(this.rate);
     next.setVolume(this.volume);
@@ -279,7 +271,7 @@ export class EitherPlayer implements Player {
         if (at.playing) next.play();
       }
     }
-    this.emit();
+    this.status.emit();
   }
 
   /** The transport's ask: to the player, or kept for the one being chosen. */

@@ -14,6 +14,7 @@
 // flat colour. Decoded pictures are kept by their media's version and moment,
 // in a budget (lib/decoded-cache.ts).
 
+import { Listeners } from "./listeners";
 import { DecodedCache } from "./decoded-cache";
 import { mediaHost } from "./api";
 import type { Media } from "./types";
@@ -77,7 +78,7 @@ export class TimelineMedia {
   private wantedPeaks = new Map<string, { project: string; media: string }>();
   private flying = new Map<string, { keys: string[]; abort: AbortController }>();
   private misses = new Map<string, Miss>();
-  private listeners = new Set<() => void>();
+  private listeners = new Listeners();
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   /** Bumps as pictures and waveforms land: part of what a view's cached layer is drawn from. */
   rev = 0;
@@ -87,10 +88,7 @@ export class TimelineMedia {
   }
 
   /** Told each time something lands (or a miss is due again): the view draws again. */
-  onChange(listener: () => void): () => void {
-    this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
-  }
+  onChange = this.listeners.subscribe;
 
   /** A draw pass begins: what it asks for is what's wanted. */
   begin(): void {
@@ -238,7 +236,7 @@ export class TimelineMedia {
 
   private changed(): void {
     this.rev++;
-    for (const listener of this.listeners) listener();
+    this.listeners.emit();
   }
 
   /** What the last pass drew without (not in yet): 0 once everything in view is pictured. */

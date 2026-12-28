@@ -1,3 +1,4 @@
+import { Listeners } from "../lib/listeners";
 import { useSyncExternalStore } from "react";
 import { isCutIn } from "./clips";
 import { Decoder, videoTime } from "../lib/decoder";
@@ -17,20 +18,16 @@ export class Playhead {
   playing = false;
   /** Playing the footage straight through rather than the cut. */
   auditioning = false;
-  private listeners = new Set<() => void>();
-  subscribe = (listener: () => void) => {
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
-  };
+  private readonly changes = new Listeners();
+  subscribe = this.changes.subscribe;
+
   set(ms: number, sourceMs: number, playing: boolean, auditioning: boolean) {
     if (ms === this.ms && sourceMs === this.sourceMs && playing === this.playing && auditioning === this.auditioning) return;
     this.ms = ms;
     this.sourceMs = sourceMs;
     this.playing = playing;
     this.auditioning = auditioning;
-    for (const listener of this.listeners) listener();
+    this.changes.emit();
   }
 }
 
@@ -179,19 +176,19 @@ export class ScriptPlayer implements Player {
   private lastSeekAt = -Infinity;
   private settleTimer: ReturnType<typeof setTimeout> | undefined;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
-  private listeners = new Set<() => void>();
+  private readonly status = new Listeners();
   private decoder = new Decoder(
     () => this.invalidate(),
     (error) => {
       this.error = `Preview decoding failed: ${error}`;
-      this.emit();
+      this.status.emit();
       // Most failures are the network's: try again shortly rather than wait for a reload.
       clearTimeout(this.retryTimer);
       const message = this.error;
       this.retryTimer = setTimeout(() => {
         if (this.error !== message) return;
         this.error = null;
-        this.emit();
+        this.status.emit();
         this.invalidate();
       }, DECODE_RETRY_MS);
     },
@@ -215,16 +212,7 @@ export class ScriptPlayer implements Player {
     return editedPosition(this.clips, this.position())?.clip ?? null;
   }
 
-  onStatus = (listener: () => void) => {
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
-  };
-
-  private emit() {
-    for (const listener of this.listeners) listener();
-  }
+  onStatus = this.status.subscribe;
 
   attach(canvas: HTMLCanvasElement | null) {
     this.canvas = canvas;
@@ -235,7 +223,7 @@ export class ScriptPlayer implements Player {
   setSource(url: string, durationMs = 0) {
     if (url !== this.src && this.framed) {
       this.framed = false;
-      this.emit();
+      this.status.emit();
     }
     this.src = url;
     this.mediaMs = durationMs;
@@ -441,7 +429,7 @@ export class ScriptPlayer implements Player {
   private setBuffering(on: boolean) {
     if (on === this.buffering) return;
     this.buffering = on;
-    this.emit();
+    this.status.emit();
   }
 
   /** Draws the position's frame on the canvas; a card or an undecoded frame holds the last. False: its picture isn't here yet. */
@@ -459,13 +447,13 @@ export class ScriptPlayer implements Player {
       const ratio = (frame.displayWidth || frame.codedWidth) / (frame.displayHeight || frame.codedHeight);
       if (this.frameRatio !== ratio) {
         this.frameRatio = ratio;
-        this.emit();
+        this.status.emit();
       }
     }
     ctx.drawImage(frame, 0, 0);
     if (!this.framed) {
       this.framed = true;
-      this.emit();
+      this.status.emit();
     }
     return true;
   }
@@ -608,7 +596,7 @@ export class ScriptPlayer implements Player {
     this.audio ??= new AudioContext({ latencyHint: "interactive" });
     void this.audio.resume().catch((error: unknown) => {
       this.error = `Audio failed to start: ${error}`;
-      this.emit();
+      this.status.emit();
       this.pause();
     });
     if (!this.master) {

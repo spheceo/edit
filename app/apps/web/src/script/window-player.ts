@@ -21,6 +21,7 @@
  * cut back to the page's player.
  */
 
+import { Listeners } from "../lib/listeners";
 import { auditionProject, cutProject, frameAt, msAt, type Cut, type CutSource } from "@edit/types/script_cut";
 
 import { note, recordTiming, tell } from "../lib/diagnostics";
@@ -61,7 +62,7 @@ export class WindowPlayer implements Player {
   /** The footage's own moment, while auditioning. */
   private offsetSource = 0;
   private disposed = false;
-  private listeners = new Set<() => void>();
+  private readonly status = new Listeners();
 
   /** The cut and the audition as edits, built when what they're made of changes. */
   private cutEdit: Edit | null = null;
@@ -122,16 +123,7 @@ export class WindowPlayer implements Player {
     return editedPosition(this.clips, this.offset)?.clip ?? null;
   }
 
-  onStatus = (listener: () => void) => {
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
-  };
-
-  private emit() {
-    for (const listener of this.listeners) listener();
-  }
+  onStatus = this.status.subscribe;
 
   /** The recordings changed where they're read from (one came down, another clip's footage arrived). */
   setSources(sources: Record<string, CutSource>) {
@@ -289,7 +281,7 @@ export class WindowPlayer implements Player {
       const { width, height } = edit.cut.project.settings;
       if (this.frameRatio !== width / height) {
         this.frameRatio = width / height;
-        this.emit();
+        this.status.emit();
       }
     }
     if (this.rate !== this.sentRate) {
@@ -341,13 +333,13 @@ export class WindowPlayer implements Player {
     if (this.framed && this.error === null) return;
     this.framed = true;
     this.error = null;
-    this.emit();
+    this.status.emit();
   }
 
   private setBuffering(on: boolean) {
     if (on === this.buffering) return;
     this.buffering = on;
-    this.emit();
+    this.status.emit();
   }
 
   /** The window failed an ask: tried again shortly, and after a few in a row the page's player takes over. */

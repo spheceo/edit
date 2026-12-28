@@ -1,3 +1,4 @@
+import { Listeners } from "./listeners";
 import { machinePath } from "./devices";
 // The frames the progress bar shows as the pointer moves over it (Sphe, Nov
 // 11: "when you're hovering over the playback thing, we should be able to
@@ -33,16 +34,9 @@ interface Board {
 }
 
 let board: Board | null = null;
-const listeners = new Set<() => void>();
+const listeners = new Listeners();
 
-function changed(): void {
-  for (const listener of listeners) listener();
-}
-
-export function subscribe(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-}
+export const subscribe = listeners.subscribe;
 
 function address(project: string, frame: number): string {
   return machinePath(`/api/projects/${project}/frame/${frame}.png?max=${WIDTH}`);
@@ -85,7 +79,7 @@ function ensure(project: string, rev: number, duration: number): Board {
           return;
         }
         mine.spread.set(frame, url);
-        changed();
+        listeners.emit();
       }
     };
     for (let lanes = 0; lanes < AT_ONCE; lanes++) void lane();
@@ -142,7 +136,7 @@ export async function fetchExact(project: string, rev: number, duration: number,
     mine.exact.delete(oldest);
     URL.revokeObjectURL(gone);
   }
-  changed();
+  listeners.emit();
 }
 
 /** The server's sheets cut from the smooth render (apps/server storyboard.ts). */
@@ -187,7 +181,7 @@ function ensureSprites(project: string, stamp: string): Sprites {
         }
         if (answer.state === "ready") {
           mine.board = answer;
-          changed();
+          listeners.emit();
           const count = Math.ceil(answer.times.length / (answer.columns * answer.rows));
           let next = 0;
           const lane = async () => {
@@ -202,7 +196,7 @@ function ensureSprites(project: string, stamp: string): Sprites {
               });
               if (loaded) {
                 mine.sheets.set(n, url);
-                changed();
+                listeners.emit();
               }
             }
           };

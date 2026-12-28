@@ -1,3 +1,4 @@
+import { Listeners } from "./listeners";
 import { note } from "./diagnostics";
 import { nativePreview } from "./nativePreview";
 
@@ -14,21 +15,16 @@ let since = 0;
 const SETTLE_MS = 1500;
 /** Each ask of the window, counted: an older one's refusal doesn't undo a newer one. */
 let asked = 0;
-const listeners = new Set<() => void>();
+const listeners = new Listeners();
 
 function tell() {
   if (typeof document !== "undefined") document.documentElement.classList.toggle("viewer-full", full);
-  for (const listener of listeners) listener();
+  listeners.emit();
 }
 
 export const windowFullscreen = {
   get: (): boolean => full,
-  subscribe(listener: () => void): () => void {
-    listeners.add(listener);
-    return () => {
-      listeners.delete(listener);
-    };
-  },
+  subscribe: listeners.subscribe,
   /** In or out; the viewer fills the window at once, the window follows (macOS animates it). */
   async set(on: boolean): Promise<void> {
     if (on === full) return;

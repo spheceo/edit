@@ -1,5 +1,6 @@
 // Workers decode source frames and PCM. Web Audio owns the timeline clock;
 // the shared WASM compositor still evaluates and renders each complete scene.
+import { Listeners } from "./listeners";
 import init, { createEngine, Rules, type Engine } from "../engine/pkg/edit_wasm";
 import { api, fetchRetrying, mediaUrl } from "./api";
 import { Decoder, videoTime } from "./decoder";
@@ -19,16 +20,9 @@ import type { Clip, Media, Project, Sections, Track } from "./types";
 import { rate } from "./types";
 import { gainOf, useVolume } from "./volume";
 
-type Listener = () => void;
-class Playhead {
+class Playhead extends Listeners {
   frame = 0;
   playing = false;
-  private listeners = new Set<Listener>();
-  subscribe = (listener: Listener) => {
-    this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
-  };
-  emit() { for (const listener of this.listeners) listener(); }
 }
 export const playhead = new Playhead();
 
@@ -465,7 +459,7 @@ class Preview {
    * plays: the window's, the render's, the page's own.
    */
   speed = 1;
-  private listeners = new Set<Listener>();
+  private readonly status = new Listeners();
   private decoder = new Decoder(() => this.invalidate(), (error, key) => {
     const media = key === undefined ? undefined : [...this.sources, ...this.sounds].find(([, url]) => url === key)?.[0];
     const name = media === undefined ? undefined : this.media.get(media)?.name ?? media;
@@ -740,10 +734,7 @@ class Preview {
       clockRunning: this.runningClock };
   }
 
-  onStatus = (listener: Listener) => {
-    this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
-  };
+  onStatus = this.status.subscribe;
 
   /** The viewer's video element, which shows smooth playback over the canvas. */
   /** The live mix's way out: the player's volume (lib/volume.ts), then the speakers. */
@@ -2750,7 +2741,7 @@ class Preview {
     if (this.engine) this.restarts = 0;
   }
 
-  private notify() { for (const listener of this.listeners) listener(); }
+  private notify() { this.status.emit(); }
   /**
    * The spinner: shown after `BUFFERING_BADGE_MS` of waiting for a frame, or at once (`now`: a hold, whose spinner's
    * own fade-in keeps a short one from flashing). A held play keeps it until it plays or stops: a frame asked for at

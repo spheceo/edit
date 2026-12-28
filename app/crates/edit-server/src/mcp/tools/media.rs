@@ -158,6 +158,8 @@ pub struct Placing {
     pub lead: Option<f64>,
     pub fade_out: f64,
     pub color: &'static str,
+    /// Automatic cues on nearby cuts must not erase each other.
+    pub replace_nearby: bool,
 }
 
 fn riser(name: &str) -> bool {
@@ -252,6 +254,7 @@ pub fn place_sound(
         let near: Vec<String> = project
             .clips
             .iter()
+            .filter(|_| sound.replace_nearby)
             .filter(|clip| {
                 #[allow(clippy::cast_precision_loss)]
                 let at = if bed {
@@ -334,6 +337,73 @@ pub fn place_sound(
     ))
 }
 
+/// Resolve a library effect before the plan is saved. Keep the media in the plan too so dry runs,
+/// conflicts and rejected operations leave the live project alone.
+pub(super) async fn leak_sounds(
+    app: &Arc<App>,
+    project: &mut Project,
+    times: &[f64],
+) -> Result<(), String> {
+    use crate::checks::leaks;
+    let path = if let Some(media) = project.media.iter().find(|m| leaks::swoosh(m)) {
+        let path = PathBuf::from(&media.path);
+        crate::drives::present(&path)
+            .await
+            .or_message()?
+            .then_some(path)
+    } else {
+        None
+    };
+    let path = match path {
+        Some(path) => path,
+        None => {
+            let listing = crate::library::list(app, false).await?;
+            let sound = listing
+                .sounds
+                .iter()
+                .find(|s| {
+                    s.kind == LibraryKind::Sfx && (leaks::right(&s.name) || leaks::right(&s.file))
+                })
+                .ok_or("Swoosh Transition 28 is missing from the sound library")?;
+            crate::library::file(app, sound).await?
+        }
+    };
+    let (file, db, hit, duration) = blocking(move || {
+        let duration = edit_engine::media::probe(&path)?.duration;
+        let db = leaks::gain(&path, duration)?;
+        let hit = edit_engine::loudness::blocks(&path)?.loudest_moment();
+        Ok((path.to_string_lossy().into_owned(), db, hit, duration))
+    })
+    .await?;
+    let id = if let Some(media) = project
+        .media
+        .iter()
+        .find(|m| m.path == file && leaks::swoosh(m))
+    {
+        media.id.clone()
+    } else {
+        let id = project.fresh_id("m");
+        project.media.push(serde_json::from_value(json!({"id":id,"path":file,"kind":"audio","name":leaks::NAME,"duration":duration,"library":LibraryKind::Sfx,"has_audio":true})).or_message()?);
+        id
+    };
+    let marker = edit_core::Marker {
+        name: crate::library::HIT.into(),
+        time: hit,
+        note: String::new(),
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let sound = Placing {
+        volume_db: db as f32,
+        seconds: None,
+        lead: None,
+        fade_out: 0.,
+        color: "yellow",
+        replace_nearby: false,
+    };
+    place_sound(project, &id, leaks::NAME, &[marker], times, &sound)?;
+    Ok(())
+}
+
 pub async fn add_from_library(call: ToolCall) -> Answer {
     let Some(sound_id) = call.owned_string("id") else {
         return Err("id is required".into());
@@ -370,6 +440,7 @@ pub async fn add_from_library(call: ToolCall) -> Answer {
     };
     #[allow(clippy::cast_possible_truncation)]
     let placing = Placing {
+        replace_nearby: true,
         volume_db: gain as f32,
         seconds,
         lead,
@@ -474,6 +545,7 @@ pub async fn add_sound_effect(call: ToolCall) -> Answer {
         note: String::new(),
     };
     let placing = Placing {
+        replace_nearby: true,
         volume_db,
         seconds: None,
         lead: None,
@@ -846,6 +918,7 @@ mod tests {
             &[],
             &[2.1],
             &Placing {
+                replace_nearby: true,
                 volume_db: 0.0,
                 seconds: Some(0.5),
                 lead: None,

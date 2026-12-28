@@ -241,11 +241,13 @@ describe("ShareDialog once an export has ended (Astra, Nov 18: one obvious next 
     vi.spyOn(api, "exportFolder").mockResolvedValue({ shown: "~/Movies/Edit", home: "/home/me", chosen: true } as never);
     vi.spyOn(api, "retryExport").mockRejectedValue(new Error("nothing to retry"));
     const shared = vi.spyOn(api, "shareProject").mockResolvedValue({} as never);
-    const saved = vi.spyOn(api, "exportHere").mockResolvedValue({} as never);
+    const warning = "Check transition audio from 0:22.";
+    const saved = vi.spyOn(api, "exportHere").mockResolvedValue({ path: "/x.mp4", warning });
     act(() => [...document.querySelectorAll("button")].find((one) => one.textContent?.trim() === "Retry")!.click());
     await settle();
     expect(shared).not.toHaveBeenCalled();
     expect(saved).toHaveBeenCalledWith("p1", expect.anything(), null, "en");
+    expect(useEditor.getState().toasts.at(-1)?.text).toBe(warning);
   });
 
   it("Retry with nothing to retry, sending for feedback: it shares, as picked", async () => {

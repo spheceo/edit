@@ -110,6 +110,14 @@ pattern!(
     r"(?i)^(opening dip|dip|flash|red flash|light leak|bridge flash|drop|vertical drop|dissolve)\b"
 );
 
+pub(super) fn is_leak(view: &View, clip: &Clip) -> bool {
+    !clip.is_audio()
+        && (IS_LEAK.is(name(clip).trim())
+            || (clip.is_video()
+                && view.media(clip).is_some_and(|m| m.effect.is_some())
+                && kinds_of(view, clip, &mut |_| String::new()).contains(&"light_leak")))
+}
+
 /// Whether a clip is a transition at all: its frames are black, flashed or moving on purpose.
 pub fn is_one(view: &View, clip: &Clip) -> bool {
     IS_HOUSE.is(name(clip).trim()) || !kinds_of(view, clip, &mut |_| String::new()).is_empty()

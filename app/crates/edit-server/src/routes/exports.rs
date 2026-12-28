@@ -2,7 +2,7 @@
 //! an export (exports.rs), the files it made, the exports folder, Home's Exports view, Settings → Storage's exports,
 //! batches of marked stretches (ranges.rs), and frames drawn into a folder.
 //!
-//!   POST   /api/projects/{id}/export            {path?, options?, drive?, keepLocal?, watermark?, language?} → {path}
+//!   POST   /api/projects/{id}/export            {path?, options?, drive?, keepLocal?, watermark?, language?} → {path, warning?}
 //!   GET    /api/projects/{id}/export            {export: {state, progress, path, error?, waiting?, phase?, steps?} | null}
 //!   POST   /api/projects/{id}/export/cancel     {cancelled}
 //!   POST   /api/projects/{id}/export/retry      {path}; 400 "nothing to retry"
@@ -23,7 +23,7 @@
 //!
 //! Only listed exports may redirect to their own signed cloud copy.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use crate::http::{Reply, Target};
 use std::collections::HashSet;
 use std::path::{Path as FilePath, PathBuf};
@@ -838,8 +838,9 @@ async fn start_now(
         .await
         .map_err(bad)?;
     let mut said = json!({ "path": asked.path.to_string_lossy() });
-    if let (Some(said), Some(_)) = (said.as_object_mut(), asked.waits) {
-        said.insert("started".to_owned(), json!(true));
+    if let Some(fields) = said.as_object_mut() {
+        fields.put_some("started", asked.waits.map(|_| true));
+        fields.put_some("warning", asked.warning);
     }
     Ok(Json(said).into_response())
 }

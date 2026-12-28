@@ -38,6 +38,7 @@ pub fn free_track_from(
         .iter()
         .filter(|track| track.kind == kind && !track.subtitles)
         .skip(skip)
+        .filter(|track| kind != TrackKind::Audio || (!track.locked && !track.muted))
         .map(|track| track.id.clone())
         .collect();
     for track in candidates {

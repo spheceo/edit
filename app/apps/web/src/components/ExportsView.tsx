@@ -20,7 +20,7 @@ import { aboutLeft, rowsOf } from "../lib/export-steps";
 import { onThisMac, showInFinder } from "../lib/files";
 import { useChannels } from "../lib/channels";
 import { FILE_MANAGER } from "../lib/platform";
-import { useEditor } from "../lib/store";
+import { showExportWarning, useEditor } from "../lib/store";
 import { formatBytes, shortDuration } from "../lib/time";
 import { cancelScriptShare } from "../script/api";
 import { ChannelAvatar } from "./Channels";
@@ -208,7 +208,7 @@ function JobRow({ job, lead, first, channel }: { job: Activity; lead: boolean; f
   const act = async () => {
     setBusy(true);
     try {
-      if (failed) await api.retryExport(job.id);
+      if (failed) showExportWarning(await api.retryExport(job.id));
       else if (script) await cancelScriptShare(job.id);
       else await api.cancelExport(job.id);
       useExports.setState({ jobs: await api.exportActivity() });

@@ -326,7 +326,7 @@ export const api = {
   /** `drive`: upload the finished file to Drive (by default only a whole subtitled video is). */
   /** Exports to this computer only (the Share dialog's Export): into the exports folder, no review link, no Drive, no copy for the cloud. */
   exportHere: (id: string, options: ExportOptions, watermark: string | null, language = "en") =>
-    request<{ path: string }>("POST", `/api/projects/${id}/export`, { options, drive: false, keepLocal: true, ...(watermark === null ? {} : { watermark }), ...(language === "en" ? {} : { language }) }),
+    request<{ path: string; warning?: string }>("POST", `/api/projects/${id}/export`, { options, drive: false, keepLocal: true, ...(watermark === null ? {} : { watermark }), ...(language === "en" ? {} : { language }) }),
   /** The project's languages being made now, and why one failed (the server's languages.ts). */
   languages: readProject<{ running: string[]; failed: Record<string, string> }>("languages"),
   /** Makes the edit in `language` (or brings it up to date): in the background, the page told as it goes. */
@@ -372,7 +372,7 @@ export const api = {
   rangesExport: readProject<RangesBatch | null>("export-ranges"),
   cancelRanges: (id: string) => request<{ cancelled: boolean }>("DELETE", `/api/projects/${id}/export-ranges`),
   /** Runs a failed or cancelled export again, the way it was started. A share's export is shared again. */
-  retryExport: (id: string) => request<{ path?: string; started?: boolean }>("POST", `/api/projects/${id}/export/retry`),
+  retryExport: (id: string) => request<{ path?: string; started?: boolean; warning?: string }>("POST", `/api/projects/${id}/export/retry`),
   /** Stops a share, and this project's export when one is running. */
   cancelShare: (id: string) => request<{ cancelled: boolean }>("POST", `/api/projects/${id}/share/cancel`),
   /** Smooth playback (playback_render.ts): what's rendered, and asking for the edit as it is now. */

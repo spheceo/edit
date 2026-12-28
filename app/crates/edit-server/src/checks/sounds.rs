@@ -74,7 +74,7 @@ pub fn named(view: &View, clip: &Clip) -> String {
 
 /// The edit's sound effects and music as heard: audio files, never footage's own sound, on a track that plays and not
 /// turned down to nothing.
-fn placed<'a>(view: &'a View<'a>) -> impl Iterator<Item = (&'a Clip, &'a Media)> + 'a {
+pub(super) fn placed<'a>(view: &'a View<'a>) -> impl Iterator<Item = (&'a Clip, &'a Media)> + 'a {
     view.clips()
         .filter(|clip| clip.is_audio() && clip.volume_db() > -40.0 && view.heard(clip))
         .filter(|clip| {

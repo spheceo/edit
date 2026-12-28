@@ -14,6 +14,7 @@ pub mod blurs;
 pub mod content;
 mod faces;
 pub mod framing;
+pub(crate) mod leaks;
 pub mod levels;
 mod note_links;
 pub mod onscreen;
@@ -166,6 +167,7 @@ fn run(app: &Arc<App>, project: &Project, heard: &Heard, live: Option<&Live>) ->
     let (scanned, scanning) = scan::issues(app, &view, live);
     found.issues.extend(scanned);
     found.pictures.extend(scanning);
+    found.issues.extend(leaks::issues(&view));
     found.issues.extend(sounds::silent(app, &view, None));
     found.issues.extend(words::fonts_missing(app, &view));
     found.issues.extend(note_links::issues(project, || {

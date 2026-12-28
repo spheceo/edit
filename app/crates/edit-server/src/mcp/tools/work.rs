@@ -91,6 +91,10 @@ pub async fn export(call: ToolCall) -> Answer {
             asked.path.display()
         ),
     };
+    if let Some(warning) = asked.warning {
+        said.push_str(". ");
+        said.push_str(&warning);
+    }
     match drive {
         Some(true) => said.push_str(". It's uploaded to the team's Drive when it's done (a subtitled video to Subtitles); the link is then the project's drive.url (get_edit_context)."),
         Some(false) => said.push_str(". It isn't uploaded to Drive (drive: false)."),

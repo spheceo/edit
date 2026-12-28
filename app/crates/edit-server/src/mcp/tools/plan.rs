@@ -1067,25 +1067,31 @@ async fn apply(
         }
     }
     let sides = measure(call, &project, &operations).await;
-    let shutter = if operations.iter().any(|op| {
+    let with_shutter = operations.iter().any(|op| {
         op.string("op") == Some("evidence_board") && op.get("shutters") != Some(&Value::Bool(false))
-    }) {
-        let app = call.app.clone();
-        let (prepared, sound) = super::common::blocking(move || {
-            let sound = looks::shutter(&app, &mut project)?;
-            Ok((project, sound))
-        })
-        .await?;
-        project = prepared;
-        Some(sound)
-    } else {
-        None
-    };
-    let waves = {
-        let (app, project) = (call.app.clone(), project.clone());
-        super::common::blocking(move || Ok(sounds::typing_waves(&app, &project))).await?
-    };
+    });
+    let app = call.app.clone();
+    let (mut project, shutter, waves) = super::common::blocking(move || {
+        let shutter = with_shutter
+            .then(|| looks::shutter(&app, &mut project))
+            .transpose()?;
+        let waves = sounds::typing_waves(&app, &project);
+        Ok((project, shutter, waves))
+    })
+    .await?;
     let applied = apply_measured(&mut project, &operations, &sides, shutter.as_ref(), &waves)?;
+    let mut sound_warning = None;
+    if operations
+        .iter()
+        .any(|op| op.string("kind") == Some("light_leak"))
+    {
+        let times = crate::checks::leaks::new_cuts(&project, &before);
+        if !times.is_empty() {
+            sound_warning = super::media::leak_sounds(&call.app, &mut project, &times)
+                .await
+                .err();
+        }
+    }
     // The files whose real resolution isn't measured yet are, in the background, for the next plan and the audit.
     {
         let (app, measured) = (std::sync::Arc::clone(&call.app), (*current.project).clone());
@@ -1153,6 +1159,14 @@ async fn apply(
         "audit": scoped,
         "smoothing_started": smoothing,
     });
+    if let Some(why) = sound_warning {
+        report.put_if_object(
+            "sound_warning",
+            json!(format!(
+                "Light leak needs Swoosh Transition 28 at -35 LUFS. {why}"
+            )),
+        );
+    }
     if !applied.zoom_capped.is_empty() {
         report.put_if_object(
             "zoom_capped",

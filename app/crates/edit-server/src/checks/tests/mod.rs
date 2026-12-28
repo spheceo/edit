@@ -1297,3 +1297,121 @@ fn the_checks_keep_first_matches_in_small_and_large_unvalidated_plans() {
         assert!(view.file("missing").is_none());
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn planned_light_leaks_share_one_measured_file_and_keep_a_sound_per_cut() {
+    use crate::checks::leaks;
+    let home = tempfile::tempdir().unwrap();
+    let app = crate::App::open(&crate::Config::new(home.path())).unwrap();
+    let file = home.path().join("swoosh.wav");
+    let samples = (0..38_400_u16)
+        .map(|n| {
+            let t = f32::from(n) / 48_000.;
+            (1. - (t - 0.4).abs() * 2.5) * (t * 2600.).sin() * 0.2
+        })
+        .collect();
+    std::fs::write(&file, crate::effect_sound::wav(&[samples])).unwrap();
+    let mut edit = Edit::new("courtroom");
+    edit.value["id"] = json!("p124-1");
+    edit.value["tracks"][4]["muted"] = json!(true);
+    edit.media(
+        "sfx",
+        "audio",
+        "Swoosh Transition 28.wav.wav",
+        0.8,
+        json!({"path":file}),
+    );
+    let live = app.store.put(edit.project(), "test").unwrap();
+    let run = |dry| {
+        crate::mcp::call(
+            &app,
+            "apply_edit_plan",
+            json!({"base_rev":live.rev,"dry_run":dry,"operations":[
+                {"op":"transition","kind":"light_leak","at":120},
+                {"op":"transition","kind":"light_leak","at":135},
+                {"op":"transition","kind":"burn","at":220}
+            ]}),
+            Some(live.project.id.clone()),
+            crate::mcp::Caller::in_app(),
+        )
+    };
+    run(true).await.unwrap();
+    assert_eq!(app.store.get(&live.project.id).unwrap().rev, live.rev);
+    run(false).await.unwrap();
+    let saved = app.store.get(&live.project.id).unwrap();
+    let project = &saved.project;
+    let audio: Vec<_> = project.clips.iter().filter(|c| c.is_audio()).collect();
+    assert_eq!(audio.len(), 2);
+    assert_ne!(audio[0].track, audio[1].track);
+    let gain = leaks::gain(&file, 0.8).unwrap();
+    for clip in &audio {
+        assert_eq!(clip.audio_source(), Some(("sfx", 0., 1.)));
+        assert!((f64::from(clip.volume_db()) - gain).abs() < 0.01);
+    }
+    assert_eq!(leaks::warning(project), None);
+    let mut changed = (**project).clone();
+    if let edit_core::ClipContent::Audio { volume_db, .. } =
+        &mut changed.clip_mut(&audio[1].id).unwrap().content
+    {
+        *volume_db += 4.;
+    }
+    assert!(leaks::warning(&changed)
+        .unwrap()
+        .contains("Swoosh Transition 28"));
+}
+
+#[test]
+fn the_whole_edit_is_checked_for_the_slowed_swoosh_and_missing_light_leak_sounds() {
+    use super::{leaks, view::View};
+    let mut edit = Edit::new("courtroom");
+    edit.media("short", "audio", "Swoosh 04 - 02.wav", 0.180938, json!({}))
+        .clip(
+            "adjustment",
+            "light",
+            "v2",
+            (659, 16),
+            json!({"name":"Light leak"}),
+        )
+        .clip(
+            "audio",
+            "old",
+            "a1",
+            (660, 9),
+            json!({"media":"short","volume_db":-14.8,"speed":0.6}),
+        )
+        .clip("audio", "normal", "a1", (1910, 5), json!({"media":"short"}))
+        .clip(
+            "audio",
+            "other",
+            "a1",
+            (1920, 9),
+            json!({"media":"short","speed":0.6}),
+        )
+        .clip(
+            "adjustment",
+            "hidden",
+            "v3",
+            (3010, 16),
+            json!({"name":"Light leak"}),
+        )
+        .clip(
+            "adjustment",
+            "last",
+            "v2",
+            (60000, 16),
+            json!({"name":"Light leak"}),
+        );
+    edit.value["tracks"][2]["hidden"] = json!(true);
+    let project = edit.project();
+    let issues = leaks::issues(&View::new(&project));
+    let clips = |kind| {
+        issues
+            .iter()
+            .filter(|i| kind_of(i) == kind)
+            .map(|i| i["clip"].as_str().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(clips("slowed_swoosh"), ["old", "other"]);
+    assert_eq!(clips("light_leak_sound"), ["light", "last"]);
+    assert!(leaks::warning(&project).unwrap().contains("0:22"));
+}

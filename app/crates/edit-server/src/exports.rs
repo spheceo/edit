@@ -1593,6 +1593,7 @@ fn say_unstarted(app: &App, id: &str, path: &Path, state: &'static str, why: Opt
 pub struct Asked {
     pub path: PathBuf,
     pub waits: Option<String>,
+    pub warning: Option<String>,
 }
 
 /// A request saved before its timeline could be taken.
@@ -1685,7 +1686,7 @@ async fn prepare(
         .filter(|code| !crate::languages::ready_in(&live.project, code));
     let only = graphics_in(&live.project, options.range);
     let mut waits: Vec<String> = Vec::new();
-    let (cut_off, named) = {
+    let (cut_off, named, warning) = {
         let (worker, project) = (Arc::clone(app), Arc::clone(&live.project));
         let [start, end] = options.range.unwrap_or([0, i64::MAX]);
         let (asked, code) = (output.with_extension(""), extra.language.clone());
@@ -1695,6 +1696,7 @@ async fn prepare(
             (
                 cut_off_for(&worker, &project, start, end),
                 Path::new(&own).with_extension("") != asked,
+                crate::checks::leaks::warning(&project),
             )
         })
         .await?
@@ -1737,7 +1739,11 @@ async fn prepare(
         if cancelled {
             app.exports.cancel(id);
         }
-        return Ok(Asked { path, waits: None });
+        return Ok(Asked {
+            path,
+            waits: None,
+            warning,
+        });
     };
     app.exports.reg.lock().held.insert(
         id.to_owned(),
@@ -1881,6 +1887,7 @@ async fn prepare(
     Ok(Asked {
         path: expected,
         waits: Some(waits.join(", then ")),
+        warning,
     })
 }
 

@@ -795,6 +795,8 @@ async fn inspection(
                 "transition_glitch" => "Stray frame or gap in a transition",
                 "transition_sound_glitch" => "Clipped, doubled or mistimed transition sound",
                 "silent_transition" => "Transition without an audible effect",
+                "light_leak_sound" => "Light leak needs Swoosh Transition 28 at normal speed and -35 LUFS",
+                "slowed_swoosh" => "Replace the slowed short swoosh with Swoosh Transition 28 at normal speed and -35 LUFS",
                 "sound_silent" => "Silent sound effect",
                 "sfx_late_hit" | "sfx_several_hits" => {
                     "Check the timing and number of sound effects"

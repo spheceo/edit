@@ -17,7 +17,7 @@ import { onThisMac, showInFinder } from "../lib/files";
 import { FILE_MANAGER, thisMachine } from "../lib/platform";
 import { preview } from "../lib/playback";
 import { readSetting, writeSetting } from "../lib/storage";
-import { flushSave, useEditor } from "../lib/store";
+import { flushSave, showExportWarning, useEditor } from "../lib/store";
 import { clock } from "../lib/time";
 import { type Project, rate } from "../lib/types";
 import { useGrants } from "../script/can";
@@ -336,7 +336,7 @@ function ProjectShare({ project, open, onClose }: ShareProps & { project: Projec
   const exportHere = () =>
     start(async (options, watermark) => {
       // In the language the viewer shows: what's seen is what's saved.
-      await api.exportHere(project.id, options, watermark, useEditor.getState().language);
+      showExportWarning(await api.exportHere(project.id, options, watermark, useEditor.getState().language));
       setOnly(true);
       setBatchShown(false);
     }, true);
@@ -432,7 +432,7 @@ function ProjectShare({ project, open, onClose }: ShareProps & { project: Projec
     setRetrying(true);
     setProblem(null);
     try {
-      await api.retryExport(project.id);
+      showExportWarning(await api.retryExport(project.id));
       setStopped(false);
       setReview(await api.review(project.id));
     } catch (error) {

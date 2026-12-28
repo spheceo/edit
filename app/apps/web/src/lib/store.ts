@@ -709,6 +709,10 @@ export async function syncScriptJob(id: string) {
   }
 }
 
+export function showExportWarning(result: { warning?: string }) {
+  if (result?.warning) useEditor.getState().toast(result.warning);
+}
+
 /**
  * The project's export as the server has it now (Nov 20): an `export` event sent while the socket was down (a wake
  * closes it at once, a restart mid-export) was lost, and the dialog sat on "Exporting 40%" with Export and Share

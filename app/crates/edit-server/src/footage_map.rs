@@ -98,18 +98,14 @@ fn held_now(app: &App) -> Value {
         }
     }
     let fetched = read_fetched_for(&cache);
-    let mut ids: Vec<String> = std::fs::read_dir(home.join("projects"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let id = name.strip_suffix(".json")?;
-            crate::store::valid_id(id).then(|| id.to_owned())
-        })
-        .collect();
+    let mut ids: std::collections::BTreeSet<_> =
+        crate::store::project_files(&home.join("projects"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|(id, _)| id)
+            .collect();
     ids.extend(fetched.keys().cloned());
-    let ids: std::collections::BTreeSet<String> = ids.into_iter().collect();
     let mut projects = Map::new();
     let mut all: HashMap<(u64, u64), u64> = HashMap::new();
     for id in ids {
@@ -123,32 +119,21 @@ fn held_now(app: &App) -> Value {
                 None => false,
             }
         };
-        let saved = std::fs::read_to_string(home.join("projects").join(format!("{id}.json")))
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        let saved = crate::files::optional_json::<crate::store::ProjectMedia>(
+            home.join("projects").join(format!("{id}.json")),
+        );
         let mut complete = saved.is_some();
         if let Some(saved) = &saved {
-            let used: HashSet<&str> = saved
-                .items("clips")
-                .iter()
-                .filter_map(|clip| clip.string("media"))
-                .collect();
-            for media in saved.items("media") {
+            let used = saved.playing();
+            for media in &saved.media {
                 if media.string("kind") == Some("image") {
                     continue;
                 }
-                let cloud = media.get("cloud");
-                let key_of = |name: &str| {
-                    cloud
-                        .and_then(|cloud| cloud.get(name))
-                        .and_then(Value::as_str)
-                        .filter(|key| valid_key(key))
-                };
+                let cloud = media.child("cloud");
+                let key_of = |name: &str| cloud.string(name).filter(|key| valid_key(key));
                 let original = key_of("original");
                 let proxy = key_of("proxy");
-                let size = cloud
-                    .and_then(|v| v.get("size")?.as_u64())
-                    .unwrap_or_default();
+                let size = cloud.unsigned("size").unwrap_or_default();
                 let mut here = original
                     .is_some_and(|key| add(original_here(&cache, key, size, false).ok().flatten()));
                 if let Some(proxy) = proxy.filter(|proxy| Some(*proxy) != original) {
@@ -370,18 +355,9 @@ pub async fn idle_report(app: &App, fresh: bool) -> Result<Value, String> {
 /// Lets project `id`'s footage here go now (`edit footage evict`): `{freed, files, kept, held}`.
 pub fn evict(app: &App, id: &str) -> Value {
     let ctx = crate::platform::cache_context(app);
-    let ask = crate::cache_cleanup::CleanAsk {
-        project: Some(id.to_owned()),
-        ..Default::default()
-    };
-    let done = app.platform.cleaner.clean_now(&ctx, &ask, now_ms());
+    let done = app.platform.cleaner.evict(&ctx, id, now_ms());
     app.footage.forget();
-    json!({
-        "freed": done.get("bytes").cloned().unwrap_or(json!(0)),
-        "files": done.get("files").cloned().unwrap_or(json!(0)),
-        "kept": done.value_or_null("kept"),
-        "held": done.get("held").cloned().unwrap_or(json!([])),
-    })
+    done
 }
 
 #[cfg(test)]

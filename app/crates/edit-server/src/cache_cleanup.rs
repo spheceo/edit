@@ -488,7 +488,7 @@ fn used(home: &Path, cache: &Path, pending: Option<&HashSet<String>>) -> Option<
     let mut out = Used::default();
     let mut local_keys = HashMap::new();
     let dir = home.join("projects");
-    let names = match std::fs::read_dir(&dir) {
+    let names = match crate::store::project_files(&dir) {
         Ok(read) => read.collect::<Result<Vec<_>, _>>().ok()?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(_) => return None,
@@ -497,43 +497,31 @@ fn used(home: &Path, cache: &Path, pending: Option<&HashSet<String>>) -> Option<
     let not_up = |one: Option<&str>| {
         one.is_some_and(|one| pending.is_none_or(|pending| pending.contains(one)))
     };
-    for file in names {
-        let Ok(name) = file.file_name().into_string() else {
-            continue;
-        };
-        if !name.ends_with(".json") {
-            continue;
-        }
-        let path = file.path();
+    for (id, path) in names {
         let meta = std::fs::metadata(&path).ok()?;
         if !meta.is_file() {
             continue;
         }
-        let value = crate::files::optional_json::<Value>(&path).filter(|value| !value.is_null());
+        let value = crate::files::optional_json::<crate::store::ProjectMedia>(&path);
         let Some(value) = value else {
             crate::diag::warn!(
                 "cache",
-                "{name} won't read, so nothing it might use is cleaned"
+                "{id}.json won't read, so nothing it might use is cleaned"
             );
             return None;
         };
-        let id = name.trim_end_matches(".json").to_owned();
         let mut project = UsedProject {
             saved: mtime(&meta),
             ..UsedProject::default()
         };
-        let media = value.items("media");
-        let local = value.boolean("local_media") == Some(true)
+        let media = &value.media;
+        let local = value.local_media
             || media.iter().any(|item| {
                 item.child("cloud")
                     .string("proxy")
                     .is_some_and(|key| key.starts_with("edit/proxies/v720/"))
             });
-        let playing: HashSet<_> = value
-            .items("clips")
-            .iter()
-            .filter_map(|clip| clip.get("media")?.as_str())
-            .collect();
+        let playing = value.playing();
         let languages_dir = home.join("media").join(&id).join("languages");
         let mut latest = HashSet::new();
         for item in media.iter().rev() {
@@ -696,7 +684,8 @@ fn used(home: &Path, cache: &Path, pending: Option<&HashSet<String>>) -> Option<
 }
 
 /// Where a project stands, for what of it is kept here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+// Most protected first. A shared file takes its busiest owner's state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum State {
     Work,
@@ -885,11 +874,10 @@ fn attribute(
 }
 
 /// A project's files of one state, as one: what's evicted together.
-struct Group {
-    id: String,
+struct Group<'a> {
     state: Option<State>,
     last: u64,
-    files: Vec<Entry>,
+    files: Vec<&'a Entry>,
 }
 
 /// What `edit cache clean` asks.
@@ -1040,7 +1028,7 @@ fn downloads(cache: &Path) -> HashMap<String, String> {
 }
 
 struct OriginalCandidates<'a> {
-    groups: &'a [Group],
+    groups: &'a [Group<'a>],
     standing: &'a HashMap<String, Standing>,
     used: &'a Used,
     downloads: &'a HashMap<String, String>,
@@ -1099,23 +1087,19 @@ fn original_key(
 fn projects_current(home: &Path, used: &Used) -> bool {
     let projects = home.join("projects");
     let mut count = 0;
-    let Ok(files) = std::fs::read_dir(&projects) else {
+    let Ok(files) = crate::store::project_files(&projects) else {
         return used.projects.is_empty() && !projects.exists();
     };
     for file in files {
-        let Ok(file) = file else { return false };
-        let name = file.file_name();
-        let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
-            continue;
-        };
-        let Ok(meta) = std::fs::metadata(file.path()) else {
+        let Ok((id, path)) = file else { return false };
+        let Ok(meta) = std::fs::metadata(path) else {
             return false;
         };
         if meta.is_file() {
             count += 1;
             if used
                 .projects
-                .get(id)
+                .get(&id)
                 .is_none_or(|project| project.saved != mtime(&meta))
             {
                 return false;
@@ -1278,6 +1262,7 @@ impl Pass<'_> {
             for entry in group
                 .files
                 .iter()
+                .copied()
                 .filter(|entry| entry.kind == ledger::Kind::Original)
             {
                 if self.gone.contains(&entry.path) {
@@ -1753,17 +1738,18 @@ impl Pass<'_> {
 
     /// By project state: done projects' copies at each pass, then for room nobody's and idle projects' copies.
     fn by_state(&mut self, entries: &mut [Entry], used: &Used, now: u64) {
-        let done: HashSet<String> = self.limits.evict.clone();
         let downloads = downloads(&self.ctx.cache);
         attribute(entries, self.ctx, used, &downloads);
-        let owners: Vec<(String, Vec<String>)> = entries
-            .iter()
-            .map(|entry| (entry.path.clone(), entry.owners.clone()))
-            .collect();
         if !self.limits.dry {
-            self.ledger.set_owners(&owners);
+            self.ledger.set_owners(entries);
         }
-        let standing = standings(self.ctx, used, &done, now, self.limits.let_go_ms);
+        let standing = standings(
+            self.ctx,
+            used,
+            &self.limits.evict,
+            now,
+            self.limits.let_go_ms,
+        );
         let pending = pending_uploads(&self.ctx.home);
         let exporting = !self.ctx.busy.is_empty();
         let cleaning = clean_on_table(&self.ctx.home);
@@ -1772,7 +1758,10 @@ impl Pass<'_> {
         let mut groups: Vec<Group> = Vec::new();
         let mut group_index = HashMap::new();
         for entry in entries.iter() {
-            if !is_copy(entry) {
+            if !is_copy(entry)
+                || (!self.limits.evict.is_empty()
+                    && !entry.owners.iter().any(|id| self.limits.evict.contains(id)))
+            {
                 continue;
             }
             // A render can outlive its saved project file, and an incomplete
@@ -1844,40 +1833,45 @@ impl Pass<'_> {
             if entry.kind == ledger::Kind::Original {
                 stays(&mut self.why, ORIGINALS_KEPT);
             }
-            let (id, state, last) = if entry.owners.is_empty() {
-                (String::new(), None, 0)
-            } else {
-                let of: Vec<(String, Standing)> = entry
-                    .owners
-                    .iter()
-                    .map(|id| {
-                        let standing = standing.get(id).copied().unwrap_or(Standing {
-                            state: State::Done,
-                            last: 0,
-                            opened: 0,
-                            active: false,
-                        });
-                        (id.clone(), standing)
-                    })
-                    .collect();
-                let state = if of.iter().any(|(_, one)| one.state == State::Work) {
-                    State::Work
-                } else if of.iter().all(|(_, one)| one.state == State::Done) {
-                    State::Done
-                } else {
-                    State::Idle
-                };
-                let newest = of
-                    .iter()
-                    .max_by_key(|(_, one)| one.last)
-                    .map(|(id, one)| (id.clone(), one.last))
-                    .unwrap_or_default();
-                (newest.0, Some(state), newest.1)
-            };
-            let index = *group_index.entry((id.clone(), state)).or_insert_with(|| {
+            let owners = entry
+                .owners
+                .iter()
+                .map(|id| (id.as_str(), standing.get(id)));
+            let state = owners
+                .clone()
+                .map(|(_, owner)| owner.map_or(State::Done, |one| one.state))
+                .min();
+            // Name the owner keeping the file. Even an explicit request
+            // must wait for the edit's own unconfirmed upload.
+            if matches!(state, Some(State::Idle | State::Work))
+                && owners.clone().any(|(id, one)| {
+                    self.limits.evict.contains(id) || one.is_some_and(|o| o.state == State::Done)
+                })
+            {
+                if let Some((id, one)) = owners
+                    .clone()
+                    .find_map(|(id, one)| one.filter(|o| Some(o.state) == state).map(|o| (id, o)))
+                {
+                    let why = if self.limits.evict.contains(id) {
+                        why_of(one, used.projects.get(id), now)
+                    } else {
+                        let state = if one.state == State::Work {
+                            "in work"
+                        } else {
+                            "idle"
+                        };
+                        format!("another project not let go uses it too ({id}, {state})")
+                    };
+                    self.why.insert(entry.path.clone(), why);
+                }
+            }
+            let (id, last) = owners
+                .map(|(id, one)| (id, one.map_or(0, |o| o.last)))
+                .max_by_key(|&(_, last)| last)
+                .unwrap_or_default();
+            let index = *group_index.entry((id, state)).or_insert_with(|| {
                 let index = groups.len();
                 groups.push(Group {
-                    id,
                     state,
                     last,
                     files: Vec::new(),
@@ -1885,31 +1879,7 @@ impl Pass<'_> {
                 index
             });
             if let Some(group) = groups.get_mut(index) {
-                group.files.push(entry.clone());
-            }
-        }
-        // What a let-go project shares with one not let go stays with that one.
-        for group in &groups {
-            if matches!(group.state, Some(State::Work | State::Idle)) {
-                for entry in &group.files {
-                    if entry.owners.iter().any(|id| {
-                        self.limits.evict.contains(id)
-                            || standing.get(id).is_some_and(|one| one.state == State::Done)
-                    }) {
-                        let state = if group.state == Some(State::Work) {
-                            "in work"
-                        } else {
-                            "idle"
-                        };
-                        self.why.insert(
-                            entry.path.clone(),
-                            format!(
-                                "another project not let go uses it too ({}, {state})",
-                                group.id
-                            ),
-                        );
-                    }
-                }
+                group.files.push(entry);
             }
         }
         let original_candidates = OriginalCandidates {
@@ -1923,14 +1893,15 @@ impl Pass<'_> {
         // Don't let old intermediates fill the disk while waiting for the
         // free-space alarm. Shared files have the most active owner's state.
         for group in &groups {
-            for entry in &group.files {
+            for &entry in &group.files {
                 if entry.kind == ledger::Kind::Original {
                     continue;
                 }
                 let expired = match group.state {
                     Some(State::Done) => true,
                     Some(State::Idle) => {
-                        now.saturating_sub(entry.at) >= DOWNLOADED
+                        self.limits.evict.is_empty()
+                            && now.saturating_sub(entry.at) >= DOWNLOADED
                             && intermediate(entry, &self.ctx.cache, used, false)
                     }
                     None => {
@@ -1945,7 +1916,7 @@ impl Pass<'_> {
                 }
             }
         }
-        if !self.short() {
+        if !self.limits.evict.is_empty() || !self.short() {
             return;
         }
         // A saved edit can be "in work" for five days without anyone using
@@ -1955,7 +1926,7 @@ impl Pass<'_> {
         let mut spare: Vec<_> = groups
             .iter()
             .filter(|group| group.state == Some(State::Work) && !self.limits.by_hand)
-            .flat_map(|group| &group.files)
+            .flat_map(|group| group.files.iter().copied())
             .filter(|entry| {
                 entry.owners.iter().all(|id| {
                     standing.get(id).is_some_and(|one| !one.active)
@@ -2005,7 +1976,7 @@ impl Pass<'_> {
                 }
             };
             for tier in [0u8, 1, 2, 3] {
-                for entry in group.files.iter().filter(|entry| {
+                for entry in group.files.iter().copied().filter(|entry| {
                     entry.kind != ledger::Kind::Original && priority(entry) == Some(tier)
                 }) {
                     if !self.short() {
@@ -2023,38 +1994,6 @@ impl Pass<'_> {
         if !self.limits.by_hand {
             self.originals(&original_candidates, true, Some(State::Work));
         }
-    }
-
-    /// The copies `owns` that stayed (still in the ledger), by why, the most bytes first.
-    fn held(&self, entries: &[Entry], owns: impl Fn(&Entry) -> bool) -> Vec<HeldFiles> {
-        let mut out: Vec<HeldFiles> = Vec::new();
-        for entry in entries {
-            if !is_copy(entry) || !owns(entry) || self.ledger.get(&entry.path).is_none() {
-                continue;
-            }
-            let reason = self.why.get(&entry.path).map_or(NOT_SAID, String::as_str);
-            let one = match out.iter_mut().position(|one| one.why == reason) {
-                Some(at) => out.get_mut(at),
-                None => {
-                    out.push(HeldFiles {
-                        why: reason.to_owned(),
-                        files: 0,
-                        bytes: 0,
-                        examples: Vec::new(),
-                    });
-                    out.last_mut()
-                }
-            };
-            if let Some(one) = one {
-                one.files += 1;
-                one.bytes += entry.bytes;
-                if one.examples.len() < 2 {
-                    one.examples.push(entry.path.clone());
-                }
-            }
-        }
-        out.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(b.files.cmp(&a.files)));
-        out
     }
 }
 
@@ -2095,6 +2034,14 @@ fn tmp_cell(name: &str) -> Option<u64> {
         && pid.bytes().all(|byte| byte.is_ascii_digit()))
     .then(|| pid.parse().ok())
     .flatten()
+}
+
+#[derive(Default)]
+struct Sweep {
+    report: Report,
+    entries: Vec<Entry>,
+    why: HashMap<String, String>,
+    used: Option<Used>,
 }
 
 /// The cleaner: the ledger, and one pass at a time.
@@ -2160,18 +2107,14 @@ impl Cleaner {
         let Some(_lane) = self.lane.try_lock_for(CLEAN_TURN_WAIT) else {
             return (Report::default(), Vec::new(), HashMap::new());
         };
-        self.pass_unlocked(ctx, limits, now)
+        let sweep = self.pass_unlocked(ctx, limits, now);
+        (sweep.report, sweep.entries, sweep.why)
     }
 
-    fn pass_unlocked(
-        &self,
-        ctx: &Context,
-        limits: &Limits,
-        now: u64,
-    ) -> (Report, Vec<Entry>, HashMap<String, String>) {
+    fn pass_unlocked(&self, ctx: &Context, limits: &Limits, now: u64) -> Sweep {
         let home = text(&ctx.home);
         if home.trim().is_empty() || home == "/" {
-            return (Report::default(), Vec::new(), HashMap::new());
+            return Sweep::default();
         }
         let app = self.owner.get().and_then(std::sync::Weak::upgrade);
         let started = std::time::Instant::now();
@@ -2205,13 +2148,16 @@ impl Cleaner {
             twins: self.ledger.twins(),
             why: HashMap::new(),
         };
-        let names = names_in(&ctx.cache);
         let pending = pending_uploads(&ctx.home);
         let used = used(&ctx.home, &ctx.cache, pending.as_ref());
         let surveyed = started.elapsed();
-        pass.leftovers(&entries, &names, used.as_ref(), now);
+        // Asking for one edit must not run unrelated housekeeping.
+        let all = limits.evict.is_empty();
+        if all {
+            pass.leftovers(&entries, &names_in(&ctx.cache), used.as_ref(), now);
+        }
         #[cfg(unix)]
-        if !limits.dry {
+        if all && !limits.dry {
             let freed = crate::research::prune_pool(&ctx.home, now);
             if freed > 0 {
                 pass.report.files += 1;
@@ -2233,6 +2179,7 @@ impl Cleaner {
             {
                 for (id, _) in used.projects.iter().filter(|(id, project)| {
                     project.earlier_video
+                        && (all || limits.evict.contains(*id))
                         && !ctx.busy.contains(*id)
                         && !crate::languages::translating(id)
                 }) {
@@ -2253,8 +2200,14 @@ impl Cleaner {
             confirm_elapsed,
             ..
         } = pass;
+        let snapshot = Sweep {
+            report,
+            entries,
+            why,
+            used,
+        };
         if limits.dry {
-            return (report, entries, why);
+            return snapshot;
         }
         self.ledger.forget_many(
             gone.iter().map(String::as_str),
@@ -2276,7 +2229,7 @@ impl Cleaner {
             confirm_elapsed.as_millis(),
         );
         }
-        (report, entries, why)
+        snapshot
     }
 
     /// The hourly pass, with its line for the log (blocking).
@@ -2323,18 +2276,23 @@ impl Cleaner {
             self.ledger.rebuild()
         };
         let used = used(&ctx.home, &ctx.cache, pending_uploads(&ctx.home).as_ref());
-        let standing = match used.as_ref() {
-            Some(used) => {
-                attribute(&mut entries, ctx, used, &downloads(&ctx.cache));
-                standings(ctx, used, &HashSet::new(), now, None)
-            }
-            None => HashMap::new(),
-        };
+        if let Some(used) = used.as_ref() {
+            attribute(&mut entries, ctx, used, &downloads(&ctx.cache));
+        }
+        Self::view_of(ctx, now, &entries, used.as_ref())
+    }
+
+    // A dry pass already attributed these files. Give the bot the same
+    // snapshot that produced its estimate without walking the disk again.
+    fn view_of(ctx: &Context, now: u64, entries: &[Entry], used: Option<&Used>) -> Value {
+        let standing = used
+            .map(|used| standings(ctx, used, &HashSet::new(), now, None))
+            .unwrap_or_default();
         let mut seen = HashSet::new();
         let mut owned_seen = HashSet::new();
         let mut bytes = 0;
         let mut owned: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-        for entry in &entries {
+        for entry in entries {
             if seen.insert(entry.room) {
                 bytes += entry.bytes;
             }
@@ -2354,7 +2312,7 @@ impl Cleaner {
                 }
             }
         }
-        let areas: Vec<Value> = ledger::by_area(&entries, &ctx.cache, &ctx.home)
+        let areas: Vec<Value> = ledger::by_area(entries, &ctx.cache, &ctx.home)
             .into_iter()
             .map(|(area, bytes)| json!({ "area": area, "bytes": bytes }))
             .collect();
@@ -2387,7 +2345,7 @@ impl Cleaner {
                 } else {
                     match at {
                         None => "a project no longer here: goes at the next pass".to_owned(),
-                        Some(one) => why_of(one, used.as_ref().and_then(|used| used.projects.get(&id)), now),
+                        Some(one) => why_of(one, used.and_then(|used| used.projects.get(&id)), now),
                     }
                 };
                 (
@@ -2416,128 +2374,152 @@ impl Cleaner {
         })
     }
 
-    /// `edit cache clean`: the pass (or one project let go), and the cache as it's left (blocking).
+    /// The CLI asks for the cache as it stands after cleanup. A remote
+    /// request for one edit only needs what changed and what stayed.
     pub fn clean_now(&self, ctx: &Context, ask: &CleanAsk, now: u64) -> Value {
-        let target = retention_target(&ctx.cache);
-        let Some(_lane) = self.lane.try_lock_for(CLEAN_TURN_WAIT) else {
-            return json!({
-                "files": 0,
-                "bytes": 0,
-                "kept": "another cache pass is already running; try again when it finishes",
-                "held": [],
-                "view": {
-                    "dir": text(&ctx.cache),
-                    "free": ctx.free.unwrap_or_else(|| free_bytes(&ctx.cache)),
-                    "keepFree": target,
-                },
-            });
+        self.run_request(ctx, ask, now, true)
+    }
+
+    pub(crate) fn evict(&self, ctx: &Context, id: &str, now: u64) -> Value {
+        let ask = CleanAsk {
+            project: Some(id.to_owned()),
+            ..CleanAsk::default()
         };
-        let mut files = 0;
-        let mut bytes = 0;
-        let mut kept: Option<String> = None;
-        let mut held: Vec<HeldFiles> = Vec::new();
-        if let Some(id) = ask.project.as_deref() {
-            let opened = opened_times(&ctx.home).get(id).copied().unwrap_or(0);
-            if ctx.render_activity_unknown
+        self.run_request(ctx, &ask, now, false)
+    }
+
+    fn run_request(&self, ctx: &Context, ask: &CleanAsk, now: u64, view: bool) -> Value {
+        let target = retention_target(&ctx.cache);
+        let lane = self.lane.try_lock_for(CLEAN_TURN_WAIT);
+        let id = ask.project.as_deref();
+        let free = || ctx.free.unwrap_or_else(|| free_bytes(&ctx.cache));
+        let mut result = Release::default();
+        if lane.is_none() {
+            result.kept =
+                Some("another cache pass is already running; try again when it finishes".into());
+        } else if id.is_some_and(|id| {
+            ctx.render_activity_unknown
                 || ctx.busy.contains(id)
-                || now.saturating_sub(opened) < OPEN_NOW
-            {
-                kept = Some("it's open here or has work running; close it, or let the work finish, then try again".to_owned());
-            } else {
-                let limits = Limits {
+                || now.saturating_sub(opened_times(&ctx.home).get(id).copied().unwrap_or(0))
+                    < OPEN_NOW
+        }) {
+            result.kept = Some("it's open here or has work running; close it, or let the work finish, then try again".into());
+        } else if id.is_some() || ask.need_bytes.is_none_or(|need| free() < need) {
+            let limits = match &ask.project {
+                Some(project) => Limits {
                     free_bytes: target,
-                    evict: HashSet::from([id.to_owned()]),
+                    evict: HashSet::from([project.clone()]),
                     ..Limits::default()
-                };
-                let (report, entries, why) = self.pass_unlocked(ctx, &limits, now);
-                let mut seen = HashSet::new();
-                for entry in &entries {
-                    if entry.owners.iter().any(|owner| owner == id)
-                        && is_copy(entry)
-                        && self.ledger.get(&entry.path).is_none()
-                    {
-                        if seen.insert(entry.room) {
-                            bytes += entry.bytes;
-                        }
-                        files += 1;
-                    }
-                }
-                bytes = bytes.min(report.bytes);
-                let pass = Pass {
-                    ctx,
-                    app: None,
-                    checks_left: confirm::MOST,
-                    confirm_elapsed: Duration::ZERO,
-                    scripts_using: std::cell::OnceCell::new(),
-                    ledger: &self.ledger,
-                    limits: &limits,
-                    report: Report::default(),
-                    gone: HashSet::new(),
-                    gone_dirs: HashSet::new(),
-                    links: HashMap::new(),
-                    twins: self.ledger.twins(),
-                    why,
-                };
-                held = pass.held(&entries, |entry| {
-                    entry.owners.iter().any(|owner| owner == id)
-                });
-                let left: u64 = held.iter().map(|one| one.files).sum();
-                if left > 0 {
-                    kept = Some(format!("{left} of its files stay: {}", held_line(&held)));
-                }
-            }
-        } else {
-            let wanted = ask.need_bytes;
-            let free = ctx.free.unwrap_or_else(|| free_bytes(&ctx.cache));
-            if wanted.is_none_or(|need| free < need) {
-                let limits = Limits {
-                    free_bytes: wanted.unwrap_or(target),
+                },
+                None => Limits {
+                    free_bytes: ask.need_bytes.unwrap_or(target),
                     let_go_ms: ask.older_than_ms,
                     unused: true,
                     ..Limits::default()
-                };
-                let (report, entries, why) = self.pass_unlocked(ctx, &limits, now);
-                files = report.files;
-                bytes = report.bytes;
-                let pass = Pass {
-                    ctx,
-                    app: None,
-                    checks_left: confirm::MOST,
-                    confirm_elapsed: Duration::ZERO,
-                    scripts_using: std::cell::OnceCell::new(),
-                    ledger: &self.ledger,
-                    limits: &limits,
-                    report: Report::default(),
-                    gone: HashSet::new(),
-                    gone_dirs: HashSet::new(),
-                    links: HashMap::new(),
-                    twins: self.ledger.twins(),
-                    why,
-                };
-                held = pass.held(&entries, |entry| {
-                    !entry.owners.is_empty() && pass.why.contains_key(&entry.path)
-                });
-            }
+                },
+            };
+            result = self
+                .pass_unlocked(ctx, &limits, now)
+                .release(&self.ledger, id);
         }
+        let Release {
+            files,
+            bytes,
+            kept,
+            held,
+        } = result;
         crate::diag::info!(
             "cache",
             "cleaned by hand{}{}: {:.2} GB in {files} files",
-            ask.project
-                .as_deref()
-                .map(|id| format!(" ({id})"))
-                .unwrap_or_default(),
+            id.map(|id| format!(" ({id})")).unwrap_or_default(),
             ask.older_than_ms
                 .map(|ms| format!(" (not opened in {} h)", (ms as f64 / 3_600_000.0).round()))
                 .unwrap_or_default(),
             bytes as f64 / 1e9
         );
-        json!({
-            "files": files,
-            "bytes": bytes,
-            "kept": kept,
-            "held": held,
-            "view": self.view_unlocked(ctx, now),
-        })
+        if !view {
+            return json!({ "files": files, "freed": bytes, "kept": kept, "held": held });
+        }
+        let view = if lane.is_some() {
+            self.view_unlocked(ctx, now)
+        } else {
+            json!({"dir": text(&ctx.cache), "free": free(), "keepFree":target})
+        };
+        json!({"files": files, "bytes": bytes, "kept": kept, "held": held, "view": view})
+    }
+}
+
+#[derive(Default)]
+struct Release {
+    files: u64,
+    bytes: u64,
+    kept: Option<String>,
+    held: Vec<HeldFiles>,
+}
+
+impl Sweep {
+    /// Count only the requested project's copies against the live ledger.
+    /// A file shared by several paths frees its bytes just once.
+    fn release(&self, ledger: &Ledger, id: Option<&str>) -> Release {
+        let mut result = Release::default();
+        let mut seen = HashSet::new();
+        let mut held = BTreeMap::new();
+        for entry in &self.entries {
+            if !is_copy(entry) || entry.owners.is_empty() {
+                continue;
+            }
+            if let Some(id) = id {
+                if !entry.owners.iter().any(|owner| owner == id) {
+                    continue;
+                }
+            } else if !self.why.contains_key(&entry.path) {
+                continue;
+            }
+            if !ledger.contains(&entry.path) {
+                if id.is_some() {
+                    result.files += 1;
+                    if seen.insert(entry.room) {
+                        result.bytes += entry.bytes;
+                    }
+                }
+                continue;
+            }
+            let reason = self.why.get(&entry.path).map_or(NOT_SAID, String::as_str);
+            let one = held.entry(reason).or_insert_with(|| HeldFiles {
+                why: reason.to_owned(),
+                files: 0,
+                bytes: 0,
+                examples: Vec::new(),
+            });
+            one.files += 1;
+            one.bytes += entry.bytes;
+            if one.examples.len() < 2 {
+                one.examples.push(entry.path.clone());
+            }
+        }
+        result.held = held.into_values().collect();
+        result
+            .held
+            .sort_by_key(|one| std::cmp::Reverse((one.bytes, one.files)));
+        if id.is_none() {
+            result.files = self.report.files;
+            result.bytes = self.report.bytes;
+        } else {
+            result.bytes = result.bytes.min(self.report.bytes);
+            let left: u64 = result.held.iter().map(|one| one.files).sum();
+            if self.used.is_none() {
+                result.kept =
+                    Some("Edit could not read every project, so its copies were kept.".into());
+            } else if left > 0 {
+                result.kept = Some(format!(
+                    "{left} of its files stay: {}",
+                    held_line(&result.held)
+                ));
+            } else if result.files == 0 {
+                result.kept = Some("No cached copies were found for this edit here.".into());
+            }
+        }
+        result
     }
 }
 
@@ -2823,6 +2805,52 @@ mod tests {
     }
 
     #[test]
+    fn freeing_one_edit_never_sweeps_other_edits_or_work_still_uploading() {
+        let (_home, ctx) = fake_cache();
+        let cleaner = Cleaner::default();
+        let source = |id: &str| {
+            let path = fake_file(&ctx.cache, &format!("cloud/proxies/legacy/{id}.mp4"));
+            let file = fake_file(&ctx.home, &format!("projects/{id}.json"));
+            let body = json!({"media":[{"path":path,"cloud":{
+                "original":format!("edit/originals/{id}.mp4"),
+                "proxy":format!("edit/proxies/legacy/{id}.mp4")
+            }}]});
+            std::fs::write(&file, body.to_string()).unwrap();
+            age(&file, 20);
+            path
+        };
+        let first = source("one");
+        let second = source("two");
+        let clean = || {
+            cleaner.clean_now(
+                &ctx,
+                &CleanAsk {
+                    project: Some("one".into()),
+                    ..Default::default()
+                },
+                now_ms(),
+            )
+        };
+        let jobs = ctx.home.join("jobs.json");
+        std::fs::write(&jobs, r#"[{"kind":"upload","state":"running","args":{"originalKey":"edit/originals/one.mp4"}}]"#).unwrap();
+        let kept = clean();
+        assert!(first.exists() && second.exists(), "{kept}");
+        assert!(kept.text("kept").contains("cloud"), "{kept}");
+        std::fs::remove_file(jobs).unwrap();
+        {
+            let _pin = crate::file_pins::pin([&first]);
+            let held = clean();
+            assert!(held.text("kept").contains("in use"), "{held}");
+            assert!(first.exists() && second.exists());
+        }
+        let freed = clean();
+        assert_eq!(freed.unsigned("files"), Some(1), "{freed}");
+        assert_eq!(freed.unsigned("bytes"), Some(5));
+        assert!(!first.exists() && second.exists());
+        assert!(clean().text("kept").contains("No cached copies"));
+    }
+
+    #[test]
     fn a_project_can_keep_a_cloud_cache_file_by_its_path_alone() {
         let (_home, ctx) = fake_cache();
         let source = fake_file(&ctx.cache, "cloud/proxies/legacy/footage.mp4");
@@ -2897,6 +2925,30 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn cleanup_tracks_every_project_but_never_its_chat_or_teaching_draft() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("projects");
+        std::fs::create_dir(&dir).unwrap();
+        let scan = || used(home.path(), &home.path().join("cache"), None);
+        std::fs::write(dir.join("a.json"), r#"{"media":[]}"#).unwrap();
+        let before = scan().unwrap();
+        for name in ["a.chat.json", "a~review.chat.json", "a.draft.json"] {
+            std::fs::write(dir.join(name), "incomplete chat").unwrap();
+            assert!(projects_current(home.path(), &before));
+            assert_eq!(scan().unwrap().projects.len(), 1);
+        }
+        for name in ["unknown.thing.json", "b.json"] {
+            std::fs::write(dir.join(name), "broken project").unwrap();
+            assert!(!projects_current(home.path(), &before));
+            assert!(scan().is_none());
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        std::fs::write(dir.join("b.json"), r#"{"media":[]}"#).unwrap();
+        assert!(!projects_current(home.path(), &before));
+        assert_eq!(scan().unwrap().projects.len(), 2);
+    }
 
     #[test]
     fn a_working_copy_used_by_any_timeline_is_held_after_unused_footage() {

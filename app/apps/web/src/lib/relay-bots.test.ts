@@ -510,6 +510,11 @@ describe("its tools", () => {
     expect(await use("computer_storage", { computer: "mini" })).toEqual({ computer: "Mac mini", free_gb: 6.2, usable_gb: 3.2, total_gb: 245, edit_holds_gb: 90, could_free_gb: 41.3, projects: [{ work: "edit:p1", name: "A", state: "idle", why: "opened 9 days ago", gb: 30 }] });
     expect(asked.some((one) => one.method === "POST" && one.path === "/api/bots/space")).toBe(false);
     expect(await use("computer_storage", { computer: "mini", free_up: true })).toEqual({ computer: "Mac mini", freed_gb: 41.3, free_gb: 47.5 });
+    const kept = "Edit could not verify the upload yet.";
+    answers["GET /api/bots/space"] = () => ({ free: 6e9, could_free: 0, kept });
+    answers["POST /api/bots/space"] = () => ({ free: 6e9, freed: 0, kept, held: [{ examples: ["private"] }] });
+    expect(await use("computer_storage", { computer: "mini" })).toMatchObject({ could_free_gb: 0, kept });
+    expect(await use("computer_storage", { computer: "mini", free_up: true })).toEqual({ computer: "Mac mini", freed_gb: 0, free_gb: 6, kept });
     // One finished edit alone, on an Edit that knows how: an older one would free everything.
     const one = { computer: "mini", free_up: true, work: `edit:${PROJECT}` };
     expect((await use("computer_storage", one)).refused).toContain("too old to free up one edit");

@@ -738,6 +738,10 @@ impl Ledger {
             .collect()
     }
 
+    pub(super) fn contains(&self, path: &str) -> bool {
+        self.inner.lock().entries.contains_key(path)
+    }
+
     pub fn get(&self, path: &str) -> Option<Entry> {
         self.inner.lock().entries.get(path).cloned()
     }
@@ -756,11 +760,11 @@ impl Ledger {
     }
 
     /// Whose files are whose, as a pass worked out.
-    pub fn set_owners(&self, owners: &[(String, Vec<String>)]) {
+    pub fn set_owners(&self, files: &[Entry]) {
         let mut inner = self.inner.lock();
-        for (path, ids) in owners {
-            if let Some(entry) = inner.entries.get_mut(path) {
-                entry.owners.clone_from(ids);
+        for file in files {
+            if let Some(entry) = inner.entries.get_mut(&file.path) {
+                entry.owners.clone_from(&file.owners);
             }
         }
     }

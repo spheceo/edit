@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde::Serialize;
+use serde_json::Value;
 
 use super::{free_bytes, retention_target, Cleaner, Limits, Originals};
 use crate::files::now_ms;
@@ -28,10 +29,14 @@ const HEAD_WAIT: Duration = Duration::from_secs(5);
 const AT_ONCE: usize = 16;
 
 /// What was freed, or could be, and the disk's free bytes now.
-#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct Space {
     pub bytes: u64,
     pub free: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kept: Option<&'static str>,
+    #[serde(skip)]
+    pub(crate) view: Value,
 }
 
 /// Frees what can be; only counted when `dry`.
@@ -39,7 +44,7 @@ pub async fn free_up(app: &Arc<App>, dry: bool) -> Result<Space, String> {
     let cloud = app.cloud.enabled() && !crate::network::gone(app).await;
     let done = Cleaner::done_on_home(app).await;
     let worker = Arc::clone(app);
-    let mut bytes = crate::blocking(move || {
+    let mut space = crate::blocking(move || {
         let mut ctx = crate::platform::cache_context(&worker);
         ctx.done = done;
         let cleaner = &worker.platform.cleaner;
@@ -65,18 +70,35 @@ pub async fn free_up(app: &Arc<App>, dry: bool) -> Result<Space, String> {
                     .ok_or("Edit is already cleaning up. Try again in a minute.")?,
             )
         };
-        Ok::<u64, String>(cleaner.pass_unlocked(&ctx, &limits, now_ms()).0.bytes)
+        let now = now_ms();
+        let pass = cleaner.pass_unlocked(&ctx, &limits, now);
+        let view = if dry { Cleaner::view_of(&ctx, now, &pass.entries, pass.used.as_ref()) } else { Value::Null };
+        let kept = if pass.used.is_none() {
+            "Edit could not read every project. Files those projects may use were kept."
+        } else if !cloud {
+            "Edit cannot reach the cloud to verify which files can be downloaded again."
+        } else if ctx.render_activity_unknown || !ctx.busy.is_empty() {
+            "Files in use here are protected. Try again after the current work finishes."
+        } else if pass.used.as_ref().is_some_and(|u| u.projects.values().any(|p| p.unconfirmed)) {
+            "Some footage has no confirmed upload. Edit keeps local files until the cloud has a copy."
+        } else {
+            "No more copies can be safely removed. Recent work, saved files and unverified originals stay here."
+        };
+        Ok::<_, String>(Space { bytes: pass.report.bytes, kept: Some(kept), view, ..Space::default() })
     })
     .await??;
     if cloud {
-        bytes += scripts(app, dry).await?;
-        bytes += crate::exports::retention::release(Arc::clone(app), dry).await;
+        space.bytes += scripts(app, dry).await?;
+        space.bytes += crate::exports::retention::release(Arc::clone(app), dry).await;
     }
     if !dry {
-        crate::diag::info!("cache", "freed by hand: {:.2} GB", bytes as f64 / 1e9);
+        crate::diag::info!("cache", "freed by hand: {:.2} GB", space.bytes as f64 / 1e9);
     }
-    let free = free_bytes(&app.store.cache_dir());
-    Ok(Space { bytes, free })
+    if space.bytes > 0 {
+        space.kept = None;
+    }
+    space.free = free_bytes(&app.store.cache_dir());
+    Ok(space)
 }
 
 /// The scripts' footage the cloud has whole: only a file it's just been asked about, or was within hours.

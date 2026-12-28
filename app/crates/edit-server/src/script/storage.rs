@@ -1797,16 +1797,13 @@ fn newest(dir: &Path) -> u64 {
 fn used_by_projects(data: &Path, projects: &Path) -> Option<HashSet<String>> {
     let root = format!("{}/", store::scripts_root(data).display());
     let mut used = HashSet::new();
-    let Ok(entries) = std::fs::read_dir(projects) else {
+    let Ok(entries) = crate::store::project_files(projects) else {
         return (!projects.exists()).then_some(used);
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|one| one.to_str()) != Some("json") {
-            continue;
-        }
-        let project: Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
-        for item in project.items("media") {
+    for entry in entries {
+        let (_, path) = entry.ok()?;
+        let project: crate::store::ProjectMedia = crate::files::optional_json(&path)?;
+        for item in &project.media {
             if let Some(rest) = item
                 .string("path")
                 .and_then(|path| path.strip_prefix(&root))

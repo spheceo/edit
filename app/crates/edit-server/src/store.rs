@@ -478,27 +478,13 @@ impl Store {
     /// once per version of the file.
     pub fn list(&self) -> Vec<ProjectSummary> {
         let dir = self.home.join("projects");
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(entries) = project_files(&dir) else {
             return Vec::new();
         };
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         let mut unread = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                continue;
-            }
-            let Some(id) = path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .map(str::to_owned)
-            else {
-                continue;
-            };
-            if !valid_id(&id) {
-                continue;
-            }
+        for (id, path) in entries.flatten() {
             let Ok(meta) = std::fs::metadata(&path) else {
                 continue;
             };
@@ -1087,6 +1073,105 @@ fn conflict(current: &Live) -> UpdateError {
             json: Arc::clone(&current.json),
         }),
     )
+}
+
+/// Chat histories and teaching drafts live beside edits. Listing can skip
+/// unreadable entries. Cleanup must stop if any possible edit is unknown.
+pub(crate) fn project_files(
+    dir: &Path,
+) -> std::io::Result<impl Iterator<Item = std::io::Result<(String, PathBuf)>>> {
+    let files = std::fs::read_dir(dir)?;
+    Ok(files.filter_map(|entry| {
+        let path = match entry {
+            Ok(file) => file.path(),
+            Err(error) => return Some(Err(error)),
+        };
+        if path.extension()? != "json" {
+            return None;
+        }
+        match path.file_stem().and_then(|s| s.to_str()) {
+            Some(id) if valid_id(id) => Some(Ok((id.to_owned(), path))),
+            Some(id) if id.ends_with(".chat") || id.ends_with(".draft") => None,
+            _ => Some(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unrecognized project file",
+            ))),
+        }
+    }))
+}
+
+/// Storage needs the media list and which items still play. Skip clip
+/// settings and keyframes, which dominate long edits.
+#[derive(Deserialize)]
+pub(crate) struct ProjectMedia {
+    #[serde(default)]
+    pub local_media: bool,
+    #[serde(default)]
+    pub media: Vec<Value>,
+    #[serde(default)]
+    clips: Vec<ClipMedia>,
+}
+
+#[derive(Deserialize)]
+struct ClipMedia {
+    media: Option<String>,
+}
+
+impl ProjectMedia {
+    pub(crate) fn playing(&self) -> HashSet<&str> {
+        self.clips
+            .iter()
+            .filter_map(|c| c.media.as_deref())
+            .collect()
+    }
+}
+
+/// Check all media, even off the timeline, without opening every project
+/// in the editor. Reuse only the paths during one export cleanup pass.
+#[derive(Default)]
+pub(crate) struct SavedMedia(HashMap<String, MediaPaths>);
+
+struct MediaPaths {
+    stamp: (u64, std::time::SystemTime),
+    paths: Vec<String>,
+}
+
+impl SavedMedia {
+    pub(crate) fn unused(&mut self, store: &Store, owner: &str, file: &str) -> Option<bool> {
+        let mut found = false;
+        for entry in project_files(&store.home.join("projects")).ok()? {
+            let (id, path) = entry.ok()?;
+            found |= id == owner;
+            let meta = std::fs::symlink_metadata(path).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let stamp = (meta.len(), meta.modified().ok()?);
+            if self.0.get(&id).is_none_or(|saved| saved.stamp != stamp) {
+                let Read::Found { project, .. } = store.read(&id) else {
+                    return None;
+                };
+                let paths = project.media.into_iter().map(|m| m.path).collect();
+                self.0.insert(id.clone(), MediaPaths { stamp, paths });
+            }
+            if self
+                .0
+                .get(&id)?
+                .paths
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(file))
+                || store.cached(&id).is_some_and(|p| {
+                    p.project
+                        .media
+                        .iter()
+                        .any(|m| m.path.eq_ignore_ascii_case(file))
+                })
+            {
+                return Some(false);
+            }
+        }
+        Some(found)
+    }
 }
 
 /// A project id as files are named by it.

@@ -268,6 +268,7 @@ mod maintenance_tests {
 /// must not pin an otherwise unused project forever.
 fn holds_footage(job: &crate::jobs::Job, now: u64) -> bool {
     job.live()
+        && !job.sending_pinned_review()
         && (job.state != crate::jobs::State::Waiting
             || now.saturating_sub(job.updated_ms) < 86_400_000)
 }
@@ -538,6 +539,24 @@ pub fn host_on(home: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_pinned_review_upload_can_release_its_other_project_files() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("full.mp4");
+        let mut job: crate::jobs::Job = serde_json::from_value(serde_json::json!({
+            "key":"full:p", "state":"running", "kind":"full","project":"p", "updated_ms":1, "started_ms":1,
+            "args":{"name":"full","path":path,"key":"edit/reviews/p/full.mp4"}
+        })).unwrap();
+        assert!(holds_footage(&job, 2));
+        {
+            let _pin = crate::file_pins::pin([&path]);
+            assert!(!holds_footage(&job, 2));
+            job.args.remove("key");
+            assert!(holds_footage(&job, 2));
+        }
+        assert!(holds_footage(&job, 2));
+    }
 
     #[test]
     fn jobs_protect_working_footage_and_only_recent_waits() {

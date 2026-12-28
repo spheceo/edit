@@ -573,11 +573,8 @@ async fn space(State(app): State<Arc<App>>) -> Reply {
     let could = crate::cache_cleanup::by_hand::free_up(&app, true)
         .await
         .map_err(failed)?;
-    let done = crate::cache_cleanup::Cleaner::done_on_home(&app).await;
     let said = blocking(move || {
-        let mut ctx = crate::platform::cache_context(&app);
-        ctx.done = done;
-        let view = app.platform.cleaner.view(&ctx, now_ms());
+        let view = &could.view;
         let projects: Vec<Value> = view.items("projects").iter()
             .filter(|one| !one["id"].as_str().unwrap_or_default().is_empty())
             .take(SPACE_PROJECTS)
@@ -596,6 +593,7 @@ async fn space(State(app): State<Arc<App>>) -> Reply {
             "usable":crate::cache_cleanup::usable(&app,could.free),
             "total": crate::cache_cleanup::disk_space(&app.store.cache_dir()).map(|(_, total)| total),
             "could_free": could.bytes,
+            "kept": could.kept,
             "held": view.get("bytes"),
             "projects": projects,
         })
@@ -623,7 +621,10 @@ async fn free_space(State(app): State<Arc<App>>, request: Request) -> Reply {
     let freed = crate::cache_cleanup::by_hand::free_up(&app, false)
         .await
         .map_err(failed)?;
-    Ok(Json(json!({ "freed": freed.bytes, "free": freed.free })).into_response())
+    Ok(
+        Json(json!({ "freed": freed.bytes, "free": freed.free, "kept": freed.kept }))
+            .into_response(),
+    )
 }
 
 /// A lesson of a channel's, or its group's, added or changed as its person asked their bot, without a project's agent to

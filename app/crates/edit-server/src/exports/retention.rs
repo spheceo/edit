@@ -180,6 +180,7 @@ fn apply(
 ) -> bool {
     if busy
         || crate::file_pins::pinned(&c.old.path)
+        || crate::file_pins::pinned(&c.newer.path)
         || confirmed.is_none()
         || confirmed != c.old.bytes
     {
@@ -248,51 +249,19 @@ fn apply(
     true
 }
 
-fn busy(app: &App, c: &Candidate) -> bool {
+fn busy(app: &App, c: &Candidate, media: &mut crate::store::SavedMedia) -> bool {
     crate::drive::uploading(None)
         || !app.reviews.going().is_empty()
         || app.jobs.list().iter().any(|j| {
             j.live()
+                && !j.sending_pinned_review()
                 && (j.project == c.id
                     || matches!(
                         j.kind.as_str(),
                         "export" | "share" | "archive" | "drive" | "full"
                     ))
         })
-        || referenced(app, c)
-}
-
-fn referenced(app: &App, c: &Candidate) -> bool {
-    let projects = app.store.list();
-    if !projects.iter().any(|p| p.id == c.id) {
-        return true;
-    }
-    // The summary index can skip unreadable projects. Never treat those
-    // as evidence that nobody is editing with this file.
-    let Ok(entries) = fs::read_dir(app.store.home().join("projects")) else {
-        return true;
-    };
-    for entry in entries {
-        let Ok(entry) = entry else {
-            return true;
-        };
-        let path = entry.path();
-        if path.extension().is_some_and(|s| s == "json")
-            && !projects
-                .iter()
-                .any(|p| Some(p.id.as_str()) == path.file_stem().and_then(|s| s.to_str()))
-        {
-            return true;
-        }
-    }
-    projects.iter().any(|p| {
-        app.store.get(&p.id).is_none_or(|live| {
-            live.project
-                .media
-                .iter()
-                .any(|m| m.path == c.old.path || m.path.eq_ignore_ascii_case(&c.old.path))
-        })
-    })
+        || media.unused(&app.store, &c.id, &c.old.path) != Some(true)
 }
 
 pub(crate) async fn run(app: Arc<App>, dry: bool) {
@@ -328,6 +297,7 @@ async fn sweep(app: Arc<App>, dry: bool, all: bool) -> u64 {
     else {
         return 0;
     };
+    let media = Arc::new(parking_lot::Mutex::new(crate::store::SavedMedia::default()));
     let mut freed = 0u64;
     for candidate in list {
         if !candidate.weekly && freed >= short {
@@ -340,12 +310,13 @@ async fn sweep(app: Arc<App>, dry: bool, all: bool) -> u64 {
             continue;
         };
         let app = app.clone();
+        let media = Arc::clone(&media);
         if let Ok(true) = crate::spawn_blocking(move || {
             let home = app.store.home();
             if !all && !candidate.weekly && crate::cache_cleanup::export_shortage(home) == 0 {
                 return false;
             }
-            let occupied = busy(&app, &candidate);
+            let occupied = busy(&app, &candidate, &mut media.lock());
             let Some(_held) = app.exports.records.try_lock() else {
                 return false;
             };
@@ -430,6 +401,38 @@ mod tests {
                 dry,
             )
         }
+    }
+
+    #[tokio::test]
+    async fn project_sidecars_do_not_block_archived_exports_but_unknown_or_referenced_files_do() {
+        let f = Fixture::new();
+        let app = App::open(&crate::Config::new(&f.home)).unwrap();
+        let dir = f.home.join("projects");
+        let c = &f.plan(f.now + WEEK, 0)[0];
+        let write = |id: &str, path: &str| {
+            let body = json!({"version":1,"id":id,"name":"Test","settings":{"width":1280,"height":720,"fps":30},"next_id":9,
+                "tracks":[{"id":"v1","kind":"video"}],
+                "media":[{"id":"m","name":"clip","path":path,"kind":"video","duration":120,"width":1280,"height":720,"fps":30,"has_audio":false}],
+                "clips":[]});
+            fs::write(dir.join(format!("{id}.json")), body.to_string()).unwrap();
+        };
+        let mut media = crate::store::SavedMedia::default();
+        let mut referenced = || media.unused(&app.store, &c.id, &c.old.path) != Some(true);
+        assert!(referenced());
+        write("abc", "other.mp4");
+        assert!(!referenced());
+        for sidecar in ["abc.chat.json", "abc~review.chat.json", "abc.draft.json"] {
+            fs::write(dir.join(sidecar), "unfinished").unwrap();
+        }
+        assert!(!referenced(), "a chat is not another timeline");
+        for file in ["broken.json", "unknown.format.json"] {
+            fs::write(dir.join(file), "broken").unwrap();
+            assert!(referenced());
+            fs::remove_file(dir.join(file)).unwrap();
+        }
+        assert!(!referenced());
+        write("other", &c.old.path.to_ascii_uppercase());
+        assert!(referenced());
     }
 
     #[test]

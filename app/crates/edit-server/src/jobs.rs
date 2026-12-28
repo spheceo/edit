@@ -197,6 +197,12 @@ impl Job {
         self.args.nonempty(file)
     }
 
+    /// Sending a completed export needs just the pinned file. Until it
+    /// is pinned (including between retries), keep the broader protection.
+    pub(crate) fn sending_pinned_review(&self) -> bool {
+        self.kind == "full" && self.transfer_file().is_some_and(crate::file_pins::pinned)
+    }
+
     /// Jobs that need an edit can only resume while that edit still exists.
     pub(crate) fn project_in(&self, app: &crate::App) -> Result<crate::store::Live, Resume> {
         app.store

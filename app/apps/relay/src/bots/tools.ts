@@ -381,17 +381,21 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
     if (typeof now === "string") throw new Refused(now);
     if (now.frees !== true) throw new Refused(`Edit on ${computer.name} is too old for this. Update it first with update_computer.`);
     const only = said(given, "work");
-    if (only !== null) {
-      const work = workOf(only);
+    const work = only === null ? null : workOf(only);
+    if (work) {
       if (work.kind !== "edit") throw new Refused("Only an edit can be freed up alone.");
       if (given.free_up !== true) throw new Refused("work goes with free_up: true. Leave it out to look at the whole disk.");
-      if (now.frees_one !== true) throw new Refused(`Edit on ${computer.name} is too old to free up one edit. Update it first with update_computer.`);
-      const freed = await ask(ctx, computer, "POST", "/api/bots/space", { project: work.id }, 100_000);
-      return { computer: computer.name, work: nameOf(work), freed_gb: gigabytes(freed.freed), free_gb: gigabytes(freed.free), ...(freed.kept ? { kept: freed.kept } : {}) };
+      if (now.frees_one !== true) throw new Refused(`Edit on ${computer.name} is too old to free up one edit. Update it first (update_computer).`);
     }
     if (given.free_up === true) {
-      const freed = await ask(ctx, computer, "POST", "/api/bots/space", {}, 100_000);
-      return { computer: computer.name, freed_gb: gigabytes(freed.freed), free_gb: gigabytes(freed.free) };
+      const freed = await ask(ctx, computer, "POST", "/api/bots/space", work ? { project: work.id } : {}, 100_000);
+      return {
+        computer: computer.name,
+        ...(work ? { work: nameOf(work) } : {}),
+        freed_gb: gigabytes(freed.freed),
+        free_gb: gigabytes(freed.free),
+        ...(freed.kept ? { kept: freed.kept } : {}),
+      };
     }
     const disk = await ask(ctx, computer, "GET", "/api/bots/space", undefined, 100_000);
     return {
@@ -401,6 +405,7 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
       total_gb: gigabytes(disk.total),
       edit_holds_gb: gigabytes(disk.held),
       could_free_gb: gigabytes(disk.could_free),
+      ...(disk.kept ? { kept: disk.kept } : {}),
       projects: rows(disk.projects).map(({ bytes, ...one }) => ({ ...one, gb: gigabytes(bytes) })),
     };
   },

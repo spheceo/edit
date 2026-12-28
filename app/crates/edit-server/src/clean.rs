@@ -778,14 +778,7 @@ fn scan_file(
     progress: impl Fn(f64) + Sync,
 ) -> Result<(Detected, Option<engine::Prepared>), String> {
     let scan = app.cleans.scan(state_path(app, path));
-    let _guard = loop {
-        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            return Err("cancelled".to_owned());
-        }
-        if let Some(guard) = scan.try_lock_for(Duration::from_millis(200)) {
-            break guard;
-        }
-    };
+    let _guard = crate::keyed_locks::file_turn(&scan, cancel).ok_or("cancelled")?;
     let mut existing = read_state(app, path);
     let previous = existing
         .as_ref()

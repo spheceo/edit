@@ -4,7 +4,10 @@
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::{Arc, Weak};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Weak,
+};
 
 type Async = tokio::sync::Mutex<()>;
 
@@ -40,9 +43,42 @@ impl<K: Eq + Hash> KeyedLocks<K> {
     }
 }
 
+/// A blocking media worker waits for the current writer to leave or its own job to stop.
+/// Recheck after waking so a cancellation during the wait cannot start another decode.
+pub(crate) fn file_turn<'a>(
+    gate: &'a Mutex<()>,
+    cancel: Option<&AtomicBool>,
+) -> Option<parking_lot::MutexGuard<'a, ()>> {
+    let Some(cancel) = cancel else {
+        return Some(gate.lock());
+    };
+    while !cancel.load(Ordering::Acquire) {
+        if let Some(guard) = gate.try_lock_for(std::time::Duration::from_millis(200)) {
+            return (!cancel.load(Ordering::Acquire)).then_some(guard);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancelled_file_workers_do_not_hold_up_the_next_attempt() {
+        let gate = Mutex::new(());
+        let stop = AtomicBool::new(false);
+        let active = file_turn(&gate, None).unwrap();
+        std::thread::scope(|s| {
+            let worker = s.spawn(|| file_turn(&gate, Some(&stop)).is_none());
+            stop.store(true, Ordering::Release);
+            drop(active);
+            assert!(worker.join().unwrap());
+        });
+        assert!(file_turn(&gate, Some(&stop)).is_none());
+        stop.store(false, Ordering::Release);
+        assert!(file_turn(&gate, Some(&stop)).is_some());
+    }
+
     #[tokio::test]
     async fn waiting_and_cancellation_keep_the_same_lock_until_everyone_leaves() {
         let locks = KeyedLocks::<String>::default();

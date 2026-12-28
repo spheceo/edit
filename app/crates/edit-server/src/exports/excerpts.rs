@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, LazyLock,
     },
     time::{Duration, Instant},
@@ -289,14 +289,7 @@ pub(super) fn gate(path: &Path) -> Arc<Mutex<()>> {
 fn ensure(cell: &Cell, stop: &AtomicBool) -> Option<()> {
     let object = excerpts::object_of(Path::new(&cell.url))?;
     let gate = gate(&cell.path);
-    let _guard = loop {
-        if stop.load(Ordering::Acquire) {
-            return None;
-        }
-        if let Some(guard) = gate.try_lock_for(Duration::from_millis(200)) {
-            break guard;
-        }
-    };
+    let _guard = crate::keyed_locks::file_turn(&gate, Some(stop))?;
     let to = usable(&cell.path, cell, stop).or_else(|| {
         if stop.load(Ordering::Acquire)
             || crate::cache_cleanup::free_bytes(cell.path.ancestors().find(|p| p.is_dir())?)
@@ -329,28 +322,8 @@ pub(super) fn prepare(
 ) -> file_pins::Pins {
     let work = cells(app, project, start, end);
     let pins = file_pins::pin(work.iter().map(|c| &c.path));
-    progress(0, work.len());
-    if work.is_empty() {
-        return pins;
-    }
-    let next = AtomicUsize::new(0);
-    let finished = Mutex::new(0);
-    std::thread::scope(|s| {
-        for _ in 0..LANES.min(work.len()) {
-            let _ = std::thread::Builder::new()
-                .name("export excerpt".into())
-                .spawn_scoped(s, || {
-                    while !stop.load(Ordering::Acquire) {
-                        let Some(cell) = work.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                            break;
-                        };
-                        let _ = ensure(cell, stop);
-                        let mut done = finished.lock();
-                        *done += 1;
-                        progress(*done, work.len());
-                    }
-                });
-        }
+    super::prefetch("export excerpt", LANES, &work, stop, progress, |cell| {
+        ensure(cell, stop)
     });
     pins
 }

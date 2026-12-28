@@ -75,6 +75,46 @@ pub(crate) mod previous;
 pub(crate) mod retention;
 pub(crate) mod sound;
 
+/// Exports prefetch only what they can verify. Missing items fall back to the
+/// source during rendering. Keep progress ordered even if the downloads race.
+fn prefetch<T: Sync, R: Send>(
+    name: &str,
+    lanes: usize,
+    work: &[T],
+    stop: &AtomicBool,
+    progress: impl Fn(usize, usize) + Sync,
+    load: impl Fn(&T) -> Option<R> + Sync,
+) -> Vec<R> {
+    progress(0, work.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let finished = Mutex::new((0, Vec::new()));
+    let worker = || {
+        while !stop.load(Ordering::Acquire) {
+            let Some(item) = work.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                break;
+            };
+            let copy = load(item);
+            let mut done = finished.lock();
+            done.1.extend(copy);
+            done.0 += 1;
+            progress(done.0, work.len());
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..lanes.min(work.len()) {
+            if std::thread::Builder::new()
+                .name(name.into())
+                .spawn_scoped(scope, worker)
+                .is_err()
+            {
+                worker();
+                break;
+            }
+        }
+    });
+    finished.into_inner().1
+}
+
 pub use crate::export_folder::{default_export_path, default_exports_dir, exports_dir};
 
 /// Whole exports a project keeps listed, and parts of it (spans, stretches), apart.
@@ -3940,6 +3980,51 @@ pub fn exports_of(app: &App, id: &str) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefetch_counts_each_attempt_once_and_leaves_missing_items_for_the_renderer() {
+        let stop = AtomicBool::new(false);
+        let updates = Mutex::new(Vec::new());
+        let work = (0..120).collect::<Vec<usize>>();
+        for lanes in [3, 6] {
+            updates.lock().clear();
+            let mut found = prefetch(
+                "prefetch test",
+                lanes,
+                &work,
+                &stop,
+                |n, total| updates.lock().push((n, total)),
+                |i| (i % 3 != 0).then_some(*i),
+            );
+            found.sort_unstable();
+            assert_eq!(
+                found,
+                work.iter()
+                    .copied()
+                    .filter(|i| i % 3 != 0)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                *updates.lock(),
+                (0..=work.len())
+                    .map(|n| (n, work.len()))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let partial = prefetch(
+            "cancel during fetch",
+            1,
+            &work,
+            &stop,
+            |_, _| {},
+            |i| {
+                stop.store(true, Ordering::Release);
+                Some(*i)
+            },
+        );
+        assert_eq!(partial, [0]);
+        assert!(prefetch("stopped", 3, &work, &stop, |_, _| {}, |i| Some(*i)).is_empty());
+    }
 
     #[test]
     fn graphics_request_survives_restart_until_the_timeline_is_taken() {

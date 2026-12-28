@@ -6,13 +6,12 @@ use super::excerpts;
 use crate::{cache_cleanup, cloud_media, file_pins, native_sources::sound_key, App};
 use edit_core::Project;
 use edit_engine::{export::Plan, probe, util};
-use parking_lot::Mutex;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc,
     },
     time::Duration,
@@ -106,14 +105,7 @@ fn ensure(
 ) -> Option<PathBuf> {
     let Source { key, path, input } = source;
     let gate = excerpts::gate(path);
-    let _guard = loop {
-        if stop.load(Ordering::Acquire) {
-            return None;
-        }
-        if let Some(g) = gate.try_lock_for(POLL) {
-            break g;
-        }
-    };
+    let _guard = crate::keyed_locks::file_turn(&gate, Some(stop))?;
     if readable(path, seconds, stop) {
         return Some(path.clone());
     }
@@ -168,11 +160,12 @@ pub(crate) fn prepare(
     let mut seen = HashSet::new();
     let mut work = vec![];
     if plan.audio && !stop.load(Ordering::Acquire) {
+        let files = crate::media::Sources::new(project);
         for seg in edit_engine::render::heard_segments(project, plan.start, plan.end) {
             if !seen.insert(seg.media.clone()) {
                 continue;
             }
-            let Some(media) = project.media(&seg.media) else {
+            let Some(media) = files.file(&seg.media) else {
                 continue;
             };
             let Some(cloud) = &media.cloud else {
@@ -228,35 +221,21 @@ pub(crate) fn prepare(
             .flat_map(|(_, _, s)| s.iter().map(|source| &source.path)),
     );
     let runtime = Handle::try_current().ok().or_else(|| app.effects.runtime());
-    let next = AtomicUsize::new(0);
-    let finished = Mutex::new((0, HashMap::new()));
-    progress(0, work.len());
-    std::thread::scope(|scope| {
-        for _ in 0..3.min(work.len()) {
-            let _ = std::thread::Builder::new()
-                .name("cloud sound".into())
-                .spawn_scoped(scope, || {
-                    while !stop.load(Ordering::Acquire) {
-                        let Some((id, seconds, sources)) =
-                            work.get(next.fetch_add(1, Ordering::Relaxed))
-                        else {
-                            break;
-                        };
-                        let copy = sources
-                            .iter()
-                            .find_map(|s| ensure(app, s, *seconds, runtime.as_ref(), stop));
-                        let mut done = finished.lock();
-                        if let Some(path) = copy {
-                            done.1.insert(id.clone(), path);
-                        }
-                        done.0 += 1;
-                        progress(done.0, work.len());
-                    }
-                });
-        }
-    });
+    let paths = super::prefetch(
+        "cloud sound",
+        3,
+        &work,
+        stop,
+        progress,
+        |(id, seconds, sources)| {
+            let path = sources
+                .iter()
+                .find_map(|s| ensure(app, s, *seconds, runtime.as_ref(), stop))?;
+            Some((id.clone(), path))
+        },
+    );
     Copies {
-        paths: finished.into_inner().1,
+        paths: paths.into_iter().collect(),
         pins,
     }
 }

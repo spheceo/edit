@@ -40,6 +40,7 @@
 //! Keep the cache filename for cloud transfer. Refit both old OCR boxes and
 //! partial caption outlines while inheriting the user's cleanup settings.
 
+use crate::fields::number_text as js_text;
 use crate::fields::Fields as _;
 use crate::keyed_locks::KeyedLocks;
 use edit_formats::JoinText as _;
@@ -108,15 +109,6 @@ fn found(pattern: &LazyLock<Option<Regex>>, text: &str) -> bool {
 }
 
 use crate::ids::uuid;
-
-/// A number as JavaScript writes it in text (`50`, `50.5`).
-fn js_text(value: f64) -> String {
-    if value.fract() == 0.0 && value.abs() < 1e15 {
-        format!("{}", value as i64)
-    } else {
-        format!("{value}")
-    }
-}
 
 fn plural(count: usize) -> &'static str {
     if count == 1 {

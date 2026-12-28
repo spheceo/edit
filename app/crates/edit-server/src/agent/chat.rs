@@ -7,14 +7,16 @@
 //! Also the words a new conversation starts with when the last one can't go on (`recap_of`, `handoff_brief`,
 //! `fresh_prompt`), and a tool call's one-line summary (`summarize_args`).
 
+use crate::fields::js_number_opt as number_or_null;
+pub use crate::fields::json_number as js_number;
 use crate::fields::Fields as _;
 use edit_formats::one_line;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
 use edit_core::{Project, ScriptBlock};
-use serde::{Serialize, Serializer};
-use serde_json::{json, Map, Value};
+use serde::Serialize;
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 /// A file attached to a person's message (chat_attachments.ts).
@@ -128,24 +130,6 @@ pub fn attached_text(list: &[Attached], shown: &[String]) -> String {
         },
         lines.join("\n")
     )
-}
-
-/// A number as JavaScript writes it: whole ones without a point.
-pub fn js_number(value: f64) -> Value {
-    if value.fract() == 0.0 && value.abs() < 9e15 {
-        #[allow(clippy::cast_possible_truncation)]
-        let whole = value as i64;
-        json!(whole)
-    } else {
-        json!(value)
-    }
-}
-
-fn number_or_null<S: Serializer>(value: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error> {
-    match value {
-        Some(value) => js_number(*value).serialize(serializer),
-        None => serializer.serialize_none(),
-    }
 }
 
 /// One line of the chat.
@@ -842,6 +826,7 @@ pub fn object(map: Map<String, Value>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn a_late_reply_can_only_continue_the_same_live_turn() {

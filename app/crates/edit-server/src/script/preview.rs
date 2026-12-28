@@ -11,6 +11,7 @@
 //! (`sources::same_source`) and said as `duplicatesDropped`. `summary` is what the import dialog shows: files, footage
 //! ranges, cut-ins and seconds.
 
+pub use crate::fields::json_number as number;
 use crate::fields::{Fields as _, OptionalFields as _};
 pub use crate::http::uri::decode_segment as percent_decode;
 use crate::patterns::PatternExt as _;
@@ -126,17 +127,6 @@ fn cut(text: &[char], from: usize, to: usize) -> String {
         .unwrap_or(&[])
         .iter()
         .collect()
-}
-
-/// A number as JSON gives it: whole numbers without a fraction, as the Bun server's.
-pub fn number(value: f64) -> Value {
-    if value.fract() == 0.0 && value.abs() < 9.0e15 {
-        #[allow(clippy::cast_possible_truncation)]
-        let whole = value as i64;
-        json!(whole)
-    } else {
-        json!(value)
-    }
 }
 
 // ---------------------------------------------------------------------------

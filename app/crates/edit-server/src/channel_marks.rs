@@ -23,6 +23,7 @@
 //!   POST /api/channels/{key}/watermark         a picture's bytes → {channel}: uploaded as its watermark
 
 use crate::checked_work as blocking;
+use crate::fields::number_text as js_number;
 use crate::fields::Fields as _;
 use crate::http::uri::query_value as encode;
 use std::path::{Path, PathBuf};
@@ -102,17 +103,6 @@ impl Look {
             speed: number("speed", HOUSE_LOOK.speed),
             motion: value.boolean("motion").unwrap_or(true),
         }
-    }
-}
-
-/// A number as JavaScript writes it (`0.1`, `1`, never `1.0`).
-fn js_number(value: f64) -> String {
-    if value.fract() == 0.0 && value.abs() < 1e15 {
-        #[allow(clippy::cast_possible_truncation)]
-        let whole = value as i64;
-        whole.to_string()
-    } else {
-        value.to_string()
     }
 }
 

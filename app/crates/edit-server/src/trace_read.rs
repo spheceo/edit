@@ -4,6 +4,7 @@
 //! /api/trace/timings), and the text both print. Callers run it off the async workers (`routes::blocking`): up to
 //! 96 MB of timings is read and walked in one go there.
 
+pub use crate::fields::json_number as js_value;
 use edit_formats::JoinText as _;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -290,15 +291,6 @@ fn js<S: serde::Serializer>(value: &f64, to: S) -> Result<S::Ok, S::Error> {
 
 fn js_opt<S: serde::Serializer>(value: &Option<f64>, to: S) -> Result<S::Ok, S::Error> {
     value.map(js_value).serialize(to)
-}
-
-/// A number as JavaScript writes it: whole ones without a fraction.
-pub fn js_value(value: f64) -> Value {
-    if value.fract() == 0.0 && value.abs() < 9.0e15 {
-        Value::from(value as i64)
-    } else {
-        Value::from(value)
-    }
 }
 
 /// Siblings of one name past this many are folded into one row (a 700-chunk export reads in a screen).

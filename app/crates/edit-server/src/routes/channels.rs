@@ -28,6 +28,7 @@
 //!   GET    /api/seen                    {on, seen};   POST {key, at?} → {ok}
 //!   GET    /api/later                   {entries};    POST {key, done | back}
 
+use crate::fields::number_text as js_number;
 use crate::fields::{Fields as _, ObjectField as _};
 use crate::http::uri::component as url_encode;
 use crate::http::{Reply, Target};
@@ -718,16 +719,6 @@ fn preview_ask(raw: Option<&str>) -> ApiResult<PreviewAsk> {
         frame: number("frame")?,
         max_side: number("max_size")?,
     })
-}
-
-fn js_number(value: f64) -> String {
-    if value.fract() == 0.0 && value.abs() < 1e15 {
-        #[allow(clippy::cast_possible_truncation)]
-        let whole = value as i64;
-        whole.to_string()
-    } else {
-        value.to_string()
-    }
 }
 
 fn preview_response(preview: channel_marks::Preview) -> Response {

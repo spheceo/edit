@@ -7,6 +7,7 @@
 //! The work itself (`render`) is blocking; the agent's tool that cuts a slowed clip into a smoothed one, and its
 //! background job and swap-in, are S6a's (broll.ts `smoothSlowMotion`).
 
+use crate::fields::number_text as display;
 use crate::fields::Fields as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Once, OnceLock};
@@ -85,15 +86,6 @@ pub fn smoothed_marker(info: &Smoothed) -> Marker {
 pub fn mark_smoothed(media: &mut Media, info: &Smoothed) {
     media.markers.retain(|marker| marker.name != SMOOTHED);
     media.markers.push(smoothed_marker(info));
-}
-
-/// A number as JavaScript's `String(x)` writes it.
-fn display(x: f64) -> String {
-    if x.fract() == 0.0 && x.abs() < 1e15 {
-        format!("{}", x as i64)
-    } else {
-        format!("{x}")
-    }
 }
 
 /// Why `clip` may not be slowed as it is, or `None` when it may: only a new or deeper slowdown of a smoothed render.

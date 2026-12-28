@@ -4,6 +4,40 @@
 
 use serde_json::{Map, Value};
 
+/// Keep whole values in the integer form used by the page and saved documents.
+/// Preserve larger values as floats. This is the historic JSON boundary, distinct
+/// from the accepted range of an individual tool argument.
+fn as_whole(value: f64) -> Option<i64> {
+    (value.fract() == 0.0 && value.abs() < 9e15).then_some(value as i64)
+}
+
+pub fn json_number(value: f64) -> Value {
+    as_whole(value).map_or_else(|| Value::from(value), Value::from)
+}
+
+pub fn js_number<S: serde::Serializer>(value: &f64, to: S) -> Result<S::Ok, S::Error> {
+    match as_whole(*value) {
+        Some(whole) => to.serialize_i64(whole),
+        None => to.serialize_f64(*value),
+    }
+}
+
+pub fn js_number_opt<S: serde::Serializer>(value: &Option<f64>, to: S) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(value) => js_number(value, to),
+        None => to.serialize_none(),
+    }
+}
+
+/// Display a signed zero the same way for both signs.
+pub(crate) fn number_text(value: f64) -> String {
+    if value == 0.0 {
+        "0".to_owned()
+    } else {
+        value.to_string()
+    }
+}
+
 pub(crate) fn unexpected(value: &Value) -> String {
     match value {
         Value::Null => "null".to_owned(),
@@ -211,6 +245,36 @@ mod tests {
             entry["properties"]["face"]["type"],
             json!(["string", "null"])
         );
+    }
+
+    #[test]
+    fn saved_numbers_keep_integer_and_fractional_encodings() {
+        #[derive(serde::Serialize)]
+        struct Entry(
+            #[serde(serialize_with = "js_number")] f64,
+            #[serde(serialize_with = "js_number_opt")] Option<f64>,
+        );
+        for (value, text) in [
+            (-0.0, "0"),
+            (1.5, "1.5"),
+            (-2.0, "-2"),
+            (8999999999999999.0, "8999999999999999"),
+            (9e15, "9000000000000000.0"),
+            (f64::NAN, "null"),
+            (f64::INFINITY, "null"),
+        ] {
+            assert_eq!(json_number(value).to_string(), text);
+            assert_eq!(
+                serde_json::to_string(&Entry(value, Some(value))).unwrap(),
+                format!("[{text},{text}]")
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&Entry(0.0, None)).unwrap(),
+            "[0,null]"
+        );
+        assert_eq!(number_text(-0.0), "0");
+        assert_eq!(number_text(-1.75), "-1.75");
     }
 
     #[test]

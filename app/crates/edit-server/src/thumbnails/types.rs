@@ -2,12 +2,13 @@
 //! JSON objects as the page and the drawing read them (design.rs checks and fills them in); the rest is typed, and
 //! whatever a newer Edit adds rides along untouched (`rest`).
 
+pub use crate::fields::json_number as num;
 use crate::fields::Fields as _;
 use edit_formats::JoinText as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::ideas::types::{js_number, js_number_opt};
+use crate::fields::{js_number, js_number_opt};
 use crate::team_chat::whole;
 use crate::team_docs::{now, Doc};
 
@@ -42,15 +43,6 @@ pub const ADJUST_KEYS: [&str; 9] = [
     "vignette",
     "sharpen",
 ];
-
-/// A number as JavaScript writes it: whole ones without a fraction (Convex and the page compare them as written).
-pub fn num(value: f64) -> Value {
-    if value.fract() == 0.0 && value.abs() < 9e15 {
-        json!(value as i64)
-    } else {
-        serde_json::Number::from_f64(value).map_or(Value::Null, Value::Number)
-    }
-}
 
 /// Photoshop's drop shadow for the white-and-red captions: opacity 100, spread 36, size 32, angle 90 (the light
 /// above), distance 6 (thumbnail_render.ts `HOUSE_SHADOW`).

@@ -1,7 +1,7 @@
 //! An idea as mamagi keeps it and the page reads it (packages/edit-types/src/ideas.ts): a case repackaged into titles
 //! and a thumbnail guide, then sent to the board. Fields Edit doesn't know yet are kept as they came (`rest`).
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 /// The kinds of idea, each with its own board and capability (`ideas.<workspace>`).
@@ -12,21 +12,7 @@ pub const NICHES: [&str; 4] = ["murder", "child-related", "karen", "other"];
 
 pub use crate::team_chat::{whole, whole_opt};
 
-/// A number as JavaScript writes it: whole ones without a fraction.
-pub fn js_number<S: Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
-    if value.fract() == 0.0 && value.abs() < 9e15 {
-        serializer.serialize_i64(*value as i64)
-    } else {
-        serializer.serialize_f64(*value)
-    }
-}
-
-pub fn js_number_opt<S: Serializer>(value: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error> {
-    match value {
-        Some(value) => js_number(value, serializer),
-        None => serializer.serialize_none(),
-    }
-}
+pub use crate::fields::{js_number, js_number_opt};
 
 fn interrogation() -> String {
     "interrogation".to_owned()

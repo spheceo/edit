@@ -17,7 +17,7 @@
 //! Spans are written by a thread of their own, at most once a second (or at once past 2,000 waiting), so a span's
 //! end never waits on the disk.
 
-use crate::fields::Fields as _;
+use crate::fields::{js_number, js_number_opt, json_number, Fields as _};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -26,7 +26,7 @@ use std::sync::{mpsc, Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use crate::diag;
@@ -48,26 +48,6 @@ const FLUSH_MOST: usize = 2000;
 pub const ENGINE_GRACE_MS: u64 = 1000;
 
 pub type Attrs = Map<String, Value>;
-
-/// A number as JavaScript writes it: whole numbers without a fraction.
-fn js_number<S: Serializer>(value: &f64, to: S) -> Result<S::Ok, S::Error> {
-    if value.fract() == 0.0 && value.abs() < 9.0e15 {
-        to.serialize_i64(*value as i64)
-    } else {
-        to.serialize_f64(*value)
-    }
-}
-
-fn js_number_opt<S: Serializer>(value: &Option<f64>, to: S) -> Result<S::Ok, S::Error> {
-    match value {
-        Some(value) => js_number(value, to),
-        None => to.serialize_none(),
-    }
-}
-
-fn js_numbers<S: Serializer>(value: &Option<Map<String, Value>>, to: S) -> Result<S::Ok, S::Error> {
-    value.serialize(to)
-}
 
 /// A number, whatever JSON wrote it as (a torn or odd line gives 0).
 fn number<'de, D: Deserializer<'de>>(from: D) -> Result<f64, D::Error> {
@@ -99,11 +79,7 @@ pub struct SpanRecord {
     pub ms: f64,
     #[serde(default, deserialize_with = "number", serialize_with = "js_number")]
     pub wait_ms: f64,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "js_numbers"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waits: Option<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<bool>,
@@ -838,14 +814,6 @@ impl Span {
         } else {
             diag::info(&self.0.area, &line);
         }
-    }
-}
-
-fn json_number(value: f64) -> Value {
-    if value.fract() == 0.0 && value.abs() < 9.0e15 {
-        Value::from(value as i64)
-    } else {
-        Value::from(value)
     }
 }
 

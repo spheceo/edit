@@ -4,6 +4,7 @@
 //! `peaks.bin`). A clip's notes stay on the words they're about as it's split, joined or its edges move. Offsets into
 //! what a clip says are UTF-16 units, as the page counts them.
 
+pub use crate::fields::json_number as whole;
 use crate::fields::Fields as _;
 use edit_formats::JoinText as _;
 use std::collections::HashSet;
@@ -92,16 +93,6 @@ impl Clip {
 }
 
 use crate::ids::uuid as new_id;
-
-/// A time as the script keeps it: whole milliseconds written whole.
-#[allow(clippy::cast_possible_truncation)]
-pub fn whole(ms: f64) -> Value {
-    if ms.fract() == 0.0 && ms.abs() < 9e15 {
-        json!(ms as i64)
-    } else {
-        json!(ms)
-    }
-}
 
 /// The script's words, each with its correction.
 pub fn words_of(script: &Value) -> Vec<Word> {

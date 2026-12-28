@@ -187,6 +187,33 @@ fn project_detail_uses_one_listing_even_for_an_ambiguous_prefix_and_tolerates_mi
 }
 
 #[test]
+fn words_and_lessons_take_one_snapshot_of_each_list() {
+    let server = mock(|req| match req.route() {
+        "/api/channels" => Some(json(channels())),
+        "/api/host/projects" => Some(json(projects())),
+        "/api/host/channels/ch-1/words" => Some(json(j!({"words":[]}))),
+        "/api/host/lessons/ch-1" if req.query("project").as_deref() == Some(ID) => {
+            Some(json(j!({"lessons":[]})))
+        }
+        _ => None,
+    });
+    let home = running_home(server.port);
+    for args in [
+        &["words", "--json"][..],
+        &["words", "--channel", "@femalefelons", "--json"],
+        &["lessons", ID, "--json"],
+    ] {
+        let ran = edit(home.path(), server.port, args);
+        assert_eq!(ran.code, 0, "{args:?} {}", ran.stderr);
+    }
+    let sent = server.requests();
+    let count = |route: &str| sent.iter().filter(|req| req.route() == route).count();
+    assert_eq!(count("/api/host/projects"), 1);
+    assert_eq!(count("/api/channels"), 3);
+    assert_eq!(count("/api/host/channels/ch-1/words"), 2);
+}
+
+#[test]
 fn ideas_and_thumbnails_only_load_channel_names_for_display() {
     for (list, command, what, field) in [
         ("ideas", "idea", "ideas", "idea"),

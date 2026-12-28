@@ -82,7 +82,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
         }
         "channels" => {
             given.check(&[], CHANNELS_USAGE)?;
-            let list = channels(client).await?;
+            let list = client.channels().await?;
             print(&given, &J::Arr(list.clone()), || {
                 channels_table(&list, width())
             });
@@ -393,14 +393,6 @@ pub fn match_channel(query: &str, list: &[J]) -> Vec<J> {
         .collect()
 }
 
-async fn channels(client: &Client) -> Res<Vec<J>> {
-    Ok(client
-        .get("/api/channels")
-        .await?
-        .items("channels")
-        .to_vec())
-}
-
 /// The one channel `query` names, or a refusal listing the ones it could be.
 fn one_channel(query: &str, list: &[J]) -> Res<Option<J>> {
     let found = match_channel(query, list);
@@ -418,16 +410,12 @@ fn one_channel(query: &str, list: &[J]) -> Res<Option<J>> {
     )))
 }
 
-/// A project as `edit lessons` names it.
-struct Named {
-    id: String,
-    short: String,
-    name: String,
-}
-
 /// A channel named, else a project's channel (its pending draft asked with it).
-async fn channel_or_project(client: &Client, query: &str) -> Res<(String, Option<Named>)> {
-    let list = channels(client).await?;
+async fn channel_or_project(
+    client: &Client,
+    query: &str,
+) -> Res<(String, Option<crate::client::Project>)> {
+    let list = client.channels().await?;
     let lower = query.trim().to_lowercase();
     let want = lower.strip_prefix('@').unwrap_or(&lower).to_owned();
     let exact: Vec<J> = match_channel(query, &list)
@@ -437,25 +425,12 @@ async fn channel_or_project(client: &Client, query: &str) -> Res<(String, Option
     if let [one] = exact.as_slice() {
         return Ok((one.cell_at("key"), None));
     }
-    if let Ok(project) = client.resolve_project(query).await {
-        let listed = client.get("/api/host/projects").await?;
-        let channel = listed
-            .items("projects")
-            .iter()
-            .find(|one| one.string("id") == Some(project.id.as_str()))
-            .and_then(|one| one.string("channel"))
-            .map(str::to_owned);
+    if let Ok((project, listed)) = client.lookup_project(query, false).await {
+        let channel = client.project_channel(&project, listed).await?;
         let Some(channel) = channel else {
             return Err(Fail::new(format!("{} ({}) isn't a channel's project: nothing is taught to it but Edit's own workings", project.name, project.short)));
         };
-        return Ok((
-            channel,
-            Some(Named {
-                id: project.id,
-                short: project.short,
-                name: project.name,
-            }),
-        ));
+        return Ok((channel, Some(project)));
     }
     match one_channel(query, &list)? {
         Some(found) => Ok((found.cell_at("key"), None)),
@@ -870,7 +845,7 @@ async fn check(client: &Client, given: &Flags) -> Res<()> {
         Ok::<(), Fail>(())
     };
     if let Some(named) = named {
-        let list = channels(client).await?;
+        let list = client.channels().await?;
         let channel =
             one_channel(&named, &list)?.ok_or_else(|| format!("no channel matches \"{named}\""))?;
         return channel_check(channel.cell_at("key")).await;
@@ -912,7 +887,7 @@ async fn add_lesson(client: &Client, given: &Flags) -> Res<()> {
         .get("channel")
         .filter(|_| !text.is_empty())
         .ok_or(LESSONS_USAGE)?;
-    let list = channels(client).await?;
+    let list = client.channels().await?;
     let channel =
         one_channel(&named, &list)?.ok_or_else(|| format!("no channel matches \"{named}\""))?;
     let mut body = obj! { "text" => text };
@@ -977,7 +952,7 @@ async fn export(client: &Client, given: &Flags) -> Res<()> {
     let named = given.rest.get(1..).unwrap_or(&[]);
     let mut body = obj! {};
     if !named.is_empty() {
-        let list = channels(client).await?;
+        let list = client.channels().await?;
         let mut keys = Vec::new();
         for name in named {
             let channel = one_channel(name, &list)?
@@ -1406,7 +1381,7 @@ pub fn channels_table(list: &[J], room: usize) -> String {
 
 async fn channel(client: &Client, given: &Flags) -> Res<()> {
     let query = given.rest.first().ok_or(CHANNEL_USAGE)?;
-    let list = channels(client).await?;
+    let list = client.channels().await?;
     let found =
         one_channel(query, &list)?.ok_or_else(|| format!("no channel matches \"{query}\""))?;
     let (key, title) = (found.cell_at("key"), found.cell_at("title"));
@@ -1608,7 +1583,7 @@ fn preview_caption(title: &str, preview: &J) -> String {
 
 async fn channel_watermark(client: &Client, given: &Flags) -> Res<()> {
     let query = given.rest.first().ok_or(CHANNEL_USAGE)?;
-    let list = channels(client).await?;
+    let list = client.channels().await?;
     let found =
         one_channel(query, &list)?.ok_or_else(|| format!("no channel matches \"{query}\""))?;
     let (key, title) = (found.cell_at("key"), found.cell_at("title"));

@@ -169,7 +169,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         read_trello_card(client, link),
         client.get("/api/host/scripts"),
         client.get("/api/host/projects"),
-        client.get("/api/channels")
+        client.channels()
     );
     let (card, scripts, projects, channels) = (card?, scripts?, projects?, channels?);
     let script = script_for_card(&card, scripts.items("scripts"));
@@ -184,16 +184,11 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             .or_else(|| projects.iter().find(|one| one.text_at("name").to_lowercase() == name))
             .map_or(J::Null, |one| obj! { "id" => one.get("id").clone(), "short" => one.get("short").clone(), "name" => one.get("name").clone() })
     };
-    let channels = channels.items("channels");
     let own = card
         .string("channel")
         .and_then(|key| channels.iter().find(|one| one.string("key") == Some(key)))
         .cloned();
-    let rows: Vec<J> = projects
-        .iter()
-        .map(|one| obj! { "id" => one.get("id").clone(), "channel" => one.get("channel").clone() })
-        .collect();
-    let picked = own.or_else(|| default_channel(channels, &rows).map(|(channel, _)| channel));
+    let picked = own.or_else(|| default_channel(&channels, projects).map(|(channel, _)| channel));
     say!(
         given.json,
         obj! { "card" => card, "script" => script.cloned().unwrap_or(J::Null), "project" => project, "channel" => picked.unwrap_or(J::Null) },

@@ -833,15 +833,6 @@ async fn whoami(client: &Client, given: &Flags) -> Res<()> {
     Ok(())
 }
 
-/// Every channel this person is given (`/api/channels`); none when the server can't say.
-pub async fn channel_list(client: &Client) -> Vec<J> {
-    client
-        .get("/api/channels")
-        .await
-        .map(|answer| answer.items("channels").to_vec())
-        .unwrap_or_default()
-}
-
 /// A project as `--json` gives it: its channel's title beside the id (#64).
 fn named(one: &J, names: &[(String, String)]) -> J {
     let title = one
@@ -950,7 +941,8 @@ pub fn projects_table(projects: &[J], channels: &[(String, String)], room: usize
 
 async fn projects(client: &Client, given: &Flags) -> Res<()> {
     let answer = client.get("/api/host/projects?machines=1").await?;
-    let (channels, done) = tokio::join!(channel_list(client), client.done_keys());
+    let (channels, done) = tokio::join!(client.channels(), client.done_keys());
+    let channels = channels.unwrap_or_default();
     let names = Client::names_of(&channels);
     let all = answer.items("projects");
     let picked = match given.get("channel") {

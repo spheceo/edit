@@ -115,12 +115,7 @@ async fn transcribe(client: &Client, given: &Flags) -> Res<()> {
 }
 
 /// The channel `query` names: by key, title or handle exactly, else a part of only one.
-async fn channel_key(client: &Client, query: &str) -> Res<String> {
-    let channels = client
-        .get("/api/channels")
-        .await?
-        .items("channels")
-        .to_vec();
+fn channel_key(channels: &[J], query: &str) -> Res<String> {
     let clean = |name: &str| {
         name.trim()
             .to_lowercase()
@@ -207,21 +202,16 @@ async fn words(client: &Client, given: &Flags) -> Res<()> {
         },
         WORDS_USAGE,
     )?;
-    let channel = match given.get("channel") {
-        Some(channel) => channel,
-        None => {
-            let channels = client.get("/api/channels").await?;
-            match channels.items("channels") {
-                [one] => one.cell_at("key"),
-                _ => {
-                    return Err(Fail::new(
-                        "--channel is required when there isn't exactly one channel",
-                    ))
-                }
-            }
+    let channels = client.channels().await?;
+    let key = match (given.get("channel"), channels.as_slice()) {
+        (Some(name), _) => channel_key(&channels, &name)?,
+        (None, [one]) => one.cell_at("key"),
+        _ => {
+            return Err(Fail::new(
+                "--channel is required when there isn't exactly one channel",
+            ))
         }
     };
-    let key = channel_key(client, &channel).await?;
     let list_path = format!("/api/host/channels/{}/words", encode(&key));
     if !adding {
         let list = client.get(&list_path).await?;

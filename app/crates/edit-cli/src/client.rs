@@ -956,11 +956,42 @@ impl Client {
         }
     }
 
+    /// Reuse the project listing we just resolved. A review link is the
+    /// exception: it resolves directly, without asking for the list first.
+    pub(crate) async fn project_channel(
+        &self,
+        project: &Project,
+        listed: J,
+    ) -> Res<Option<String>> {
+        let listed = if listed.is_null() {
+            self.get("/api/host/projects").await?
+        } else {
+            listed
+        };
+        Ok(listed
+            .items("projects")
+            .iter()
+            .find(|one| one.string("id") == Some(&project.id))
+            .and_then(|one| one.string("channel"))
+            .map(str::to_owned))
+    }
+
+    /// One listing per command. Callers that only display names may fall
+    /// back to keys; resolving a channel to write to must propagate errors.
+    pub(crate) async fn channels(&self) -> Res<Vec<J>> {
+        Ok(
+            match self.get("/api/channels").await?.into_field("channels") {
+                J::Arr(rows) => rows,
+                _ => Vec::new(),
+            },
+        )
+    }
+
     /// The channels' titles by key; none when the server can't say.
     pub async fn channel_names(&self) -> Vec<(String, String)> {
-        self.get("/api/channels")
+        self.channels()
             .await
-            .map(|answer| Self::names_of(answer.items("channels")))
+            .map(|rows| Self::names_of(&rows))
             .unwrap_or_default()
     }
 

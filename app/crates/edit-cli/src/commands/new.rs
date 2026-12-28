@@ -101,23 +101,17 @@ fn made_at(id: &str) -> f64 {
 /// The channel a new project goes on with no --channel, and why: the one this machine's newest project with a
 /// channel is on (the last used), else the only one there is. None with none to choose from.
 pub fn default_channel(channels: &[J], projects: &[J]) -> Option<(J, &'static str)> {
-    let mut known: Vec<&J> = projects
+    let index: std::collections::HashMap<_, _> = channels
         .iter()
-        .filter(|one| {
-            one.string("channel").is_some_and(|key| {
-                channels
-                    .iter()
-                    .any(|channel| channel.string("key") == Some(key))
-            })
-        })
+        .rev()
+        .filter_map(|row| Some((row.string("key")?, row)))
         .collect();
-    known.sort_by(|a, b| made_at(b.text_at("id")).total_cmp(&made_at(a.text_at("id"))));
-    if let Some(newest) = known.first() {
-        let key = newest.text_at("channel");
-        return channels
-            .iter()
-            .find(|one| one.string("key") == Some(key))
-            .map(|one| (one.clone(), "the last one used"));
+    let recent = projects
+        .iter()
+        .filter_map(|p| Some((made_at(p.text_at("id")), *index.get(p.string("channel")?)?)))
+        .min_by(|a, b| b.0.total_cmp(&a.0));
+    if let Some((_, channel)) = recent {
+        return Some((channel.clone(), "the last one used"));
     }
     match channels {
         [only] => Some((only.clone(), "the only one")),
@@ -655,11 +649,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     if name.is_some() && urls.len() > 1 {
         return Err(Fail::new("--name names one project: give it with one link (each of several is named from its script)"));
     }
-    let channels = client
-        .get("/api/channels")
-        .await?
-        .items("channels")
-        .to_vec();
+    let channels = client.channels().await?;
     let asked = given.get("channel");
     let mut channel: Option<J> = None;
     if !channels.is_empty() {

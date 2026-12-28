@@ -417,15 +417,11 @@ async fn channel_for_new(
     given: Option<&str>,
     card_channel: Option<&str>,
 ) -> Res<J> {
-    let (channels, projects) = tokio::join!(
-        client.get("/api/channels"),
-        client.get("/api/host/projects")
-    );
-    let channels = channels?.items("channels").to_vec();
-    let projects = projects?;
     if let Some(name) = given {
-        return channel_named(name, &channels);
+        return channel_named(name, &client.channels().await?);
     }
+    let (channels, projects) = tokio::join!(client.channels(), client.get("/api/host/projects"));
+    let (channels, projects) = (channels?, projects?);
     if let Some(key) = card_channel {
         if let Some(found) = channels.iter().find(|one| one.string("key") == Some(key)) {
             return Ok(found.clone());

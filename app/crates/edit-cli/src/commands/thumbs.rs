@@ -257,11 +257,7 @@ async fn resolve(client: &Client, reference: &str, what: &str) -> Res<J> {
 
 /// The one channel `--channel` names, by key.
 async fn named_channel(client: &Client, named: &str) -> Res<String> {
-    let list = client
-        .get("/api/channels")
-        .await?
-        .items("channels")
-        .to_vec();
+    let list = client.channels().await?;
     match match_channel(named, &list).as_slice() {
         [one] => Ok(one.cell_at("key")),
         [] => Err(Fail::new(format!("no channel matches \"{named}\""))),
@@ -398,14 +394,8 @@ async fn make_thumb(client: &Client, given: &Flags, words: &[String]) -> Res<()>
     let mut title = js_slice(idea.split('\n').next().unwrap_or(""), 120);
     let mut channel: Option<String> = None;
     if let Some(of) = given.get("project") {
-        let found = client.resolve_project(&of).await?;
-        let projects = client.get("/api/host/projects").await?;
-        channel = projects
-            .items("projects")
-            .iter()
-            .find(|one| one.string("id") == Some(found.id.as_str()))
-            .and_then(|one| one.string("channel"))
-            .map(str::to_owned);
+        let (found, listed) = client.lookup_project(&of, false).await?;
+        channel = client.project_channel(&found, listed).await?;
         title = found.name;
     }
     if let Some(named) = given.get("channel") {

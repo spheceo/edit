@@ -67,6 +67,54 @@ pub struct Turn<P> {
     pub images: Option<Vec<P>>,
 }
 
+pub(crate) const CHAT_FORMAT:&str="# The chat\nThe person reads your words as Markdown, and it shows pictures: ![what it is](a picture's file path or image id).";
+
+/// The current request is sent separately. Each workspace chooses how far back to go.
+pub(crate) fn recent<P>(chat: &[Turn<P>], limit: usize) -> Option<String> {
+    use edit_formats::JoinText as _;
+    let (_, before) = chat.split_last()?;
+    let turns = before.get(before.len().saturating_sub(limit)..)?;
+    if turns.is_empty() {
+        return None;
+    }
+    let text = turns
+        .iter()
+        .map(|turn| {
+            let who = if turn.role == "you" {
+                turn.by.as_deref().unwrap_or("Producer")
+            } else {
+                "You (Claude)"
+            };
+            format!("{who}: {}", turn.text)
+        })
+        .join_text("\n\n");
+    Some(format!("# The conversation so far\n{text}"))
+}
+
+#[test]
+fn the_current_request_is_never_repeated_in_team_history() {
+    let turn = |role: &str, text: &str, by: Option<&str>| Turn::<String> {
+        role: role.to_owned(),
+        text: text.to_owned(),
+        by: by.map(str::to_owned),
+        ..Default::default()
+    };
+    let chat = [
+        turn("you", "older", None),
+        turn("you", "first", Some("Mary")),
+        turn("reply", "second", None),
+        turn("you", "third", None),
+        turn("you", "now", None),
+    ];
+    assert_eq!(
+        recent(&chat, 3).unwrap(),
+        "# The conversation so far\nMary: first\n\nYou (Claude): second\n\nProducer: third"
+    );
+    assert_eq!(recent(&chat, 0), None);
+    assert_eq!(recent(&chat[..1], 10), None);
+    assert_eq!(recent::<String>(&[], 10), None);
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Run {

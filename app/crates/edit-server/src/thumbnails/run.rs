@@ -1577,35 +1577,32 @@ async fn prompt(
             }
         }
     };
-    let before = thumb.chat.len().saturating_sub(1);
-    let recent: Vec<String> = thumb
-        .chat
-        .get(before.saturating_sub(SENT_TURNS)..before)
-        .unwrap_or(&[])
-        .iter()
-        .map(|turn| {
-            if turn.role == "you" {
-                format!(
-                    "{}: {}",
-                    turn.by.as_deref().unwrap_or("Producer"),
-                    turn.text
-                )
-            } else {
-                format!("You (Claude): {}", turn.text)
-            }
-        })
-        .collect();
     let versions = thumb.versions.as_deref().unwrap_or(&[]);
     let mut parts = vec![
         format!(
             "# The thumbnail: “{}”{}",
-            if thumb.title.is_empty() { "New thumbnail" } else { thumb.title.as_str() },
-            if thumb.brief.is_empty() { String::new() } else { format!("\nIts thumbnail guide (the team's, what it's for and what goes in it): {}", thumb.brief) }
+            if thumb.title.is_empty() {
+                "New thumbnail"
+            } else {
+                thumb.title.as_str()
+            },
+            if thumb.brief.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "\nIts thumbnail guide (the team's, what it's for and what goes in it): {}",
+                    thumb.brief
+                )
+            }
         ),
         format!("Canvas {WIDTH}×{HEIGHT}."),
-        edit_formats::list_note!(images, "\n", "# Its images (Read the ones you use)\n{}").unwrap_or_else(|| "# Its images\nNone yet.".to_owned()),
-        "# The chat\nThe person reads your words as Markdown, and it shows pictures: ![what it is](a picture's file path or image id).".to_owned(),
-        format!("# The layers now, bottom first\n{}", describe(&thumb.design)),
+        edit_formats::list_note!(images, "\n", "# Its images (Read the ones you use)\n{}")
+            .unwrap_or_else(|| "# Its images\nNone yet.".to_owned()),
+        crate::team_chat::CHAT_FORMAT.to_owned(),
+        format!(
+            "# The layers now, bottom first\n{}",
+            describe(&thumb.design)
+        ),
         base_brief(thumb),
     ];
     if versions.len() > 1 {
@@ -1693,11 +1690,7 @@ async fn prompt(
         .map(|(family, note)| format!("- {family}: {note}"))
         .collect();
     parts.push(format!("# Fonts\n{}", fonts.join("\n")));
-    parts.extend(edit_formats::list_note!(
-        recent,
-        "\n\n",
-        "# The conversation so far\n{}"
-    ));
+    parts.extend(crate::team_chat::recent(&thumb.chat, SENT_TURNS));
     if carried {
         parts.push("# Carrying on\nEdit restarted while you were on this turn. What you changed or made before it is in the thumbnail as above; carry on from there rather than making it again.".to_owned());
     }

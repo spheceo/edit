@@ -1495,25 +1495,6 @@ impl crate::team_chat::Workspace for Idea {
             skipped: Mutex::new(None),
             stop: cx.running.stop.clone(),
         });
-        // The conversation before this message.
-        let before = idea.chat.len().saturating_sub(1);
-        let recent: Vec<String> = idea
-            .chat
-            .get(before.saturating_sub(SENT_TURNS)..before)
-            .unwrap_or(&[])
-            .iter()
-            .map(|turn| {
-                if turn.role == "you" {
-                    format!(
-                        "{}: {}",
-                        turn.by.as_deref().unwrap_or("Producer"),
-                        turn.text
-                    )
-                } else {
-                    format!("You (Claude): {}", turn.text)
-                }
-            })
-            .collect();
         let mut ask = vec![
             prepared.case_text.clone(),
             prepared.examples.join("\n"),
@@ -1536,12 +1517,8 @@ impl crate::team_chat::Workspace for Idea {
                 comments.join("\n")
             ));
         }
-        ask.extend(edit_formats::list_note!(
-            recent,
-            "\n\n",
-            "# The conversation so far\n{}"
-        ));
-        ask.push("# The chat\nThe person reads your words as Markdown, and it shows pictures: ![what it is](a picture's file path or image id).".to_owned());
+        ask.extend(crate::team_chat::recent(&idea.chat, SENT_TURNS));
+        ask.push(crate::team_chat::CHAT_FORMAT.to_owned());
         ask.push(attached_text);
         if cx.carried {
             ask.push("# Carrying on\nEdit restarted while you were on this. What you saved before it is in the idea as it is now; carry on from there rather than doing it again.".to_owned());

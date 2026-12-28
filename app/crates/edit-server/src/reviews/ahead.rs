@@ -33,13 +33,11 @@ pub(super) struct Ahead {
     /// The export ended: `Some` with its file.
     exported: Arc<parking_lot::Mutex<Option<PathBuf>>>,
     ended: Arc<AtomicBool>,
-    /// Whether the copy is there whole.
-    copy: tokio::task::JoinHandle<bool>,
-    video: tokio::task::JoinHandle<Option<Growing>>,
-    full: tokio::task::JoinHandle<Option<Growing>>,
+    work: tokio::task::JoinHandle<Sent>,
 }
 
 /// The parts of a share's files that are up.
+#[derive(Default)]
 pub(super) struct Sent {
     pub video: Option<Growing>,
     pub full: Option<Growing>,
@@ -63,10 +61,6 @@ struct Chunk {
     at: Option<i64>,
 }
 
-fn joining(folder: &Path) -> Option<String> {
-    std::fs::read_to_string(folder.join(edit_engine::chunks::JOINING)).ok()
-}
-
 /// How many pieces are made at once beside the export: its own work comes first.
 fn at_once() -> usize {
     if copy::HARDWARE {
@@ -86,44 +80,12 @@ impl Ahead {
         keys: Keys,
         stop: Arc<AtomicBool>,
     ) -> Self {
-        let before = joining(&folder);
+        let manifest = folder.join(edit_engine::chunks::JOINING);
+        let before = std::fs::read_to_string(&manifest).ok();
         let exported = Arc::new(parking_lot::Mutex::new(None));
         let ended = Arc::new(AtomicBool::new(false));
-        let copied = Arc::new(AtomicBool::new(false));
         let growing = copy.with_extension("growing.mp4");
         let _ = std::fs::remove_file(&growing);
-        let (told, _) = tokio::sync::watch::channel::<Option<Arc<Joining>>>(None);
-        let told = Arc::new(told);
-        let full = {
-            let (app, key, ended) = (Arc::clone(app), keys.full, Arc::clone(&ended));
-            let mut told = told.subscribe();
-            tokio::spawn(async move {
-                let one = heard(&mut told, &ended).await?;
-                let written = Written {
-                    head: one.room,
-                    behind: true,
-                };
-                app.cloud
-                    .upload_growing(&one.output, &key, written, &ended)
-                    .await
-                    .ok()
-            })
-        };
-        let video = {
-            let (app, key, over) = (Arc::clone(app), keys.video, Arc::clone(&copied));
-            let (mut told, growing) = (told.subscribe(), growing.clone());
-            tokio::spawn(async move {
-                let one = heard(&mut told, &over).await?;
-                let written = Written {
-                    head: room_of(&one),
-                    behind: false,
-                };
-                app.cloud
-                    .upload_growing(&growing, &key, written, &over)
-                    .await
-                    .ok()
-            })
-        };
         let making = Making {
             folder,
             copy,
@@ -133,42 +95,64 @@ impl Ahead {
             ended: Arc::clone(&ended),
         };
         let name = project.to_owned();
-        let copy = tokio::spawn(async move {
-            // However it ends, the copy's upload stops waiting for more of it.
-            let _over = crate::stop::CancelOnDrop::new(copied);
+        let cloud = Arc::clone(&app.cloud);
+        let work = tokio::spawn(async move {
+            // A previous export can leave its manifest behind. Start both uploads
+            // only when this export publishes one, so no uploader waits on a
+            // cancelled share or an export that could reuse its last file.
             let one = loop {
-                // Asked before the look: an export that's there at once (made ahead, or the last one's file again)
-                // ends without a render to follow.
                 let ended = making.ended.load(Ordering::Acquire);
-                if let Some(one) = joining(&making.folder)
+                let current = tokio::fs::read_to_string(&manifest).await.ok();
+                if making.over() {
+                    return Sent::default();
+                }
+                if let Some(one) = current
                     .filter(|now| before.as_ref() != Some(now))
                     .and_then(|now| serde_json::from_str::<Joining>(&now).ok())
                 {
-                    break Arc::new(one);
+                    break one;
                 }
-                if ended || making.over() {
-                    return false;
+                if ended {
+                    return Sent::default();
                 }
                 tokio::time::sleep(LOOK).await;
             };
-            told.send_replace(Some(Arc::clone(&one)));
-            match making.copy(&one).await {
-                Ok(()) => true,
-                Err(why) => {
-                    let _ = std::fs::remove_file(&making.growing);
+            let output = one.output.clone();
+            let growing = making.growing.clone();
+            let full = Written {
+                head: one.room,
+                behind: true,
+            };
+            let video = Written {
+                head: room_of(&one),
+                behind: false,
+            };
+            let exported = Arc::clone(&making.ended);
+            let copied = Arc::new(AtomicBool::new(false));
+            let done = crate::stop::CancelOnDrop::new(Arc::clone(&copied));
+            let copy = tokio::spawn(async move {
+                let _done = done;
+                if let Err(why) = making.copy(&one).await {
+                    let _ = tokio::fs::remove_file(&making.growing).await;
                     if !making.stop.load(Ordering::Acquire) {
                         crate::diag::warn!("review", "{name}: the review copy wasn't made beside its export ({why}); making it after");
                     }
-                    false
                 }
+            });
+            let (_, video, full) = tokio::join!(
+                copy,
+                cloud.upload_growing(&growing, &keys.video, video, &copied),
+                cloud.upload_growing(&output, &keys.full, full, &exported),
+            );
+            Sent {
+                video: video.ok(),
+                full: full.ok(),
             }
         });
         Self {
             exported,
             ended,
-            copy,
-            video,
-            full,
+            work,
         }
     }
 
@@ -178,18 +162,13 @@ impl Ahead {
         self.ended.store(true, Ordering::Release);
     }
 
-    /// Whether the copy is whole, or given up on.
-    pub fn made(&self) -> bool {
-        self.copy.is_finished()
+    /// Keep cancellation and the job heartbeat live until the early uploads settle.
+    pub fn finished(&self) -> bool {
+        self.work.is_finished()
     }
 
-    /// What's up, once the copy is whole (or given up on).
     pub async fn finish(self) -> Sent {
-        let _ = self.copy.await;
-        Sent {
-            video: self.video.await.ok().flatten(),
-            full: self.full.await.ok().flatten(),
-        }
+        self.work.await.unwrap_or_default()
     }
 
     /// Lets go of all of it: the share ended another way.
@@ -210,21 +189,6 @@ impl Ahead {
 fn room_of(one: &Joining) -> u64 {
     let frames = one.chunks.iter().map(|chunk| chunk.frames).sum::<i64>();
     edit_engine::render::index_room(frames, frames as f64 / one.fps.max(1.0))
-}
-
-async fn heard(
-    told: &mut tokio::sync::watch::Receiver<Option<Arc<Joining>>>,
-    over: &AtomicBool,
-) -> Option<Arc<Joining>> {
-    loop {
-        if let Some(one) = told.borrow_and_update().clone() {
-            return Some(one);
-        }
-        if over.load(Ordering::Acquire) {
-            return None;
-        }
-        let _ = tokio::time::timeout(LOOK, told.changed()).await;
-    }
 }
 
 struct Making {
@@ -427,6 +391,44 @@ impl Making {
                     .await;
             }
             tokio::time::sleep(LOOK).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelling_before_the_first_chunk_leaves_neither_upload_waiting() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let start = || {
+            Ahead::begin(
+                &app,
+                "one",
+                home.path().to_path_buf(),
+                home.path().join("copy.mp4"),
+                Keys {
+                    video: "edit/reviews/one/video.mp4".into(),
+                    full: "edit/reviews/one/full.mp4".into(),
+                },
+                Arc::clone(&stop),
+            )
+        };
+        for cancel in [false, true] {
+            let ahead = start();
+            if cancel {
+                stop.store(true, Ordering::Release);
+            } else {
+                // A complete cached export has no new manifest.
+                ahead.exported(Some(&home.path().join("export.mp4")));
+            }
+            let sent = tokio::time::timeout(Duration::from_secs(2), ahead.finish())
+                .await
+                .expect("no file to send");
+            assert!(sent.full.is_none() && sent.video.is_none());
         }
     }
 }

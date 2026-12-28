@@ -1899,7 +1899,7 @@ async fn ready_ahead(
     loop {
         match app.reviews.ahead.lock().get(&named) {
             None => return Ok(None),
-            Some(ahead) if ahead.made() => break,
+            Some(ahead) if ahead.finished() => break,
             Some(_) => {}
         }
         app.reviews.halted(project)?;

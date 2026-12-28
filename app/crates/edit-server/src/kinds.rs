@@ -148,6 +148,28 @@ pub fn may_channel(channel: Option<&str>, given: Option<&HashSet<String>>) -> bo
     }
 }
 
+/// The kinds of idea, each with its own board and capability (`ideas.<workspace>`).
+pub const WORKSPACES: [&str; 2] = ["interrogation", "bodycam"];
+
+/// Whether they work on one workspace's ideas (`ideas.<workspace>`).
+pub fn may_workspace(workspace: &str, given: Option<&HashSet<String>>) -> bool {
+    let name = if workspace.is_empty() {
+        "interrogation"
+    } else {
+        workspace
+    };
+    given.is_none_or(|given| WORKSPACES.contains(&name) && given.contains(&format!("ideas.{name}")))
+}
+
+/// Whether they may work on this idea (or thumbnail): a channel's by the channel alone, any other by its workspace.
+pub fn may_idea(workspace: &str, channel: Option<&str>, given: Option<&HashSet<String>>) -> bool {
+    if on_channel(channel) {
+        may_channel(channel, given)
+    } else {
+        may_workspace(workspace, given)
+    }
+}
+
 thread_local! {
     /// The channel a project is being made for, in the moment before its channel is set (`starting_on`).
     static STARTING: RefCell<Option<String>> = const { RefCell::new(None) };

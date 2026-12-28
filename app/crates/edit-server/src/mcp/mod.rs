@@ -850,7 +850,7 @@ fn with_picture_files(folder: &std::path::Path, content: Vec<Content>) -> Vec<Co
         .into_iter()
         .flat_map(|one| match &one {
             Content::Image { data, mime } => {
-                let extension = crate::thumbnails::size::extension_of(mime).unwrap_or("png");
+                let extension = crate::team_pictures::extension_of(mime).unwrap_or("png");
                 let digest = Sha256::digest(data);
                 let name: String = crate::ids::hex_prefix(&digest, 8);
                 let out = folder.join(format!("{name}.{extension}"));

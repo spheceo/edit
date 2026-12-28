@@ -4,8 +4,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
-/// The kinds of idea, each with its own board and capability (`ideas.<workspace>`).
-pub const WORKSPACES: [&str; 2] = ["interrogation", "bodycam"];
+pub use crate::kinds::WORKSPACES;
 
 /// The title niches the craft sorts a case into.
 pub const NICHES: [&str; 4] = ["murder", "child-related", "karen", "other"];

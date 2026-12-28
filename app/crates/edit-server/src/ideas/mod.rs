@@ -103,26 +103,7 @@ pub fn may_ideas(given: Option<&HashSet<String>>) -> bool {
         || kinds::any_channel(given)
 }
 
-/// Whether they work on one workspace's ideas (`ideas.<workspace>`).
-pub fn may_workspace(workspace: &str, given: Option<&HashSet<String>>) -> bool {
-    let name = if workspace.is_empty() {
-        "interrogation"
-    } else {
-        workspace
-    };
-    given.is_none_or(|given| {
-        types::WORKSPACES.contains(&name) && given.contains(&format!("ideas.{name}"))
-    })
-}
-
-/// Whether they may work on this idea (or thumbnail): a channel's by the channel alone, any other by its workspace.
-pub fn may_idea(workspace: &str, channel: Option<&str>, given: Option<&HashSet<String>>) -> bool {
-    if kinds::on_channel(channel) {
-        kinds::may_channel(channel, given)
-    } else {
-        may_workspace(workspace, given)
-    }
-}
+pub use crate::kinds::{may_idea, may_workspace};
 
 /// The workspaces they work on.
 pub fn workspaces_of(given: Option<&HashSet<String>>) -> Vec<String> {

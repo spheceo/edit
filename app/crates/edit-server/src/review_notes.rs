@@ -2,7 +2,7 @@
 //! which notes are open, what counts as a fix and how to present a reply.
 use crate::fields::Fields as _;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Each review file has its own cursor and sets of records. Keep fields added
@@ -104,14 +104,10 @@ impl<'a> Replies<'a> {
     }
 }
 
-use crate::App;
-use std::collections::HashSet;
-
-/// Review reads use different grants and app names. Only the two read
-/// operations below share the response contract.
-pub(crate) enum Inbox<'a> {
-    Edit(&'a App),
-    Script(&'a App),
+/// The caller supplies the authorised query and page limit for this workspace.
+pub(crate) struct Inbox<F> {
+    pub query: F,
+    pub max_pages: usize,
 }
 
 pub(crate) struct Listing {
@@ -147,20 +143,15 @@ impl Listing {
     }
 }
 
-impl Inbox<'_> {
-    async fn query(&self, path: &str, args: Value) -> Result<Value, String> {
-        match self {
-            Self::Edit(app) => app.cloud.query(path, &args).await.map_err(|e| e.message()),
-            Self::Script(app) => crate::script::reviews::call(app, "query", path, args).await,
-        }
-    }
+impl<F, Fut> Inbox<F>
+where
+    F: Fn(&'static str, Value) -> Fut + Sync,
+    Fut: std::future::Future<Output = Result<Value, String>> + Send,
+{
     pub async fn open(&self) -> Result<Listing, String> {
-        let value = match self
-            .query("reviews:open", json!({"withCoverage":true}))
-            .await
-        {
+        let value = match (self.query)("reviews:open", json!({"withCoverage":true})).await {
             Err(e) if e.contains("withCoverage") => {
-                json!({"rows":self.query("reviews:open",json!({})).await?, "complete":false})
+                json!({"rows":(self.query)("reviews:open",json!({})).await?, "complete":false})
             }
             other => other?,
         };
@@ -174,14 +165,8 @@ impl Inbox<'_> {
         mut cursor: i64,
         mut save: impl FnMut(&[Value], i64) -> Result<(), String>,
     ) -> Result<i64, String> {
-        let pages = match self {
-            Self::Edit(_) => 20,
-            Self::Script(_) => 50,
-        };
-        for _ in 0..pages {
-            let value = self
-                .query("reviews:changes", json!({"cursor":cursor}))
-                .await?;
+        for _ in 0..self.max_pages {
+            let value = (self.query)("reviews:changes", json!({"cursor":cursor})).await?;
             let (notes, next, more) = page(&value, cursor)?;
             if cursor != next || !notes.is_empty() {
                 save(notes, next)?;

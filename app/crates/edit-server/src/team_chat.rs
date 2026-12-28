@@ -186,7 +186,7 @@ pub trait Conversation: Doc {
     fn name_for_notice(&self) -> Self::Name;
     fn image_id(&self, source: &str) -> Option<&str>;
     fn permitted(&self, grants: Option<&HashSet<String>>) -> bool {
-        crate::ideas::may_idea(self.workspace().unwrap_or_default(), self.channel(), grants)
+        crate::kinds::may_idea(self.workspace().unwrap_or_default(), self.channel(), grants)
     }
     fn run(&mut self) -> &mut Option<Run>;
     const KEPT_TURNS: usize;

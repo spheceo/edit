@@ -297,7 +297,7 @@ impl<S: Doc> TeamDocs<S> {
         if crate::kinds::on_channel(channel) {
             who.channel_allows(channel, S::PROJECT_TYPE, creator)
         } else {
-            crate::ideas::may_workspace(workspace.unwrap_or_default(), who.granted.as_deref())
+            crate::kinds::may_workspace(workspace.unwrap_or_default(), who.granted.as_deref())
         }
     }
 

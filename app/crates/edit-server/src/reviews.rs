@@ -4061,7 +4061,12 @@ pub fn clear_others(app: &App, project: &str, kept: i64) -> Vec<String> {
 pub async fn poll(app: &Arc<App>) -> Result<(), String> {
     // A background refresh and a share can both ask. Apply pages in sequence.
     let _turn = app.reviews.polling.lock().await;
-    let inbox = review_notes::Inbox::Edit(app);
+    let inbox = review_notes::Inbox {
+        query: |path: &'static str, args: Value| async move {
+            app.cloud.query(path, &args).await.map_err(|e| e.message())
+        },
+        max_pages: 20,
+    };
     let projects: HashSet<String> = app
         .store
         .visible_async()

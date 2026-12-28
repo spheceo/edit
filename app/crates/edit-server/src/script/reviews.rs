@@ -695,7 +695,10 @@ pub async fn poll(app: &App, data: &Path) -> Result<bool, String> {
     let owed = std::mem::take(owed);
     drop(snapshot);
     pay_owed(app, data, owed).await?;
-    let inbox = review_notes::Inbox::Script(app);
+    let inbox = review_notes::Inbox {
+        query: |path: &'static str, args| call(app, "query", path, args),
+        max_pages: 50,
+    };
     let mut moved = if let Ok(listed) = inbox.open().await {
         try_change(data, |known| {
             let complete = listed.alive.is_some();

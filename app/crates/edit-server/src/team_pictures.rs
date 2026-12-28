@@ -3,12 +3,22 @@
 use crate::cloud::Verb;
 use crate::http::body::{bounded, media_type};
 use crate::http::error::{bad, bad_if, ApiResult};
-use crate::thumbnails::size::extension_of;
 use crate::App;
 use axum::body::Bytes;
 use axum::extract::Request;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
+
+/// A picture's type, as its extension.
+pub(crate) fn extension_of(kind: &str) -> Option<&'static str> {
+    match kind {
+        "image/jpeg" => Some("jpg"),
+        "image/png" => Some("png"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        _ => None,
+    }
+}
 
 /// A picture's name as the images list shows it: without its extension or odd marks.
 pub(crate) fn clean_name(name: &str, fallback: &str) -> String {

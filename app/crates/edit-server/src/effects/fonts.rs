@@ -240,33 +240,18 @@ fn generic(family: &str) -> bool {
     GENERIC.contains(&family.to_lowercase().as_str())
 }
 
-#[allow(clippy::expect_used)]
-fn pattern(text: &str) -> Regex {
-    // The patterns below are constants: one that doesn't compile is a bug caught by the first test.
-    Regex::new(text).expect("a constant pattern")
-}
-
-static FAMILY: LazyLock<Regex> = LazyLock::new(|| pattern(r"^[A-Za-z][A-Za-z0-9 \-]{1,59}$"));
-static LIST_PARTS: LazyLock<Regex> = LazyLock::new(|| pattern(r#""[^"]*"|'[^']*'|[^,]+"#));
-static SPACES: LazyLock<Regex> = LazyLock::new(|| pattern(r"\s+"));
-static SHORTHAND: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(
-        r"(?i)(?:^|\s)\d[\d.]*(?:px|pt|em|rem|%|vh|vw|vmin|vmax|ex|ch|q|cm|mm|in|pc)(?:\s*/\s*[\d.]+[a-z%]*)?\s+(.+)$",
-    )
-});
-static TEMPLATE_HOLE: LazyLock<Regex> = LazyLock::new(|| pattern(r"\$\{[^}]*\}"));
-static FONT_FACE_BLOCK: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)@font-face\s*\{[^}]*\}"));
-static FONT_FAMILY_IN: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r"(?i)font-family\s*:\s*([^;}]+)"));
-static NEW_FONT_FACE: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r#"new\s+FontFace\s*\(\s*(["'`])"#));
-static CSS_FAMILY: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r"(?i)(?:font-family|--[\w-]*(?:font|family|typeface))\s*(?::|=)\s*"));
-static SCRIPT_FAMILY: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r#"fontFamily\s*(?::|=)\s*(["'`])"#));
-static CSS_SHORTHAND: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?m)(?:^|[\s{;,])font\s*:\s*"));
-static SCRIPT_SHORTHAND: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r#"(?:\.font\s*=|\bfont\s*:|fonts\.(?:load|check)\s*\()\s*(["'`])"#));
+crate::re!(static FAMILY = r"^[A-Za-z][A-Za-z0-9 \-]{1,59}$");
+crate::re!(static LIST_PARTS = r#""[^"]*"|'[^']*'|[^,]+"#);
+crate::re!(static SPACES = r"\s+");
+crate::re!(static SHORTHAND = r"(?i)(?:^|\s)\d[\d.]*(?:px|pt|em|rem|%|vh|vw|vmin|vmax|ex|ch|q|cm|mm|in|pc)(?:\s*/\s*[\d.]+[a-z%]*)?\s+(.+)$");
+crate::re!(static TEMPLATE_HOLE = r"\$\{[^}]*\}");
+crate::re!(static FONT_FACE_BLOCK = r"(?i)@font-face\s*\{[^}]*\}");
+crate::re!(static FONT_FAMILY_IN = r"(?i)font-family\s*:\s*([^;}]+)");
+crate::re!(static NEW_FONT_FACE = r#"new\s+FontFace\s*\(\s*(["'`])"#);
+crate::re!(static CSS_FAMILY = r"(?i)(?:font-family|--[\w-]*(?:font|family|typeface))\s*(?::|=)\s*");
+crate::re!(static SCRIPT_FAMILY = r#"fontFamily\s*(?::|=)\s*(["'`])"#);
+crate::re!(static CSS_SHORTHAND = r"(?m)(?:^|[\s{;,])font\s*:\s*");
+crate::re!(static SCRIPT_SHORTHAND = r#"(?:\.font\s*=|\bfont\s*:|fonts\.(?:load|check)\s*\()\s*(["'`])"#);
 
 /// A family list ("'Special Elite', serif") as its families, quotes off.
 fn families_of(list: &str) -> Vec<String> {
@@ -316,6 +301,28 @@ fn run_from(text: &str, from: usize, stop: &[char]) -> (String, usize) {
         .find(|char: char| stop.contains(&char))
         .unwrap_or(rest.len());
     (rest.get(..end).unwrap_or("").to_owned(), from + end)
+}
+
+/// A quoted script value can be either a family list or a CSS shorthand.
+fn script_stacks(
+    text: &str,
+    pattern: &Regex,
+    families: fn(&str) -> Vec<String>,
+    stacks: &mut Vec<Vec<String>>,
+) {
+    let mut from = 0;
+    while let Some(found) = pattern.captures_at(text, from) {
+        let (Some(whole), Some(quote)) = (found.get(0), found.get(1)) else {
+            break;
+        };
+        let quote = quote.as_str().chars().next().unwrap_or('"');
+        if let Some((inner, end)) = quoted_from(text, whole.end(), quote) {
+            stacks.push(families(&literal(&inner)));
+            from = end;
+        } else {
+            from = whole.start() + 1;
+        }
+    }
 }
 
 /// The families an effect's code (a page, script, style or drawing) asks for, each stack's first that isn't generic,
@@ -388,23 +395,7 @@ pub fn named_in(code: &str) -> (Vec<String>, Vec<String>) {
         }
     }
     // Script: fontFamily = "a, b" / fontFamily: '"a", b'.
-    from = 0;
-    while let Some(found) = SCRIPT_FAMILY.captures_at(&rest, from) {
-        let (Some(whole), Some(quote)) = (found.get(0), found.get(1)) else {
-            break;
-        };
-        let quote_char = quote.as_str().chars().next().unwrap_or('"');
-        match quoted_from(&rest, whole.end(), quote_char) {
-            Some((inner, end)) => {
-                stacks.push(families_of(&literal(&inner)));
-                from = end;
-            }
-            None => from = whole.start() + 1,
-        }
-        if from >= rest.len() {
-            break;
-        }
-    }
+    script_stacks(&rest, &SCRIPT_FAMILY, families_of, &mut stacks);
     // The font shorthand: CSS font: …; and in script ctx.font = "…"; { font: "…" }; document.fonts.load("…").
     from = 0;
     while let Some(found) = CSS_SHORTHAND.find_at(&rest, from) {
@@ -435,37 +426,18 @@ pub fn named_in(code: &str) -> (Vec<String>, Vec<String>) {
             break;
         }
     }
-    from = 0;
-    while let Some(found) = SCRIPT_SHORTHAND.captures_at(&rest, from) {
-        let (Some(whole), Some(quote)) = (found.get(0), found.get(1)) else {
-            break;
-        };
-        let quote_char = quote.as_str().chars().next().unwrap_or('"');
-        match quoted_from(&rest, whole.end(), quote_char) {
-            Some((inner, end)) => {
-                stacks.push(shorthand_families(&literal(&inner)));
-                from = end;
-            }
-            None => from = whole.start() + 1,
-        }
-        if from >= rest.len() {
-            break;
-        }
-    }
+    script_stacks(&rest, &SCRIPT_SHORTHAND, shorthand_families, &mut stacks);
     let mut named: Vec<String> = Vec::new();
     for stack in stacks {
-        let Some(first) = stack.iter().find(|family| !generic(family)) else {
+        // A generic first family asks for the browser's own font.
+        let Some(first) = stack.into_iter().next() else {
             continue;
         };
-        // A stack that starts generic asks for the browser's own: never one to fetch.
-        if stack.first().is_some_and(|one| generic(one))
-            || !FAMILY.is_match(first)
-            || first.starts_with(|char: char| char.is_ascii_digit())
+        if !generic(&first)
+            && FAMILY.is_match(&first)
+            && !named.iter().any(|one| one.eq_ignore_ascii_case(&first))
         {
-            continue;
-        }
-        if !named.iter().any(|one| one.eq_ignore_ascii_case(first)) {
-            named.push(first.clone());
+            named.push(first);
         }
     }
     (named, declared)
@@ -499,12 +471,12 @@ const CSS: &str = "https://fonts.googleapis.com/css2";
 const NOT_ON_GOOGLE: Duration = Duration::from_secs(24 * 3600);
 const FAILED_AGAIN: Duration = Duration::from_secs(5 * 60);
 
-static FACE_BLOCK: LazyLock<Regex> = LazyLock::new(|| pattern(r"@font-face\s*\{([^}]*)\}"));
-static FACE_URL: LazyLock<Regex> = LazyLock::new(|| pattern(r"src:\s*url\(([^)]+)\)"));
-static FACE_WEIGHT: LazyLock<Regex> = LazyLock::new(|| pattern(r"font-weight:\s*(\d+)"));
-static FACE_ITALIC: LazyLock<Regex> = LazyLock::new(|| pattern(r"font-style:\s*italic"));
-static FONT_EXTENSION: LazyLock<Regex> = LazyLock::new(|| pattern(r"\.(ttf|otf|woff2?)(?:\?|$)"));
-static GOOGLE_NAME: LazyLock<Regex> = LazyLock::new(|| pattern(r"^[A-Za-z0-9 ]{2,60}$"));
+crate::re!(static FACE_BLOCK = r"@font-face\s*\{([^}]*)\}");
+crate::re!(static FACE_URL = r"src:\s*url\(([^)]+)\)");
+crate::re!(static FACE_WEIGHT = r"font-weight:\s*(\d+)");
+crate::re!(static FACE_ITALIC = r"font-style:\s*italic");
+crate::re!(static FONT_EXTENSION = r"\.(ttf|otf|woff2?)(?:\?|$)");
+crate::re!(static GOOGLE_NAME = r"^[A-Za-z0-9 ]{2,60}$");
 
 /// What Google Fonts was asked lately: families it hasn't (asked again after a day) and fetches that failed (after a
 /// few minutes), by name in lower case.

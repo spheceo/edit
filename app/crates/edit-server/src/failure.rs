@@ -15,9 +15,6 @@
 //! `Failure` carries a kind when its maker knows it (a full disk's bytes, Google's wait) and is read by its words
 //! otherwise, with the same patterns.
 
-use std::sync::LazyLock;
-
-use regex::{Regex, RegexBuilder};
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -115,61 +112,28 @@ fn gigabytes(bytes: u64) -> String {
     }
 }
 
-fn pattern(text: &str) -> Regex {
-    // The patterns are this file's own and known to compile (the tests read each); one that didn't would match nothing.
-    RegexBuilder::new(text)
-        .case_insensitive(true)
-        .build()
-        .unwrap_or_else(|_| Regex::new(r"[^\s\S]").unwrap_or_else(|_| never()))
-}
-
-#[allow(clippy::panic)]
-fn never() -> Regex {
-    // `[^\s\S]` always compiles; this is never reached.
-    panic!("the empty pattern didn't compile")
-}
-
-/// The transcription plan or the relay's allowance, in its own words.
-static QUOTA: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(
-        r"exceeds your quota|credits remaining|quota_exceeded|insufficient.credits|out of credit|transcription failed \(429\)|\ballowance\b|transcription budget[^.]*used up|hearing footage again[^.]*used up|rate.limit",
-    )
-});
-/// A plan's credit spent.
-pub static CREDIT: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(
-        r"exceeds your quota|credits remaining|quota_exceeded|insufficient.credits|out of credit",
-    )
-});
-/// A daily allowance's words: it comes back at midnight UTC.
-pub static DAILY: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r"for today|today's|resets at midnight"));
-static DRIVE_LIMIT: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r"download limit for this file|Too many users|downloadQuotaExceeded"));
-static PERSON: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(
-        r"isn't shared|can't find this file|deleted, or in the trash|Private video|This video is private|confirm your age|age.restricted|members.only|Join this channel|not available in your country|blocked it in your country|Video unavailable|has been removed|has been terminated|no longer available|isn't a Drive file|isn't a Google Drive|isn't a YouTube video|has no bytes|A shared folder master|is not uploaded yet|pictures only, with no video|only shown to someone signed in|couldn't be read as video",
-    )
-});
-static ROOM: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(
-        r"no space left on device|ENOSPC|There isn't room on this|needs? (about )?[\d.]+ ?[MG]B free|out of room|disk is full|not enough disk space",
-    )
-});
-static PASSING: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(
-        r"(?:<url>|https?://\S+).*failed to fill whole buffer|Empty reply from server|could not reach|unreachable|socket connection was closed|connection (reset|refused|timed out)|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|getaddrinfo|timed out|didn't answer|drive isn't answering|took more than|made no progress|being renewed|network|Server returned 5(\d\d|XX)|\(5\d\d\)|busy|Input/output error|No route to host|Failed to resolve hostname|Could not resolve host|Failed to connect|Stream ends prematurely|Invalid data found when processing input|Unable to connect|transfer closed with|SSL_ERROR_SYSCALL|was not closed cleanly|Broken pipe|nodename nor servname provided|\[Errno 8\]|Temporary failure in name resolution|Name or service not known|urlopen error|stood still|too slow|killed by the system|\bSIGKILL\b|Cannot allocate memory|out of memory",
-    )
-});
-static SAME_EVERY_TIME: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r"comes out the wrong length every time"));
-static SIGNIN: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r"Sign in to Edit to go on|needs? you signed in to Edit"));
-/// Edit's own queue saying not yet: passing, tried again in a minute.
-static OUR_QUEUE: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r"imports are already running|Wait for this project's current job"));
-/// FFmpeg's word for a file it can't read: counted toward the same failure in a row.
-pub static INVALID_DATA: LazyLock<Regex> = LazyLock::new(|| pattern(r"Invalid data found"));
+// The transcription plan or the relay's allowance, in its own words.
+crate::re!(static QUOTA = r"(?i)exceeds your quota|credits remaining|quota_exceeded|insufficient.credits|out of credit|transcription failed \(429\)|\ballowance\b|transcription budget[^.]*used up|hearing footage again[^.]*used up|rate.limit");
+crate::re!(
+    /// A plan's credit spent.
+    pub static CREDIT = r"(?i)exceeds your quota|credits remaining|quota_exceeded|insufficient.credits|out of credit"
+);
+crate::re!(
+    /// A daily allowance's words: it comes back at midnight UTC.
+    pub static DAILY = r"(?i)for today|today's|resets at midnight"
+);
+crate::re!(static DRIVE_LIMIT = r"(?i)download limit for this file|Too many users|downloadQuotaExceeded");
+crate::re!(static PERSON = r"(?i)isn't shared|can't find this file|deleted, or in the trash|Private video|This video is private|confirm your age|age.restricted|members.only|Join this channel|not available in your country|blocked it in your country|Video unavailable|has been removed|has been terminated|no longer available|isn't a Drive file|isn't a Google Drive|isn't a YouTube video|has no bytes|A shared folder master|is not uploaded yet|pictures only, with no video|only shown to someone signed in|couldn't be read as video");
+crate::re!(static ROOM = r"(?i)no space left on device|ENOSPC|There isn't room on this|needs? (about )?[\d.]+ ?[MG]B free|out of room|disk is full|not enough disk space");
+crate::re!(static PASSING = r"(?i)(?:<url>|https?://\S+).*failed to fill whole buffer|Empty reply from server|could not reach|unreachable|socket connection was closed|connection (reset|refused|timed out)|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|getaddrinfo|timed out|didn't answer|drive isn't answering|took more than|made no progress|being renewed|network|Server returned 5(\d\d|XX)|\(5\d\d\)|busy|Input/output error|No route to host|Failed to resolve hostname|Could not resolve host|Failed to connect|Stream ends prematurely|Invalid data found when processing input|Unable to connect|transfer closed with|SSL_ERROR_SYSCALL|was not closed cleanly|Broken pipe|nodename nor servname provided|\[Errno 8\]|Temporary failure in name resolution|Name or service not known|urlopen error|stood still|too slow|killed by the system|\bSIGKILL\b|Cannot allocate memory|out of memory");
+crate::re!(static SAME_EVERY_TIME = r"(?i)comes out the wrong length every time");
+crate::re!(static SIGNIN = r"(?i)Sign in to Edit to go on|needs? you signed in to Edit");
+// Edit's own queue saying not yet: passing, tried again in a minute.
+crate::re!(static OUR_QUEUE = r"(?i)imports are already running|Wait for this project's current job");
+crate::re!(
+    /// FFmpeg's word for a file it can't read: counted toward the same failure in a row.
+    pub static INVALID_DATA = r"(?i)Invalid data found"
+);
 const QUEUE_WAIT_MS: u64 = 60_000;
 
 /// Whether `words` are Edit's own queue saying not yet.
@@ -299,10 +263,8 @@ pub fn wait_line(kind: Kind, words: &str, at: Option<u64>) -> String {
         Kind::Quota => format!("The plan is out of credit or today's allowance is used up: Edit tries again by itself{when}."),
         Kind::Limit => format!("Google Drive's download limit is used up for today: Edit tries again by itself{when}."),
         Kind::Room => {
-            static RETRY: LazyLock<Regex> = LazyLock::new(|| {
-                pattern(r"[,;]?\s*(Retry|then press Retry|Free some space)[^.]*\.?\s*$")
-            });
-            static END: LazyLock<Regex> = LazyLock::new(|| pattern(r"\.?\s*$"));
+            crate::re!(static RETRY = r"(?i)[,;]?\s*(Retry|then press Retry|Free some space)[^.]*\.?\s*$");
+            crate::re!(static END = r"(?i)\.?\s*$");
             let said = RETRY.replace(words, "");
             let said = END.replace(&said, ".");
             let looks = if when.is_empty() {

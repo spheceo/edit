@@ -31,11 +31,10 @@ use crate::fields::Fields as _;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use regex::{Regex, RegexBuilder};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -74,42 +73,12 @@ const API_REST_MS: u64 = 10 * 60_000;
 /// What the hunt has decided, beside the script.
 const STATE: &str = ".added/hunt.json";
 
-fn pattern(text: &str) -> Regex {
-    // The patterns are this file's own and known to compile (the tests read each); one that didn't would match nothing.
-    RegexBuilder::new(text)
-        .case_insensitive(true)
-        .build()
-        .unwrap_or_else(|_| Regex::new(r"[^\s\S]").unwrap_or_else(|_| never()))
-}
-
-#[allow(clippy::panic)]
-fn never() -> Regex {
-    // `[^\s\S]` always compiles; this is never reached.
-    panic!("a pattern that matches nothing didn't compile")
-}
-
-static ASKS: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(
-        r"\b(find|finding|search|searching|research|look(ing)? (for|up)|dig|hunt|track down|get|grab|pull|source|more|other|additional|extra)\b",
-    )
-});
-static FOOTAGE: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(
-        r"\b(footage|videos?|clips?|recordings?|bodycam|body cam|body-cam|dashcam|dash cam|courtroom|court|trial|sentencing|interrogation|interview|911|news|hearing|youtube|testimony|verdict|arraignment)\b",
-    )
-});
-/// A whole day of a trial, a hearing or a stream of one: what may run for hours and still be wanted.
-static WHOLE_DAY: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(
-        r"\b(trial|day \d+|hearing|sentencing|testimony|testifies|verdict|court|courtroom|livestream|live stream|full|entire|complete|uncut|unedited)\b",
-    )
-});
-/// A title that's many cases, not this one.
-static MANY_CASES: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(
-        r"\b(top \d+|\d+ (craziest|most|worst|times|cases|criminals|killers)|compilation|caught on camera compilation|reacts?|reaction)\b",
-    )
-});
+crate::re!(static ASKS = r"(?i)\b(find|finding|search|searching|research|look(ing)? (for|up)|dig|hunt|track down|get|grab|pull|source|more|other|additional|extra)\b");
+crate::re!(static FOOTAGE = r"(?i)\b(footage|videos?|clips?|recordings?|bodycam|body cam|body-cam|dashcam|dash cam|courtroom|court|trial|sentencing|interrogation|interview|911|news|hearing|youtube|testimony|verdict|arraignment)\b");
+// A whole day of a trial, a hearing or a stream of one: what may run for hours and still be wanted.
+crate::re!(static WHOLE_DAY = r"(?i)\b(trial|day \d+|hearing|sentencing|testimony|testifies|verdict|court|courtroom|livestream|live stream|full|entire|complete|uncut|unedited)\b");
+// A title that's many cases, not this one.
+crate::re!(static MANY_CASES = r"(?i)\b(top \d+|\d+ (craziest|most|worst|times|cases|criminals|killers)|compilation|caught on camera compilation|reacts?|reaction)\b");
 
 /// A message that may ask for footage found (`@edit/types/footage_ask`, word for word): Opus decides for sure.
 pub fn may_ask(text: &str) -> bool {

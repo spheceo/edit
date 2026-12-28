@@ -23,7 +23,6 @@ use std::sync::{Arc, LazyLock};
 use edit_core::{Media, MediaKind, Project};
 use edit_engine::screen_text::{Seen, Texts};
 use parking_lot::{Mutex, RwLock};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -31,12 +30,6 @@ use crate::diag;
 use crate::mcp::registry::{text, Answer as ToolAnswer, ToolCall};
 use crate::mcp::stable_stringify;
 use crate::watch::js;
-
-#[allow(clippy::expect_used)]
-fn pattern(text: &str) -> Regex {
-    // The patterns are constants: one that doesn't compile is a bug the first test that reaches it catches.
-    Regex::new(text).expect("a constant pattern")
-}
 
 /// The file in the media's cache dir; a new method is a new file.
 const FILE: &str = "camera-clock-v1.json";
@@ -242,20 +235,15 @@ fn short_date(text: &str) -> Option<(i64, char, i64, i64)> {
 
 /// The date in `text` (already cleaned), as a day number.
 fn date_in(text: &str) -> Option<i64> {
-    static LONG: LazyLock<Regex> =
-        LazyLock::new(|| pattern(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})"));
-    static DAY_MONTH: LazyLock<Regex> = LazyLock::new(|| {
-        pattern(&format!(
-            r"(\d{{1,2}})(?:ST|ND|RD|TH)?[\s.,-]*({})[A-Z]*\.?[\s.,-]*(\d{{4}})",
-            MONTHS.join("|")
-        ))
-    });
-    static MONTH_DAY: LazyLock<Regex> = LazyLock::new(|| {
-        pattern(&format!(
-            r"({})[A-Z]*\.?[\s.,-]*(\d{{1,2}})(?:ST|ND|RD|TH)?[\s.,-]*(\d{{4}})",
-            MONTHS.join("|")
-        ))
-    });
+    crate::re!(static LONG = r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})");
+    crate::re!(static DAY_MONTH = &format!(
+        r"(\d{{1,2}})(?:ST|ND|RD|TH)?[\s.,-]*({})[A-Z]*\.?[\s.,-]*(\d{{4}})",
+        MONTHS.join("|")
+    ));
+    crate::re!(static MONTH_DAY = &format!(
+        r"({})[A-Z]*\.?[\s.,-]*(\d{{1,2}})(?:ST|ND|RD|TH)?[\s.,-]*(\d{{4}})",
+        MONTHS.join("|")
+    ));
     let month = |name: &str| {
         MONTHS
             .iter()
@@ -304,8 +292,8 @@ struct TimeAt {
 /// A clock whose colons the reader didn't see as colons: a run of digits and the marks it read in their place, two or
 /// more of them, holding five or six digits (H:MM:SS, HH:MM:SS).
 fn loose_time(clean: &str) -> Option<TimeAt> {
-    static RUN: LazyLock<Regex> = LazyLock::new(|| pattern(r"[\d.'’,:]+"));
-    static HALF: LazyLock<Regex> = LazyLock::new(|| pattern(r"^\s*([AP])\.?\s?M\b\.?"));
+    crate::re!(static RUN = r"[\d.'’,:]+");
+    crate::re!(static HALF = r"^\s*([AP])\.?\s?M\b\.?");
     for run in RUN.find_iter(clean) {
         let trimmed = run
             .as_str()
@@ -344,9 +332,7 @@ fn loose_time(clean: &str) -> Option<TimeAt> {
 /// The clock in `text`: its time (12 or 24 hour), with the date beside it when there is one. A time without seconds
 /// only when `minutes` (an asked time, never a clock read off a frame).
 pub fn parse_clock(text: &str, minutes: bool) -> Option<Clock> {
-    static STRICT: LazyLock<Regex> = LazyLock::new(|| {
-        pattern(r"(\d{1,2})\s?:\s?(\d{2})(?:\s?:\s?(\d{2}))?(?:\s*([AP])\.?\s?M\b\.?)?")
-    });
+    crate::re!(static STRICT = r"(\d{1,2})\s?:\s?(\d{2})(?:\s?:\s?(\d{2}))?(?:\s*([AP])\.?\s?M\b\.?)?");
     let clean = cleaned(text);
     let time = match STRICT.captures(&clean) {
         Some(found) => {

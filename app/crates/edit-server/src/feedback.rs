@@ -28,7 +28,6 @@ use std::time::Duration;
 
 use edit_core::{ClipContent, Project};
 use parking_lot::Mutex;
-use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::jobs::{Resume, Resumers};
@@ -37,12 +36,6 @@ use crate::mcp::stable_stringify;
 use crate::mcp::tools::project::js_number;
 use crate::review_notes::{all as notes_in, from_app, is_root, Replies};
 use crate::{diag, reviews, App};
-
-#[allow(clippy::expect_used)]
-fn pattern(text: &str) -> Regex {
-    // The patterns are constants: one that doesn't compile is a bug the first test that reaches it catches.
-    Regex::new(text).expect("a constant pattern")
-}
 
 /// The team's own notes are `app:<id>` to the agent.
 pub const PREFIX: &str = "app:";
@@ -360,25 +353,14 @@ pub fn fix_for(
 
 // ── Words ──
 
-static LINKS: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)\b(?:https?|ftp|file)://\S+"));
-static WWW: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)\bwww\.\S+"));
-static PATHS: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r"(?:~|/Users|/home|/var|/private|/tmp|/etc)/\S+"));
-static ADDRESSES: LazyLock<Regex> = LazyLock::new(|| pattern(r"[\w.+-]+@[\w-]+\.[\w.-]+"));
-static PUT_OFF: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(
-        r"(?i)^\W*not (done|changed|checked|fixed|reached|adjusted|built|touched|looked at)\b|this turn|\bnot (yet|reached)\b|wasn['’]?t reached|\bstill (needs?|to (do|be)|open)\b|didn['’]?t get to|ran out of|next turn|for later|\btimed? ?out\b|dropped out|needs? doing|\bweren['’]?t touched\b|\bisn['’]?t built\b",
-    )
-});
-static RULE: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(
-        r"(?i)\b(?:always|never|by default|(?:a|the|our) default|make (?:it|this|that) (?:a )?(?:default|rule|standard)|as a rule|from now on|going forward|in (?:the )?future|(?:all|every|any|each) (?:future |other |of our |our )?(?:videos?|projects?|edits?|episodes?)|every time|everywhere)\b",
-    )
-});
-static OPEN_ONLY: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)Only an open note"));
-static STATUS_MISSING: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(r"(?i)Could not find public function|isn't a function|Only the edit:|can be called")
-});
+crate::re!(static LINKS = r"(?i)\b(?:https?|ftp|file)://\S+");
+crate::re!(static WWW = r"(?i)\bwww\.\S+");
+crate::re!(static PATHS = r"(?:~|/Users|/home|/var|/private|/tmp|/etc)/\S+");
+crate::re!(static ADDRESSES = r"[\w.+-]+@[\w-]+\.[\w.-]+");
+crate::re!(static PUT_OFF = r"(?i)^\W*not (done|changed|checked|fixed|reached|adjusted|built|touched|looked at)\b|this turn|\bnot (yet|reached)\b|wasn['’]?t reached|\bstill (needs?|to (do|be)|open)\b|didn['’]?t get to|ran out of|next turn|for later|\btimed? ?out\b|dropped out|needs? doing|\bweren['’]?t touched\b|\bisn['’]?t built\b");
+crate::re!(static RULE = r"(?i)\b(?:always|never|by default|(?:a|the|our) default|make (?:it|this|that) (?:a )?(?:default|rule|standard)|as a rule|from now on|going forward|in (?:the )?future|(?:all|every|any|each) (?:future |other |of our |our )?(?:videos?|projects?|edits?|episodes?)|every time|everywhere)\b");
+crate::re!(static OPEN_ONLY = r"(?i)Only an open note");
+crate::re!(static STATUS_MISSING = r"(?i)Could not find public function|isn't a function|Only the edit:|can be called");
 
 /// A summary as a reviewer reads it: no links, paths or addresses, one line, at most REVIEW_TEXT_MAX characters.
 pub fn for_reviewer(given: &str) -> String {

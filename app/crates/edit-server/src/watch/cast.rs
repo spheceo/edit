@@ -123,8 +123,7 @@ fn schema() -> Value {
 /// Each footage file's case ("Case 2", from its script blocks' notes), when the script has more than one case; empty
 /// otherwise (one story: one cast).
 pub fn cases_of(project: &Project) -> BTreeMap<String, String> {
-    static CASE: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| super::pattern(r"^(Case [^:]+):"));
+    crate::re!(static CASE = r"^(Case [^:]+):");
     let mut out: BTreeMap<String, String> = BTreeMap::new();
     let mut recordings: BTreeMap<String, String> = BTreeMap::new();
     for block in project.script_blocks() {

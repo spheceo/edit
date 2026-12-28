@@ -7,8 +7,28 @@ use std::sync::LazyLock;
 
 pub(crate) type Pattern = LazyLock<Option<Regex>>;
 
+// Some parsers need the concrete type for iterators, replacements and
+// captures. A bad constant must be caught in development. In a release it
+// behaves like the optional patterns below and never matches.
+pub(crate) fn fixed(text: &str) -> Regex {
+    let compiled = Regex::new(text);
+    debug_assert!(compiled.is_ok(), "invalid static regex {compiled:?}");
+    compiled.unwrap_or_else(|_| Regex::new(r"[^\s\S]").unwrap_or_else(|_| never()))
+}
+
+#[allow(clippy::panic)]
+fn never() -> Regex {
+    // `[^\s\S]` always compiles; this is never reached.
+    panic!("the empty pattern didn't compile")
+}
+
 #[macro_export]
 macro_rules! re {
+    ($(#[$doc:meta])* $vis:vis static $name:ident = $pattern:expr $(,)?) => {
+        $(#[$doc])*
+        $vis static $name: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| $crate::patterns::fixed($pattern));
+    };
     ($name:ident, $pattern:expr $(,)?) => {
         static $name: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
             let compiled = regex::Regex::new($pattern);

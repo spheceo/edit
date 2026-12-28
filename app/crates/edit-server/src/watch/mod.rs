@@ -104,16 +104,9 @@ fn fixed(value: f64, places: usize) -> String {
 /// Whether the model said it's busy (too many calls at once, or its own trouble): the next try waits for it. A used-up
 /// day or credit isn't busy (cast.ts `busy`).
 pub fn busy(message: &str) -> bool {
-    static BUSY: LazyLock<regex::Regex> =
-        LazyLock::new(|| pattern(r"(?i)answered (429|5\d\d)|too many .* at once"));
-    static SPENT: LazyLock<regex::Regex> = LazyLock::new(|| pattern(r"(?i)used up|budget|credit"));
+    crate::re!(static BUSY = r"(?i)answered (429|5\d\d)|too many .* at once");
+    crate::re!(static SPENT = r"(?i)used up|budget|credit");
     BUSY.is_match(message) && !SPENT.is_match(message)
-}
-
-#[allow(clippy::expect_used)]
-pub(crate) fn pattern(text: &str) -> regex::Regex {
-    // The patterns are constants: one that doesn't compile is a bug the first test that reaches it catches.
-    regex::Regex::new(text).expect("a constant pattern")
 }
 
 // ── Windows ──

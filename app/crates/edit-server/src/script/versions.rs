@@ -20,9 +20,9 @@ const KEPT: usize = 200;
 /// A script's cut as a version keeps it: `{clips, corrections, heading}`.
 pub fn snapshot_of(script: &Value) -> Value {
     json!({
-        "clips": script.get("clips").cloned().unwrap_or_else(|| json!([])),
-        "corrections": script.get("corrections").cloned().filter(Value::is_object).unwrap_or_else(|| json!({})),
-        "heading": script.value_or_null("heading"),
+        "clips":script.get("clips").unwrap_or(&json!([])),
+        "corrections":script.object("corrections").unwrap_or(&Map::new()),
+        "heading":script.get("heading"),
     })
 }
 
@@ -243,14 +243,15 @@ pub fn keep(dir: &Path, author: Author, before: &Value, after: &Value) {
     );
 }
 
-/// Records a restore of the version made at `restored`, never merged with another.
-pub fn keep_restored(dir: &Path, before: &Value, after: &Value, restored: u64) {
+/// Only clips, corrections and the heading need to survive an edit.
+/// A restore gets its own entry, even immediately after another save.
+pub(super) fn keep_producer(dir: &Path, previous: &Value, after: &Value, restored: Option<u64>) {
     let _ = record(
         dir,
-        "you",
-        &snapshot_of(before),
+        Author::You.name(),
+        previous,
         &snapshot_of(after),
-        Some(restored),
+        restored,
     );
 }
 

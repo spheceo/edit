@@ -15,63 +15,190 @@ pub const CHECK: Duration = Duration::from_secs(20);
 const STDERR_KEPT: usize = 8 * 1024;
 const EXIT_GRACE: Duration = Duration::from_secs(5);
 
-/// An explicit binary is exclusive. Never fall back to a real account when
-/// the named program (including a test stand-in) is missing.
-pub(crate) fn find(
-    given: Option<&Path>,
-    candidates: fn() -> Vec<PathBuf>,
-    runs: fn(&Path) -> bool,
-) -> Option<PathBuf> {
-    match given {
-        Some(path) => runs(path).then(|| path.to_owned()),
-        None => candidates().into_iter().find(|path| runs(path)),
+type Printed = (Option<i32>, String);
+
+pub(crate) struct Cli {
+    pub name: &'static str,
+    pub dirs: &'static [&'static str],
+    pub missing: &'static str,
+    pub run: fn(&Path, &[&str], Duration) -> Printed,
+    pub status: fn(&Path, Option<String>) -> Value,
+    pub retry: Duration,
+}
+
+impl Cli {
+    fn candidates(&self) -> Vec<PathBuf> {
+        let home = crate::files::user_home();
+        let key = format!("EDIT_{}", self.name.to_ascii_uppercase());
+        let mut out = Vec::new();
+        if let Ok(value) = std::env::var(key) {
+            if !value.is_empty() {
+                out.push(PathBuf::from(value));
+            }
+        }
+        let installed = self.dirs.iter().map(|dir| home.join(dir).join(self.name));
+        for path in crate::process::which(self.name)
+            .into_iter()
+            .chain(installed)
+        {
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+        out
+    }
+
+    pub fn version(&self, path: &Path) -> Option<String> {
+        let (status, out) = (self.run)(path, &["--version"], CHECK);
+        (status == Some(0)).then(|| out.trim().to_owned())
+    }
+
+    /// A named binary (including a test stand-in) is exclusive.
+    /// A fresh lookup already ran --version. Use that result on the same request.
+    fn locate(&self, given: Option<&Path>) -> Option<(PathBuf, String)> {
+        let probe = |path: &Path| {
+            if !path.is_file() {
+                return None;
+            }
+            self.version(path).map(|version| (path.to_owned(), version))
+        };
+        match given {
+            Some(path) => probe(path),
+            None => self.candidates().iter().find_map(|p| probe(p)),
+        }
+    }
+
+    pub fn find(&self, given: Option<&Path>) -> Option<PathBuf> {
+        self.locate(given).map(|(path, _)| path)
+    }
+
+    pub fn login(
+        &self,
+        path: &Path,
+        fresh: Option<String>,
+        args: &[&str],
+    ) -> (Option<String>, Printed) {
+        let login = || (self.run)(path, args, CHECK);
+        if fresh.is_some() {
+            return (fresh, login());
+        }
+        std::thread::scope(|scope| {
+            let status = scope.spawn(login);
+            (self.version(path), status.join().unwrap_or_default())
+        })
+    }
+
+    pub fn optional_status(
+        &self,
+        label: &str,
+        path: &Path,
+        version: Option<String>,
+        error: Option<&str>,
+    ) -> Value {
+        let provider = self.name;
+        let path = path.to_string_lossy();
+        let Some(version) = version else {
+            let error =
+                format!("{label} didn't start. Open a terminal and run `{provider} --version`.");
+            return json!({ "provider": provider, "ready": false, "state": "error", "error": error, "path": path });
+        };
+        match error {
+            Some(error) => {
+                json!({ "provider": provider, "ready": false, "state": "logged_out", "error": error, "path": path, "version": version })
+            }
+            None => {
+                json!({ "provider": provider, "ready": true, "state": "ready", "path": path, "version": version })
+            }
+        }
     }
 }
 
-pub fn runs(binary: &Path) -> bool {
-    binary.is_file() && run_check(binary, &["--version"], CHECK).0 == Some(0)
+/// A provider's path and readiness belong to the same installation. Replacing it
+/// immediately detaches pending checks as well as cached results.
+pub(crate) struct Binary {
+    cli: &'static Cli,
+    selected: Mutex<Arc<Installation>>,
 }
-
-/// Simultaneous turns share one successful lookup per provider. Replacement
-/// also replaces its lock, so a late check cannot populate the new cache.
-#[derive(Default)]
-pub(crate) struct Binary(Mutex<Arc<Installation>>);
 
 #[derive(Default)]
 struct Installation {
     given: Option<PathBuf>,
     found: tokio::sync::Mutex<Option<(Instant, PathBuf)>>,
+    status: tokio::sync::Mutex<Option<(Instant, Value)>>,
+}
+
+impl Installation {
+    async fn locate(&self, cli: &'static Cli) -> Option<(PathBuf, Option<String>)> {
+        let mut cache = self.found.lock().await;
+        if let Some((_, path)) = cache
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(300))
+        {
+            return Some((path.clone(), None));
+        }
+        let given = self.given.clone();
+        let (path, version) = crate::blocking_option(move || cli.locate(given.as_deref())).await?;
+        *cache = Some((Instant::now(), path.clone()));
+        Some((path, Some(version)))
+    }
+
+    async fn status(&self, cli: &'static Cli, ready_for: Duration) -> Value {
+        let mut cache = self.status.lock().await;
+        if let Some((at, value)) = &*cache {
+            let ttl = if value.get("ready").and_then(Value::as_bool) == Some(true) {
+                ready_for
+            } else {
+                cli.retry
+            };
+            if at.elapsed() < ttl {
+                return value.clone();
+            }
+        }
+        let status=match self.locate(cli).await {
+            Some((path, version))=>crate::spawn_blocking(move||(cli.status)(&path,version)).await.ok(),
+            None=>None,
+        }.unwrap_or_else(||json!({ "provider": cli.name, "ready": false, "state": "missing", "error": cli.missing }));
+        *cache = Some((Instant::now(), status.clone()));
+        status
+    }
 }
 
 impl Binary {
+    pub fn new(cli: &'static Cli) -> Self {
+        Self {
+            cli,
+            selected: Default::default(),
+        }
+    }
     pub fn set(&self, given: Option<PathBuf>) {
-        *self.0.lock() = Arc::new(Installation {
+        *self.selected.lock() = Arc::new(Installation {
             given,
             ..Installation::default()
         });
     }
 
     pub fn invalidate(&self) {
-        let mut old = self.0.lock();
+        let mut old = self.selected.lock();
         *old = Arc::new(Installation {
             given: old.given.clone(),
             ..Installation::default()
         });
     }
 
-    pub async fn get(&self, lookup: fn(Option<&Path>) -> Option<PathBuf>) -> Option<PathBuf> {
-        let selected = self.0.lock().clone();
-        let mut cache = selected.found.lock().await;
-        if let Some((_, path)) = cache
-            .as_ref()
-            .filter(|(at, _)| at.elapsed() < Duration::from_secs(300))
-        {
-            return Some(path.clone());
+    pub async fn get(&self) -> Option<PathBuf> {
+        let selected = self.selected.lock().clone();
+        let (path, _) = selected.locate(self.cli).await?;
+        Arc::ptr_eq(&selected, &self.selected.lock()).then_some(path)
+    }
+
+    pub async fn status(&self, ready_for: Duration) -> Value {
+        loop {
+            let selected = self.selected.lock().clone();
+            let status = selected.status(self.cli, ready_for).await;
+            if Arc::ptr_eq(&selected, &self.selected.lock()) {
+                return status;
+            }
         }
-        let given = selected.given.clone();
-        let path = crate::blocking_option(move || lookup(given.as_deref())).await?;
-        *cache = Some((Instant::now(), path.clone()));
-        Some(path)
     }
 }
 
@@ -320,29 +447,34 @@ mod tests {
     async fn simultaneous_turns_share_a_lookup_but_never_another_installations_result() {
         use std::sync::atomic::AtomicUsize;
         static CALLS: AtomicUsize = AtomicUsize::new(0);
-        fn lookup(given: Option<&Path>) -> Option<PathBuf> {
-            CALLS.fetch_add(1, Ordering::Relaxed);
-            given.map(Path::to_owned)
+
+        static CLI: Cli = Cli {
+            name: "sh",
+            dirs: &["/bin"],
+            run: |_, _, _| {
+                CALLS.fetch_add(1, Ordering::Relaxed);
+                (Some(0), String::new())
+            },
+            ..crate::codex::CLI
+        };
+        let home = tempfile::tempdir().unwrap();
+        let path = |name: &str| home.path().join(name);
+        for name in ["first", "second"] {
+            std::fs::write(path(name), "").unwrap();
         }
-        let binary = Binary::default();
-        binary.set(Some("first".into()));
-        let (first, other) = tokio::join!(binary.get(lookup), binary.get(lookup));
-        assert_eq!(first, Some("first".into()));
+        let binary = Binary::new(&CLI);
+        binary.set(Some(path("first")));
+        let (first, other) = tokio::join!(binary.get(), binary.get());
+        assert_eq!(first, Some(path("first")));
         assert_eq!(other, first);
         assert_eq!(CALLS.load(Ordering::Relaxed), 1);
         binary.invalidate();
-        assert_eq!(binary.get(lookup).await, first);
-        binary.set(Some("second".into()));
-        assert_eq!(binary.get(lookup).await, Some("second".into()));
+        assert_eq!(binary.get().await, first);
+        binary.set(Some(path("second")));
+        assert_eq!(binary.get().await, Some(path("second")));
         assert_eq!(CALLS.load(Ordering::Relaxed), 3);
-        assert_eq!(
-            find(
-                Some(Path::new("missing")),
-                || vec!["real".into()],
-                |p| p == Path::new("real")
-            ),
-            None
-        );
+        assert!(CLI.find(None).is_some());
+        assert_eq!(CLI.find(Some(&path("missing"))), None);
     }
 
     fn shell(script: &str) -> Command {

@@ -857,7 +857,7 @@ fn retry_delay(now: u64, until: Option<u64>) -> Duration {
 
 /// Every open panel hears the setup's status.
 fn changed(app: &Arc<App>) {
-    app.agent.state.lock().ready = None;
+    app.agent.claude.invalidate();
     let support = app.agent.support.status();
     app.store.events.emit_value(
         &json!({ "type": "agent", "project": "", "event": "claude", "support": support }),

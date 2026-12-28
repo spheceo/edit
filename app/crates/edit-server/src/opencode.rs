@@ -38,8 +38,6 @@ pub const MODELS: [&str; 3] = [DEEPSEEK, GLM, MUSE];
 pub const NOT_INSTALLED: &str =
     "OpenCode isn't installed or isn't on PATH. Install it from https://opencode.ai, sign in, then send your message again.";
 
-pub use crate::provider_process::CHECK;
-
 /// Whether `id` is one of the OpenCode models Edit offers.
 pub fn is_model(id: &str) -> bool {
     MODELS.contains(&id)
@@ -82,49 +80,31 @@ pub fn selector(model: &str, effort: &str) -> String {
 
 // ---------------------------------------------------------------------------------------------------- finding it
 
-/// Where the user's `opencode` may be: `EDIT_OPENCODE`, then PATH, then where its installer puts it.
-pub fn candidates() -> Vec<PathBuf> {
-    let home = crate::files::user_home();
-    let mut out = Vec::new();
-    if let Ok(given) = std::env::var("EDIT_OPENCODE") {
-        if !given.is_empty() {
-            out.push(PathBuf::from(given));
-        }
-    }
-    out.extend(crate::process::which("opencode"));
-    out.extend([
-        home.join(".opencode/bin/opencode"),
-        home.join(".local/bin/opencode"),
-        PathBuf::from("/opt/homebrew/bin/opencode"),
-        PathBuf::from("/usr/local/bin/opencode"),
-    ]);
-    out
-}
+pub(crate) const CLI: crate::provider_process::Cli = crate::provider_process::Cli {
+    name: "opencode",
+    dirs: &[
+        ".opencode/bin",
+        ".local/bin",
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ],
+    missing: NOT_INSTALLED,
+    run: crate::provider_process::run_check,
+    status: read_status,
+    retry: Duration::from_secs(10),
+};
 
-pub use crate::provider_process::{run_check, runs};
-
-/// The user's `opencode` (blocking), or `given` when it's named outright (a test's stand-in, `EDIT_OPENCODE`).
 pub fn find(given: Option<&Path>) -> Option<PathBuf> {
-    crate::provider_process::find(given, candidates, runs)
+    CLI.find(given)
 }
 
-/// The CLI's status as the agent panel reads it: `{provider, ready, state, path?, version?, error?}`.
-pub fn check(binary: Option<PathBuf>) -> Value {
-    let Some(binary) = binary else {
-        return json!({ "provider": "opencode", "ready": false, "state": "missing", "error": NOT_INSTALLED });
-    };
-    let (status, version) = run_check(&binary, &["--version"], CHECK);
-    if status != Some(0) {
-        return json!({ "provider": "opencode", "ready": false, "state": "error", "error": "OpenCode didn't start. Open a terminal and run `opencode --version`.", "path": binary.to_string_lossy() });
-    }
-    let version = version.trim().to_owned();
-    json!({
-        "provider": "opencode",
-        "ready": true,
-        "state": "ready",
-        "path": binary.to_string_lossy(),
-        "version": version,
-    })
+fn read_status(binary: &Path, fresh: Option<String>) -> Value {
+    CLI.optional_status(
+        "OpenCode",
+        binary,
+        fresh.or_else(|| CLI.version(binary)),
+        None,
+    )
 }
 
 // --------------------------------------------------------------------------------------------- configuration

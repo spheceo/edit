@@ -39,8 +39,6 @@ pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// Edit's own default thinking level, for the panel's catalog (`@edit/types/models` DEFAULT_EFFORT).
 pub const DEFAULT_EFFORT: &str = "medium";
 
-pub use crate::provider_process::CHECK;
-
 /// How long Claude Code may take to list its models.
 pub const MODELS_TIME: Duration = Duration::from_secs(60);
 
@@ -104,24 +102,23 @@ pub fn overrides() -> Vec<&'static str> {
 
 // ---------------------------------------------------------------------------------------------------- finding it
 
-/// Where the user's `claude` may be: `EDIT_CLAUDE`, then PATH, then where its installers put it.
-pub fn candidates() -> Vec<PathBuf> {
-    let home = crate::files::user_home();
-    let mut out = Vec::new();
-    if let Ok(given) = std::env::var("EDIT_CLAUDE") {
-        if !given.is_empty() {
-            out.push(PathBuf::from(given));
-        }
-    }
-    out.extend(crate::process::which("claude"));
-    out.extend([
-        home.join(".local/bin/claude"),
-        home.join(".claude/local/claude"),
-        PathBuf::from("/opt/homebrew/bin/claude"),
-        PathBuf::from("/usr/local/bin/claude"),
-        home.join(".npm-global/bin/claude"),
-    ]);
-    out
+pub(crate) const CLI: crate::provider_process::Cli = crate::provider_process::Cli {
+    name: "claude",
+    dirs: &[
+        ".local/bin",
+        ".claude/local",
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        ".npm-global/bin",
+    ],
+    missing: NOT_INSTALLED,
+    run: run_check,
+    status: read_status,
+    retry: Duration::ZERO,
+};
+
+pub fn find(given: Option<&Path>) -> Option<PathBuf> {
+    CLI.find(given)
 }
 
 /// A CLI's quick check (`--version`, `auth status`), blocking: its exit code (`None` when it couldn't start or was
@@ -135,16 +132,6 @@ pub fn run_check(binary: &Path, args: &[&str], time: Duration) -> (Option<i32>, 
         };
     }
     crate::provider_process::check(command, args, time)
-}
-
-/// Whether `binary --version` runs and succeeds (blocking).
-pub fn runs(binary: &Path) -> bool {
-    binary.is_file() && run_check(binary, &["--version"], CHECK).0 == Some(0)
-}
-
-/// The user's `claude` (blocking), or `given` when it's named outright (a test's stand-in, `EDIT_CLAUDE`).
-pub fn find(given: Option<&Path>) -> Option<PathBuf> {
-    crate::provider_process::find(given, candidates, runs)
 }
 
 /// "max" → "Claude Max".
@@ -168,24 +155,10 @@ pub fn plan_name(subscription: &str) -> String {
     format!("Claude {first}{}", chars.as_str())
 }
 
-/// Whether Claude Code is installed and signed in, from `claude auth status` (blocking): `{provider, ready, state,
-/// error?, path?, version?, email?, plan?}`, its keys sorted as the Bun server sends them.
-pub fn check(binary: Option<PathBuf>) -> Value {
-    let Some(binary) = binary else {
-        return json!({ "provider": "claude", "ready": false, "state": "missing", "error": NOT_INSTALLED });
-    };
-    let (status, printed) = std::thread::scope(|scope| {
-        let status = scope.spawn(|| run_check(&binary, &["auth", "status"], CHECK));
-        let printed = run_check(&binary, &["--version"], CHECK);
-        (status.join().unwrap_or((None, String::new())), printed)
-    });
-    let said: Map<String, Value> = serde_json::from_str::<Value>(status.1.trim())
-        .ok()
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default();
-    let version = (printed.0 == Some(0))
-        .then(|| printed.1.trim().to_owned())
-        .filter(|version| !version.is_empty());
+fn read_status(binary: &Path, fresh: Option<String>) -> Value {
+    let (version, status) = CLI.login(binary, fresh, &["auth", "status"]);
+    let said: Map<String, Value> = serde_json::from_str(&status.1).unwrap_or_default();
+    let version = version.filter(|v| !v.is_empty());
     let mut out = Map::new();
     out.insert("provider".into(), json!("claude"));
     out.insert("path".into(), json!(binary.to_string_lossy()));

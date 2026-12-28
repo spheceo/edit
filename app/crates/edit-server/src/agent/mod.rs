@@ -302,7 +302,6 @@ struct State {
     /// Chats that go when their turn ends (`new_chat`).
     reset_after: HashSet<String>,
     next_generation: u64,
-    ready: Option<(Instant, Value)>,
     catalog: Option<Catalog>,
     /// Each chat's running agent process.
     queries: HashMap<String, Running>,
@@ -335,8 +334,6 @@ pub struct Agents {
     claude: crate::provider_process::Binary,
     opencode: crate::provider_process::Binary,
     codex: crate::provider_process::Binary,
-    /// Optional providers' status as the agent panel reads it, cached briefly by provider.
-    provider_status: Mutex<HashMap<&'static str, (Instant, Value)>>,
     pub limit: plan::Limit,
     pub support: support::Support,
     disk: disk::Writer,
@@ -415,10 +412,9 @@ impl Agents {
             sending: Default::default(),
             sending_ids: Default::default(),
             timing: RwLock::new(Timing::default()),
-            claude: Default::default(),
-            opencode: Default::default(),
-            codex: Default::default(),
-            provider_status: Mutex::new(HashMap::new()),
+            claude: crate::provider_process::Binary::new(&claude::CLI),
+            opencode: crate::provider_process::Binary::new(&opencode::CLI),
+            codex: crate::provider_process::Binary::new(&codex::CLI),
             limit: plan::Limit::default(),
             disk: disk::Writer::default(),
         }
@@ -427,31 +423,27 @@ impl Agents {
     /// Runs `binary` as Claude Code (tests' stand-in); `None`: the installed one.
     pub fn use_claude(&self, binary: Option<PathBuf>) {
         self.claude.set(binary);
-        let mut state = self.state.lock();
-        state.ready = None;
-        state.catalog = None;
+        self.state.lock().catalog = None;
     }
 
     /// Runs `binary` as OpenCode (tests' stand-in); `None`: the installed one.
     pub fn use_opencode(&self, binary: Option<PathBuf>) {
         self.opencode.set(binary);
-        self.provider_status.lock().remove("opencode");
     }
 
     /// Runs `binary` as Codex (tests' stand-in); `None`: the installed one.
     pub fn use_codex(&self, binary: Option<PathBuf>) {
         self.codex.set(binary);
-        self.provider_status.lock().remove("codex");
     }
 
     /// The `opencode` to run: the one named for this server, else found.
     pub async fn binary_opencode(&self) -> Option<PathBuf> {
-        self.opencode.get(opencode::find).await
+        self.opencode.get().await
     }
 
     /// The `codex` to run: the one named for this server, else found.
     pub async fn binary_codex(&self) -> Option<PathBuf> {
-        self.codex.get(codex::find).await
+        self.codex.get().await
     }
 
     pub fn timing(&self) -> Timing {
@@ -989,16 +981,12 @@ pub fn model_name(app: &App, key: &str) -> String {
 
 /// The `claude` to run: the one named for this server, else found (blocking work off the async workers).
 pub async fn binary(app: &App) -> Option<PathBuf> {
-    app.agent.claude.get(claude::find).await
+    app.agent.claude.get().await
 }
 
 /// Whether Claude Code is installed and signed in, plus each optional CLI provider's readiness for the model menu.
 pub async fn status(app: &Arc<App>) -> Value {
-    let mut status = claude_status(app).await;
-    let (opencode, codex) = tokio::join!(
-        optional_provider_status(app, "opencode"),
-        optional_provider_status(app, "codex"),
-    );
+    let (mut status, (opencode, codex)) = tokio::join!(claude_status(app), optional_status(app));
     if let Some(fields) = status.as_object_mut() {
         fields.insert("opencode".into(), opencode);
         fields.insert("codex".into(), codex);
@@ -1006,44 +994,9 @@ pub async fn status(app: &Arc<App>) -> Value {
     status
 }
 
-/// An optional provider's CLI status, cached briefly so polling `/api/agent` doesn't rerun its checks.
-async fn optional_provider_status(app: &Arc<App>, provider: &'static str) -> Value {
-    let ready_for = app.agent.timing().ready_for;
-    if let Some((at, cached)) = app.agent.provider_status.lock().get(provider).cloned() {
-        let age = at.elapsed();
-        let fresh = if cached.boolean("ready") == Some(true) {
-            age < ready_for
-        } else {
-            age < Duration::from_secs(10)
-        };
-        if fresh {
-            return cached;
-        }
-    }
-    let status = match provider {
-        "opencode" => {
-            let binary = app.agent.binary_opencode().await;
-            crate::spawn_blocking(move || opencode::check(binary))
-                .await
-                .unwrap_or_else(
-                    |_| json!({ "provider": "opencode", "ready": false, "state": "missing" }),
-                )
-        }
-        "codex" => {
-            let binary = app.agent.binary_codex().await;
-            crate::spawn_blocking(move || codex::check(binary))
-                .await
-                .unwrap_or_else(
-                    |_| json!({ "provider": "codex", "ready": false, "state": "missing" }),
-                )
-        }
-        _ => json!({ "ready": false, "state": "missing" }),
-    };
-    app.agent
-        .provider_status
-        .lock()
-        .insert(provider, (Instant::now(), status.clone()));
-    status
+async fn optional_status(app: &App) -> (Value, Value) {
+    let ttl = app.agent.timing().ready_for;
+    tokio::join!(app.agent.opencode.status(ttl), app.agent.codex.status(ttl))
 }
 
 /// Claude Code's own readiness: `{provider, ready, state, error?, support?}`.
@@ -1053,19 +1006,8 @@ async fn claude_status(app: &Arc<App>) -> Value {
     if ["updating", "checking", "signing_in", "needs_login", "error"].contains(&phase) {
         return json!({ "provider": "claude", "ready": false, "state": phase, "error": support.get("error"), "support": support });
     }
-    let ready_for = app.agent.timing().ready_for;
-    if let Some((at, cached)) = app.agent.state.lock().ready.clone() {
-        if at.elapsed() < ready_for {
-            return cached;
-        }
-    }
-    let found = binary(app).await;
-    let status = crate::spawn_blocking(move || claude::check(found))
-        .await
-        .unwrap_or_else(|_| json!({ "provider": "claude", "ready": false, "state": "missing" }));
-    if status.boolean("ready") == Some(true) {
-        app.agent.state.lock().ready = Some((Instant::now(), status.clone()));
-    } else if status.string("state") == Some("logged_out") {
+    let status = app.agent.claude.status(app.agent.timing().ready_for).await;
+    if status.string("state") == Some("logged_out") {
         // Signed out since setup last passed: setup says so, so the panel offers Sign in.
         app.agent.support.authentication_failed(app);
         let setup = app.agent.support.status();
@@ -1138,10 +1080,7 @@ pub async fn models(app: &Arc<App>, refresh: bool) -> Result<Value, String> {
     let model = choice.project_model("").id;
     let mut rows = models::rows(&found.models);
     rows.extend(models::unlisted_rows(&found.models));
-    let (opencode, codex) = tokio::join!(
-        optional_provider_status(app, "opencode"),
-        optional_provider_status(app, "codex"),
-    );
+    let (opencode, codex) = optional_status(app).await;
     if opencode.boolean("ready") == Some(true) {
         rows.extend(models::opencode_rows());
     }
@@ -1274,7 +1213,7 @@ fn wait_for_login(app: &Arc<App>, key: &str, generation: u64, text: &str, contin
 pub async fn resume_after_login(app: &Arc<App>) {
     let waiting: Vec<(String, Pending)> = {
         let mut state = app.agent.state.lock();
-        state.ready = None;
+        app.agent.claude.invalidate();
         state.catalog = None;
         state.pending.clone()
     };
@@ -1989,6 +1928,56 @@ async fn start_turn(
     let session = run.start(app).await?;
     tokio::spawn(follow_session(Arc::clone(app), run, session));
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn provider_checks_are_shared_and_retired_with_the_installation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let app = App::open(&crate::Config::new(dir.path())).unwrap();
+    app.agent.use_claude(Some(path("missing")));
+    app.agent.use_opencode(Some(path("missing")));
+    crate::process::test_program(
+        &path("old"),
+        r#"#!/bin/sh
+if [ "$1" = login ]; then
+    touch "$0.started"
+    while [ ! -e "$0.done" ]; do sleep 0.01; done
+fi
+echo old
+"#,
+    );
+    crate::process::test_program(
+        &path("new"),
+        r#"#!/bin/sh
+echo "$@" >> "$0.calls"
+echo new
+"#,
+    );
+    app.agent.use_codex(Some(path("old")));
+    let checking = tokio::spawn({
+        let app = app.clone();
+        async move { status(&app).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !path("old.started").is_file() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("old login check started");
+    app.agent.use_codex(Some(path("new")));
+    let (first, other) = tokio::join!(status(&app), status(&app));
+    std::fs::write(path("old.done"), "").unwrap();
+    let pending = checking.await.unwrap();
+    for response in [first, other, status(&app).await, pending] {
+        assert_eq!(response["codex"]["version"], "new");
+        assert_eq!(response["opencode"]["state"], "missing");
+    }
+    let calls = std::fs::read_to_string(path("new.calls")).unwrap();
+    assert_eq!(calls.lines().filter(|s| *s == "login status").count(), 1);
+    assert_eq!(calls.lines().filter(|s| *s == "--version").count(), 1);
 }
 
 #[test]

@@ -47,8 +47,6 @@ pub const NOT_INSTALLED: &str =
 pub const NOT_LOGGED_IN: &str =
     "Codex isn't signed in. Run `codex login` on the machine running Edit.";
 
-pub use crate::provider_process::CHECK;
-
 /// Whether `id` is the Codex model Edit offers.
 pub fn is_model(id: &str) -> bool {
     id == MODEL
@@ -61,70 +59,33 @@ pub fn name_of(id: &str) -> Option<&'static str> {
 
 // ---------------------------------------------------------------------------------------------------- finding it
 
-/// Where the user's `codex` may be: `EDIT_CODEX`, then PATH, then where its installer puts it.
-pub fn candidates() -> Vec<PathBuf> {
-    let home = crate::files::user_home();
-    let mut out = Vec::new();
-    if let Ok(given) = std::env::var("EDIT_CODEX") {
-        if !given.is_empty() {
-            out.push(PathBuf::from(given));
-        }
-    }
-    out.extend(crate::process::which("codex"));
-    out.extend([
-        home.join(".local/bin/codex"),
-        home.join(".codex/bin/codex"),
-        home.join(".npm-global/bin/codex"),
-        PathBuf::from("/opt/homebrew/bin/codex"),
-        PathBuf::from("/usr/local/bin/codex"),
-    ]);
-    out
-}
+pub(crate) const CLI: crate::provider_process::Cli = crate::provider_process::Cli {
+    name: "codex",
+    dirs: &[
+        ".local/bin",
+        ".codex/bin",
+        ".npm-global/bin",
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ],
+    missing: NOT_INSTALLED,
+    run: crate::provider_process::run_check,
+    status: read_status,
+    retry: Duration::from_secs(10),
+};
 
-pub use crate::provider_process::{run_check, runs};
-
-/// The user's `codex` (blocking), or `given` when it's named outright (a test's stand-in, `EDIT_CODEX`).
 pub fn find(given: Option<&Path>) -> Option<PathBuf> {
-    crate::provider_process::find(given, candidates, runs)
+    CLI.find(given)
 }
 
-/// The CLI's status as the agent panel reads it: `{provider, ready, state, path?, version?, error?}`.
-pub fn check(binary: Option<PathBuf>) -> Value {
-    let Some(binary) = binary else {
-        return json!({ "provider": "codex", "ready": false, "state": "missing", "error": NOT_INSTALLED });
-    };
-    let (login, printed) = std::thread::scope(|scope| {
-        let login = scope.spawn(|| run_check(&binary, &["login", "status"], CHECK));
-        let printed = run_check(&binary, &["--version"], CHECK);
-        (login.join().unwrap_or((None, String::new())), printed)
-    });
-    if printed.0 != Some(0) {
-        return json!({
-            "provider": "codex",
-            "ready": false,
-            "state": "error",
-            "error": "Codex didn't start. Open a terminal and run `codex --version`.",
-            "path": binary.to_string_lossy(),
-        });
-    }
-    let version = printed.1.trim().to_owned();
-    if login.0 != Some(0) {
-        return json!({
-            "provider": "codex",
-            "ready": false,
-            "state": "logged_out",
-            "error": NOT_LOGGED_IN,
-            "path": binary.to_string_lossy(),
-            "version": version,
-        });
-    }
-    json!({
-        "provider": "codex",
-        "ready": true,
-        "state": "ready",
-        "path": binary.to_string_lossy(),
-        "version": version,
-    })
+fn read_status(binary: &Path, fresh: Option<String>) -> Value {
+    let (version, login) = CLI.login(binary, fresh, &["login", "status"]);
+    CLI.optional_status(
+        "Codex",
+        binary,
+        version,
+        (login.0 != Some(0)).then_some(NOT_LOGGED_IN),
+    )
 }
 
 // ------------------------------------------------------------------------------------------------------ a session

@@ -73,7 +73,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::cloud_projects::{CloudProjects, SyncTiming};
 use crate::files::{now_ms, write_atomic};
@@ -246,6 +246,20 @@ impl ScriptMode {
         }
     }
 
+    pub(crate) fn current_share(&self, id: &str, shared_at: Option<u64>) -> Map<String, Value> {
+        let Value::Object(mut state) = self.share_state(id) else {
+            return Map::new();
+        };
+        let failed = state.child("shareFailed").unsigned("at");
+        if shared_at
+            .zip(failed)
+            .is_some_and(|(shared, failed)| shared > failed)
+        {
+            state.remove("shareFailed");
+        }
+        state
+    }
+
     /// What `can` reads of script `id`, parsed once a change: refused when the person may not see it.
     pub fn check_for(&self, app: &App, data: &Path, id: &str) -> ApiResult<()> {
         let dir = store::script_dir(data, id)?;
@@ -317,7 +331,7 @@ impl ScriptMode {
         let preview_up =
             (proxy_here && away.is_none() && !self.sync.same_as_here(data, &id, "proxy.mp4"))
                 .then(|| preview_line(&self.sync.footage_state(data, &id, "proxy.mp4"), now_ms()));
-        let share = self.share_state(&id);
+        let shared_at = store::shared_at(&script);
         let fields = store::object(&mut script);
         fields.put("status", json!(state));
         fields.insert("importStatus".to_owned(), import_status);
@@ -335,11 +349,7 @@ impl ScriptMode {
             fields.put("footageComing", true);
         }
         fields.put_some("previewUp", preview_up);
-        if let Some(share) = share.as_object() {
-            for (name, value) in share {
-                fields.insert(name.clone(), value.clone());
-            }
-        }
+        fields.extend(self.current_share(&id, shared_at));
         script
     }
 }

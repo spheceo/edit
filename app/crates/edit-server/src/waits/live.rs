@@ -181,7 +181,8 @@ impl Live<'_> {
         if let Some(row) = app.jobs.get(&key_of("writer", id, "")).filter(Job::live) {
             return Outcome::pending(row.step.unwrap_or_else(working));
         }
-        let share = app.script.share_state(id);
+        let shared_at = store::shared_at(&body);
+        let share = app.script.current_share(id, shared_at);
         if let Some(sharing) = share.get("sharing").filter(|s| s.is_object()) {
             return Outcome::pending(format!(
                 "sharing {title}: {}",
@@ -196,16 +197,23 @@ impl Live<'_> {
                     .unwrap_or_else(working),
             );
         }
-        let recent = |at: &Value| {
-            at.as_u64()
-                .is_some_and(|at| at >= spec.since.saturating_sub(RECENT_MS))
-        };
+        // A script wait follows both writing and sharing. When both finished
+        // recently, report the last result. Ties keep a failure visible.
+        let recent = |at: &u64| *at >= spec.since.saturating_sub(RECENT_MS);
+        let finished = job.unsigned("finishedAt").filter(recent);
         let failure = share.child("shareFailed");
-        if recent(&failure["at"]) {
+        if failure
+            .unsigned("at")
+            .filter(recent)
+            .is_some_and(|at| Some(at) >= finished)
+        {
             return Outcome::failed(format!("share failed: {}", failure.text("error")));
         }
         let review = body.child("review");
-        if job.get("finishedAt").is_some_and(recent) {
+        if shared_at.filter(recent) > finished {
+            return Outcome::done(format!("{} v{}",review.text("url"),review["version"])).with(json!({"url":review["url"],"version":review["version"],"revision":body.get("revision")}));
+        }
+        if finished.is_some() {
             let error = job.text("error");
             if !error.is_empty() {
                 return Outcome::failed(error);
@@ -222,9 +230,6 @@ impl Live<'_> {
                 }
             }
             return Outcome::done(line).with(json!({"report":job.get("report"),"proposals":proposals,"revision":body.get("revision"),"url":review["url"],"version":review["version"]}));
-        }
-        if recent(&review["sharedAt"]) {
-            return Outcome::done(format!("{} v{}",review.text("url"),review["version"])).with(json!({"url":review["url"],"version":review["version"],"revision":body.get("revision")}));
         }
         Outcome::none(format!(
             "no build, revision, or share of {title} is running or just ended"
@@ -569,9 +574,36 @@ mod tests {
         app.script
             .set_share_state(|_| json!({"sharing":{"stage":"uploading"}}));
         assert_eq!(wait().line, "sharing Trial: uploading");
+        let failed = now_ms();
         app.script
-            .set_share_state(|_| json!({"shareFailed":{"error":"offline","at":now_ms()}}));
+            .set_share_state(move |_| json!({"shareFailed":{"error":"offline","at":failed}}));
         assert_eq!(wait().state, OutcomeState::Failed);
+        let link = "https://review.example.test/s/next";
+        for (at, expected) in [
+            (failed, OutcomeState::Failed),
+            (failed + 1, OutcomeState::Done),
+        ] {
+            let script = json!({"id":id,"title":"Trial","revision":3,"review":{"url":link,"version":2,"sharedAt":at}});
+            std::fs::write(&file, script.to_string()).unwrap();
+            let result = wait();
+            assert_eq!(result.state, expected);
+            let detail = app
+                .script
+                .detail(&app, &store::data_dir(app.store.home()), script);
+            assert_eq!(detail.get("shareFailed").is_some(), at == failed);
+            if at > failed {
+                assert_eq!(result.line, format!("{link} v2"));
+            }
+        }
+        std::fs::write(
+            dir.join("build.json"),
+            json!({"finishedAt":failed+2,"error":"write failed"}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(wait().line, "write failed");
+        app.script
+            .set_share_state(|_| json!({"sharing":{"stage":"retrying"}}));
+        assert_eq!(wait().line, "sharing Trial: retrying");
     }
 
     #[test]

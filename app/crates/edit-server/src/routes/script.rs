@@ -230,16 +230,12 @@ async fn list(State(app): State<Arc<App>>) -> Reply {
                     || row.get("builtAt").is_some_and(|at| !at.is_null());
                 let failed = row.get("runFailed").is_some_and(|failed| !failed.is_null());
                 let status = store::writing_status(row.text("status"), written, building, failed);
-                let share = app.script.share_state(&id);
+                let shared_at = row.unsigned("reviewSharedAt");
                 let refusal = app.script.sync.refused(&id);
                 let fields = store::object(&mut row);
                 fields.put("status", json!(status));
                 fields.put("building", json!(building));
-                if let Some(share) = share.as_object() {
-                    for (name, value) in share {
-                        fields.insert(name.clone(), value.clone());
-                    }
-                }
+                fields.extend(app.script.current_share(&id, shared_at));
                 fields.put_some("cloudRefused", refusal);
                 row
             })

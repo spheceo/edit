@@ -625,6 +625,13 @@ pub fn write_note(dir: &Path, note: &str) -> ApiResult<String> {
     Ok(given)
 }
 
+/// Only a published link can supersede an earlier failed attempt on this computer.
+pub(crate) fn shared_at(script: &Value) -> Option<u64> {
+    let review = script.child("review");
+    review.trimmed("url")?;
+    review.unsigned("sharedAt")
+}
+
 /// A script's row as last read.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Listed {
@@ -722,10 +729,11 @@ impl Lists {
     }
 
     fn keep(&self, dir: &Path, stamp: String, script: &Value) -> Listed {
-        let kept = Listed {
-            stamp,
-            row: summary(script, Some(dir)),
-        };
+        // Local index only. The list can reconcile share failures without reading
+        // every transcript again or copying private review links into the index.
+        let mut row = summary(script, Some(dir));
+        object(&mut row).put_some("reviewSharedAt", shared_at(script));
+        let kept = Listed { stamp, row };
         self.listed.lock().insert(dir.to_path_buf(), kept.clone());
         kept
     }

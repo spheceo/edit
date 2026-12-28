@@ -92,7 +92,7 @@ pub fn scripts_table(scripts: &[J], room: usize, channels: &[(String, String)]) 
                 "done".to_owned()
             } else if one.flag("building") {
                 "writing".to_owned()
-            } else if one.flag("sharing") {
+            } else if active_share(one).is_some() {
                 "sharing".to_owned()
             } else if proposals > 0.0 {
                 format!("{} ({} prop.)", one.text_at("status"), J::number_text(proposals))
@@ -215,11 +215,17 @@ pub fn proposals_text(script: &J, short: &str) -> String {
     lines.join("\n")
 }
 
+// Older servers send the stage or a serialized object in the list and full steps in the detail.
+fn active_share(script: &J) -> Option<&J> {
+    let sharing = script.get("sharing");
+    (!sharing.is_null() && sharing.bool() != Some(false) && sharing.str() != Some(""))
+        .then_some(sharing)
+}
+
 /// A retry supersedes the last failure. A newer failure supersedes
 /// the previous review link, even if the script itself is still ready.
 fn share_progress(script: &J) -> Result<Option<String>, &str> {
-    let sharing = script.get("sharing");
-    if !sharing.is_null() && sharing.bool() != Some(false) && sharing.str() != Some("") {
+    if let Some(sharing) = active_share(script) {
         let stage = sharing
             .string("stage")
             .or_else(|| sharing.str())
@@ -930,6 +936,15 @@ mod tests {
             assert!(chars(line) <= 80, "{line}");
         }
         assert!(text.contains("ready (2 prop.)"));
+        for sharing in [
+            J::from(true),
+            J::from(r#"{"stage":"uploading"}"#),
+            obj! {"stage" => "uploading"},
+        ] {
+            let mut script = scripts[0].clone();
+            script.set("sharing", sharing);
+            assert!(scripts_table(&[script], 80, &[]).contains("sharing"));
+        }
         assert_eq!(clock(3_725_000.0), "1:02:05");
         assert_eq!(clock(65_000.0), "1:05");
     }

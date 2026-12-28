@@ -1204,6 +1204,37 @@ async fn import_ended(client: &Client, id: &str) -> Value {
 // ── Scripts on disk ──
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_synced_review_clears_the_local_failure_in_the_list_and_detail() {
+    let _turn = SERIAL.lock().await;
+    let home = Home::new();
+    let client = Client::open(&home);
+    client
+        .app
+        .script
+        .set_share_state(|_| json!({"shareFailed":{"at":100,"error":"offline"}}));
+    let mut script = bun_script(SCRIPT, "Share again");
+    for (at, link, failed) in [
+        (99, "previous", true),
+        (101, "", true),
+        (102, "published", false),
+    ] {
+        script["review"] = json!({"url":link,"sharedAt":at,"token":"private-review-token"});
+        put_script(&client, &script);
+        let row = &rows(&client).await[0];
+        let detail = client
+            .get(&format!("/api/script/scripts/{SCRIPT}"))
+            .await
+            .json();
+        for state in [row, &detail] {
+            assert_eq!(state.get("shareFailed").is_some(), failed, "{state}");
+        }
+        let index = read_json(&data_of(&client).join("scripts-index.json"));
+        assert!(!index.to_string().contains("private-review-token"));
+        assert!(!row.to_string().contains("private-review-token"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scripts_on_disk_are_listed_read_renamed_noted_marked_and_deleted_as_bun_keeps_them() {
     let _turn = SERIAL.lock().await;
     let home = Home::new();

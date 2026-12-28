@@ -19,7 +19,7 @@
 //! saved by either server is laid out the same.
 
 use crate::fields::Fields as _;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -909,23 +909,11 @@ fn trimmed(keys: &[Keyframe], cut: i64, length: i64) -> Vec<Keyframe> {
 
 /// Frames [a, b) less `holes`.
 pub(crate) fn minus(spans: &[(i64, i64)], holes: &[(i64, i64)]) -> Vec<(i64, i64)> {
-    let mut out = spans.to_vec();
-    for &(a, b) in holes {
-        out = out
-            .into_iter()
-            .flat_map(|(x, y)| {
-                if b <= x || a >= y {
-                    vec![(x, y)]
-                } else {
-                    [(x, y.min(a)), (x.max(b), y)]
-                        .into_iter()
-                        .filter(|(p, q)| q > p)
-                        .collect()
-                }
-            })
-            .collect();
-    }
-    out
+    let held = crate::spans::frames(holes.to_vec(), 0);
+    spans
+        .iter()
+        .flat_map(|&(from, to)| crate::spans::gaps(&held, from, to))
+        .collect()
 }
 
 /// A video clip's picture fields.
@@ -1549,9 +1537,13 @@ pub const MUSIC_REMOVED: &str = "music removed";
 
 /// What a cleaned file's marker says: the media it was cleaned from, and the
 /// stretches of it (seconds) that are cleaned.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct Cleaned {
     pub of: String,
     pub stretches: Vec<(f64, f64)>,
+    /// Crossfades to restore, by the clip starting each seam.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub seams: BTreeMap<String, i64>,
 }
 
 pub fn cleaned_info(media: &Media) -> Option<Cleaned> {
@@ -1572,68 +1564,63 @@ pub fn cleaned_info(media: &Media) -> Option<Cleaned> {
             (from < to).then_some((from, to))
         })
         .collect::<Option<Vec<_>>>()?;
-    Some(Cleaned { of, stretches })
+    // Old projects can omit seams or contain fractional frame counts.
+    let seams = parsed
+        .object("seams")
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, value)| {
+            #[allow(clippy::cast_possible_truncation)]
+            let frames = value.as_f64()?.round() as i64;
+            Some((key.clone(), frames))
+        })
+        .collect();
+    Some(Cleaned {
+        of,
+        stretches,
+        seams,
+    })
 }
 
 /// Stretches joined where they touch or overlap, in order.
 pub fn merged(stretches: &[(f64, f64)]) -> Vec<(f64, f64)> {
     let mut sorted = stretches.to_vec();
     sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    let mut out: Vec<(f64, f64)> = Vec::new();
-    for (from, to) in sorted {
-        match out.last_mut() {
-            Some(last) if from <= last.1 + 0.001 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
-        }
-    }
-    out
+    crate::spans::join_sorted(sorted, f64::max, |end, start| start <= end + 0.001)
 }
 
 /// What of `wanted` isn't in `have`, however short.
 pub fn gaps(wanted: &[(f64, f64)], have: &[(f64, f64)]) -> Vec<(f64, f64)> {
     let held = merged(have);
-    let mut out = Vec::new();
-    for (from, to) in merged(wanted) {
-        let mut at = from;
-        for &(start, end) in &held {
-            if end <= at {
-                continue;
-            }
-            if start >= to {
-                break;
-            }
-            if start > at {
-                out.push((at, start));
-            }
-            at = at.max(end);
-        }
-        if at < to {
-            out.push((at, to));
-        }
-    }
-    out
+    merged(wanted)
+        .into_iter()
+        .flat_map(|(from, to)| crate::spans::gaps(&held, from, to))
+        .collect()
+}
+
+/// Reuse one source's coverage across all the clips that play it.
+pub(crate) fn covers_merged(held: &[(f64, f64)], from: f64, to: f64) -> bool {
+    crate::spans::gaps(held, from, to).all(|(a, b)| b - a <= 0.001)
 }
 
 /// Whether `have` holds all of from–to.
 pub fn covers(have: &[(f64, f64)], from: f64, to: f64) -> bool {
-    gaps(&[(from, to)], have)
-        .iter()
-        .all(|(start, end)| end - start <= 0.001)
+    covers_merged(&merged(have), from, to)
 }
 
 /// A sound trimmed or extended past what's cleaned goes back to its
 /// original: the worst case is the music again, never silence. How many.
 pub fn enforce_cleaned_sound(project: &mut Project) -> usize {
-    let cleaned: HashMap<String, Cleaned> = project
+    let mut originals = None;
+    let cleaned: HashMap<_, _> = project
         .media
         .iter()
         .filter_map(|media| {
             let info = cleaned_info(media)?;
-            project
-                .media
-                .iter()
-                .any(|one| one.id == info.of)
-                .then(|| (media.id.clone(), info))
+            let files = originals.get_or_insert_with(|| crate::media::by_id(&project.media));
+            files
+                .contains_key(info.of.as_str())
+                .then(|| (media.id.as_str(), (info.of, merged(&info.stretches))))
         })
         .collect();
     if cleaned.is_empty() {
@@ -1652,14 +1639,14 @@ pub fn enforce_cleaned_sound(project: &mut Project) -> usize {
         else {
             continue;
         };
-        let Some(info) = cleaned.get(media.as_str()) else {
+        let Some((original, stretches)) = cleaned.get(media.as_str()) else {
             continue;
         };
         let (from, to) = (*source_in, *source_in + (duration / fps) * *speed);
-        if covers(&info.stretches, from + 0.005, to - 0.005) {
+        if covers_merged(stretches, from + 0.005, to - 0.005) {
             continue;
         }
-        media.clone_from(&info.of);
+        media.clone_from(original);
         changed += 1;
     }
     changed

@@ -607,14 +607,7 @@ pub fn ranges_with_head(index: &Mp4Index, from: f64, to: f64, head: u64) -> Vec<
         }
     }
     ranges.sort_unstable();
-    let mut out: Vec<(u64, u64)> = Vec::new();
-    for (a, b) in ranges {
-        match out.last_mut() {
-            Some(last) if a <= last.1 => last.1 = last.1.max(b),
-            _ => out.push((a, b)),
-        }
-    }
-    out
+    crate::spans::join_sorted(ranges, u64::max, |end, start| start <= end)
 }
 
 /// The blocks (of `block` bytes each, ascending) a reader needs to play `from..to` seconds.

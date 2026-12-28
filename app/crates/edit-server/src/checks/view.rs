@@ -284,34 +284,4 @@ pub fn shared(a: &Clip, b: &Clip) -> i64 {
     a.end().min(b.end()) - a.start.max(b.start)
 }
 
-/// Spans joined where they touch or sit within `gap` frames.
-pub fn joined(mut spans: Vec<(i64, i64)>, gap: i64) -> Vec<(i64, i64)> {
-    spans.sort_unstable();
-    let mut out: Vec<(i64, i64)> = Vec::new();
-    for (from, to) in spans {
-        match out.last_mut() {
-            Some(last) if from <= last.1.saturating_add(gap) => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
-        }
-    }
-    out
-}
-
-/// Frames of [from, to) that `over` leaves uncovered.
-pub fn uncovered(from: i64, to: i64, over: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
-    let mut at = from;
-    let mut out = Vec::new();
-    for (start, end) in joined(over, 0) {
-        if end <= at || start >= to {
-            continue;
-        }
-        if start > at {
-            out.push((at, start));
-        }
-        at = at.max(end);
-    }
-    if at < to {
-        out.push((at, to));
-    }
-    out
-}
+pub use crate::spans::{frames as joined, uncovered};

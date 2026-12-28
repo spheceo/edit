@@ -30,38 +30,28 @@ fn stretches(script: &Value) -> Vec<[f64; 2]> {
         }
     }
     ranges.sort_by(|[a, _], [b, _]| a.total_cmp(b));
-    let mut joined: Vec<[f64; 2]> = vec![];
-    for [a, b] in ranges {
-        if let Some([_, to]) = joined.last_mut().filter(|[from, to]| {
-            a <= *to + 1000. && tidy::part_at(parts, *from) == tidy::part_at(parts, a)
-        }) {
-            *to = to.max(b);
-        } else {
-            joined.push([a, b]);
+    ranges.dedup_by(|[start, end], [from, to]| {
+        if *start > *to + 1000. || tidy::part_at(parts, *from) != tidy::part_at(parts, *start) {
+            return false;
         }
-    }
-    for span in script.items("exact") {
-        let (Some(a), Some(b)) = (
-            span.get(0).and_then(Value::as_f64),
-            span.get(1).and_then(Value::as_f64),
-        ) else {
-            continue;
-        };
-        if a >= b {
-            continue;
-        }
-        let mut rest = Vec::new();
-        for [lo, hi] in joined {
-            if lo < a {
-                rest.push([lo, hi.min(a)]);
-            }
-            if hi > b {
-                rest.push([lo.max(b), hi]);
-            }
-        }
-        joined = rest;
-    }
-    joined
+        *to = to.max(*end);
+        true
+    });
+    let exact = script
+        .items("exact")
+        .iter()
+        .filter_map(|span| {
+            let a = span.get(0)?.as_f64()?;
+            let b = span.get(1)?.as_f64()?;
+            (a < b).then_some([a, b])
+        })
+        .collect();
+    let done = crate::spans::heard(exact, 0.);
+    ranges
+        .into_iter()
+        .flat_map(|[from, to]| crate::spans::gaps(&done, from, to))
+        .map(Into::into)
+        .collect()
 }
 
 fn retime(

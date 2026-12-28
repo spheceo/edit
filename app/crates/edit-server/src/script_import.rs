@@ -899,25 +899,29 @@ async fn shared_original(
 
 /// Merged, padded spans of a file that `ranges` (seconds) need.
 pub fn spans(ranges: &[(f64, f64)], duration: f64) -> Vec<(f64, f64)> {
-    let mut sorted: Vec<(f64, f64)> = ranges
-        .iter()
-        .map(|(from, to)| {
-            (
-                (from - HANDLE_SECONDS).max(0.0),
-                (to + HANDLE_SECONDS).min(duration),
-            )
-        })
-        .filter(|(from, to)| to > from)
-        .collect();
+    bounded_spans(ranges, duration, f64::INFINITY)
+}
+
+/// Join whole picks only. A limit on the combined length never splits
+/// a single scene, even when that scene is longer than the limit.
+pub(crate) fn bounded_spans(ranges: &[(f64, f64)], duration: f64, limit: f64) -> Vec<(f64, f64)> {
+    // Pad after ordering so picks close to zero keep their original order.
+    let mut sorted = ranges.to_vec();
     sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut merged: Vec<(f64, f64)> = Vec::new();
-    for (from, to) in sorted {
-        match merged.last_mut() {
-            Some(last) if from - last.1 < MERGE_SECONDS => last.1 = last.1.max(to),
-            _ => merged.push((from, to)),
+    sorted.retain_mut(|(from, to)| {
+        *from = (*from - HANDLE_SECONDS).max(0.);
+        *to = (*to + HANDLE_SECONDS).min(duration);
+        *to > *from
+    });
+    sorted.dedup_by(|next, current| {
+        let end = current.1.max(next.1);
+        if next.0 - current.1 >= MERGE_SECONDS || end - current.0 > limit {
+            return false;
         }
-    }
-    merged
+        current.1 = end;
+        true
+    });
+    sorted
 }
 
 /// The extension of an excerpt cut from a file with `ext` (script.ts `excerptExtension`).

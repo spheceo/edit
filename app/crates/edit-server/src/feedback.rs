@@ -167,16 +167,7 @@ pub struct Fix {
 
 /// Stretches `join` frames apart or closer, one.
 pub fn merged(spans: &[(i64, i64)], join: i64) -> Vec<(i64, i64)> {
-    let mut sorted = spans.to_vec();
-    sorted.sort_by_key(|span| span.0);
-    let mut out: Vec<(i64, i64)> = Vec::new();
-    for span in sorted {
-        match out.last_mut() {
-            Some(last) if span.0 <= last.1 + join => last.1 = last.1.max(span.1),
-            _ => out.push(span),
-        }
-    }
-    out
+    crate::spans::frames(spans.to_vec(), join)
 }
 
 /// A note's fix as `by` marks it done (changes.ts `fixFor`).

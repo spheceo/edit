@@ -6,42 +6,24 @@ use sha2::{Digest, Sha256};
 
 type Span = [f64; 2];
 
-fn union(mut spans: Vec<Span>, gap: f64) -> Vec<Span> {
-    spans.sort_by(|[a, _], [b, _]| a.total_cmp(b));
-    let mut result: Vec<Span> = Vec::new();
-    for [from, to] in spans {
-        match result.last_mut() {
-            Some([_, end]) if from <= *end + gap => *end = end.max(to),
-            _ => result.push([from, to]),
-        }
-    }
-    result
-}
-
 fn missing(kept: &[Span], heard: &[Span], length: f64) -> Vec<Span> {
     let padded = kept
         .iter()
         .filter(|[a, b]| a.is_finite() && b.is_finite() && b > a && *b > 0. && *a < length)
         .map(|[a, b]| [(a - 3.).max(0.), (b + 3.).min(length)])
         .collect();
-    let mut spans = union(padded, 6.);
-    for &[a, b] in heard {
-        spans = spans
-            .into_iter()
-            .flat_map(|[x, y]| {
-                if b <= x || a >= y {
-                    return [Some([x, y]), None];
-                }
-                // A sliver under two seconds is inside the previous padding.
-                [
-                    (a - x >= 2.).then_some([x, a]),
-                    (y - b >= 2.).then_some([b, y]),
-                ]
-            })
-            .flatten()
-            .collect();
+    let done = crate::spans::heard(heard.to_vec(), 0.);
+    let mut out = Vec::new();
+    for [from, to] in crate::spans::heard(padded, 6.) {
+        for (a, b) in crate::spans::gaps(&done, from, to) {
+            // A sliver under two seconds is inside previous padding.
+            // An untouched short recording still needs its first hearing.
+            if (a, b) == (from, to) || b - a >= 2. {
+                out.push([a, b]);
+            }
+        }
     }
-    spans
+    out
 }
 
 fn contains(spans: &[Span], at: f64) -> bool {
@@ -160,7 +142,7 @@ fn merge(
     old.model = fresh.model;
     if let Some(mut heard) = old.heard.take() {
         heard.extend_from_slice(spans);
-        old.heard = Some(union(heard, 0.));
+        old.heard = Some(crate::spans::heard(heard, 0.));
     }
     old
 }
@@ -249,6 +231,12 @@ mod tests {
             [[7., 33.], [97., 113.]]
         );
         assert_eq!(missing(&[[10., 60.]], &[[7., 33.]], 600.), [[33., 63.]]);
+        assert_eq!(missing(&[[0., 1.]], &[], 1.), [[0., 1.]]);
+        assert!(missing(&[[0., 60.]], &[[30., 40.], [1., 29.], [39., 61.]], 60.).is_empty());
+        assert_eq!(
+            missing(&[[0., 60.]], &[[30., 40.], [2., 28.], [39., 58.]], 60.),
+            [[0., 2.], [28., 30.], [58., 60.]]
+        );
         assert!(missing(&[[10., 31.]], &[[7., 33.]], 600.).is_empty());
         assert_eq!(
             missing(&[[0., 90.]], &[[7., 33.], [40., 60.]], 91.),

@@ -530,13 +530,8 @@ fn graphics_short(view: &View, outro: Option<(i64, i64)>) -> Vec<Value> {
         .collect();
     texts.sort_unstable();
     // A screen is the texts up together; a crossfade into the next isn't together.
-    let mut screens: Vec<(i64, i64)> = Vec::new();
-    for (start, end) in texts {
-        match screens.last_mut() {
-            Some(last) if start < last.1 - view.frames(0.5) => last.1 = last.1.max(end),
-            _ => screens.push((start, end)),
-        }
-    }
+    let screens =
+        crate::spans::join_sorted(texts, i64::max, |end, start| start < end - view.frames(0.5));
     issues.extend(screens.into_iter().filter(|(start, end)| end - start < view.frames(float(CHARGES_HOLD))).map(
         |(start, end)| json!({ "kind": "graphic_short", "start": start, "end": end, "seconds": one(view.seconds(end - start)), "at_least": CHARGES_HOLD, "fix": format!("hold each person's charges at least {CHARGES_HOLD} s while the voice-over talks about them: lengthen this screen (its picture too), moving the next one later, never shortening another below {CHARGES_HOLD} s") }),
     ));

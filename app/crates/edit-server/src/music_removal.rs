@@ -24,7 +24,8 @@ use reqwest::Method;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::house_rules::{covers, gaps, merged, MUSIC_REMOVED as MARK};
+pub use crate::house_rules::{cleaned_info, Cleaned};
+use crate::house_rules::{covers_merged, gaps, merged, MUSIC_REMOVED as MARK};
 use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::mcp::tools::common::save;
 use crate::transcribe::Word;
@@ -47,66 +48,12 @@ pub const AT_ONCE: usize = 4;
 
 pub type Stretch = (f64, f64);
 
-/// What a cleaned file's marker says.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Cleaned {
-    pub of: String,
-    pub stretches: Vec<Stretch>,
-    /// The crossfade each seam had before a brought-back piece set its own (by the id of the clip starting it).
-    pub seams: BTreeMap<String, i64>,
-}
-
-/// What a media's marker says it is, or None for any other file.
-pub fn cleaned_info(media: &Media) -> Option<Cleaned> {
-    let base = crate::house_rules::cleaned_info(media)?;
-    let note = &media
-        .markers
-        .iter()
-        .find(|marker| marker.name == MARK)?
-        .note;
-    let parsed: Value = serde_json::from_str(note).ok()?;
-    let seams = parsed
-        .object("seams")
-        .map(|seams| {
-            seams
-                .iter()
-                .filter_map(|(key, value)| {
-                    #[allow(clippy::cast_possible_truncation)]
-                    value
-                        .as_f64()
-                        .filter(|one| one.is_finite())
-                        .map(|one| (key.clone(), one.round() as i64))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    Some(Cleaned {
-        of: base.of,
-        stretches: base.stretches,
-        seams,
-    })
-}
-
 /// A cleaned file's marker.
 pub fn cleaned_marker(info: &Cleaned) -> Marker {
-    let mut note = Map::new();
-    note.insert("of".to_owned(), json!(info.of));
-    note.insert(
-        "stretches".to_owned(),
-        Value::Array(
-            info.stretches
-                .iter()
-                .map(|(from, to)| json!([from, to]))
-                .collect(),
-        ),
-    );
-    if !info.seams.is_empty() {
-        note.insert("seams".to_owned(), json!(info.seams));
-    }
     Marker {
         time: 0.0,
         name: MARK.to_owned(),
-        note: Value::Object(note).to_string(),
+        note: json!(info).to_string(),
     }
 }
 
@@ -282,6 +229,7 @@ pub fn move_to_cleaned(
     from: i64,
     to: i64,
 ) -> usize {
+    let held = merged(stretches);
     let places: Vec<(String, i64, i64)> = ids
         .iter()
         .filter_map(|id| {
@@ -292,7 +240,7 @@ pub fn move_to_cleaned(
                 return None;
             }
             let (start, end) = played_in(project, clip, from, to);
-            covers(stretches, start, end)
+            covers_merged(&held, start, end)
                 .then(|| (clip.track.clone(), clip.start.max(from), clip.end().min(to)))
         })
         .collect();
@@ -1949,5 +1897,21 @@ mod tests {
         }))
         .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(cleaned_info(&media), Some(info));
+        let mut old = media;
+        let mut note: Value = serde_json::from_str(&old.markers[0].note).unwrap();
+        note["seams"] = json!({"kept":5.6, "bad": "6"});
+        old.markers[0].note = note.to_string();
+        assert_eq!(
+            cleaned_info(&old).unwrap().seams,
+            BTreeMap::from([("kept".to_owned(), 6)])
+        );
+        note["seams"] = Value::Null;
+        old.markers[0].note = note.to_string();
+        let legacy = cleaned_info(&old).unwrap();
+        assert!(legacy.seams.is_empty());
+        assert!(!cleaned_marker(&legacy).note.contains("seams"));
+        note["stretches"] = json!([[5., 1.]]);
+        old.markers[0].note = note.to_string();
+        assert!(cleaned_info(&old).is_none());
     }
 }

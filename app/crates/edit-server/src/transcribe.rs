@@ -363,20 +363,14 @@ pub fn hears_all(heard: Option<&[[f64; 2]]>, uses: &[[f64; 2]]) -> bool {
     let Some(heard) = heard else {
         return true;
     };
-    let mut sorted: Vec<[f64; 2]> = heard.to_vec();
-    sorted.sort_by(|a, b| a[0].total_cmp(&b[0]));
-    let mut joined: Vec<[f64; 2]> = Vec::new();
-    for [a, b] in sorted {
-        match joined.last_mut() {
-            Some(last) if a <= last[1] + HEARD_GAP => last[1] = last[1].max(b),
-            _ => joined.push([a, b]),
-        }
-    }
+    let joined = crate::spans::heard(heard.to_vec(), HEARD_GAP);
     uses.iter().all(|[from, to]| {
-        to - from <= 2.0 * HEARD_SLACK
-            || joined
-                .iter()
-                .any(|[a, b]| *from >= a - HEARD_SLACK && *to <= b + HEARD_SLACK)
+        // Only the last span starting before this use can cover it.
+        let n = joined.partition_point(|[a, _]| *from >= a - HEARD_SLACK);
+        to - from <= 2. * HEARD_SLACK
+            || n.checked_sub(1)
+                .and_then(|i| joined.get(i))
+                .is_some_and(|[_, b]| *to <= b + HEARD_SLACK)
     })
 }
 
@@ -1941,6 +1935,14 @@ mod tests {
     #[test]
     fn heard_stretches_cover_uses() {
         assert!(hears_all(None, &[[0.0, 100.0]]));
+        let out_of_order = [[50., 65.], [3., 5.], [1., 10.], [12.25, 22.]];
+        assert!(hears_all(
+            Some(&out_of_order),
+            &[[49.75, 65.25], [0.75, 22.25]]
+        ));
+        assert!(!hears_all(Some(&out_of_order), &[[1., 22.26]]));
+        assert!(!hears_all(Some(&out_of_order), &[[21., 52.]]));
+        assert!(!hears_all(Some(&[]), &[[0., 1.]]));
         let heard = [[10.0, 20.0], [21.0, 30.0]];
         assert!(hears_all(Some(&heard), &[[12.0, 28.0]]));
         assert!(!hears_all(Some(&heard), &[[0.0, 15.0]]));

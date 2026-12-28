@@ -15,24 +15,8 @@ fn span_key(from: f64, to: f64) -> String {
 }
 
 fn spans(ranges: &[(f64, f64)]) -> Vec<(f64, f64)> {
-    // Merging a chain of nearby picks can exceed YouTube's ten-minute section limit.
-    // Split between picks so a requested scene never straddles two files.
-    let mut sorted = ranges.to_vec();
-    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut result = Vec::new();
-    let mut group = Vec::new();
-    for range in sorted {
-        group.push(range);
-        let merged = crate::script_import::spans(&group, f64::MAX);
-        if !matches!(merged.as_slice(), [(from,to)] if to - from <= 600.) {
-            group.pop();
-            result.extend(crate::script_import::spans(&group, f64::MAX));
-            group.clear();
-            group.push(range);
-        }
-    }
-    result.extend(crate::script_import::spans(&group, f64::MAX));
-    result
+    // YouTube limits each section to ten minutes including its handles.
+    crate::script_import::bounded_spans(ranges, f64::MAX, 600.)
 }
 
 async fn download(
@@ -319,6 +303,13 @@ mod tests {
         let picks = [(50., 60.), (10., 12.), (510., 520.)];
         assert_eq!(spans(&picks), crate::script_import::spans(&picks, f64::MAX));
         assert_eq!(spans(&picks), [(0., 70.), (500., 530.)]);
+    }
+    #[test]
+    fn ten_minutes_is_inclusive_and_first_picks_keep_their_order_after_padding() {
+        assert_eq!(spans(&[(470., 590.), (0., 440.), (30., 40.)]), [(0., 600.)]);
+        assert_eq!(spans(&[(8., 20.), (1., 610.)]), [(0., 620.), (0., 30.)]);
+        // Exactly two minutes of air after padding starts a new excerpt.
+        assert_eq!(spans(&[(1., 10.), (150., 160.)]), [(0., 20.), (140., 170.)]);
     }
     #[test]
     fn keys_are_milliseconds_and_ranges_are_bounded() {

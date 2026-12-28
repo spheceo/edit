@@ -456,21 +456,12 @@ pub fn every_overlap(project: &Project) -> String {
 
 /// The empty stretches of the timeline, between its first frame and its last clip's end (frames, in order).
 pub fn gaps_of(project: &Project) -> Vec<(i64, i64)> {
-    let mut spans: Vec<(i64, i64)> = project
+    let spans = project
         .clips
         .iter()
         .map(|clip| (clip.start, clip.end()))
         .collect();
-    spans.sort_unstable();
-    let mut out = Vec::new();
-    let mut reached = 0;
-    for (start, end) in spans {
-        if start > reached {
-            out.push((reached, start));
-        }
-        reached = reached.max(end);
-    }
-    out
+    crate::spans::uncovered(0, project.duration(), spans)
 }
 
 /// The empty stretch on `track` at `frame`; None on a clip or after its last.
@@ -520,15 +511,7 @@ pub fn close_marks(project: &mut Project, start: i64, end: i64) {
 
 /// Closes the spans `gone` left where nothing else plays: everything after each slides back. Returns frames closed.
 pub fn close_gaps(project: &mut Project, gone: &[(i64, i64)]) -> i64 {
-    let mut spans = gone.to_vec();
-    spans.sort_unstable();
-    let mut merged: Vec<(i64, i64)> = Vec::new();
-    for (start, end) in spans {
-        match merged.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => merged.push((start, end)),
-        }
-    }
+    let merged = crate::spans::frames(gone.to_vec(), 0);
     let mut closed = 0;
     for (start, end) in merged.into_iter().rev() {
         if project

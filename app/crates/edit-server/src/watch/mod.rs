@@ -143,14 +143,7 @@ pub fn stretches(uses: &[(f64, f64)], length: f64) -> Vec<(f64, f64)> {
         .filter(|(from, to)| to > from)
         .collect();
     padded.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut out: Vec<(f64, f64)> = Vec::new();
-    for (from, to) in padded {
-        match out.last_mut() {
-            Some(last) if from <= last.1 + JOIN => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
-        }
-    }
-    out
+    crate::spans::join_sorted(padded, f64::max, |end, start| start <= end + JOIN)
 }
 
 /// Windows of about four minutes tiling `from`..`to`, each ending in the longest pause near there so a turn is seldom

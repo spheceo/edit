@@ -175,6 +175,7 @@ pub mod sharpness;
 pub mod show_in;
 pub mod skills;
 pub mod slowed;
+mod spans;
 pub mod speaker_captions;
 pub mod speakers;
 pub mod stalls;

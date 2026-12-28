@@ -1258,13 +1258,8 @@ pub fn story_spans(project: &Project, start: i64, end: i64) -> Vec<(i64, i64)> {
         .filter(|(a, b)| b > a)
         .collect();
     clipped.sort_by_key(|span| span.0);
-    let mut joined: Vec<(i64, i64)> = Vec::new();
-    for (a, b) in clipped {
-        match joined.last_mut() {
-            Some(last) if a - last.1 < shortest => last.1 = last.1.max(b),
-            _ => joined.push((a, b)),
-        }
-    }
+    let mut joined =
+        crate::spans::join_sorted(clipped, i64::max, |end, start| start - end < shortest);
     joined.retain(|(a, b)| b - a >= shortest);
     joined
 }

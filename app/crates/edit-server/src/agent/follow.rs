@@ -8,16 +8,68 @@ use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
-use super::chat::{self, entry_json, failed_text, summarize_args, take_chars, Chat, Entry};
+use super::chat::{self, failed_text, summarize_args, take_chars, Chat, Entry};
 use crate::claude;
 
 /// A compaction under way or done: its chat line, and its size before and after (tokens).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Compaction {
     pub id: String,
     pub pre: Option<u64>,
     pub post: Option<u64>,
     pub open: bool,
+}
+
+#[derive(Debug)]
+enum Block {
+    Thinking,
+    Text { id: String, at: usize },
+}
+
+/// Keep the display row and the one policy decision needed for the reply.
+/// Full arguments can be large, and the stream no longer needs a JSON copy.
+#[derive(Debug)]
+struct Tool {
+    row: Entry,
+    keep: bool,
+}
+
+fn tool_name(block: &Value) -> String {
+    claude::tool_name(block.string("name").unwrap_or("tool"))
+}
+
+impl Tool {
+    fn start(id: &str, tool: String, args: &Value) -> Self {
+        let mut row = Entry::new(format!("claude-tool-{id}"), "tool", summarize_args(args))
+            .with_status("running");
+        row.detail = Some(chat::stable(args, true));
+        let keep = keeps_answer(&tool, args);
+        row.tool = Some(tool);
+        Self { row, keep }
+    }
+
+    fn finish(&self, block: &Value, failed: bool) -> Entry {
+        let mut entry = self
+            .row
+            .clone()
+            .with_status(if failed { "failed" } else { "done" });
+        if failed || self.keep {
+            let said = claude::result_text(block.child("content"));
+            if failed {
+                let why = failed_text(entry.tool.as_deref().unwrap_or_default(), &said);
+                let explanation = if why.is_empty() {
+                    "The tool failed"
+                } else {
+                    why
+                };
+                entry.text = take_chars(explanation, 300);
+            }
+            if self.keep && !said.is_empty() {
+                entry.result = Some(take_chars(&said, 4000));
+            }
+        }
+        entry
+    }
 }
 
 /// A turn's state as its messages come in.
@@ -26,17 +78,30 @@ pub struct ClaudeTurn {
     /// When it started (ms): its entries' ids are made from it.
     pub started: u64,
     /// The current model call's content blocks, by index: their kind and chat entry.
-    pub blocks: HashMap<i64, (String, Option<String>)>,
+    blocks: HashMap<i64, Block>,
     pub calls: u64,
     pub tools: u64,
     pub succeeded: usize,
-    /// Tool calls by their tool_use id: their entry, tool and arguments.
-    pub by_use_id: HashMap<String, (String, String, Value)>,
+    by_use_id: HashMap<String, Tool>,
     pub compaction: Option<Compaction>,
     pub compactions: u64,
 }
 
 impl ClaudeTurn {
+    fn compacting(&mut self) -> &mut Compaction {
+        if self.compaction.as_ref().is_some_and(|one| !one.open) {
+            self.compaction = None;
+        }
+        self.compaction.get_or_insert_with(|| {
+            self.compactions += 1;
+            Compaction {
+                id: format!("claude-compact-{}-{}", self.started, self.compactions),
+                open: true,
+                ..Compaction::default()
+            }
+        })
+    }
+
     pub fn new(started: u64) -> Self {
         Self {
             started,
@@ -68,27 +133,25 @@ fn compact_entry(compaction: &Compaction) -> Entry {
 
 /// Puts `given` in the chat (in place when it's there, its first time kept), and the event that says so.
 pub fn upsert(chat: &mut Chat, key: &str, given: Entry, now: u64) -> Value {
-    let saved = match chat.entries.iter_mut().find(|one| one.id == given.id) {
-        Some(existing) => {
-            let at = existing.at;
-            *existing = Entry {
-                at,
-                updated: now,
-                ..given
-            };
-            existing.clone()
-        }
-        None => {
-            let saved = Entry {
-                at: now,
-                updated: now,
-                ..given
-            };
-            chat.entries.push(saved.clone());
-            saved
-        }
-    };
-    agent_event(key, "entry", json!({ "entry": entry_json(&saved) }))
+    save_entry(chat, key, given, now).0
+}
+
+fn save_entry(chat: &mut Chat, key: &str, mut given: Entry, now: u64) -> (Value, usize) {
+    let at = chat
+        .entries
+        .iter()
+        .position(|one| one.id == given.id)
+        .unwrap_or(chat.entries.len());
+    let old = chat.entries.get_mut(at);
+    given.at = old.as_deref().map_or(now, |one| one.at);
+    given.updated = now;
+    let event = agent_event(key, "entry", json!({"entry":given}));
+    if let Some(old) = old {
+        *old = given;
+    } else {
+        chat.entries.push(given);
+    }
+    (event, at)
 }
 
 /// An agent event for chat `key`: `{type: "agent", project, event, …fields}`.
@@ -101,10 +164,6 @@ pub fn agent_event(key: &str, event: &str, fields: Value) -> Value {
     out.insert("project".into(), json!(key));
     out.insert("event".into(), json!(event));
     Value::Object(out)
-}
-
-fn number(value: Option<&Value>) -> u64 {
-    value.and_then(Value::as_u64).unwrap_or(0)
 }
 
 /// One of Claude Code's messages onto `chat` (whose key is `key`), `now` in ms.
@@ -125,87 +184,51 @@ pub fn on_message(
         "system" => system(chat, key, turn, message, now, &mut done),
         "stream_event" => stream(chat, key, turn, message, now, &mut done),
         "assistant" => {
-            // The finished call: each tool's whole arguments.
-            let blocks = message
+            for block in message
                 .child("message")
-                .array("content")
-                .cloned()
-                .unwrap_or_default();
-            for block in blocks {
-                if block.string("type") != Some("tool_use") {
-                    continue;
-                }
-                let Some(use_id) = block.string("id") else {
+                .items("content")
+                .iter()
+                .filter(|block| block.text("type") == "tool_use")
+            {
+                let Some(id) = block.string("id") else {
                     continue;
                 };
-                let (id, tool, _) = turn.by_use_id.get(use_id).cloned().unwrap_or_else(|| {
-                    (
-                        format!("claude-tool-{use_id}"),
-                        claude::tool_name(block.string("name").unwrap_or("tool")),
-                        json!({}),
-                    )
-                });
-                let args = block.get("input").cloned().unwrap_or_else(|| json!({}));
-                turn.by_use_id
-                    .insert(use_id.to_owned(), (id.clone(), tool.clone(), args.clone()));
-                if chat.entries.iter().any(|one| one.id == id && one.settled()) {
-                    continue;
+                let name = turn
+                    .by_use_id
+                    .get(id)
+                    .and_then(|known| known.row.tool.clone())
+                    .unwrap_or_else(|| tool_name(block));
+                let call = Tool::start(id, name, block.get("input").unwrap_or(&json!({})));
+                if !chat
+                    .entries
+                    .iter()
+                    .any(|one| one.id == call.row.id && one.settled())
+                {
+                    done.events.push(upsert(chat, key, call.row.clone(), now));
                 }
-                let mut entry =
-                    Entry::new(id, "tool", summarize_args(&args)).with_status("running");
-                entry.tool = Some(tool);
-                entry.detail = Some(chat::stable(&args, true));
-                done.events.push(upsert(chat, key, entry, now));
+                turn.by_use_id.insert(id.to_owned(), call);
             }
         }
         "user" => {
-            // Tool results.
-            let Some(blocks) = message.child("message").array("content").cloned() else {
+            let Some(blocks) = message.child("message").array("content") else {
                 return done;
             };
-            for block in blocks {
-                if block.string("type") != Some("tool_result") {
-                    continue;
-                }
-                let Some(use_id) = block.string("tool_use_id") else {
+            for block in blocks
+                .iter()
+                .filter(|one| one.text("type") == "tool_result")
+            {
+                let Some(tool) = block
+                    .string("tool_use_id")
+                    .and_then(|id| turn.by_use_id.get(id))
+                else {
                     continue;
                 };
-                let Some((id, tool, args)) = turn.by_use_id.get(use_id).cloned() else {
-                    continue;
-                };
-                let failed = block.boolean("is_error") == Some(true);
+                let failed = block.is_true("is_error");
                 if !failed {
                     turn.succeeded += 1;
                 }
-                let said = claude::result_text(block.child("content"));
-                let text = if failed {
-                    let why = failed_text(&tool, &said);
-                    take_chars(
-                        if why.is_empty() {
-                            "The tool failed"
-                        } else {
-                            &why
-                        },
-                        300,
-                    )
-                } else {
-                    summarize_args(&args)
-                };
-                let mut entry = Entry::new(id, "tool", text).with_status(if failed {
-                    "failed"
-                } else {
-                    "done"
-                });
-                entry.tool = Some(tool.clone());
-                entry.detail = Some(chat::stable(&args, true));
-                // A teaching call's whole answer is kept with it.
-                if keeps_answer(&tool, &args) {
-                    let answer = take_chars(&said, 4000);
-                    if !answer.is_empty() {
-                        entry.result = Some(answer);
-                    }
-                }
-                done.events.push(upsert(chat, key, entry, now));
+                done.events
+                    .push(upsert(chat, key, tool.finish(block, failed), now));
             }
             done.save = true;
         }
@@ -225,17 +248,16 @@ fn keeps_answer(tool: &str, args: &Value) -> bool {
         "teach_drafted",
         "forget",
     ];
-    let bare = |name: &str| name.rsplit("__").next().unwrap_or("").to_owned();
-    if TEACHING.contains(&bare(tool).as_str()) {
-        return true;
+    fn bare(name: &str) -> &str {
+        name.rsplit("__").next().unwrap_or_default()
     }
-    bare(tool) == "batch"
-        && args.array("calls").is_some_and(|calls| {
-            calls.iter().any(|call| {
-                call.string("tool")
-                    .is_some_and(|name| TEACHING.contains(&bare(name).as_str()))
-            })
-        })
+    let known = |name: &str| TEACHING.contains(&bare(name));
+    known(tool)
+        || (bare(tool) == "batch"
+            && args
+                .items("calls")
+                .iter()
+                .any(|call| call.string("tool").is_some_and(known)))
 }
 
 fn system(
@@ -247,10 +269,6 @@ fn system(
     done: &mut Done,
 ) {
     let subtype = message.text("subtype");
-    let compaction_id = |turn: &mut ClaudeTurn| {
-        turn.compactions += 1;
-        format!("claude-compact-{}-{}", turn.started, turn.compactions)
-    };
     match subtype {
         "init" => {
             if let Some(session) = message.string("session_id") {
@@ -262,66 +280,41 @@ fn system(
         }
         "status" if message.string("status") == Some("compacting") => {
             // Shown as it happens, then how much it took off.
-            if !turn.compaction.as_ref().is_some_and(|one| one.open) {
-                let id = compaction_id(turn);
-                turn.compaction = Some(Compaction {
-                    id,
-                    pre: None,
-                    post: None,
-                    open: true,
-                });
-            }
-            if let Some(compaction) = &turn.compaction {
-                let entry = Entry::new(compaction.id.clone(), "compact", "").with_status("running");
-                done.events.push(upsert(chat, key, entry, now));
-            }
+            let id = turn.compacting().id.clone();
+            let entry = Entry::new(id, "compact", "").with_status("running");
+            done.events.push(upsert(chat, key, entry, now));
         }
         "status"
             if turn.compaction.as_ref().is_some_and(|one| one.open)
                 && message.string("compact_result") == Some("failed") =>
         {
             if let Some(compaction) = turn.compaction.take() {
-                let said = message
-                    .string("compact_error")
-                    .map(|error| take_chars(error, 300))
-                    .unwrap_or_default();
+                let said = take_chars(message.text("compact_error"), 300);
                 let entry = Entry::new(compaction.id, "compact", said).with_status("failed");
                 done.events.push(upsert(chat, key, entry, now));
             }
         }
         "compact_boundary" => {
-            let meta = message.get("compact_metadata");
-            let pre = meta.and_then(|meta| meta.unsigned("pre_tokens"));
-            let post = meta.and_then(|meta| meta.unsigned("post_tokens"));
+            let meta = message.child("compact_metadata");
+            let pre = meta.unsigned("pre_tokens");
+            let post = meta.unsigned("post_tokens");
             done.log = Some(format!(
                 "{key}: Claude Code compacted the conversation ({} → {} tokens)",
                 pre.map_or_else(|| "?".to_owned(), |one| one.to_string()),
                 post.map_or_else(|| "?".to_owned(), |one| one.to_string())
             ));
-            if !turn.compaction.as_ref().is_some_and(|one| one.open) {
-                let id = compaction_id(turn);
-                turn.compaction = Some(Compaction {
-                    id,
-                    pre: None,
-                    post: None,
-                    open: true,
-                });
-            }
-            if let Some(compaction) = turn.compaction.as_mut() {
-                compaction.open = false;
-                compaction.pre = pre;
-                compaction.post = post;
-                let entry = compact_entry(compaction);
-                done.events.push(upsert(chat, key, entry, now));
-            }
+            let compaction = turn.compacting();
+            compaction.open = false;
+            compaction.pre = pre;
+            compaction.post = post;
+            done.events
+                .push(upsert(chat, key, compact_entry(compaction), now));
             done.save = true;
         }
         "api_retry" => {
             let said = message
                 .get("error")
-                .or_else(|| message.get("error_status"))
-                .cloned()
-                .unwrap_or(Value::Null);
+                .unwrap_or_else(|| message.child("error_status"));
             done.log = Some(format!("{key}: Claude's API asked for a retry: {said}"));
         }
         _ => {}
@@ -336,8 +329,7 @@ fn stream(
     now: u64,
     done: &mut Done,
 ) {
-    let empty = json!({});
-    let event = message.get("event").unwrap_or(&empty);
+    let event = message.child("event");
     let index = event.signed("index").unwrap_or(-1);
     match event.text("type") {
         "message_start" => {
@@ -346,14 +338,14 @@ fn stream(
             // A compaction that didn't say its size after: the first call after it reads that much.
             if let Some(compaction) = turn.compaction.as_mut() {
                 if !compaction.open && compaction.post.is_none() {
-                    let usage = event.child("message").get("usage");
+                    let usage = event.child("message").child("usage");
                     let read: u64 = [
                         "input_tokens",
                         "cache_creation_input_tokens",
                         "cache_read_input_tokens",
                     ]
                     .iter()
-                    .map(|name| number(usage.and_then(|usage| usage.get(*name))))
+                    .map(|name| usage.unsigned(name).unwrap_or(0))
                     .sum();
                     if read > 0 {
                         compaction.post = Some(read);
@@ -364,67 +356,69 @@ fn stream(
             }
         }
         "content_block_start" => {
-            let block = event.get("content_block").unwrap_or(&empty);
+            let block = event.child("content_block");
             match block.text("type") {
                 "text" => {
                     let id = format!("claude-{}-{}-{index}", turn.started, turn.calls);
-                    turn.blocks.insert(index, ("text".into(), Some(id.clone())));
-                    let text = block.text("text");
-                    done.events
-                        .push(upsert(chat, key, Entry::new(id, "assistant", text), now));
+                    let (event, at) = save_entry(
+                        chat,
+                        key,
+                        Entry::new(id.clone(), "assistant", block.text("text")),
+                        now,
+                    );
+                    turn.blocks.insert(index, Block::Text { id, at });
+                    done.events.push(event);
                 }
                 "thinking" | "redacted_thinking" => {
-                    turn.blocks.insert(index, ("thinking".into(), None));
+                    turn.blocks.insert(index, Block::Thinking);
                     done.events
-                        .push(agent_event(key, "thinking", json!({ "active": true })));
+                        .push(agent_event(key, "thinking", json!({"active":true})));
                 }
                 "tool_use" => {
-                    let Some(use_id) = block.string("id") else {
-                        return;
-                    };
-                    let id = format!("claude-tool-{use_id}");
-                    let tool = claude::tool_name(block.string("name").unwrap_or("tool"));
-                    turn.blocks.insert(index, ("tool".into(), Some(id.clone())));
+                    let Some(id) = block.string("id") else { return };
+                    let tool = Tool::start(id, tool_name(block), &json!({}));
+                    turn.blocks.remove(&index);
                     turn.tools += 1;
-                    turn.by_use_id
-                        .insert(use_id.to_owned(), (id.clone(), tool.clone(), json!({})));
-                    let mut entry = Entry::new(id, "tool", "").with_status("running");
-                    entry.tool = Some(tool);
-                    entry.detail = Some("{}".to_owned());
-                    done.events.push(upsert(chat, key, entry, now));
+                    done.events.push(upsert(chat, key, tool.row.clone(), now));
+                    turn.by_use_id.insert(id.to_owned(), tool);
                 }
                 _ => {}
             }
         }
         "content_block_delta" => {
-            let delta = event.get("delta").unwrap_or(&empty);
-            let Some((kind, Some(id))) = turn.blocks.get(&index) else {
+            let delta = event.child("delta");
+            let Some(Block::Text { id, at }) = turn.blocks.get(&index) else {
                 return;
             };
-            if kind != "text" || delta.string("type") != Some("text_delta") {
+            if delta.text("type") != "text_delta" {
                 return;
             }
             let Some(text) = delta.string("text") else {
                 return;
             };
-            if let Some(found) = chat.entries.iter_mut().find(|one| one.id == *id) {
+            // Most tokens belong to the same row. A chat can be reloaded
+            // during a turn, so trust its position only while the id matches.
+            if let Some(found) = chat.entries.get_mut(*at).filter(|one| one.id == *id) {
+                found.text.push_str(text);
+            } else if let Some(found) = chat.entries.iter_mut().find(|one| one.id == *id) {
                 found.text.push_str(text);
             }
             done.events
                 .push(agent_event(key, "delta", json!({ "id": id, "text": text })));
         }
         "content_block_stop" => match turn.blocks.get(&index) {
-            Some((kind, _)) if kind == "thinking" => {
+            Some(Block::Thinking) => {
                 done.events
                     .push(agent_event(key, "thinking", json!({ "active": false })));
             }
-            Some((kind, Some(id))) if kind == "text" => {
-                let id = id.clone();
-                if let Some(found) = chat.entries.iter().find(|one| one.id == id).cloned() {
+            Some(Block::Text { id, .. }) => {
+                if let Some(found) = chat.entries.iter_mut().find(|one| one.id == *id) {
                     if found.text.contains("![") {
                         done.pictures = Some(id.clone());
                     }
-                    done.events.push(upsert(chat, key, found, now));
+                    found.updated = now;
+                    done.events
+                        .push(agent_event(key, "entry", json!({"entry":found})));
                 }
                 done.save = true;
             }
@@ -484,6 +478,43 @@ mod tests {
         assert_eq!(chat.entries[1].text, "detail: full");
         assert_eq!(turn.tools, 1);
         assert_eq!(turn.succeeded, 1);
+    }
+
+    #[test]
+    fn streaming_finds_its_entry_again_after_a_reload_and_keeps_teaching_replies() {
+        let mut chat = Chat::default();
+        let mut turn = ClaudeTurn::new(5);
+        let stream = |event: Value| json!({"type":"stream_event","event":event});
+        let start = stream(
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":"one"}}),
+        );
+        on_message(&mut chat, "p", &mut turn, &start, 10);
+        chat.entries
+            .insert(0, Entry::new("other".to_owned(), "user", "Another message"));
+        let delta = stream(
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" two"}}),
+        );
+        on_message(&mut chat, "p", &mut turn, &delta, 11);
+        let stop = stream(json!({"type":"content_block_stop","index":1}));
+        assert!(on_message(&mut chat, "p", &mut turn, &stop, 12).save);
+        assert_eq!(chat.entries[0].text, "Another message");
+        assert_eq!(chat.entries[1].text, "one two");
+        assert_eq!((chat.entries[1].at, chat.entries[1].updated), (10, 12));
+        let batch = json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"b","name":"mcp__edit__batch","input":{"calls":[{"tool":"remember"}]}}]}});
+        let answer = json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b","is_error":true,"content":"First saved.\nSecond failed."}]}});
+        on_message(&mut chat, "p", &mut turn, &batch, 13);
+        on_message(&mut chat, "p", &mut turn, &answer, 14);
+        assert!(on_message(&mut chat, "p", &mut turn, &batch, 15)
+            .events
+            .is_empty());
+        let entry = &chat.entries[2];
+        assert_eq!(entry.text, "Second failed.");
+        assert_eq!(
+            entry.result.as_deref(),
+            Some("First saved.\nSecond failed.")
+        );
+        assert_eq!(entry.status.as_deref(), Some("failed"));
+        assert_eq!((entry.at, entry.updated), (13, 14));
     }
 
     #[test]

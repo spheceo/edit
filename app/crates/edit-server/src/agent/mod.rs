@@ -907,12 +907,12 @@ pub async fn chat_json(app: &Arc<App>, key: &str) -> Value {
         return json!({});
     };
     json!({
-        "entries": chat.entries.iter().map(chat::entry_json).collect::<Vec<_>>(),
+        "entries": chat.entries,
         "running": chat.running,
         "model": chat.model,
         "effort": chat.effort,
         "model_name": models::name_of(chat.model.as_deref().unwrap_or(&fallback)),
-        "queue": chat.queue_json(),
+        "queue": chat.queue,
     })
 }
 
@@ -1536,14 +1536,11 @@ fn queue_changed(app: &Arc<App>, key: &str) {
 }
 
 fn emit_queue(app: &App, key: &str) {
-    let queue = {
+    let fields = {
         let mut state = app.agent.state.lock();
-        chat_mut(&mut state, app, key).queue_json()
+        json!({"queue":chat_mut(&mut state,app,key).queue})
     };
-    emit(
-        app,
-        vec![agent_event(key, "queue", json!({ "queue": queue }))],
-    );
+    emit(app, vec![agent_event(key, "queue", fields)]);
 }
 
 /// Sends a turn (agent.ts `sendTurn`): queued while one runs, else started and followed in the background.

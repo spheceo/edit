@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use edit_core::{Project, ScriptBlock};
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 /// A file attached to a person's message (chat_attachments.ts).
@@ -217,10 +217,10 @@ impl Queued {
 
 /// A saved chat's queue: what can't be read is left out (it never refuses the chat).
 fn read_queue(value: Option<&Value>) -> Vec<Queued> {
-    let Some(list) = value.and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    list.iter()
+    value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
         .filter_map(|one| {
             let given = one.as_object()?;
             let id = given.string("id")?;
@@ -234,7 +234,7 @@ fn read_queue(value: Option<&Value>) -> Vec<Queued> {
                 model: given.owned_string("model"),
                 effort: given.owned_string("effort"),
                 send_id: given.owned_string("send_id"),
-                before_export: given.get("before_export") == Some(&Value::Bool(true)),
+                before_export: given.is_true("before_export"),
             })
         })
         .collect()
@@ -461,14 +461,6 @@ impl Chat {
         .unwrap_or_default()
     }
 
-    /// The queue as it's sent: each message's fields, keys sorted (the Bun server's `sorted`).
-    pub fn queue_json(&self) -> Vec<Value> {
-        self.queue
-            .iter()
-            .map(|one| serde_json::to_value(one).unwrap_or(Value::Null))
-            .collect()
-    }
-
     /// The last person's message's id.
     pub fn last_user(&self) -> Option<&Entry> {
         self.entries.iter().rev().find(|one| one.kind == "user")
@@ -490,12 +482,8 @@ pub fn read_chat(text: &str) -> Result<Chat, String> {
     };
     let mut chat = Chat {
         thread: option("thread")?,
-        provider: match option("provider")?.as_deref() {
-            Some("claude") => Some("claude".to_owned()),
-            Some("opencode") => Some("opencode".to_owned()),
-            Some("codex") => Some("codex".to_owned()),
-            _ => None,
-        },
+        provider: option("provider")?
+            .filter(|name| matches!(name.as_str(), "claude" | "opencode" | "codex")),
         model: option("model")?,
         effort: option("effort")?,
         tools: ToolSchema::read(given.get("tools")),
@@ -506,10 +494,10 @@ pub fn read_chat(text: &str) -> Result<Chat, String> {
         let list = entries
             .as_array()
             .ok_or("entries: invalid type, expected a sequence")?;
-        let mut used: std::collections::HashSet<String> = list
-            .iter()
-            .filter_map(|one| one.get("id")?.as_str().map(str::to_owned))
-            .collect();
+        // Only legacy synced transcripts need a collision check. Different
+        // row numbers cannot produce the same fallback id.
+        let mut used = None;
+        chat.entries.reserve(list.len());
         for (index, item) in list.iter().enumerate() {
             let fields = item
                 .as_object()
@@ -522,8 +510,13 @@ pub fn read_chat(text: &str) -> Result<Chat, String> {
                     && matches!(fields.string("kind"), Some("user" | "assistant"))
                     && fields.get("text").is_some_and(Value::is_string) =>
                 {
+                    let ids = used.get_or_insert_with(|| {
+                        list.iter()
+                            .filter_map(|one| one.string("id"))
+                            .collect::<std::collections::HashSet<_>>()
+                    });
                     let mut id = format!("legacy-{index}");
-                    while !used.insert(id.clone()) {
+                    while ids.contains(id.as_str()) {
                         id.push('_');
                     }
                     id
@@ -549,11 +542,6 @@ pub fn read_chat(text: &str) -> Result<Chat, String> {
         }
     }
     Ok(chat)
-}
-
-/// An entry as the page and the events get it: its keys sorted (the Bun server's `sorted`).
-pub fn entry_json(entry: &Entry) -> Value {
-    serde_json::to_value(entry).unwrap_or(Value::Null)
 }
 
 // ------------------------------------------------------------------------------------- a new conversation's words
@@ -752,29 +740,36 @@ pub fn summarize_args(args: &Value) -> String {
     let Some(object) = args.as_object() else {
         return String::new();
     };
-    let mut keys: Vec<&String> = object.keys().filter(|key| *key != "project_id").collect();
-    keys.sort();
-    let text: Vec<String> = keys
-        .into_iter()
-        .map(|key| {
-            let shown = match object.get(key) {
-                Some(Value::String(text)) => text.clone(),
-                Some(other) => stable(other, false),
-                None => "null".to_owned(),
-            };
-            format!("{key}: {}", edit_formats::prefix(&shown, 60))
-        })
-        .collect();
-    let joined = text.join(" · ");
-    ellipsize(joined, 140, 140)
+    // The same sorted map that stable() writes. A long string needs only
+    // its first 60 characters, and later fields may never be visible.
+    let mut line = String::new();
+    for (key, value) in object.iter().filter(|(key, _)| *key != "project_id") {
+        if !line.is_empty() {
+            line.push_str(" · ");
+        }
+        line.push_str(key);
+        line.push_str(": ");
+        let other;
+        let shown = if let Some(text) = value.as_str() {
+            text
+        } else {
+            other = stable(value, false);
+            &other
+        };
+        line.push_str(edit_formats::prefix(shown, 60));
+        if line.len() > 140 && line.chars().nth(140).is_some() {
+            break;
+        }
+    }
+    ellipsize(line, 140, 140)
 }
 
 /// What a failed call's line says: its error, or a batch's summary (its last line).
-pub fn failed_text(tool: &str, said: &str) -> String {
+pub fn failed_text<'a>(tool: &str, said: &'a str) -> &'a str {
     if tool == "batch" || tool.ends_with("__batch") {
-        said.trim_end().lines().last().unwrap_or(said).to_owned()
+        said.trim_end().lines().next_back().unwrap_or(said)
     } else {
-        said.to_owned()
+        said
     }
 }
 
@@ -810,11 +805,6 @@ pub fn edit_tool_missing(message: &Value, succeeded: usize) -> bool {
                         .contains("no such tool available")
             })
         })
-}
-
-/// The sorted object for `map`.
-pub fn object(map: Map<String, Value>) -> Value {
-    Value::Object(map)
 }
 
 #[cfg(test)]

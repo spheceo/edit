@@ -681,6 +681,9 @@ pub async fn call(
         .map(|(old, now)| format!("{old} was replaced by {now}; used {now}"))
         .join_text("; ");
     if caller.in_app {
+        if matches!(name, "export" | "share_for_review") && app.agent.unread_revisions(&project) {
+            return Err("More revisions are queued from the pause. Finish the current change and end this turn so the next request runs before exporting or sharing.".into());
+        }
         if let Some((_, kind)) = CANCELLABLE_BY_TOOL.iter().find(|(tool, _)| *tool == name) {
             if app
                 .jobs

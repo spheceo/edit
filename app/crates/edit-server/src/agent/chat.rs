@@ -199,6 +199,9 @@ pub struct Queued {
     pub effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub send_id: Option<String>,
+    /// Still unread at resume. Persist with the item so a restart cannot let an earlier turn publish past it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) before_export: bool,
 }
 
 impl Queued {
@@ -231,6 +234,7 @@ fn read_queue(value: Option<&Value>) -> Vec<Queued> {
                 model: given.owned_string("model"),
                 effort: given.owned_string("effort"),
                 send_id: given.owned_string("send_id"),
+                before_export: given.get("before_export") == Some(&Value::Bool(true)),
             })
         })
         .collect()
@@ -879,6 +883,8 @@ mod tests {
         assert_eq!(back.entries, chat.entries);
         assert_eq!(back.queue, chat.queue);
         assert_eq!(back.thread.as_deref(), Some("t1"));
+        chat.queue[0].before_export = true;
+        assert_eq!(read_chat(&chat.snapshot(100)).unwrap().queue, chat.queue);
     }
 
     #[test]

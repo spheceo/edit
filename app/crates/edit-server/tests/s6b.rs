@@ -947,6 +947,78 @@ async fn pause_resume_cancel_and_stop() {
     live.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_reads_queued_revisions_before_returning_to_an_old_export() {
+    if !python() {
+        return;
+    }
+    let home = Home::new();
+    let live = Live::start(&home, |_| {}).await;
+    let id = live.project("Queued revisions").await;
+    let root = format!("/api/projects/{id}/agent");
+    let original = "[slow 3] export and share the cut";
+    live.say(&id, original).await;
+    live.until_log("the original request", |log| {
+        log.iter().any(|l| l["prompt"].is_string())
+    })
+    .await;
+    live.post(&format!("{root}/pause"), json!({})).await;
+    live.idle(&id).await;
+    let revision = "[slow 2] replace the intro sound";
+    let later = "fix the outro title";
+    let item = json!({"text":revision,"send_id":"intro-1","playhead":"42.5"});
+    let first = live.post(&root, item.clone()).await;
+    assert_eq!(first["queued"]["send_id"], "intro-1");
+    assert_eq!(live.say(&id, later).await["queued"]["text"], later);
+    assert_eq!(live.prompts().len(), 1);
+
+    live.post(&format!("{root}/resume"), json!({})).await;
+    live.until_chat(&id, "the first revision to start", |chat| {
+        running(chat) && user_texts(chat).last().is_some_and(|text| text == revision)
+    })
+    .await;
+    for name in ["export", "share_for_review"] {
+        let result = edit_server::mcp::call(
+            &live.app,
+            name,
+            json!({}),
+            Some(id.clone()),
+            edit_server::mcp::Caller::in_app(),
+        )
+        .await;
+        let message = result.unwrap_err().message();
+        assert!(
+            message.contains("revisions are queued"),
+            "{name}: {message}"
+        );
+    }
+    let chat = live
+        .until_chat(&id, "the queued edits to finish", |chat| {
+            !running(chat)
+                && user_texts(chat).len() >= 3
+                && chat["queue"].as_array().is_none_or(Vec::is_empty)
+        })
+        .await;
+    let log = live.log();
+    let prompts = live.prompts();
+    let retried = live.post(&root, item).await;
+    live.stop().await;
+    assert_eq!(
+        prompts.len(),
+        3,
+        "an automatic replay ran before the requested edits: {prompts:?}"
+    );
+    assert!(prompts[1].contains(revision), "{prompts:?}");
+    assert!(prompts[2].contains(later), "{prompts:?}");
+    assert_eq!(user_texts(&chat), [original, revision, later]);
+    assert!(retried["queued"].is_null());
+    let session = log
+        .iter()
+        .find_map(|line| line["session"].as_str())
+        .unwrap();
+    assert_eq!(flag(&starts(&log)[1], "--resume"), Some(session));
+}
+
 /// Paused while its footage still comes in: its first message and what Edit sends by itself wait for the resume (#246).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nothing_starts_on_a_paused_project_until_its_resumed() {

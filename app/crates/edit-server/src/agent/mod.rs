@@ -605,6 +605,14 @@ impl Agents {
         })
     }
 
+    pub(crate) fn unread_revisions(&self, project: &str) -> bool {
+        self.state
+            .lock()
+            .chats
+            .get(project)
+            .is_some_and(|chat| chat.queue.iter().any(|one| one.before_export))
+    }
+
     /// Whether a project's agent work is paused (#134).
     pub fn paused(&self, project: &str) -> bool {
         self.state.lock().paused.contains(project)
@@ -2708,21 +2716,15 @@ fn turn_ended(app: &Arc<App>, key: &str, error: Option<String>) {
             std::mem::take(&mut chat_mut(&mut state, app, key).queue)
         };
         reset(app, key);
-        if !waiting.is_empty() {
-            {
-                let mut state = app.agent.state.lock();
-                chat_mut(&mut state, app, key).queue = waiting;
-            }
-            queue_changed(app, key);
-            if error.is_none() && !halted {
-                send_queued(app, key);
-            }
+        if waiting.is_empty() {
+            return;
         }
-        return;
+        chat_mut(&mut app.agent.state.lock(), app, key).queue = waiting;
+        queue_changed(app, key);
     }
     // Only a turn that ended as it should sends the queue on.
     if error.is_none() && !halted {
-        send_queued(app, key);
+        send_queued(app, key, false);
     }
 }
 
@@ -2895,20 +2897,25 @@ fn unqueue(app: &Arc<App>, key: &str, id: &str) -> Option<Queued> {
     Some(item)
 }
 
-/// A turn that ended as it should: the queue's first message goes as the next turn. False when nothing's queued.
-fn send_queued(app: &Arc<App>, key: &str) -> bool {
+/// One queued message per turn preserves the model, attachments and playhead it was sent with.
+fn send_queued(app: &Arc<App>, key: &str, resuming: bool) -> bool {
     // Taken out and counted as running until it starts, under one lock: no restart lands in the gap, and a wait
     // reading between the two never finds its message neither queued nor starting (and ends, saying it was taken out).
     let next = {
         let mut state = app.agent.state.lock();
         let queue = &mut chat_mut(&mut state, app, key).queue;
-        let next = (!queue.is_empty()).then(|| queue.remove(0));
-        if next.is_some() {
-            state.queued.insert(key.to_owned());
+        if resuming {
+            for item in queue.iter_mut() {
+                item.before_export = true;
+            }
         }
+        if queue.is_empty() {
+            return false;
+        }
+        let next = queue.remove(0);
+        state.queued.insert(key.to_owned());
         next
     };
-    let Some(next) = next else { return false };
     queue_changed(app, key);
     let (app, key) = (Arc::clone(app), key.to_owned());
     tokio::spawn(async move {
@@ -3118,7 +3125,7 @@ pub async fn pause(app: &Arc<App>, key: &str) -> Result<(), String> {
     app.effects.renders.until_parked(root).await
 }
 
-/// Resume a paused project: a new turn on the same conversation, told what it was doing.
+/// Resume on the same conversation. Read requests made during the pause before returning to old work.
 pub async fn resume(app: &Arc<App>, key: &str) -> Result<(), String> {
     crate::reject_if(!unpause(app, project_of(key)), "the agent isn't paused")?;
     carry_on_chat(app, key).await
@@ -3154,17 +3161,16 @@ fn unpause(app: &App, project: &str) -> bool {
 
 async fn carry_on_chat(app: &Arc<App>, key: &str) -> Result<(), String> {
     ensure_loaded(app, key).await;
+    if send_queued(app, key, true) {
+        return Ok(());
+    }
     let last = {
         let mut state = app.agent.state.lock();
         chat_mut(&mut state, app, key)
             .last_user()
             .map(|one| one.text.clone())
     };
-    // Paused before its first turn: what was sent meanwhile goes now, and a first message goes by itself.
-    let Some(last) = last else {
-        send_queued(app, key);
-        return Ok(());
-    };
+    let Some(last) = last else { return Ok(()) };
     send_turn(
         app,
         key,

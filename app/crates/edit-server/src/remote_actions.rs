@@ -112,56 +112,34 @@ pub fn self_check(app: &App) -> Vec<String> {
 
 /// Group imports waiting on the same resource so a machine report can explain the whole queue.
 pub fn waiting_by_itself(app: &App) -> Vec<String> {
-    let waiting: Vec<_> = app
-        .jobs
-        .list()
-        .into_iter()
-        .filter(|job| {
-            job.state == crate::jobs::State::Waiting && (job.kind == "case" || job.kind == "script")
-        })
-        .collect();
-    let on = |what: &str| {
-        waiting
-            .iter()
-            .filter(|job| job.args.string("waiting_on") == Some(what))
-            .count()
-    };
-    let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+    let jobs = app.jobs.snapshot();
+    let mut counts = std::collections::HashMap::new();
+    for job in jobs.iter() {
+        if job.state == crate::jobs::State::Waiting
+            && matches!(job.kind.as_str(), "case" | "script")
+        {
+            *counts.entry(job.args.text("waiting_on")).or_insert(0usize) += 1;
+        }
+    }
     let mut out = Vec::new();
-    let room = on("room");
-    if room > 0 {
-        out.push(format!(
-            "{} waiting for disk space. Edit checks again automatically.",
-            plural(room, "import")
-        ));
-    }
-    let credit = on("quota");
-    if credit > 0 {
-        out.push(format!(
-            "The transcription plan is out of credit: {} waiting (top it up for the team; Edit tries again by itself).",
-            plural(credit, "import")
-        ));
-    }
-    let voice = on("voice");
-    if voice > 0 {
-        out.push(format!(
-            "ElevenLabs is out of voice credit: {} waiting (top it up for the team; Edit tries again by itself).",
-            plural(voice, "voice-over")
-        ));
-    }
-    let drive = on("drive");
-    if drive > 0 {
-        out.push(format!(
-            "Google Drive's download limit: {} waiting (Edit tries again by itself, or replace the file with a copy's link).",
-            plural(drive, "import")
-        ));
-    }
-    let encoder = on("encoder");
-    if encoder > 0 {
-        out.push(format!(
-            "{} waiting for the hardware encoder (an export holds it): they carry on when it's free.",
-            plural(encoder, "import")
-        ));
+    for reason in ["room", "quota", "voice", "drive", "encoder"] {
+        let Some(&count) = counts.get(reason) else {
+            continue;
+        };
+        let job = if reason == "voice" {
+            "voice-over"
+        } else {
+            "import"
+        };
+        let label = format!("{count} {job}{}", if count == 1 { "" } else { "s" });
+        out.push(match reason {
+            "room" => format!("{label} waiting for disk space. Edit checks again automatically."),
+            "quota" => format!("The transcription plan is out of credit: {label} waiting (top it up for the team; Edit tries again by itself)."),
+            "voice" => format!("ElevenLabs is out of voice credit: {label} waiting (top it up for the team; Edit tries again by itself)."),
+            "drive" => format!("Google Drive's download limit: {label} waiting (Edit tries again by itself, or replace the file with a copy's link)."),
+            "encoder" => format!("{label} waiting for the hardware encoder (an export holds it): they carry on when it's free."),
+            _ => continue,
+        });
     }
     out
 }

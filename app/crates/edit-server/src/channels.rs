@@ -856,33 +856,13 @@ pub fn style_values() -> String {
 
 /// The work on edit `id` that holds a move, in words (busy.ts `workFor`): jobs in the table and a running export.
 pub fn work_for(app: &App, id: &str) -> Vec<String> {
-    let mut said: Vec<String> = Vec::new();
-    for job in app.jobs.list() {
-        if job.project == id && job.live() {
-            let words = match job.kind.as_str() {
-                "export" => "an export",
-                "archive" => "an export going up to the cloud",
-                "drive" => "an upload to Drive",
-                "smooth" => "smoothing",
-                "watch" => "a watch",
-                "upload" => "an upload",
-                "map" => "a map shot",
-                "case" | "footage" | "media" => "a footage import",
-                "full" => "a share's full-quality file",
-                "share" => "a share",
-                "fix" => "a feedback fix",
-                "turn" => "an agent turn",
-                "idea" => "Claude on an idea",
-                "thumbnail" => "Claude on a thumbnail",
-                "playback" => "a smooth playback render",
-                "clean" => "cleaning overlays",
-                "script" | "missing" => "a script's import",
-                "hunt" => "a script's footage search",
-                _ => "work",
-            };
-            said.push(words.to_owned());
-        }
-    }
+    let mut said: Vec<String> = app
+        .jobs
+        .snapshot()
+        .iter()
+        .filter(|job| job.project == id && job.live())
+        .map(|job| job.busy_word().unwrap_or("work").to_owned())
+        .collect();
     if app.exports.running().iter().any(|running| running == id) {
         said.push("an export".to_owned());
     }

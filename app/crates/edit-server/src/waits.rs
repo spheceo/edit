@@ -833,39 +833,13 @@ pub(crate) fn running(app: &App, wait_for_uploads: bool) -> Vec<String> {
         if !wait_for_uploads && job.transfer_file().is_some() {
             continue;
         }
-        if let Some(word) = busy_word(&job.kind) {
+        if let Some(word) = job.busy_word() {
             said.push(word.to_owned());
         }
     }
     let mut seen = HashSet::new();
     said.retain(|one| !one.is_empty() && seen.insert(one.clone()));
     said
-}
-
-/// Each kind of table row, in a word (busy.ts `WORDS`).
-fn busy_word(kind: &str) -> Option<&'static str> {
-    Some(match kind {
-        "export" => "an export",
-        "archive" => "an export going up to the cloud",
-        "drive" => "an upload to Drive",
-        "smooth" => "smoothing",
-        "watch" => "a watch",
-        "upload" => "an upload",
-        "map" => "a map shot",
-        "case" | "footage" | "media" => "a footage import",
-        "full" => "a share's full-quality file",
-        "share" => "a share",
-        "fix" => "a feedback fix",
-        "turn" => "an agent turn",
-        "idea" => "Claude on an idea",
-        "thumbnail" => "Claude on a thumbnail",
-        "playback" => "a smooth playback render",
-        "clean" => "cleaning overlays",
-        "writer" => "Claude on a script",
-        "script" | "missing" => "a script's import",
-        "hunt" => "a script's footage search",
-        _ => return None,
-    })
 }
 
 fn share_said(replaced: bool, unchanged: bool) -> &'static str {

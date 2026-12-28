@@ -185,6 +185,32 @@ pub struct Job {
 }
 
 impl Job {
+    /// The same name in an idle check and the list of work holding up a move.
+    pub(crate) fn busy_word(&self) -> Option<&'static str> {
+        Some(match self.kind.as_str() {
+            "export" => "an export",
+            "archive" => "an export going up to the cloud",
+            "drive" => "an upload to Drive",
+            "smooth" => "smoothing",
+            "watch" => "a watch",
+            "upload" => "an upload",
+            "map" => "a map shot",
+            "case" | "footage" | "media" => "a footage import",
+            "full" => "a share's full-quality file",
+            "share" => "a share",
+            "fix" => "a feedback fix",
+            "turn" => "an agent turn",
+            "idea" => "Claude on an idea",
+            "thumbnail" => "Claude on a thumbnail",
+            "playback" => "a smooth playback render",
+            "clean" => "cleaning overlays",
+            "writer" => "Claude on a script",
+            "script" | "missing" => "a script's import",
+            "hunt" => "a script's footage search",
+            _ => return None,
+        })
+    }
+
     /// A saved transfer has both the source to reopen and the destination to resume.
     pub(crate) fn transfer_file(&self) -> Option<&str> {
         let (file, name, key) = match self.kind.as_str() {

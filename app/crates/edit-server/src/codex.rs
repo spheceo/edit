@@ -19,17 +19,16 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::provider_process::{Input, Messages};
-use crate::provider_process::{Process, Totals};
+use crate::provider_process::{Output, Process, Totals};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::claude;
 use crate::diag;
-use crate::files::now_ms;
 
 /// The one Codex model Edit offers in an edit chat, fixed at low reasoning.
 pub const MODEL: &str = "codex/gpt-6.3-astra";
@@ -143,17 +142,13 @@ pub struct Session {
     options: Options,
     media: Option<Arc<dyn media::Tools>>,
     pub(crate) process: Process,
-    events: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
-    sender: mpsc::UnboundedSender<Value>,
-    pending: Mutex<std::collections::VecDeque<Value>>,
+    output: tokio::sync::Mutex<Output<Translator>>,
+    sender: mpsc::WeakUnboundedSender<Value>,
     waiting: PendingRequests,
     next_id: AtomicU64,
-    translator: Mutex<Translator>,
     thread_id: Arc<Mutex<Option<String>>>,
     turn_id: Arc<Mutex<Option<String>>>,
-    finished: AtomicBool,
     interrupted: AtomicBool,
-    started: Instant,
 }
 
 impl Session {
@@ -210,17 +205,13 @@ impl Session {
             options: options.clone(),
             media,
             process,
-            events: tokio::sync::Mutex::new(receiver),
-            sender,
-            pending: Mutex::default(),
+            output: Output::new(receiver, translator).into(),
+            sender: sender.downgrade(),
             waiting,
             next_id: AtomicU64::new(1),
-            translator: Mutex::new(translator),
             thread_id,
             turn_id,
-            finished: AtomicBool::new(false),
             interrupted: AtomicBool::new(false),
-            started: Instant::now(),
         }))
     }
 
@@ -259,9 +250,9 @@ impl Session {
 
     /// Queues an error result for the turn (the handshake failed, or it timed out).
     pub fn fail(&self, message: &str) {
-        let _ = self
-            .sender
-            .send(json!({ "method": "edit/error", "params": { "message": message } }));
+        if let Some(sender) = self.sender.upgrade() {
+            let _ = sender.send(json!({"method":"edit/error","params":{"message":message}}));
+        }
     }
 
     async fn handshake_and_turn(&self, text: &str) -> Result<(), String> {
@@ -412,41 +403,17 @@ impl Session {
 
     /// The next Claude-like stream message, or `None` once the run ended and its result was delivered.
     pub async fn next(&self) -> Option<Value> {
-        if let Some(next) = self.pending.lock().pop_front() {
-            return Some(next);
-        }
-        let mut events = self.events.lock().await;
-        loop {
-            let Some(event) = events.recv().await else {
-                return self.finish_result();
-            };
-            if event.string("method") == Some("edit/eof") {
-                return self.finish_result();
-            }
-            let messages = self.translator.lock().on_event(event, now_ms());
-            if !messages.is_empty() {
-                let mut queue = self.pending.lock();
-                let mut messages = messages.into_iter();
-                let first = messages.next()?;
-                queue.extend(messages);
-                return Some(first);
-            }
-        }
-    }
-
-    /// The run's final `result` message, once, and `None` afterwards.
-    fn finish_result(&self) -> Option<Value> {
-        if self.finished.swap(true, Ordering::AcqRel) {
-            return None;
-        }
-        let stderr = self.process.stderr();
-        let interrupted = self.interrupted.load(Ordering::Acquire);
-        let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let messages = self.translator.lock().finish(interrupted, &stderr, elapsed);
-        let mut messages = messages.into_iter();
-        let first = messages.next();
-        self.pending.lock().extend(messages);
-        first
+        self.output
+            .lock()
+            .await
+            .next(Translator::on_event, async |translator, elapsed| {
+                translator.finish(
+                    self.interrupted.load(Ordering::Acquire),
+                    &self.process.stderr(),
+                    elapsed,
+                )
+            })
+            .await
     }
 
     /// Stops the turn: asks Codex to interrupt it, then kills its process group and waits up to `time` for exit.
@@ -537,8 +504,6 @@ async fn read_events(
     for (_, waiter) in pending.drain() {
         let _ = waiter.send(Err("Codex closed".to_owned()));
     }
-    drop(pending);
-    let _ = sender.send(json!({ "method": "edit/eof" }));
 }
 
 /// A thread's config with Edit's server on and every other MCP server and app off (`inherited` is `config/read`'s).
@@ -734,7 +699,7 @@ impl Translator {
         }));
     }
 
-    fn on_event(&mut self, event: Value, _now: u64) -> Vec<Value> {
+    fn on_event(&mut self, event: Value) -> Vec<Value> {
         if self.finished {
             return Vec::new();
         }
@@ -1163,10 +1128,7 @@ fn tool_result(item: &Value) -> (bool, String) {
     }
 }
 
-/// The result's own error, as the chat says it.
-pub fn result_error(result: &Value) -> Option<String> {
-    claude::result_error(result)
-}
+pub use crate::claude::result_error;
 
 #[cfg(test)]
 mod tests {
@@ -1183,48 +1145,33 @@ mod tests {
     fn codex_events_read_as_claude_messages() {
         let mut t = translator();
         let mut out = Vec::new();
-        out.extend(t.on_event(
-            json!({
-                "method": "item/started",
-                "params": { "item": { "type": "agentMessage", "id": "msg_1", "text": "" } },
-            }),
-            1,
-        ));
-        out.extend(t.on_event(
-            json!({
-                "method": "item/agentMessage/delta",
-                "params": { "itemId": "msg_1", "delta": "Hello" },
-            }),
-            2,
-        ));
-        out.extend(t.on_event(
-            json!({
-                "method": "item/completed",
-                "params": { "item": { "type": "agentMessage", "id": "msg_1", "text": "Hello" } },
-            }),
-            3,
-        ));
-        out.extend(t.on_event(
-            json!({
-                "method": "item/started",
-                "params": { "item": {
-                    "type": "mcpToolCall", "id": "call_1", "server": "edit", "tool": "get_edit_context",
-                    "arguments": { "detail": "full" }, "status": "inProgress",
-                } },
-            }),
-            4,
-        ));
-        out.extend(t.on_event(
-            json!({
-                "method": "item/completed",
-                "params": { "item": {
-                    "type": "mcpToolCall", "id": "call_1", "server": "edit", "tool": "get_edit_context",
-                    "arguments": { "detail": "full" }, "status": "completed",
-                    "result": { "content": [{ "type": "text", "text": "ok" }] },
-                } },
-            }),
-            5,
-        ));
+        out.extend(t.on_event(json!({
+            "method": "item/started",
+            "params": { "item": { "type": "agentMessage", "id": "msg_1", "text": "" } },
+        })));
+        out.extend(t.on_event(json!({
+            "method": "item/agentMessage/delta",
+            "params": { "itemId": "msg_1", "delta": "Hello" },
+        })));
+        out.extend(t.on_event(json!({
+            "method": "item/completed",
+            "params": { "item": { "type": "agentMessage", "id": "msg_1", "text": "Hello" } },
+        })));
+        out.extend(t.on_event(json!({
+            "method": "item/started",
+            "params": { "item": {
+                "type": "mcpToolCall", "id": "call_1", "server": "edit", "tool": "get_edit_context",
+                "arguments": { "detail": "full" }, "status": "inProgress",
+            } },
+        })));
+        out.extend(t.on_event(json!({
+            "method": "item/completed",
+            "params": { "item": {
+                "type": "mcpToolCall", "id": "call_1", "server": "edit", "tool": "get_edit_context",
+                "arguments": { "detail": "full" }, "status": "completed",
+                "result": { "content": [{ "type": "text", "text": "ok" }] },
+            } },
+        })));
         out.extend(t.on_event(
             json!({
                 "method": "thread/tokenUsage/updated",
@@ -1233,15 +1180,11 @@ mod tests {
                     "total": { "inputTokens": 10, "outputTokens": 4, "cachedInputTokens": 2, "cacheWriteInputTokens": 1 },
                 } },
             }),
-            6,
         ));
-        out.extend(t.on_event(
-            json!({
-                "method": "turn/completed",
-                "params": { "turn": { "status": "completed", "durationMs": 1234 } },
-            }),
-            7,
-        ));
+        out.extend(t.on_event(json!({
+            "method": "turn/completed",
+            "params": { "turn": { "status": "completed", "durationMs": 1234 } },
+        })));
         assert_eq!(out[0]["type"], "system");
         assert_eq!(out[0]["session_id"], "th_1");
         assert!(out
@@ -1263,16 +1206,13 @@ mod tests {
     #[test]
     fn codex_error_and_interrupt_are_errors() {
         let mut t = translator();
-        let out = t.on_event(
-            json!({
-                "method": "turn/completed",
-                "params": { "turn": {
-                    "status": "failed",
-                    "error": { "message": "Model unavailable" },
-                } },
-            }),
-            1,
-        );
+        let out = t.on_event(json!({
+            "method": "turn/completed",
+            "params": { "turn": {
+                "status": "failed",
+                "error": { "message": "Model unavailable" },
+            } },
+        }));
         let result = out.last().unwrap();
         assert_eq!(result["subtype"], "error_during_execution");
         assert_eq!(result["is_error"], true);

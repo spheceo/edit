@@ -11,21 +11,18 @@
 //! whole process group, as Claude Code's turns do.
 
 use crate::fields::{Fields as _, ObjectField as _};
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use crate::provider_process::{Process, Totals};
-use parking_lot::Mutex;
+use crate::provider_process::{Output, Process, Totals};
 use serde_json::{json, Value};
 
 use tokio::sync::mpsc;
 
-use crate::claude;
 use crate::diag;
-use crate::files::now_ms;
 
 /// The two OpenCode models Edit offers in an edit chat.
 pub const DEEPSEEK: &str = "opencode-go/deepseek-v4.1-flash";
@@ -229,12 +226,8 @@ impl Options {
 /// process group for stopping.
 pub struct Session {
     pub(crate) process: Process,
-    lines: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
-    pending: Mutex<VecDeque<Value>>,
-    translator: Mutex<Translator>,
-    finished: AtomicBool,
+    output: tokio::sync::Mutex<Output<Translator>>,
     interrupted: AtomicBool,
-    started: Instant,
 }
 
 impl Session {
@@ -263,12 +256,8 @@ impl Session {
         });
         Ok(Arc::new(Self {
             process,
-            lines: tokio::sync::Mutex::new(receiver),
-            pending: Mutex::default(),
-            translator: Mutex::new(Translator::new(options.model.clone())),
-            finished: AtomicBool::new(false),
+            output: Output::new(receiver, Translator::new(options.model.clone())).into(),
             interrupted: AtomicBool::new(false),
-            started: Instant::now(),
         }))
     }
 
@@ -279,44 +268,19 @@ impl Session {
 
     /// The next Claude-like stream message, or `None` once the run ended and its result was delivered.
     pub async fn next(&self) -> Option<Value> {
-        if let Some(next) = self.pending.lock().pop_front() {
-            return Some(next);
-        }
-        let mut lines = self.lines.lock().await;
-        loop {
-            match lines.recv().await {
-                Some(event) => {
-                    let messages = self.translator.lock().on_event(event, now_ms());
-                    if !messages.is_empty() {
-                        let mut queue = self.pending.lock();
-                        let mut messages = messages.into_iter();
-                        let first = messages.next()?;
-                        queue.extend(messages);
-                        return Some(first);
-                    }
-                }
-                None => return self.finish_result().await,
-            }
-        }
-    }
-
-    /// The run's final `result` message, once, and `None` afterwards.
-    async fn finish_result(&self) -> Option<Value> {
-        if self.finished.swap(true, Ordering::AcqRel) {
-            return None;
-        }
-        let failed = self.process.exit_failure().await;
-        let stderr = self.process.stderr();
-        let interrupted = self.interrupted.load(Ordering::Acquire);
-        let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let messages =
-            self.translator
-                .lock()
-                .finish(interrupted, failed.as_deref(), &stderr, elapsed);
-        let mut messages = messages.into_iter();
-        let first = messages.next();
-        self.pending.lock().extend(messages);
-        first
+        self.output
+            .lock()
+            .await
+            .next(Translator::on_event, async |translator, elapsed| {
+                let failed = self.process.exit_failure().await;
+                translator.finish(
+                    self.interrupted.load(Ordering::Acquire),
+                    failed.as_deref(),
+                    &self.process.stderr(),
+                    elapsed,
+                )
+            })
+            .await
     }
 
     /// Stops the turn: kills its process group and waits up to `time` for it to exit.
@@ -394,7 +358,7 @@ impl Translator {
         json!({ "type": "stream_event", "event": event })
     }
 
-    fn on_event(&mut self, event: Value, _now: u64) -> Vec<Value> {
+    fn on_event(&mut self, event: Value) -> Vec<Value> {
         if self.finished {
             return Vec::new();
         }
@@ -606,10 +570,7 @@ fn tool_output(state: &Value, failed: bool) -> String {
     String::new()
 }
 
-/// The result's own error, as the chat says it, and the error a failed OpenCode run leaves: none on success.
-pub fn result_error(result: &Value) -> Option<String> {
-    claude::result_error(result)
-}
+pub use crate::claude::result_error;
 
 #[cfg(test)]
 mod tests {
@@ -623,53 +584,38 @@ mod tests {
     fn opencode_events_read_as_claude_messages() {
         let mut translator = Translator::new("opencode-go/deepseek-v4.1-flash".into());
         let mut out = Vec::new();
-        out.extend(translator.on_event(
-            event(
-                "step_start",
-                json!({ "type": "step-start", "messageID": "msg_1" }),
-            ),
-            1,
-        ));
-        out.extend(translator.on_event(
-            event(
-                "reasoning",
-                json!({ "type": "reasoning", "text": "thinking", "messageID": "msg_1" }),
-            ),
-            2,
-        ));
-        out.extend(translator.on_event(
-            event(
-                "text",
-                json!({ "type": "text", "text": "Hello", "messageID": "msg_1" }),
-            ),
-            3,
-        ));
-        out.extend(translator.on_event(
-            event(
-                "tool_use",
-                json!({
-                    "type": "tool",
-                    "id": "call_1",
-                    "tool": "edit_get_edit_context",
-                    "state": { "status": "completed", "input": { "detail": "full" }, "output": "ok" },
-                    "messageID": "msg_1",
-                }),
-            ),
-            4,
-        ));
-        out.extend(translator.on_event(
-            event(
-                "step_finish",
-                json!({
-                    "type": "step-finish",
-                    "reason": "stop",
-                    "cost": 0.01,
-                    "tokens": { "input": 10, "output": 4, "cache": { "read": 2, "write": 1 } },
-                    "messageID": "msg_1",
-                }),
-            ),
-            5,
-        ));
+        out.extend(translator.on_event(event(
+            "step_start",
+            json!({ "type": "step-start", "messageID": "msg_1" }),
+        )));
+        out.extend(translator.on_event(event(
+            "reasoning",
+            json!({ "type": "reasoning", "text": "thinking", "messageID": "msg_1" }),
+        )));
+        out.extend(translator.on_event(event(
+            "text",
+            json!({ "type": "text", "text": "Hello", "messageID": "msg_1" }),
+        )));
+        out.extend(translator.on_event(event(
+            "tool_use",
+            json!({
+                "type": "tool",
+                "id": "call_1",
+                "tool": "edit_get_edit_context",
+                "state": { "status": "completed", "input": { "detail": "full" }, "output": "ok" },
+                "messageID": "msg_1",
+            }),
+        )));
+        out.extend(translator.on_event(event(
+            "step_finish",
+            json!({
+                "type": "step-finish",
+                "reason": "stop",
+                "cost": 0.01,
+                "tokens": { "input": 10, "output": 4, "cache": { "read": 2, "write": 1 } },
+                "messageID": "msg_1",
+            }),
+        )));
         out.extend(translator.finish(false, None, "", 1234));
         assert_eq!(out[0]["type"], "system");
         assert_eq!(out[0]["session_id"], "ses_1");
@@ -699,7 +645,6 @@ mod tests {
                 "sessionID": "ses_2",
                 "error": { "type": "provider.no-route", "message": "Model unavailable: opencode-go/nope" },
             }),
-            1,
         );
         let result = out.last().unwrap();
         assert_eq!(result["subtype"], "error_during_execution");
@@ -748,7 +693,7 @@ mod tests {
         for (events, code, error) in cases {
             let mut translator = Translator::new(GLM.into());
             for event in &events {
-                translator.on_event(event.clone(), 1);
+                translator.on_event(event.clone());
             }
             let mut command = tokio::process::Command::new("sh");
             command.args(["-c", &format!("exit {code}")]);
@@ -757,12 +702,8 @@ mod tests {
             drop(sender);
             let session = Session {
                 process,
-                lines: tokio::sync::Mutex::new(receiver),
-                pending: Mutex::default(),
-                translator: Mutex::new(translator),
-                finished: AtomicBool::new(false),
+                output: Output::new(receiver, translator).into(),
                 interrupted: AtomicBool::new(false),
-                started: Instant::now(),
             };
             let result = session.next().await.unwrap();
             assert_eq!(

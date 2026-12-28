@@ -339,6 +339,46 @@ impl Messages {
     }
 }
 
+/// One provider event can expand to multiple chat messages. Serialize the
+/// receive and the entire queue together so a second reader can't skip a
+/// message or wait on a provider that has already sent its result.
+pub(crate) struct Output<T> {
+    events: tokio::sync::mpsc::UnboundedReceiver<Value>,
+    translator: T,
+    pending: std::collections::VecDeque<Value>,
+    started: Instant,
+    done: bool,
+}
+
+impl<T> Output<T> {
+    pub fn new(events: tokio::sync::mpsc::UnboundedReceiver<Value>, translator: T) -> Self {
+        Self {
+            events,
+            translator,
+            pending: Default::default(),
+            started: Instant::now(),
+            done: false,
+        }
+    }
+    pub async fn next(
+        &mut self,
+        translate: fn(&mut T, Value) -> Vec<Value>,
+        finish: impl AsyncFnOnce(&mut T, u64) -> Vec<Value>,
+    ) -> Option<Value> {
+        while self.pending.is_empty() && !self.done {
+            let Some(event) = self.events.recv().await else {
+                let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                self.pending = finish(&mut self.translator, elapsed).await.into();
+                self.done = true;
+                break;
+            };
+            self.pending = translate(&mut self.translator, event).into();
+            self.done = self.pending.back().is_some_and(|v| v["type"] == "result");
+        }
+        self.pending.pop_front()
+    }
+}
+
 pub(crate) struct Process {
     pub stdin: Arc<Input>,
     child: Mutex<Option<Child>>,
@@ -532,6 +572,54 @@ mod tests {
         assert_eq!(CALLS.load(Ordering::Relaxed), 3);
         assert!(CLI.find(None).is_some());
         assert_eq!(CLI.find(Some(&path("missing"))), None);
+    }
+
+    #[tokio::test]
+    async fn translated_messages_drain_in_order_and_never_wait_past_a_result() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let output = tokio::sync::Mutex::new(Output::new(rx, ()));
+        let next = || async {
+            output
+                .lock()
+                .await
+                .next(
+                    |_, event| vec![event, json!({"type":"result"})],
+                    async |_, _| panic!("result already delivered"),
+                )
+                .await
+        };
+        tokio::time::timeout(EXIT_GRACE, async {
+            let (first, second, ()) =
+                tokio::join!(biased;next(),next(),async{tx.send(json!("text")).unwrap();});
+            assert_eq!(first, Some(json!("text")));
+            assert_eq!(second, Some(json!({"type":"result"})));
+            assert_eq!(next().await, None);
+        })
+        .await
+        .unwrap();
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_eof_read_keeps_the_final_messages_available() {
+        let (_, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut output = Output::new(rx, ());
+        tokio::select! {
+            biased;
+            _=output.next(|_,_|vec![],async |_,_|std::future::pending().await)=>panic!("finished early"),
+            _=std::future::ready(())=>{}
+        }
+        for expected in [Some(json!("last")), Some(json!("done")), None] {
+            assert_eq!(
+                output
+                    .next(
+                        |_, _| vec![],
+                        async |_, _| vec![json!("last"), json!("done")]
+                    )
+                    .await,
+                expected
+            );
+        }
     }
 
     fn shell(script: &str) -> Command {

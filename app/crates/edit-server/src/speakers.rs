@@ -91,7 +91,7 @@ pub fn edit_transcript(
     edit: impl FnOnce(&mut Transcript),
 ) -> Result<Transcript, String> {
     let target = app.media.paths(source).transcript;
-    let mut transcript = Transcript::read(&target).ok_or_else(|| "no transcript".to_owned())?;
+    let mut transcript = Transcript::read(&target).ok_or("no transcript")?;
     edit(&mut transcript);
     transcript.colors = colors(&transcript);
     write_atomic(&target, transcript.serialize().as_bytes()).map_err(|error| error.to_string())?;
@@ -289,9 +289,7 @@ pub fn bodycams(transcript: &Transcript) -> String {
 
 /// The model's answer as the speakers it names.
 pub fn parse_named(answer: &Value) -> Result<Vec<Speaker>, String> {
-    let Some(list) = answer.array("speakers") else {
-        return Err("missing field `speakers`".to_owned());
-    };
+    let list = answer.array("speakers").ok_or("missing field `speakers`")?;
     list.iter()
         .map(|item| {
             let field = |name: &str| {
@@ -355,7 +353,7 @@ pub async fn name_words(app: &App, words: &[Word]) -> Result<Vec<Speaker>, Strin
 }
 
 async fn name(app: &Arc<App>, source: &str, target: &Path) -> Result<(), String> {
-    let transcript = Transcript::read(target).ok_or_else(|| "no transcript".to_owned())?;
+    let transcript = Transcript::read(target).ok_or("no transcript")?;
     let voiced: Vec<Word> = transcript
         .words
         .iter()

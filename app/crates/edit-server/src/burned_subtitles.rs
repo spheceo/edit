@@ -471,9 +471,7 @@ fn words_in(transcript: &Path) -> Option<Vec<Word>> {
 /// Blocking: the file's probes, then its grid when they show subtitle-like lines.
 fn read(media: &Media, transcript: &Path) -> Result<(), String> {
     let input = edit_engine::media::analysis_input(Path::new(&media.path));
-    if !input.is_file() {
-        return Err("its file isn't on this computer".into());
-    }
+    crate::reject_if(!input.is_file(), "its file isn't on this computer")?;
     let reader = crate::camera_clock::reads();
     let size = (
         if media.width == 0 { 1920 } else { media.width },
@@ -807,7 +805,7 @@ fn conflict(project: &Project, shown: &[&Shown]) -> String {
 pub fn refusal(before: &Project, after: &Project) -> Option<String> {
     fn ours(project: &Project) -> impl Iterator<Item = &Clip> {
         project.clips.iter().filter(|clip| {
-            matches!(clip.content, ClipContent::Text { .. })
+            clip.is_text()
                 && (clip
                     .name
                     .as_deref()

@@ -11,8 +11,8 @@ use edit_core::{Clip, ClipContent, TextPreset, TextStyle};
 use serde_json::{json, Value};
 
 use super::view::{
-    float, head, is_subtitle, is_text, is_video, name, one, opacity_of, pattern, shared, source_of,
-    text_of, whole, View,
+    float, head, is_subtitle, name, one, opacity_of, pattern, shared, source_of, text_of, whole,
+    View,
 };
 use crate::subtitles::{is_form_of, suggestions, tokens, TimedWord, HOUSE_TERMS, NEGLECT_TERMS};
 
@@ -86,7 +86,7 @@ fn past_cut(view: &View) -> Vec<Value> {
         .collect();
     let cut: Vec<&Clip> = view
         .clips()
-        .filter(|clip| view.on_base(clip) && is_video(clip))
+        .filter(|clip| view.on_base(clip) && clip.is_video())
         .collect();
     let mut issues = Vec::new();
     for clip in view.clips().filter(|clip| is_subtitle(clip)) {
@@ -221,7 +221,7 @@ fn under_blur(view: &View) -> Vec<Value> {
         .map(|clip| (clip, view.level(clip)))
         .collect();
     view.shown()
-        .filter(|clip| is_text(clip))
+        .filter(|clip| clip.is_text())
         .filter_map(|clip| {
             let own = view.level(clip);
             let (over, _) = blurs
@@ -317,7 +317,7 @@ fn under_black(view: &View) -> Vec<Value> {
     let mut issues = Vec::new();
     let lines: Vec<&Clip> = view
         .shown()
-        .filter(|clip| is_text(clip) && (is_subtitle(clip) || view.on_subtitles(clip)))
+        .filter(|clip| clip.is_text() && (is_subtitle(clip) || view.on_subtitles(clip)))
         .collect();
     for black in view.shown() {
         let ClipContent::Solid { fill, .. } = &black.content else {
@@ -439,14 +439,14 @@ fn word_list(view: &View) -> Vec<Value> {
             continue;
         };
         for marker in &media.markers {
-            if marker.name == crate::subtitles::NOT_MUTED && super::view::is_audio(clip) {
+            if marker.name == crate::subtitles::NOT_MUTED && clip.is_audio() {
                 let at = float(clip.start) + (marker.time - source_in) / speed * view.fps;
                 kept.push((tokens(&marker.note).join(" "), at));
             }
         }
     }
     let mut issues = Vec::new();
-    for clip in view.shown().filter(|clip| is_text(clip)) {
+    for clip in view.shown().filter(|clip| clip.is_text()) {
         let text = text_of(clip);
         if is_title(&view.project.name, text) {
             continue;
@@ -505,7 +505,7 @@ fn graphics_short(view: &View, outro: Option<(i64, i64)>) -> Vec<Value> {
     let mut issues: Vec<Value> = view
         .clips()
         .filter(|clip| {
-            is_video(clip)
+            clip.is_video()
                 && FILE_VIEWER.is(name(clip))
                 && clip.duration < view.frames(float(VIEWER_HOLD))
         })
@@ -517,7 +517,7 @@ fn graphics_short(view: &View, outro: Option<(i64, i64)>) -> Vec<Value> {
     let mut texts: Vec<(i64, i64)> = view
         .clips()
         .filter(|clip| {
-            is_text(clip)
+            clip.is_text()
                 && !view.on_subtitles(clip)
                 && !is_subtitle(clip)
                 && clip.start < to
@@ -545,13 +545,13 @@ fn graphics_short(view: &View, outro: Option<(i64, i64)>) -> Vec<Value> {
 fn texts_short(view: &View) -> Vec<Value> {
     let under: Vec<(&Clip, i64)> = view
         .clips()
-        .filter(|clip| is_video(clip) && (view.on_base(clip) || name(clip).contains("B-roll")))
+        .filter(|clip| clip.is_video() && (view.on_base(clip) || name(clip).contains("B-roll")))
         .map(|clip| (clip, view.level(clip)))
         .collect();
     let mut issues = Vec::new();
     for clip in view
         .shown()
-        .filter(|clip| is_text(clip) && !view.on_subtitles(clip))
+        .filter(|clip| clip.is_text() && !view.on_subtitles(clip))
     {
         let words = text_of(clip).split_whitespace().count();
         if !(name(clip) == "Red quote" || (name(clip).is_empty() && words >= 4)) {
@@ -593,7 +593,7 @@ fn texts_short(view: &View) -> Vec<Value> {
 /// A File Viewer sits over one shot.
 fn viewers_over_cuts(view: &View) -> Vec<Value> {
     view.clips()
-        .filter(|clip| is_video(clip) && FILE_VIEWER.is(name(clip)))
+        .filter(|clip| clip.is_video() && FILE_VIEWER.is(name(clip)))
         .filter_map(|clip| {
             let cut = crate::house_rules::first_cut(view.project, clip)?;
             Some(json!({ "kind": "viewer_over_cut", "clip": clip.id, "start": clip.start, "cut": cut, "fix": "one shot under the whole File Viewer: lengthen the shot it opens on to its end (deleting or moving the shots after it), or start the viewer after the cut" }))
@@ -623,7 +623,7 @@ fn uncaptioned(view: &View, teasers: &[(i64, i64)]) -> Vec<Value> {
         .filter_map(|(start, end)| {
             let inside: Vec<&Clip> = view
                 .clips()
-                .filter(|clip| is_text(clip) && clip.start >= *start && clip.start < *end)
+                .filter(|clip| clip.is_text() && clip.start >= *start && clip.start < *end)
                 .collect();
             let plain = inside
                 .iter()
@@ -658,7 +658,7 @@ fn windows(view: &View) -> Vec<Value> {
             crate::mcp::tools::shots::shows(project, clip, &["windows-desktop"])
                 || view
                     .media(clip)
-                    .filter(|_| is_video(clip))
+                    .filter(|_| clip.is_video())
                     .and_then(|media| media.effect_from.as_deref().or(media.effect.as_deref()))
                     .is_some_and(|effect| OWN_DESKTOP.is(effect))
         })

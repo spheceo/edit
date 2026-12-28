@@ -358,9 +358,7 @@ async fn find_images(app: &App, session: &Session, args: &Value) -> Result<Vec<V
         .filter(|query| !query.is_empty())
         .take(6)
         .collect();
-    if queries.is_empty() {
-        return Err("queries: one or more image searches".to_owned());
-    }
+    crate::reject_if(queries.is_empty(), "queries: one or more image searches")?;
     let most = count(args, "per_query", 8, 1, 12);
     let folder = app.store.home().join("cache").join("found-images");
     tokio::fs::create_dir_all(&folder)

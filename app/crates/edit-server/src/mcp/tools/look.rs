@@ -570,9 +570,10 @@ impl Zoom {
         let Some(value) = call.arg("zoom").filter(|v| !v.is_null()) else {
             return Ok(None);
         };
-        if media.kind == MediaKind::Audio {
-            return Err("nothing to zoom into in audio".into());
-        }
+        crate::reject_if(
+            media.kind == MediaKind::Audio,
+            "nothing to zoom into in audio",
+        )?;
         let n = |k: &str| {
             value
                 .number(k)

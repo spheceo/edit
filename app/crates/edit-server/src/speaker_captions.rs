@@ -1211,7 +1211,7 @@ pub async fn caption_speakers(
                 .clips
                 .iter()
                 .filter(|clip| {
-                    matches!(clip.content, ClipContent::Text { .. })
+                    clip.is_text()
                         && clip
                             .name
                             .as_deref()
@@ -1598,7 +1598,7 @@ pub async fn place_captions(
     let (saved, moved) = app.store.update(id, crate::mcp::ORIGIN, |project| {
         let mut moved = 0;
         for (clip_id, laid) in &laid_out {
-            let Some(clip) = project.clips.iter_mut().find(|clip| clip.id == *clip_id) else {
+            let Some(clip) = project.clip_mut(clip_id) else {
                 continue;
             };
             clip.keyframes.remove("x");
@@ -1663,9 +1663,7 @@ pub async fn follow_region(app: &Arc<App>, id: &str, asked: Region) -> Result<St
         .collect();
     let rank = |track: &str| order.iter().position(|one| *one == track);
     let target = project
-        .clips
-        .iter()
-        .find(|clip| clip.id == asked.follow)
+        .clip(&asked.follow)
         .ok_or_else(|| format!("no clip {}", asked.follow))?
         .clone();
     let ceiling = rank(&target.track);
@@ -1673,7 +1671,7 @@ pub async fn follow_region(app: &Arc<App>, id: &str, asked: Region) -> Result<St
         .clips
         .iter()
         .filter(|clip| {
-            matches!(clip.content, ClipContent::Video { .. })
+            clip.is_video()
                 && clip.contains(at_frame)
                 && clip.id != asked.follow
                 && ceiling.is_none_or(|ceiling| rank(&clip.track).is_none_or(|own| own <= ceiling))
@@ -1808,16 +1806,13 @@ pub async fn follow_region(app: &Arc<App>, id: &str, asked: Region) -> Result<St
             xs.push(key(local, *x));
             ys.push(key(local, *y));
         }
-        if xs.is_empty() {
-            return Err("the face isn't on screen while the callout is up".to_owned());
-        }
+        crate::reject_if(
+            xs.is_empty(),
+            "the face isn't on screen while the callout is up",
+        )?;
         let count = xs.len();
         app.store.update(id, crate::mcp::ORIGIN, |project| {
-            let clip = project
-                .clips
-                .iter_mut()
-                .find(|clip| clip.id == asked.follow)
-                .ok_or("clip vanished")?;
+            let clip = project.clip_mut(&asked.follow).ok_or("clip vanished")?;
             if let ClipContent::Text { style, .. } = &mut clip.content {
                 if let (Some(leader), Some(x), Some(y)) =
                     (style.leader.as_mut(), xs.first(), ys.first())
@@ -1973,11 +1968,7 @@ pub async fn follow_region(app: &Arc<App>, id: &str, asked: Region) -> Result<St
     let purpose = asked.purpose;
     let what = asked.target.clone();
     app.store.update(id, crate::mcp::ORIGIN, |project| {
-        let clip = project
-            .clips
-            .iter_mut()
-            .find(|clip| clip.id == asked.follow)
-            .ok_or("clip vanished")?;
+        let clip = project.clip_mut(&asked.follow).ok_or("clip vanished")?;
         let (x, y) = match what.as_str() {
             "vignette" => ("vignette_x", "vignette_y"),
             "leader" => ("leader.x", "leader.y"),

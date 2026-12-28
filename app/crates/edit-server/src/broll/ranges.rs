@@ -254,9 +254,7 @@ pub(crate) async fn import(
     if !app.cloud.enabled() {
         return Err("B-roll sourcing needs cloud storage; sign in to Edit".into());
     }
-    if !cloud::youtube_id_ok(id) {
-        return Err("not a YouTube source".into());
-    }
+    crate::reject_if(!cloud::youtube_id_ok(id), "not a YouTube source")?;
     let file = format!("youtube:{id}");
     let whole = cloud::get_record(app, &file).await?;
     let original = cloud::ready_original(whole.as_ref());

@@ -329,9 +329,7 @@ pub fn skip_footage(app: &Arc<App>, id: &str, file: &str) -> Result<(), String> 
     } else {
         vec![file.to_owned()]
     };
-    let Some(first) = files.first() else {
-        return Err("Nothing is waiting to be skipped.".to_owned());
-    };
+    let first = files.first().ok_or("Nothing is waiting to be skipped.")?;
     if file != "*" {
         let named = job
             .as_ref()

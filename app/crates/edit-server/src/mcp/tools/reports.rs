@@ -127,9 +127,7 @@ pub fn problem_from(args: &Value) -> Result<Problem, String> {
     if !named {
         return Err("tool: the name of the tool that failed (map_view, place_label…)".to_owned());
     }
-    if error.is_empty() {
-        return Err("error: what the tool said, word for word".to_owned());
-    }
+    crate::reject_if(error.is_empty(), "error: what the tool said, word for word")?;
     Ok(Problem {
         tool,
         error,

@@ -381,10 +381,10 @@ pub fn selected(project: &Project, select: Option<&Value>) -> Result<Vec<String>
 /// The sound already linked to the picture an audio clip asks to be linked to (edit_plan.ts `soundOf`).
 pub(super) fn sound_of(project: &Project, fields: &Map<String, Value>) -> Option<String> {
     let link = fields.string("link")?;
-    let picture = project.clips.iter().find(|clip| {
-        matches!(clip.content, ClipContent::Video { .. })
-            && (clip.id == link || clip.link.as_deref() == Some(link))
-    })?;
+    let picture = project
+        .clips
+        .iter()
+        .find(|clip| clip.is_video() && (clip.id == link || clip.link.as_deref() == Some(link)))?;
     let picture_link = picture.link.as_deref()?;
     let start = fields.signed("start").unwrap_or(picture.start);
     let from = fields.number_or_zero("source_in");
@@ -432,7 +432,7 @@ fn ears_ids(project: &Project, select: Option<&Value>) -> Result<BTreeSet<String
         .clips
         .iter()
         .filter(|c| {
-            matches!(c.content, ClipContent::Audio { .. })
+            c.is_audio()
                 && (ids.contains(&c.id) || c.link.as_ref().is_some_and(|link| links.contains(link)))
         })
         .map(|c| c.id.clone())
@@ -569,9 +569,7 @@ fn operation_on(
     smooth: &mut Vec<String>,
     shutter: Option<&(String, f64)>,
 ) -> Result<Value, String> {
-    let Some(op) = args.string("op") else {
-        return Err("op is required".to_owned());
-    };
+    let op = args.string("op").ok_or("op is required")?;
     match op {
         "evidence_board" => looks::board(project, args, shutter),
         "cover_cut_in" => super::cutin::operation(project, args, smooth),
@@ -579,9 +577,7 @@ fn operation_on(
         "transition" => super::transitions::place(project, args),
         "both_ears" => both_ears(project, args, sides),
         "add" => {
-            let Some(given) = args.object("clip") else {
-                return Err("clip must be an object".to_owned());
-            };
+            let given=args.object("clip").ok_or("clip must be an object")?;
             let mut fields = given.clone();
             let id = match fields.string("id") {
                 Some(id) => id.to_owned(),
@@ -605,18 +601,14 @@ fn operation_on(
             } else {
                 TrackKind::Video
             };
-            let Some(start) = fields.get("start").and_then(int_of) else {
-                return Err("clip.start is required (frames)".to_owned());
-            };
-            let Some(length) = fields.get("duration").and_then(int_of) else {
-                return Err("clip.duration is required (frames)".to_owned());
-            };
+            let start=fields.get("start").and_then(int_of).ok_or("clip.start is required (frames)")?;
+            let length=fields.get("duration").and_then(int_of).ok_or("clip.duration is required (frames)")?;
             let end = start + length;
             let parent = (kind == TrackKind::Video)
                 .then(|| fields.string("parent"))
                 .flatten()
                 .and_then(|parent| project.clip(parent))
-                .filter(|parent| matches!(parent.content, ClipContent::Video { .. }))
+                .filter(|parent| parent.is_video())
                 .map(|parent| parent.track.clone());
             match fields.string("track") {
                 Some("new") => {
@@ -650,16 +642,14 @@ fn operation_on(
         }
         "update" => {
             let ids = selected(project, args.get("select"))?;
-            let Some(given) = args.object("patch") else {
-                return Err("patch must be an object".to_owned());
-            };
+            let given=args.object("patch").ok_or("patch must be an object")?;
             let mut patch = given.clone();
             if patch.string("track") == Some("new") {
                 let audio = project
                     .clips
                     .iter()
                     .find(|clip| ids.contains(&clip.id))
-                    .is_some_and(|clip| matches!(clip.content, ClipContent::Audio { .. }));
+                    .is_some_and(|clip| clip.is_audio());
                 let track = project.add_track(if audio { TrackKind::Audio } else { TrackKind::Video });
                 patch.insert("track".to_owned(), json!(track));
             }
@@ -687,7 +677,7 @@ fn operation_on(
                         moved.push((link.clone(), next.start - start, duration, next.duration));
                     }
                 }
-                if let Some(slot) = project.clips.iter_mut().find(|one| one.id == id) {
+                if let Some(slot) = project.clip_mut(&id) {
                     *slot = next;
                 }
             }
@@ -732,9 +722,7 @@ fn operation_on(
         }
         "keyframes" => {
             let ids = selected(project, args.get("select"))?;
-            let Some(param) = args.string("param") else {
-                return Err("param is required".to_owned());
-            };
+            let param=args.string("param").ok_or("param is required")?;
             let mut keys: Vec<Keyframe> = super::common::keyframes_from(args.get("keyframes"))?;
             keys.sort_by(|a, b| a.frame.partial_cmp(&b.frame).unwrap_or(std::cmp::Ordering::Equal));
             // Two keys on one frame: the later one given wins.

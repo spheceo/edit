@@ -13,8 +13,8 @@ use edit_core::{Clip, ClipContent, Media, MediaKind, TextPreset};
 use serde_json::{json, Map, Value};
 
 use super::view::{
-    float, is_audio, is_narration, is_text, is_video, joined, name, one, pattern, source_of,
-    text_of, two, uncovered, whole, View,
+    float, is_narration, joined, name, one, pattern, source_of, text_of, two, uncovered, whole,
+    View,
 };
 use crate::App;
 
@@ -83,7 +83,7 @@ fn volume(clip: &Clip) -> f32 {
 /// turned down to nothing.
 fn placed<'a>(view: &'a View<'a>) -> impl Iterator<Item = (&'a Clip, &'a Media)> + 'a {
     view.clips()
-        .filter(|clip| is_audio(clip) && volume(clip) > -40.0 && view.heard(clip))
+        .filter(|clip| clip.is_audio() && volume(clip) > -40.0 && view.heard(clip))
         .filter(|clip| {
             view.source(clip)
                 .is_some_and(|media| media.kind == MediaKind::Audio)
@@ -103,7 +103,7 @@ pub fn cut_sounds(view: &View, at: i64) -> Vec<&'static str> {
     let sounds: Vec<(&Clip, String)> = view
         .shown()
         .filter(|clip| {
-            is_audio(clip)
+            clip.is_audio()
                 && !is_narration(clip)
                 && !view.is_music(clip)
                 && view
@@ -140,7 +140,7 @@ pub fn issues(view: &View, section_beds: bool) -> Vec<Value> {
 
 fn transitions<'a>(view: &'a View<'a>) -> impl Iterator<Item = &'a Clip> + 'a {
     view.shown()
-        .filter(|clip| !is_audio(clip) && super::transitions::is_one(view, clip))
+        .filter(|clip| !clip.is_audio() && super::transitions::is_one(view, clip))
 }
 
 /// Transitions and pop-ups with no sound of their own.
@@ -302,7 +302,7 @@ fn music(view: &View, section_beds: bool, issues: &mut Vec<Value>) {
 pub fn beds(view: &View) -> Vec<Value> {
     let mut music: Vec<(&Clip, &Media)> = view
         .clips()
-        .filter(|clip| is_audio(clip))
+        .filter(|clip| clip.is_audio())
         .filter_map(|clip| Some((clip, view.media(clip)?)))
         .filter(|(_, media)| super::view::is_music_file(media))
         .filter(|(clip, _)| !is_narration(clip))
@@ -423,7 +423,7 @@ pub fn risers(view: &View) -> Vec<Value> {
         .map(|clip| clip.start + clip.duration / 2)
         .chain(
             view.clips()
-                .filter(|clip| view.on_base(clip) && is_video(clip))
+                .filter(|clip| view.on_base(clip) && clip.is_video())
                 .flat_map(|clip| [clip.start, clip.end()]),
         )
         .collect();
@@ -497,7 +497,7 @@ pub fn typing_waves(app: &App, project: &edit_core::Project) -> Waves {
     let mut waves = Waves::new();
     let used = view
         .clips()
-        .filter(|clip| is_audio(clip) && TYPING.is(&named(&view, clip)))
+        .filter(|clip| clip.is_audio() && TYPING.is(&named(&view, clip)))
         .filter_map(|clip| view.media(clip));
     // One just imported has no clip yet.
     for media in used.chain(project.media.iter().filter(|media| TYPING.is(&media.name))) {
@@ -546,7 +546,7 @@ fn typed_lines<'a>(view: &'a View) -> Vec<Line<'a>> {
             })
         })
         .collect();
-    for clip in view.clips().filter(|clip| is_video(clip)) {
+    for clip in view.clips().filter(|clip| clip.is_video()) {
         let (Some(media), Some((source_in, speed))) = (view.media(clip), source_of(clip)) else {
             continue;
         };
@@ -625,7 +625,7 @@ pub fn fit_typing(project: &mut edit_core::Project, waves: &Waves) -> usize {
     let lines = typed_lines(&view);
     let sounds: Vec<(&Clip, &Media, Line)> = view
         .clips()
-        .filter(|clip| is_audio(clip) && TYPING.is(&named(&view, clip)))
+        .filter(|clip| clip.is_audio() && TYPING.is(&named(&view, clip)))
         .filter_map(|clip| Some((clip, view.media(clip)?, line_for(&view, &lines, clip)?)))
         .collect();
     let mut fits: Vec<Fit> = Vec::new();
@@ -724,7 +724,7 @@ pub fn typing_off(view: &View) -> Vec<Value> {
     let mut issues = Vec::new();
     for clip in view
         .clips()
-        .filter(|clip| is_audio(clip) && TYPING.is(&named(view, clip)))
+        .filter(|clip| clip.is_audio() && TYPING.is(&named(view, clip)))
     {
         let Some(line) = line_for(view, &lines, clip) else {
             let under = lines
@@ -734,7 +734,7 @@ pub fn typing_off(view: &View) -> Vec<Value> {
             // and 31 of one edit's ran off their text with nothing said (#218).
             let coded = view
                 .clips()
-                .filter(|other| is_video(other) && super::view::shared(other, clip) > 0)
+                .filter(|other| other.is_video() && super::view::shared(other, clip) > 0)
                 .filter_map(|other| view.media(other).filter(|media| media.typing.is_empty()))
                 .find_map(|media| media.effect.as_deref());
             let mut issue = Map::new();
@@ -856,7 +856,7 @@ pub fn tape(view: &View) -> Vec<Value> {
     let mut issues = Vec::new();
     let counts: Vec<&Clip> = view
         .shown()
-        .filter(|clip| is_text(clip) && name(clip) == "Countdown")
+        .filter(|clip| clip.is_text() && name(clip) == "Countdown")
         .collect();
     if let (Some(tape), Some(first)) = (
         counts.iter().map(|clip| clip.end()).max(),
@@ -886,7 +886,7 @@ pub fn tape(view: &View) -> Vec<Value> {
         }
         let date = view
             .shown()
-            .find(|clip| is_text(clip) && name(clip) == "Date" && clip.start < tape)
+            .find(|clip| clip.is_text() && name(clip) == "Date" && clip.start < tape)
             .map(|clip| clip.start);
         let off = counts.iter().find(|clip| !STARTS_IN.is(text_of(clip)));
         if date.is_some_and(|date| first > date + second / 2) || off.is_some() {
@@ -914,14 +914,14 @@ pub fn tape(view: &View) -> Vec<Value> {
     let last = shown.iter().map(|clip| clip.end()).max().unwrap_or(0);
     let page = shown
         .iter()
-        .filter(|clip| is_text(clip) && !NOT_A_PAGE.is(name(clip)))
+        .filter(|clip| clip.is_text() && !NOT_A_PAGE.is(name(clip)))
         .map(|clip| clip.end())
         .max()
         .unwrap_or(0);
     if page > 0 && last - page > second / 2 && last - page < 8 * second {
         let after: Vec<&String> = shown
             .iter()
-            .filter(|clip| is_video(clip) && clip.start >= page - 1 && clip.start < last)
+            .filter(|clip| clip.is_video() && clip.start >= page - 1 && clip.start < last)
             .map(|clip| &clip.id)
             .collect();
         if !after.is_empty() {

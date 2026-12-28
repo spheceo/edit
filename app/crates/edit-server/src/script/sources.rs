@@ -235,9 +235,7 @@ pub(super) async fn relay_details(app: &App, id: &str) -> Option<Details> {
 // Read public details through the relay first. Use the same fallback as
 // other YouTube metadata requests, with a direct-only gated video retry.
 pub(super) async fn probe(app: &App, url: &str) -> Result<Details, String> {
-    let Some(id) = video_id(url) else {
-        return Err("That isn't a YouTube video link.".into());
-    };
+    let id = video_id(url).ok_or("That isn't a YouTube video link.")?;
     if let Some(found) = relay_details(app, &id).await {
         return Ok(found);
     }

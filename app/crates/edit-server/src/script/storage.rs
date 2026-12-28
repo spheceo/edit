@@ -579,9 +579,7 @@ pub(crate) async fn remake_preview(app: &Arc<App>, data: &Path, id: &str) -> Res
         });
     if let Some(source) = original.filter(|_| store::parts(&script).len() <= 1) {
         let duration = script.number("durationMs").unwrap_or_default();
-        if duration <= 0. {
-            return Err("the recording has no length to check it by".into());
-        }
+        crate::reject_if(duration <= 0., "the recording has no length to check it by")?;
         let partial = tempfile::Builder::new()
             .prefix(".proxy-making-")
             .suffix(".mp4")

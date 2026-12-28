@@ -426,10 +426,7 @@ pub async fn bring(
             .await
             .map_err(|why| why.to_string())?;
     }
-    let cloud = media
-        .cloud
-        .clone()
-        .ok_or_else(|| "it isn't in the cloud".to_owned())?;
+    let cloud = media.cloud.clone().ok_or("it isn't in the cloud")?;
     let (cache, key) = (app.store.cache_dir(), cloud.original.clone());
     crate::blocking(move || cloud_media::local_original_checked(&cache, &key, false)).await??;
     one_at_a_time(&cloud.source, bring_now(app, id, media, link, job, asked)).await
@@ -458,10 +455,7 @@ async fn bring_now(
     job: &str,
     asked: bool,
 ) -> Result<Back, String> {
-    let cloud = media
-        .cloud
-        .clone()
-        .ok_or_else(|| "it isn't in the cloud".to_owned())?;
+    let cloud = media.cloud.clone().ok_or("it isn't in the cloud")?;
     let record = cloud_media::get_record(app, &cloud.source).await?;
     let size = if cloud.size > 0 {
         cloud.size
@@ -811,7 +805,7 @@ async fn repoint(
         Ok(changed)
     })
     .await??;
-    let media = saved.ok_or_else(|| "it changed meanwhile".to_owned())?;
+    let media = saved.ok_or("it changed meanwhile")?;
     app.media
         .ensure(&path, &crate::media::probe_of(&media), false);
     Ok(())

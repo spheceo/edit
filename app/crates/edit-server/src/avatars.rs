@@ -105,9 +105,7 @@ fn file_of(cache: &Path, url: &str) -> PathBuf {
 }
 
 async fn fetch_to(url: &str, out: &Path) -> Result<bool, String> {
-    let Some(http) = HTTP.as_ref() else {
-        return Err("no HTTP client".to_owned());
-    };
+    let http = HTTP.as_ref().ok_or("no HTTP client")?;
     let response = http
         .get(url)
         .header(header::ACCEPT, "image/*")

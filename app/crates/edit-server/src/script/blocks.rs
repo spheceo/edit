@@ -52,9 +52,10 @@ pub fn edit_note(text: &str) -> Result<String, String> {
         })
         .filter(|line| !line.is_empty())
         .collect();
-    if lines.is_empty() {
-        return Err("Say what the editor should do in the note.".to_owned());
-    }
+    crate::reject_if(
+        lines.is_empty(),
+        "Say what the editor should do in the note.",
+    )?;
     if lines.join(" ").chars().count() > 600 {
         return Err("Keep an edit note under 600 characters.".to_owned());
     }

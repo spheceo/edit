@@ -750,7 +750,7 @@ pub async fn subtitles(
         .clips
         .iter()
         .filter(|clip| {
-            matches!(clip.content, ClipContent::Text { .. })
+            clip.is_text()
                 && clip
                     .name
                     .as_deref()
@@ -1138,10 +1138,7 @@ pub async fn subtitles(
 
 /// The text clips as they look, whose they are aside.
 fn looks(project: &Project) -> Vec<Clip> {
-    let texts = project
-        .clips
-        .iter()
-        .filter(|clip| matches!(clip.content, ClipContent::Text { .. }));
+    let texts = project.clips.iter().filter(|clip| clip.is_text());
     texts
         .map(|clip| Clip {
             person: None,
@@ -1170,7 +1167,7 @@ fn is_spoken_text(project: &Project, clip: &Clip) -> bool {
         .name
         .as_deref()
         .is_some_and(|name| name.starts_with(SUBTITLE) || name.starts_with("Caption"));
-    matches!(clip.content, ClipContent::Text { .. })
+    clip.is_text()
         && (named
             || project
                 .track(&clip.track)

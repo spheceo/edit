@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use edit_core::{Clip, ClipContent, Project};
 use serde_json::{json, Value};
 
-use super::view::{is_video, name, pattern, Pattern, View};
+use super::view::{name, pattern, Pattern, View};
 
 pattern!(IS_LEAK, r"(?i)^light leak$");
 pattern!(IS_BURN, r"(?i)^bridge flash$");
@@ -85,7 +85,7 @@ fn kinds_of(view: &View, clip: &Clip, code: &mut impl FnMut(&str) -> String) -> 
             .map(|(_, kind)| *kind)
             .collect()
     };
-    let media = view.media(clip).filter(|_| is_video(clip));
+    let media = view.media(clip).filter(|_| clip.is_video());
     let Some((media, effect)) = media.and_then(|media| Some((media, media.effect.as_deref()?)))
     else {
         let own = matches!(

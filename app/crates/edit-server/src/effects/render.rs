@@ -422,9 +422,7 @@ impl Drop for Preparation<'_> {
 impl Renders {
     pub fn begin_preparation(&self, project: &str) -> Result<Preparation<'_>, String> {
         let mut work = self.preparing.lock();
-        if self.stopped() {
-            return Err("Edit is stopping".into());
-        }
+        crate::reject_if(self.stopped(), "Edit is stopping")?;
         let cancel = Arc::new(AtomicBool::new(false));
         work.push((project.to_owned(), Arc::clone(&cancel)));
         Ok(Preparation {
@@ -1730,12 +1728,8 @@ fn in_browser(
     {
         return Err(format!("its {rejected}"));
     }
-    if !loaded.seek {
-        return Err("its page has no window.seek(t)".to_owned());
-    }
-    if loaded.duration <= 0.0 {
-        return Err("its page has no window.duration".to_owned());
-    }
+    crate::reject_if(!loaded.seek, "its page has no window.seek(t)")?;
+    crate::reject_if(loaded.duration <= 0.0, "its page has no window.duration")?;
     render.typing.lock().clone_from(&loaded.typing);
     let count = (loaded.duration * frame.fps - 1e-6).ceil().max(1.0) as u64;
     render.frames.store(count, Ordering::Release);

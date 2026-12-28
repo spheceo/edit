@@ -264,7 +264,7 @@ async fn heard_by_key(app: &App, key: &str, keep: &Path) -> Result<Vec<Turn>, St
         let made = serde_json::from_str::<Value>(&text)
             .ok()
             .and_then(|value| value.owned_string("id"))
-            .ok_or_else(|| "the relay's answer has no job id".to_owned())?;
+            .ok_or("the relay's answer has no job id")?;
         let _ = write_atomic(
             &job_file,
             json!({ "key": key, "id": made, "at": now_ms() })

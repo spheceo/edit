@@ -229,7 +229,7 @@ fn apply(project: &mut Project, heard: &[Heard]) -> Passed {
     let fps = project.fps();
     let mut out = Passed::default();
     for one in heard {
-        let Some(clip) = project.clips.iter_mut().find(|clip| clip.id == one.clip) else {
+        let Some(clip) = project.clip_mut(&one.clip) else {
             continue;
         };
         let was = clip.clone();
@@ -403,19 +403,17 @@ fn lower(project: &mut Project, heard: &[Heard], asked: &Asked) -> Result<Vec<Va
                 chosen.push((clip.id.clone(), source.id.clone(), stretch));
             }
         }
-        if chosen.is_empty() {
-            return Err("no footage or recording plays there".to_owned());
-        }
+        crate::reject_if(chosen.is_empty(), "no footage or recording plays there")?;
     }
     let mut out = Vec::new();
     for (id, source, stretch) in chosen {
         // Asked for by name, it's no longer kept loud.
-        if let Some(media) = project.media.iter_mut().find(|media| media.id == source) {
+        if let Some(media) = project.media_mut(&source) {
             media.markers.retain(|marker| {
                 marker.name != KEPT || !(stretch.from..=stretch.to).contains(&marker.time)
             });
         }
-        let Some(clip) = project.clips.iter_mut().find(|clip| clip.id == id) else {
+        let Some(clip) = project.clip_mut(&id) else {
             continue;
         };
         out.extend(said(clip, fps, &stretch));
@@ -470,7 +468,7 @@ fn keep(project: &mut Project, heard: &[Heard], asked: &Asked) -> Vec<Value> {
         }
     }
     for (id, time) in marks {
-        let Some(media) = project.media.iter_mut().find(|media| media.id == id) else {
+        let Some(media) = project.media_mut(&id) else {
             continue;
         };
         let there = |marker: &Marker| marker.name == KEPT && (marker.time - time).abs() < 0.001;

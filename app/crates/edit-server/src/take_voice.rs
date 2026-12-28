@@ -264,7 +264,7 @@ fn save(app: &App, id: &str, records: HashMap<String, SpokenBy>) -> bool {
     let kept = records.clone();
     let saved = app.store.update(id, "voice", move |project| {
         for (media, record) in kept {
-            if let Some(one) = project.media.iter_mut().find(|one| one.id == media) {
+            if let Some(one) = project.media_mut(&media) {
                 one.spoken_by = Some(record);
             }
         }

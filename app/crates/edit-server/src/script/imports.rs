@@ -378,9 +378,7 @@ pub fn lines_for(given: &[String], one_case: bool, unlinked: usize) -> Result<Li
         }
         .to_owned());
     }
-    if reused > 20 {
-        return Err("A compilation takes at most 20 reused cases.".to_owned());
-    }
+    crate::reject_if(reused > 20, "A compilation takes at most 20 reused cases.")?;
     Ok(lines)
 }
 
@@ -1098,9 +1096,7 @@ pub fn carry_on(app: &Arc<App>, id: &str) -> Result<(), String> {
     if store::truthy(script.get("stoppedAt")) && script.text("status") != "processing" {
         return Err("it was stopped".to_owned());
     }
-    if script.text("status") != "processing" {
-        return Err("it isn't importing".to_owned());
-    }
+    crate::reject_if(script.text("status") != "processing", "it isn't importing")?;
     if app.script.imports.importing(id) {
         return Ok(());
     }
@@ -1456,17 +1452,16 @@ fn replace_source(
     let note = |script: &mut Value, text: String| super::missing::add_note(script, &text);
     if script.text("sourceKind") == "compilation" {
         let path = dir.join("compilation").join("videos.json");
-        let mut videos = read_json(&path)
-            .ok_or_else(|| "That video isn't one of this compilation's.".to_owned())?;
+        let mut videos = read_json(&path).ok_or("That video isn't one of this compilation's.")?;
         let index: usize = id
             .and_then(|id| id.parse().ok())
-            .ok_or_else(|| "That video isn't one of this compilation's.".to_owned())?;
+            .ok_or("That video isn't one of this compilation's.")?;
         let before = {
             let video = store::object(&mut videos)
                 .get_mut("videos")
                 .and_then(Value::as_array_mut)
                 .and_then(|all| all.get_mut(index))
-                .ok_or_else(|| "That video isn't one of this compilation's.".to_owned())?;
+                .ok_or("That video isn't one of this compilation's.")?;
             let named = match video.text("title") {
                 "" => video.text("url").to_owned(),
                 title => title.to_owned(),

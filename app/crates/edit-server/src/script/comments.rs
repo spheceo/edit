@@ -96,9 +96,10 @@ impl Cached {
         };
         if let Some(app) = app {
             let audio = clip.link.as_ref().and_then(|link| {
-                project.clips.iter().find(|c| {
-                    c.link.as_ref() == Some(link) && matches!(c.content, ClipContent::Audio { .. })
-                })
+                project
+                    .clips
+                    .iter()
+                    .find(|c| c.link.as_ref() == Some(link) && c.is_audio())
             });
             for played in [Some(clip), audio].into_iter().flatten() {
                 let Some(id) = played.media_id() else {

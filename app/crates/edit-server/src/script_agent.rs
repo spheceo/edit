@@ -133,9 +133,7 @@ pub(crate) async fn follow_up(app: &Arc<App>, id: &str, asked: &Message) -> Resu
         .is_some_and(|ids| !ids.is_empty());
     if !targeted && !store::written(&loaded.2) {
         lanes::refresh(app).await;
-        if owner != app.accounts.who() {
-            return Err("Reopen the chat to continue.".into());
-        }
+        crate::reject_if(owner != app.accounts.who(), "Reopen the chat to continue.")?;
         // A draft may have landed during the refresh.
         loaded = script_of(app, id)?;
     }
@@ -367,9 +365,7 @@ fn revise_loaded(
     (data, dir, script): (PathBuf, PathBuf, Value),
 ) -> Result<Value, String> {
     let request = asked.text.trim();
-    if request.is_empty() {
-        return Err("Say what to change.".to_owned());
-    }
+    crate::reject_if(request.is_empty(), "Say what to change.")?;
     let selected = asked.focus.array("selected");
     let written = store::written(&script);
     if selected.into_iter().flatten().any(|clip| {

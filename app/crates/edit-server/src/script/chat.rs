@@ -132,13 +132,11 @@ pub fn ask_reset(dir: &Path, text: &str, cost_usd: Option<f64>) -> std::io::Resu
 /// The producer's answer to the waiting ask.
 pub fn settle_reset(dir: &Path, accepted: bool) -> Result<(), String> {
     let mut turns = read(dir);
-    let Some(turn) = turns
+    let turn = turns
         .iter_mut()
         .rev()
         .find(|turn| turn.string("reset") == Some("pending"))
-    else {
-        return Err("Claude hasn't asked to start over.".to_owned());
-    };
+        .ok_or("Claude hasn't asked to start over.")?;
     turn.put_if_object(
         "reset",
         json!(if accepted { "accepted" } else { "declined" }),

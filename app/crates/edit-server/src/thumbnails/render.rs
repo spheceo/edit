@@ -382,9 +382,7 @@ fn decoded(value: &Value) -> Result<Drawn, String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data.get(comma..).unwrap_or(""))
         .map_err(|error| format!("Chrome's picture: {error}"))?;
-    if bytes.is_empty() {
-        return Err("Chrome drew nothing".into());
-    }
+    crate::reject_if(bytes.is_empty(), "Chrome drew nothing")?;
     let missing = value
         .array("missing")
         .map(|list| {

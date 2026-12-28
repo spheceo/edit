@@ -921,9 +921,7 @@ impl Blocks {
         let priority = self.signing.lock().remove(id).unwrap_or(priority);
         let edge = edge?;
         let _slot = self.slot(id, priority, key).await?;
-        if !source.current() {
-            return Err("R2 answered 404 to a block read".to_owned());
-        }
+        crate::reject_if(!source.current(), "R2 answered 404 to a block read")?;
         let got = match self.fetch_block(&edge, source, index * BLOCK, hedge).await {
             Ok(got) => got,
             Err(error) => {
@@ -1363,9 +1361,7 @@ impl Blocks {
             .read_range(&url, from, to, etag)
             .await
             .map_err(|error| error.message)?;
-        let size = got
-            .total
-            .ok_or_else(|| "R2 gave no size to a first read".to_owned())?;
+        let size = got.total.ok_or("R2 gave no size to a first read")?;
         Ok((
             got.bytes,
             size,

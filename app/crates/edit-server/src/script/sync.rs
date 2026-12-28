@@ -156,11 +156,9 @@ fn run<'a>(p: &'a Project, block: &ScriptBlock) -> Vec<&'a Clip> {
         if timing(c).is_some() {
             Some(c)
         } else {
-            p.clips.iter().find(|s| {
-                c.link.is_some()
-                    && s.link == c.link
-                    && matches!(s.content, ClipContent::Audio { .. })
-            })
+            p.clips
+                .iter()
+                .find(|s| c.link.is_some() && s.link == c.link && s.is_audio())
         }
     });
     let Some(file) = lead.and_then(Clip::media_id).or(media.as_deref()) else {
@@ -185,7 +183,7 @@ fn run<'a>(p: &'a Project, block: &ScriptBlock) -> Vec<&'a Clip> {
                 .is_some_and(|m| m.kind == edit_core::MediaKind::Audio);
             let from = at + media_start.unwrap_or_default();
             !other(c)
-                && matches!(c.content, ClipContent::Audio { .. }) == sound
+                && c.is_audio() == sound
                 && from + c.duration as f64 * speed / p.fps() > start - 0.5
                 && from < end + 0.5
         })
@@ -430,13 +428,11 @@ fn trim(p: &mut Project, id: &str, head: bool, seconds: f64) -> Result<(), Strin
         return Ok(());
     }
     let mut own = blocks(p).iter().filter(|b| origin(b) == Some(id));
-    let Some(b) = (if head { own.next() } else { own.next_back() }) else {
-        return Err("The edit no longer has that footage edge.".into());
-    };
+    let b = (if head { own.next() } else { own.next_back() })
+        .ok_or("The edit no longer has that footage edge.")?;
     let pieces = run(p, b);
-    let Some(edge) = (if head { pieces.first() } else { pieces.last() }) else {
-        return Err("The edit no longer has that footage edge.".into());
-    };
+    let edge = (if head { pieces.first() } else { pieces.last() })
+        .ok_or("The edit no longer has that footage edge.")?;
     let Some((at, speed)) = timing(edge) else {
         return Err("The edit no longer has that footage edge.".into());
     };
@@ -482,9 +478,10 @@ fn trim(p: &mut Project, id: &str, head: bool, seconds: f64) -> Result<(), Strin
             };
             frames += (remove.clamp(0., duration) * fps / pace).round() as i64;
         }
-        if frames >= available {
-            return Err("That trim would remove the entire range.".into());
-        }
+        crate::reject_if(
+            frames >= available,
+            "That trim would remove the entire range.",
+        )?;
         if frames > 0 {
             let (a, b) = if head {
                 (frame, frame + frames)

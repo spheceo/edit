@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use edit_core::{Clip, ClipContent, Media, Project};
+use edit_core::{Clip, Media, Project};
 use parking_lot::Mutex;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -197,7 +197,7 @@ fn covers(project: &Project, ours: impl Fn(&Clip) -> bool) -> (usize, Vec<[f64; 
     let pictures: Vec<&Clip> = found
         .iter()
         .copied()
-        .filter(|clip| !matches!(clip.content, ClipContent::Audio { .. }))
+        .filter(|clip| !clip.is_audio())
         .collect();
     let mut clips = if pictures.is_empty() { found } else { pictures };
     clips.sort_by_key(|clip| clip.start);
@@ -472,7 +472,7 @@ pub fn playable(home: &Path, project: &Project) -> Project {
             if !gone.contains(media) {
                 return Some(clip.clone());
             }
-            if !matches!(clip.content, ClipContent::Video { .. }) {
+            if !clip.is_video() {
                 return None;
             }
             let mut card = clip.clone();

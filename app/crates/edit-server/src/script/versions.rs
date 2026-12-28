@@ -48,16 +48,12 @@ fn hex_id(id: &str) -> bool {
 
 /// A version's snapshot.
 pub fn read(dir: &Path, id: &str) -> Result<Value, String> {
-    if !hex_id(id) {
-        return Err("Unknown version.".to_owned());
-    }
+    crate::reject_if(!hex_id(id), "Unknown version.")?;
     let text = std::fs::read_to_string(folder(dir).join(format!("{id}.json")))
         .map_err(|_| "That version is missing.".to_owned())?;
     let snapshot: Value =
         serde_json::from_str(&text).map_err(|_| "That version could not be read.".to_owned())?;
-    if !snapshot.is_object() {
-        return Err("That version could not be read.".to_owned());
-    }
+    crate::reject_if(!snapshot.is_object(), "That version could not be read.")?;
     Ok(json!({
         "clips": snapshot.value_or_null("clips"),
         "corrections": snapshot.get("corrections").cloned().filter(|one| !one.is_null()).unwrap_or_else(|| json!({})),

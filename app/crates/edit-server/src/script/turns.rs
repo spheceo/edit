@@ -561,9 +561,7 @@ async fn read(
     // As captioned: a correction is the reader's, never the question's.
     let words = tidy::words_of(&json!({ "words": raw }));
     let all = lines(&words, store::parts(script));
-    if all.is_empty() {
-        return Err("There are no words to give to anyone.".to_owned());
-    }
+    crate::reject_if(all.is_empty(), "There are no words to give to anyone.")?;
     let recordings = recordings(script);
     let title = script.text("title").to_owned();
     let mut report = Report {
@@ -607,9 +605,7 @@ async fn read(
             role: label(person.get("role")),
         });
     }
-    if people.is_empty() {
-        return Err("Claude found no one speaking.".to_owned());
-    }
+    crate::reject_if(people.is_empty(), "Claude found no one speaking.")?;
 
     // 2. The lines, a window at a time.
     let ranges = windows(&all);

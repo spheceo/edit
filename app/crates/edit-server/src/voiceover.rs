@@ -384,7 +384,7 @@ pub fn narration_recovery(project: &Project) -> Vec<Value> {
         if voiceover
             .as_ref()
             .and_then(|id| project.clip(id))
-            .is_some_and(|clip| matches!(clip.content, ClipContent::Audio { .. }))
+            .is_some_and(|clip| clip.is_audio())
         {
             out.push(json!({"cut_in": number, "clip": clip, "state": "placed"}));
             continue;
@@ -1063,9 +1063,7 @@ async fn send(
         std::fs::copy(&path, &file).map_err(|error| error.to_string())?;
         takes.push((number, file.to_string_lossy().into_owned()));
     }
-    if takes.is_empty() {
-        return Err("No lines have a chosen take yet.".to_owned());
-    }
+    crate::reject_if(takes.is_empty(), "No lines have a chosen take yet.")?;
     let paths: Vec<String> = takes.iter().map(|(_, path)| path.clone()).collect();
     let imported = {
         let (app, id) = (Arc::clone(app), id.to_owned());
@@ -1192,14 +1190,12 @@ pub(crate) async fn revoice_for(
             } => live.project.clip(clip).cloned(),
             _ => None,
         })
-        .filter(|clip| matches!(clip.content, ClipContent::Audio { .. }))
+        .filter(|clip| clip.is_audio())
         .ok_or_else(|| {
             format!("cut-in {cut_in} has no voice-over placed yet: place_voiceovers first")
         })?;
     let words = text.unwrap_or(&written).trim().to_owned();
-    if words.is_empty() {
-        return Err("text is empty".to_owned());
-    }
+    crate::reject_if(words.is_empty(), "text is empty")?;
     let label = format!("Cut-in {cut_in}");
     let voices = Voices::of(app);
     let lines = crate::script_layout::narration_lines(&live.project);
@@ -1290,7 +1286,7 @@ pub(crate) async fn revoice_for(
                         other.duration += frames - clip.duration;
                     }
                 }
-                if let Some(own) = project.clips.iter_mut().find(|own| own.id == clip.id) {
+                if let Some(own) = project.clip_mut(&clip.id) {
                     own.duration = frames;
                 }
             } else {
@@ -1298,7 +1294,7 @@ pub(crate) async fn revoice_for(
             }
             speed = 1.0;
         }
-        let own = project.clips.iter_mut().find(|own| own.id == placed_id).ok_or("the voice-over changed while the take was spoken")?;
+        let own = project.clip_mut(&placed_id).ok_or("the voice-over changed while the take was spoken")?;
         if let ClipContent::Audio { media: played, source_in, speed: own_speed, mutes, lowered, .. } = &mut own.content {
             played.clone_from(&media_id);
             *source_in = 0.0;
@@ -1366,7 +1362,7 @@ fn excerpts_in(project: &Project, from: i64, to: i64) -> Vec<Clip> {
         .clips
         .iter()
         .filter(|clip| {
-            matches!(clip.content, ClipContent::Audio { .. })
+            clip.is_audio()
                 && clip.start < to
                 && clip.end() > from
                 && (placed.contains(&clip.id)
@@ -1414,9 +1410,7 @@ pub fn speed_up(
     let hold: HashSet<String> = project
         .clips
         .iter()
-        .filter(|clip| {
-            matches!(clip.content, ClipContent::Audio { .. }) && !narration.contains(&clip.id)
-        })
+        .filter(|clip| clip.is_audio() && !narration.contains(&clip.id))
         .map(|clip| clip.id.clone())
         .collect();
     let done = edit_core::speed_span_holding(project, start, end, speed, &hold);

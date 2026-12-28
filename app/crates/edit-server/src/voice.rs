@@ -181,16 +181,12 @@ impl Voices {
     }
 
     fn dir(&self, id: &str) -> Result<PathBuf, String> {
-        if !crate::store::valid_id(id) {
-            return Err("no such voice-over".to_owned());
-        }
+        crate::reject_if(!crate::store::valid_id(id), "no such voice-over")?;
         Ok(self.home.join(id))
     }
 
     pub fn take_path(&self, id: &str, take: &str) -> Result<PathBuf, String> {
-        if !crate::store::valid_id(take) {
-            return Err("no such take".to_owned());
-        }
+        crate::reject_if(!crate::store::valid_id(take), "no such take")?;
         Ok(self.dir(id)?.join("takes").join(format!("{take}.mp3")))
     }
 
@@ -397,9 +393,7 @@ impl Voices {
     /// only from valid take IDs, independent of quotes in the home directory.
     pub async fn full(&self, id: &str) -> Result<PathBuf, String> {
         let takes = self.chosen_takes(id)?;
-        if takes.is_empty() {
-            return Err("No lines have been spoken yet.".into());
-        }
+        crate::reject_if(takes.is_empty(), "No lines have been spoken yet.")?;
         let dir = self.dir(id)?;
         crate::blocking(move || {
             use std::io::Write;
@@ -459,20 +453,15 @@ impl Voices {
             .lines
             .iter()
             .position(|line| line.id == line_id)
-            .ok_or_else(|| "no such line".to_owned())?;
+            .ok_or("no such line")?;
         let settings = project.voice.clone();
-        let voice = settings
-            .voice_id
-            .clone()
-            .ok_or_else(|| "Choose a voice first.".to_owned())?;
+        let voice = settings.voice_id.clone().ok_or("Choose a voice first.")?;
         let text = project
             .lines
             .get(index)
             .map(|line| line.text.trim().to_owned())
             .unwrap_or_default();
-        if text.is_empty() {
-            return Err("This line has no words yet.".to_owned());
-        }
+        crate::reject_if(text.is_empty(), "This line has no words yet.")?;
         // The lines around it, so the delivery flows from one into the next.
         let neighbour = |at: Option<usize>| {
             at.and_then(|at| project.lines.get(at))

@@ -723,9 +723,9 @@ pub fn aligned(a: &[String], b: &[String]) -> Vec<(usize, usize)> {
 
 /// Scribe's answer: spoken words, and the non-speech sounds it tagged (`parseScribe`).
 pub fn parse_scribe(value: &Value) -> Result<Transcript, String> {
-    let Some(items) = value.array("words") else {
-        return Err("the transcription service returned no words".to_owned());
-    };
+    let items = value
+        .array("words")
+        .ok_or("the transcription service returned no words")?;
     let mut words = Vec::new();
     let mut events = Vec::new();
     for item in items {

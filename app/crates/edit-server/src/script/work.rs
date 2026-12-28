@@ -35,9 +35,7 @@ pub(super) fn script_of(app: &App, id: &str) -> Result<(PathBuf, PathBuf, Value)
 
 /// Refuses while an import runs on the script (it isn't ready to change).
 pub(super) fn not_importing(app: &App, id: &str) -> Result<(), String> {
-    if app.script.importing(id) {
-        return Err("This import is still running.".to_owned());
-    }
+    crate::reject_if(app.script.importing(id), "This import is still running.")?;
     Ok(())
 }
 
@@ -208,9 +206,7 @@ pub(super) async fn complete_now(
         let part = parts.get(index).unwrap_or(&script);
         let offset = part.number_or_zero("startMs");
         let length = part.number_or_zero("durationMs");
-        if length <= 0. {
-            return Err("A recording has no length.".into());
-        }
+        crate::reject_if(length <= 0., "A recording has no length.")?;
         let key = if parts.is_empty() {
             "whole".into()
         } else {
@@ -345,9 +341,7 @@ pub(super) async fn complete_now(
         let local = json!({"words":saved,"corrections":script.get("corrections")});
         words.extend(crate::blocking(move || fill_missing(&local, recovered)).await?);
     }
-    if words.is_empty() {
-        return Err("No words were heard.".into());
-    }
+    crate::reject_if(words.is_empty(), "No words were heard.")?;
     if before == 0 {
         for (i, word) in words.iter_mut().enumerate() {
             store::object(word).insert("id".into(), json!(format!("w{i:05}")));

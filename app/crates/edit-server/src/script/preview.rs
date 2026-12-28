@@ -1492,9 +1492,7 @@ async fn bounded_text(response: reqwest::Response) -> Result<String, String> {
         .bytes()
         .await
         .map_err(|error| crate::service::words(&error))?;
-    if bytes.len() > DOC_MOST_BYTES {
-        return Err("Maximum file size exceeded".to_owned());
-    }
+    crate::reject_if(bytes.len() > DOC_MOST_BYTES, "Maximum file size exceeded")?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -2388,9 +2386,10 @@ pub async fn read(app: &App, input: &str) -> Result<Parsed, String> {
     if sources.is_empty() {
         return Err("Paste Google Docs scripts, Google Drive folders or files, YouTube videos, or a Trello card.".to_owned());
     }
-    if sources.len() > MOST_SOURCES {
-        return Err("Import at most 40 cases at a time.".to_owned());
-    }
+    crate::reject_if(
+        sources.len() > MOST_SOURCES,
+        "Import at most 40 cases at a time.",
+    )?;
     let ordinary_doc = sources.len() == 1
         && sources
             .first()
@@ -2417,9 +2416,10 @@ pub async fn read(app: &App, input: &str) -> Result<Parsed, String> {
                 .into_iter()
                 .filter(|one| one.kind != "trello")
                 .collect();
-            if found.is_empty() {
-                return Err("That Trello card has no supported case links.".to_owned());
-            }
+            crate::reject_if(
+                found.is_empty(),
+                "That Trello card has no supported case links.",
+            )?;
             if let Some((parsed, summary)) = with_card_script(app, &card, &found).await? {
                 if !parsed.title.is_empty() {
                     title = parsed.title;
@@ -2438,9 +2438,10 @@ pub async fn read(app: &App, input: &str) -> Result<Parsed, String> {
             let (kept, left) = unique_sources(std::mem::take(&mut sources));
             sources = kept;
             dropped.extend(left);
-            if sources.len() > MOST_SOURCES {
-                return Err("Import at most 40 cases at a time.".to_owned());
-            }
+            crate::reject_if(
+                sources.len() > MOST_SOURCES,
+                "Import at most 40 cases at a time.",
+            )?;
             continue;
         }
         if source.kind == "script" {
@@ -2487,9 +2488,7 @@ pub async fn read(app: &App, input: &str) -> Result<Parsed, String> {
         } else {
             vec![(source.url.clone(), String::new())]
         };
-        if files.is_empty() {
-            return Err("There's no video in that Drive folder.".to_owned());
-        }
+        crate::reject_if(files.is_empty(), "There's no video in that Drive folder.")?;
         if source.reuse && files.len() > 1 {
             return Err("For a finished reused video, paste its file link rather than a folder of recordings.".to_owned());
         }

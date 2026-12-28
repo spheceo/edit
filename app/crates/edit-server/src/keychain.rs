@@ -232,9 +232,7 @@ pub fn get(home: &Path) -> Result<Option<String>, String> {
 
 /// Keeps this home's secret, replacing what was there.
 pub fn set(home: &Path, value: &str) -> Result<(), String> {
-    if !valid_token(value) {
-        return Err("invalid refresh token".to_owned());
-    }
+    crate::reject_if(!valid_token(value), "invalid refresh token")?;
     match file(home) {
         Some(store) => {
             let mut values = read_file_store(&store);

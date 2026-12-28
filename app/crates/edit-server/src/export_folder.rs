@@ -144,9 +144,7 @@ pub fn save_export_folder(home: &Path, given: &str) -> Result<ExportFolder, Stri
     let path = expanded;
     crate::drives::require_blocking(&path)?;
     if !path.is_dir() {
-        if path.exists() {
-            return Err("that isn't a folder".to_owned());
-        }
+        crate::reject_if(path.exists(), "that isn't a folder")?;
         if path == suggestion(home) {
             std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
         } else {
@@ -157,9 +155,7 @@ pub fn save_export_folder(home: &Path, given: &str) -> Result<ExportFolder, Stri
             std::fs::create_dir(&path).map_err(|error| error.to_string())?;
         }
     }
-    if !path.is_dir() {
-        return Err("that isn't a folder".to_owned());
-    }
+    crate::reject_if(!path.is_dir(), "that isn't a folder")?;
     let real = std::fs::canonicalize(&path).map_err(|error| error.to_string())?;
     std::fs::create_dir_all(home).map_err(|error| error.to_string())?;
     remember(home, &real).map_err(|e| e.to_string())?;

@@ -237,7 +237,7 @@ fn place(
         .map(|media| media.id.clone());
     if let Some(id) = earlier {
         app.store.update(project, "agent", |edited| {
-            if let Some(media) = edited.media.iter_mut().find(|one| one.id == id) {
+            if let Some(media) = edited.media_mut(&id) {
                 media.path.clone_from(&path);
                 media.duration = probe.duration;
                 media.has_audio = true;
@@ -256,7 +256,7 @@ fn place(
         return Err(imported.errors.join("; "));
     };
     app.store.update(project, "agent", |edited| {
-        if let Some(media) = edited.media.iter_mut().find(|one| one.id == id) {
+        if let Some(media) = edited.media_mut(&id) {
             media.name = name.to_owned();
         }
         Ok(())

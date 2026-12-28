@@ -279,9 +279,7 @@ pub enum Size {
 
 /// Whether work of `size` may start on a machine standing as `room` (`memory_bytes`: what it's known to take); why not.
 pub fn decide(room: &Headroom, size: Size, memory_bytes: Option<u64>) -> Result<(), String> {
-    if room.power == Power::Battery {
-        return Err("on battery".to_owned());
-    }
+    crate::reject_if(room.power == Power::Battery, "on battery")?;
     let available = room.memory.available_bytes;
     match room.memory.level {
         Level::Tight => {
@@ -303,9 +301,7 @@ pub fn decide(room: &Headroom, size: Size, memory_bytes: Option<u64>) -> Result<
         }
     }
     if size == Size::Heavy {
-        if room.idle_seconds < HEAVY_IDLE_SECONDS {
-            return Err("Edit is in use".to_owned());
-        }
+        crate::reject_if(room.idle_seconds < HEAVY_IDLE_SECONDS, "Edit is in use")?;
         return Ok(());
     }
     if room.load.trend == Trend::Rising {

@@ -662,10 +662,9 @@ pub fn params_of(
     let properties = schema
         .and_then(|one| one.get("properties"))
         .and_then(Value::as_object);
-    let Some(properties) = properties.filter(|one| one.get("prompt").is_some_and(Value::is_object))
-    else {
-        return Err("OpenArt's form for this model has no prompt.".to_owned());
-    };
+    let properties = properties
+        .filter(|one| one.get("prompt").is_some_and(Value::is_object))
+        .ok_or("OpenArt's form for this model has no prompt.")?;
     let mut params = Map::new();
     params.insert("prompt".into(), json!(prompt));
     let aspect_key = properties.keys().find(|key| is_aspect(key)).cloned();
@@ -1220,9 +1219,10 @@ async fn make_on(
     }
     let (wait, poll) = *app.thumbnails.openart.timing.lock();
     while let Standing::Running(id) = &state {
-        let Some(asked) = id.clone().or_else(|| job.clone()) else {
-            return Err("OpenArt started the picture without saying where to find it.".to_owned());
-        };
+        let asked = id
+            .clone()
+            .or_else(|| job.clone())
+            .ok_or("OpenArt started the picture without saying where to find it.")?;
         if started.elapsed() > wait {
             return Err("OpenArt is still making the picture after five minutes. Ask for it again: Edit picks up the same one, it isn't paid for twice.".to_owned());
         }

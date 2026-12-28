@@ -451,12 +451,8 @@ fn time<'a>(edit: &'a Value, key: &str) -> Option<&'a str> {
 /// The narration an edit gives, as it will be read aloud.
 fn narration(edit: &Value) -> Result<String, String> {
     let text = edit.string("narration").unwrap_or_default().trim();
-    if text.is_empty() {
-        return Err("Give the paragraph's narration.".to_owned());
-    }
-    if text.contains('—') {
-        return Err("Narration never uses an em dash.".to_owned());
-    }
+    crate::reject_if(text.is_empty(), "Give the paragraph's narration.")?;
+    crate::reject_if(text.contains('—'), "Narration never uses an em dash.")?;
     if plan::note_in_text(text) {
         return Err("A note for the editor is written into this narration. Leave the narration as it will be read and put the note in a note edit on the words it's about.".to_owned());
     }
@@ -658,9 +654,7 @@ impl<'a> Work<'a> {
 
     fn trim(&mut self, edit: &Value) -> Result<(), String> {
         let (index, mut clip) = self.item(edit)?;
-        if clip.cut_in {
-            return Err("Only a footage clip can be trimmed.".to_owned());
-        }
+        crate::reject_if(clip.cut_in, "Only a footage clip can be trimmed.")?;
         let start_edge = match edit.string("edge") {
             Some("in") => true,
             Some("out") => false,
@@ -786,9 +780,10 @@ impl<'a> Work<'a> {
             .ok_or("Say where to move them: afterId or beforeId.")?;
         let at = self.at(target)?;
         let target = self.clips.get(at).map_or("", Clip::id).to_owned();
-        if moving.contains(&target) {
-            return Err("Items can't move next to themselves.".to_owned());
-        }
+        crate::reject_if(
+            moving.contains(&target),
+            "Items can't move next to themselves.",
+        )?;
         let (taken, kept): (Vec<Clip>, Vec<Clip>) = self
             .clips
             .drain(..)
@@ -893,9 +888,7 @@ impl<'a> Work<'a> {
             "remove_words" => {
                 let (a, first) = self.word(edit, "firstWordId")?;
                 let (b, last) = self.word(edit, "lastWordId")?;
-                if b < a {
-                    return Err("Give the first word before the last.".to_owned());
-                }
+                crate::reject_if(b < a, "Give the first word before the last.")?;
                 let (start, end) = (first.start, last.end);
                 if !self
                     .clips
@@ -925,9 +918,10 @@ impl<'a> Work<'a> {
             }
             "write" => {
                 let (_, clip) = self.item(edit)?;
-                if !clip.cut_in {
-                    return Err("Narration is written on a cut-in, not a clip.".to_owned());
-                }
+                crate::reject_if(
+                    !clip.cut_in,
+                    "Narration is written on a cut-in, not a clip.",
+                )?;
                 let text = narration(edit)?;
                 match self.writes.iter_mut().find(|(id, _)| id == clip.id()) {
                     Some((_, written)) => *written = text,
@@ -1243,9 +1237,7 @@ pub async fn revise(
     ask: &Ask<'_>,
 ) -> Result<Revised, String> {
     let asked = ask.request.trim();
-    if asked.is_empty() {
-        return Err("Say what to change.".to_owned());
-    }
+    crate::reject_if(asked.is_empty(), "Say what to change.")?;
     if asked.chars().count() > 12_000 {
         return Err("Keep the request under 12,000 characters.".to_owned());
     }

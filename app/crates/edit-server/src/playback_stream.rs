@@ -469,9 +469,7 @@ fn adts_of(dir: &Path, sound: &Path) -> Result<Arc<Adts>, String> {
             return Err("the sound's ADTS lost its frames".to_owned());
         }
         let length = ((byte(3) & 0x03) << 11) | (byte(4) << 3) | (byte(5) >> 5);
-        if length < 7 {
-            return Err("the sound's ADTS lost its frames".to_owned());
-        }
+        crate::reject_if(length < 7, "the sound's ADTS lost its frames")?;
         offsets.push(at);
         at += length;
     }

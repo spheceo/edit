@@ -209,9 +209,7 @@ pub(super) fn place(p: &mut Project, op: &str, args: &Args) -> Result<Value, Str
             )?;
             let mut lines = Vec::new();
             for clip in &mut p.clips {
-                if !matches!(clip.content, ClipContent::Text { .. })
-                    || !(start..end).contains(&clip.start)
-                {
+                if !clip.is_text() || !(start..end).contains(&clip.start) {
                     continue;
                 }
                 if !clip

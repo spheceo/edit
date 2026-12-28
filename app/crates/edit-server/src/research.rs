@@ -808,11 +808,7 @@ pub async fn review_found(
         if !name.trim().is_empty() {
             let wanted = media_id.clone();
             app.store.update(id, origin, |project| {
-                if let Some(own) = project
-                    .media
-                    .iter_mut()
-                    .find(|candidate| candidate.id == wanted)
-                {
+                if let Some(own) = project.media_mut(&wanted) {
                     own.name = name;
                 }
                 Ok(())

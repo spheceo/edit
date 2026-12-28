@@ -45,9 +45,11 @@ fn folders_named(script: &str) -> Vec<String> {
 /// The folders of the case `project` is an edit of.
 async fn folders_of(app: &App, project: &str) -> Result<Vec<String>, String> {
     let live = live(app, project)?;
-    let Some(script) = live.project.script.as_ref() else {
-        return Err("this edit wasn't made from a script, so it has no case folder".to_owned());
-    };
+    let script = live
+        .project
+        .script
+        .as_ref()
+        .ok_or("this edit wasn't made from a script, so it has no case folder")?;
     let mut named = serde_json::to_string(script).unwrap_or_default();
     if let Some(id) = script
         .source

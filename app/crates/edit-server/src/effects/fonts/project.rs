@@ -45,9 +45,7 @@ fn prefix(id: &str) -> String {
 
 fn manifest(dir: &Path) -> Result<Vec<u8>, String> {
     let path = dir.join(MANIFEST);
-    if !regular(&path) {
-        return Err("missing font manifest".into());
-    }
+    crate::reject_if(!regular(&path), "missing font manifest")?;
     std::fs::read(path).map_err(|e| e.to_string())
 }
 
@@ -85,9 +83,7 @@ pub(crate) async fn send(app: &App, project: &str, font: &Font) -> Result<(), St
     let key = format!("{}{}/", prefix(project), font.slug);
     for file in names(&bytes)? {
         let path = dir.join(&file);
-        if !regular(&path) {
-            return Err("missing font face".into());
-        }
+        crate::reject_if(!regular(&path), "missing font face")?;
         if !app.cloud_projects.holds_here(project) {
             return Ok(());
         }
@@ -126,9 +122,7 @@ async fn bring(app: &App, id: &str, slug: &str, files: &BTreeSet<String>) -> Res
         .await
         .map_err(|e| e.to_string())?;
     let wanted = names(&manifest(stage.path())?)?;
-    if !wanted.is_subset(files) {
-        return Err("incomplete font in the cloud".into());
-    }
+    crate::reject_if(!wanted.is_subset(files), "incomplete font in the cloud")?;
     stream::iter(wanted)
         .map(|name| {
             let file = stage.path().join(&name);
@@ -143,9 +137,7 @@ async fn bring(app: &App, id: &str, slug: &str, files: &BTreeSet<String>) -> Res
         .buffer_unordered(4)
         .try_collect::<Vec<_>>()
         .await?;
-    if read(stage.path(), slug).is_none() {
-        return Err("invalid font manifest".into());
-    }
+    crate::reject_if(read(stage.path(), slug).is_none(), "invalid font manifest")?;
     if !dest.exists() && crate::cloud_media::cloud_project(app, id) {
         std::fs::rename(stage.path(), dest).map_err(|e| e.to_string())?;
     }

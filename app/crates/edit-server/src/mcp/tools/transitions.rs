@@ -96,11 +96,11 @@ pub(super) fn place(project: &mut Project, args: &Map<String, Value>) -> Result<
                     })
                 })
                 .ok_or_else(|| format!("no shot starts at frame {at} to dissolve into"))?;
-            if !project.clips.iter().any(|c| {
-                matches!(c.content, ClipContent::Video { .. })
-                    && c.start < at
-                    && c.start + c.duration >= at
-            }) {
+            if !project
+                .clips
+                .iter()
+                .any(|c| c.is_video() && c.start < at && c.start + c.duration >= at)
+            {
                 return Err(format!("nothing plays before frame {at} to dissolve from"));
             }
             let n = frames

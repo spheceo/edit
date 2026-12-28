@@ -2136,9 +2136,7 @@ async fn pull(app: &Arc<App>, id: &str) -> Result<(), String> {
         Ok(meta) => meta,
         Err(error) => return failure(app, id, error).await,
     };
-    let Some(meta) = meta else {
-        return Err("it isn't in the cloud any more".to_owned());
-    };
+    let meta = meta.ok_or("it isn't in the cloud any more")?;
     let project = match remote_download(app, &meta.body_url).await {
         Ok((project, _)) => with_creator(project, &meta),
         Err(message) => return failure(app, id, ConvexFailure::relay(&message, None)).await,

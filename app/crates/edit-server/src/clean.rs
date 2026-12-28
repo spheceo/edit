@@ -1223,9 +1223,7 @@ pub fn verify_files(
                 .flat_map(|i| cuts.iter().filter_map(move |c| c.get(i).copied()))
                 .take(4)
                 .collect::<Vec<_>>();
-            if times.is_empty() {
-                return Err("No readable cleaned interval to verify".into());
-            }
+            crate::reject_if(times.is_empty(), "No readable cleaned interval to verify")?;
             times
         }
         _ => verification_times(detections, after.duration, None),
@@ -2432,7 +2430,7 @@ pub fn tracked_blur_notes(project: Option<&Project>, moved: &[String]) -> Vec<St
         if !moved.iter().any(|id| id == owner) {
             continue;
         }
-        let Some(owner) = project.clips.iter().find(|clip| clip.id == owner) else {
+        let Some(owner) = project.clip(owner) else {
             continue;
         };
         if blur.start < owner.end() && owner.start < blur.end() {
@@ -2546,16 +2544,12 @@ pub fn after_clean(
                                 .any(|clip| clip.media_id() == Some(old.as_str()))
                             {
                                 let gone = project
-                                    .media
-                                    .iter()
-                                    .find(|one| one.id == old)
+                                    .media(&old)
                                     .and_then(|one| one.replaced.clone())
                                     .unwrap_or_default();
                                 project.media.retain(|one| one.id != old);
                                 // The still taking its place answers to its id (#110).
-                                if let Some(taking) =
-                                    project.media.iter_mut().find(|one| one.id == new)
-                                {
+                                if let Some(taking) = project.media_mut(&new) {
                                     let mut all = taking.replaced.clone().unwrap_or_default();
                                     for id in gone.into_iter().chain([old.clone()]) {
                                         if !all.contains(&id) {
@@ -2683,7 +2677,7 @@ pub fn adopt_cleaned(
                 imported_id: new_id.clone(),
                 ..Adopted::default()
             };
-            if let Some(copy) = project.media.iter_mut().find(|one| one.id == new_id) {
+            if let Some(copy) = project.media_mut(&new_id) {
                 copy.cleaned_from = Some(original_id.clone());
                 copy.cleaned_ranges = cleaned_in.clone();
             }
@@ -2752,7 +2746,7 @@ pub fn adopt_cleaned(
                 }
             }
             if !all.is_empty() {
-                if let Some(copy) = project.media.iter_mut().find(|one| one.id == new_id) {
+                if let Some(copy) = project.media_mut(&new_id) {
                     copy.moved_clips = Some(all);
                 }
             }
@@ -2775,7 +2769,7 @@ pub fn adopt_cleaned(
             if !dropped.is_empty() {
                 project.media.retain(|one| !dropped.contains(&one.id));
                 // Kept on the copy taking their place, with what they had taken the place of (#110).
-                if let Some(copy) = project.media.iter_mut().find(|one| one.id == new_id) {
+                if let Some(copy) = project.media_mut(&new_id) {
                     let mut replaced = copy.replaced.clone().unwrap_or_default();
                     for old in prior.iter().filter(|one| dropped.contains(&one.id)) {
                         for id in old.replaced.iter().flatten().chain([&old.id]) {

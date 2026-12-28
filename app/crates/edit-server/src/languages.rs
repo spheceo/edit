@@ -162,13 +162,11 @@ fn narration(project: &Project) -> Vec<Line> {
         .enumerate()
         .filter_map(|(index, (text, voiceover))| {
             let clip = project.clip(voiceover.as_deref()?)?;
-            (matches!(clip.content, ClipContent::Audio { .. }) && !text.trim().is_empty()).then(
-                || Line {
-                    cut_in: index + 1,
-                    clip: clip.clone(),
-                    text: text.trim().to_owned(),
-                },
-            )
+            (clip.is_audio() && !text.trim().is_empty()).then(|| Line {
+                cut_in: index + 1,
+                clip: clip.clone(),
+                text: text.trim().to_owned(),
+            })
         })
         .collect()
 }
@@ -293,10 +291,7 @@ pub(crate) async fn translate_until(
 pub fn ready_in(project: &Project, code: &str) -> bool {
     crate::effects_in::all_in(project, code)
         && crate::earlier_videos::none_played(project, code)
-        && untranslated(project, code, |clip| {
-            matches!(clip.content, ClipContent::Text { .. })
-        })
-        .is_empty()
+        && untranslated(project, code, |clip| clip.is_text()).is_empty()
         && narration(project)
             .iter()
             .all(|line| untranslated(project, code, |clip| clip.id == line.clip.id).is_empty())
@@ -315,10 +310,7 @@ async fn translate_now(
             codes()
         ));
     }
-    let live = app
-        .store
-        .get(id)
-        .ok_or_else(|| "no such project".to_owned())?;
+    let live = app.store.get(id).ok_or("no such project")?;
     let project = live.project;
     let all = narration(&project);
     let narrated: HashSet<String> = all.iter().map(|line| line.clip.id.clone()).collect();
@@ -344,7 +336,7 @@ async fn translate_now(
         .clips
         .iter()
         .filter(|clip| {
-            if !matches!(clip.content, ClipContent::Text { .. }) {
+            if !clip.is_text() {
                 return false;
             }
             let entry = kept.and_then(|language| language.clips.get(&clip.id));
@@ -1567,7 +1559,7 @@ pub async fn set_in_language(call: ToolCall) -> Answer {
     let (_, said) = crate::mcp::tools::common::save(&call, |project| {
         let clip = project
             .clip(&clip_id)
-            .filter(|clip| matches!(clip.content, ClipContent::Text { .. }))
+            .filter(|clip| clip.is_text())
             .ok_or_else(|| format!("{clip_id} isn't a text clip of this edit"))?;
         let from = says_now(clip).unwrap_or_default();
         let own_text = text_parts(clip)

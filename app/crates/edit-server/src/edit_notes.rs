@@ -54,7 +54,7 @@ pub fn footage_at(project: &Project, frame: i64) -> Option<&Clip> {
     project
         .clips
         .iter()
-        .filter(|clip| matches!(clip.content, ClipContent::Video { .. }))
+        .filter(|clip| clip.is_video())
         .filter(|clip| !hidden(&clip.track) && clip.contains(frame))
         .fold(None, |top: Option<&Clip>, clip| match top {
             Some(top) if order(&clip.track) <= order(&top.track) => Some(top),
@@ -103,7 +103,7 @@ pub fn frame_now(
     let (Some(clip_id), Some(source_ms)) = (clip_id, source_ms) else {
         return frame;
     };
-    let Some(clip) = project.clips.iter().find(|one| one.id == clip_id) else {
+    let Some(clip) = project.clip(clip_id) else {
         return frame;
     };
     let ClipContent::Video {

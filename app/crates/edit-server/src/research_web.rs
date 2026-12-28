@@ -315,9 +315,7 @@ pub fn page_of(url: &str, html: &str) -> Result<Page, String> {
     if text.chars().count() < 2000 && bot_check(&text_of(&body).to_lowercase()) {
         return Err("the site blocks readers with a bot check; use another source".to_owned());
     }
-    if text.is_empty() {
-        return Err("the page has nothing to read".to_owned());
-    }
+    crate::reject_if(text.is_empty(), "the page has nothing to read")?;
     let title = meta(html, &["og:title", "twitter:title"])
         .or_else(|| {
             regex(r"(?is)<title[^>]*>(.*?)</title>")

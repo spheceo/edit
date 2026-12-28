@@ -534,7 +534,7 @@ pub fn frame_now(project: &Project, version: Option<&Value>, ms: f64) -> i64 {
         if !(start <= at && at < start + duration) {
             continue;
         }
-        if let Some(clip) = project.clips.iter().find(|clip| clip.id == id) {
+        if let Some(clip) = project.clip(id) {
             return clip.start + (at - start);
         }
     }
@@ -548,7 +548,7 @@ fn bands_now(project: &Project, fix: &Value) -> Value {
         .items("clips")
         .iter()
         .filter_map(Value::as_str)
-        .filter_map(|id| project.clips.iter().find(|clip| clip.id == id))
+        .filter_map(|id| project.clip(id))
         .map(|clip| (clip.start, clip.end()))
         .collect();
     if spans.is_empty() {
@@ -711,12 +711,11 @@ pub fn shareable(
 
 /// Refused before a share is listed: no cloud, one under way, its link being deleted.
 fn can_share(app: &App, project: &str) -> Result<(), String> {
-    if !app.cloud.enabled() {
-        return Err("sharing needs Edit's cloud (sign in)".to_owned());
-    }
-    if share_going(app, project) {
-        return Err("this project is already being shared".to_owned());
-    }
+    crate::reject_if(!app.cloud.enabled(), "sharing needs Edit's cloud (sign in)")?;
+    crate::reject_if(
+        share_going(app, project),
+        "this project is already being shared",
+    )?;
     if app.reviews.removing.lock().contains(project) {
         return Err(
             "this project's review link is being deleted: share it again once that's done"
@@ -1372,7 +1371,7 @@ async fn run_share_steps(app: &Arc<App>, project: &str) -> Result<Published, Str
             continue;
         }
         let edit = kept_edit(app, project, &args)
-            .ok_or_else(|| "the edit this share took is gone: share again".to_owned())?;
+            .ok_or("the edit this share took is gone: share again")?;
         app.reviews
             .say(project, &format!("exporting in {}", language_name(&code)));
         let (options, watermark) = export_asked(&args, &edit)?;
@@ -1592,9 +1591,7 @@ async fn export_step(
                 ready::smoothing(app, project, ready::MOST, Some(stop.flag.as_ref())).await;
             app.reviews.halted(project)?;
             swapped?;
-            let Some(live) = app.store.get(project) else {
-                return Err("no such project".to_owned());
-            };
+            let live = app.store.get(project).ok_or("no such project")?;
             if args
                 .unsigned("inspected")
                 .is_some_and(|hash| hash != crate::wyhash::hash(live.json.as_bytes()))
@@ -1690,9 +1687,7 @@ async fn export_once(
         ),
     )
     .await?;
-    if !ready {
-        return Err("Edit is stopping before the footage arrived".to_owned());
-    }
+    crate::reject_if(!ready, "Edit is stopping before the footage arrived")?;
     app.reviews.halted(project)?;
     if copies(&edit) != before {
         let path = snapshot_path(app, project);
@@ -1943,9 +1938,7 @@ fn begin_ahead(
     };
     let copy = work.join(format!("{copy}.mp4"));
     // One made for an earlier try of this share is checked and sent as it is.
-    if copy.exists() {
-        return Err("the review copy is there already".to_owned());
-    }
+    crate::reject_if(copy.exists(), "the review copy is there already")?;
     Ok(ahead::Ahead::begin(
         app,
         project,
@@ -2073,9 +2066,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         });
     }
     let resumed = share_job(app, project).is_some_and(|job| job.attempts > 0);
-    let Some(live) = app.store.get(project) else {
-        return Err("no such project".to_owned());
-    };
+    let live = app.store.get(project).ok_or("no such project")?;
     let path = args.owned_string("path");
     let listed = app.exports.list(&home, project);
     let languages = languages_in(&args);
@@ -2714,9 +2705,7 @@ async fn restore_export(app: &App, record: &ExportRecord, path: &Path) -> Result
         .await
         .map_err(|e| e.to_string())?
         .len();
-    if size == 0 {
-        return Err("the archived export was empty".to_owned());
-    }
+    crate::reject_if(size == 0, "the archived export was empty")?;
     if let Some(bytes) = record.bytes.filter(|bytes| *bytes != size) {
         return Err(format!(
             "the archived export came back {size} bytes, not {bytes}"
@@ -4331,9 +4320,11 @@ pub fn start(app: &Arc<App>) {
 /// Approves the latest version: the cloud notes it, and the other versions' exports here go.
 pub async fn approve(app: &Arc<App>, project: &str) -> Result<Value, String> {
     let versions = versions_of(shared_of(&read(app), project));
-    let Some(version) = versions.iter().map(n_of).max() else {
-        return Err("this project hasn't been shared for review".to_owned());
-    };
+    let version = versions
+        .iter()
+        .map(n_of)
+        .max()
+        .ok_or("this project hasn't been shared for review")?;
     let answer = app
         .cloud
         .mutation(
@@ -4512,9 +4503,9 @@ pub async fn remove_link(app: &Arc<App>, project: &str) -> Result<Value, String>
             "this project is being shared now: delete the link once that's done".to_owned(),
         );
     }
-    let Some(shared) = shared_of(&read(app), project).cloned() else {
-        return Err("this project has no review link to delete".to_owned());
-    };
+    let shared = shared_of(&read(app), project)
+        .cloned()
+        .ok_or("this project has no review link to delete")?;
     if !app.reviews.removing.lock().insert(project.to_owned()) {
         return Err("this project's review link is already being deleted".to_owned());
     }
@@ -4582,9 +4573,8 @@ fn file_name(path: &str) -> Option<String> {
 /// The exact video a reviewer is shown for the latest version, downloaded beside the export it was made from (or the
 /// home's exports folder when that folder is gone).
 pub async fn pull_review_file(app: &Arc<App>, project: &str) -> Result<Value, String> {
-    let Some(newest) = newest_version(app, project) else {
-        return Err("nothing is up on this project's review yet".to_owned());
-    };
+    let newest =
+        newest_version(app, project).ok_or("nothing is up on this project's review yet")?;
     let n = n_of(&newest);
     let key = format!(
         "edit/reviews/{project}/{}/video.mp4",
@@ -4633,9 +4623,9 @@ pub async fn fetch_export(app: &Arc<App>, project: &str) -> Result<Value, String
                 && !Path::new(&record.path).exists()
         })
         .max_by_key(|record| record.finished_ms);
-    let Some(newest) = newest else {
-        return Err("every export of this project is on this computer already, or none is kept in the cloud".to_owned());
-    };
+    let newest = newest.ok_or(
+        "every export of this project is on this computer already, or none is kept in the cloud",
+    )?;
     let path = Path::new(&newest.path);
     let dest = match path.parent() {
         Some(folder) if !folder.as_os_str().is_empty() && folder.is_dir() => path.to_path_buf(),
@@ -4653,9 +4643,7 @@ pub async fn fetch_export(app: &Arc<App>, project: &str) -> Result<Value, String
 /// team's open reviews.
 pub async fn review_target(app: &App, input: &str) -> Result<String, String> {
     let text = input.trim();
-    if text.is_empty() {
-        return Err("name the review by its link or id".to_owned());
-    }
+    crate::reject_if(text.is_empty(), "name the review by its link or id")?;
     // Never resolve a partial or empty token to the first matching project.
     let token = |url: &str| -> Option<String> {
         let parsed = reqwest::Url::parse(url).ok()?;

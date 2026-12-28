@@ -234,9 +234,7 @@ async fn pieces_of(app: &App, url: &str) -> Result<Vec<Piece>, String> {
     };
     if super::imports::drive_of(url).is_ok() {
         let (_, listed) = super::imports::drive_recordings(app, url).await?;
-        if listed.is_empty() {
-            return Err("no recordings are in that folder".to_owned());
-        }
+        crate::reject_if(listed.is_empty(), "no recordings are in that folder")?;
         return Ok(listed
             .into_iter()
             .map(|one| {
@@ -1185,9 +1183,7 @@ pub(super) async fn rejoin(
     let Late { source, url, title } = late;
     let key = key_of(url).ok_or("The recovered recording has no link.")?;
     let before = store::read(dir).map_err(|e| e.message)?;
-    if store::written(&before) {
-        return Err("The script has been written.".into());
-    }
+    crate::reject_if(store::written(&before), "The script has been written.")?;
     if place_of(&before, &key).is_some() {
         return Ok(());
     }

@@ -323,9 +323,7 @@ pub fn layer_of(
     before: Option<&Value>,
     sources: &HashSet<String>,
 ) -> Result<Value, String> {
-    if !given.is_object() {
-        return Err("A layer is an object.".to_owned());
-    }
+    crate::reject_if(!given.is_object(), "A layer is an object.")?;
     let kind = given
         .string("kind")
         .or_else(|| before.map(kind_of))
@@ -543,9 +541,7 @@ pub fn layer_of(
         .owned_string("text")
         .or_else(|| before.and_then(|one| one.string("text")).map(str::to_owned))
         .unwrap_or_default();
-    if words.trim().is_empty() {
-        return Err("A text layer needs its text.".to_owned());
-    }
+    crate::reject_if(words.trim().is_empty(), "A text layer needs its text.")?;
     if words.encode_utf16().count() > 300 {
         return Err("A thumbnail's text is at most 300 characters.".to_owned());
     }
@@ -790,12 +786,8 @@ pub fn design_of(
         Value::Object(object) => object.get("layers").unwrap_or(&Value::Null),
         other => other,
     };
-    let Some(layers) = layers.as_array() else {
-        return Err("layers is a list, bottom first.".to_owned());
-    };
-    if layers.len() > 40 {
-        return Err("At most 40 layers.".to_owned());
-    }
+    let layers = layers.as_array().ok_or("layers is a list, bottom first.")?;
+    crate::reject_if(layers.len() > 40, "At most 40 layers.")?;
     let by_id: HashMap<&str, &Value> = before
         .layers
         .iter()
@@ -905,9 +897,7 @@ pub fn changed(design: &Design, args: &Value, sources: &HashSet<String>) -> Resu
         }
         layers = sorted;
     }
-    if layers.len() > 40 {
-        return Err("At most 40 layers.".to_owned());
-    }
+    crate::reject_if(layers.len() > 40, "At most 40 layers.")?;
     check_stacked(&layers)?;
     Ok(Design { layers })
 }
@@ -1380,9 +1370,7 @@ pub fn add_comment(
     version: Option<&str>,
 ) -> Result<ThumbComment, String> {
     let words: String = words.trim().chars().take(2000).collect();
-    if words.is_empty() {
-        return Err("Write the comment.".to_owned());
-    }
+    crate::reject_if(words.is_empty(), "Write the comment.")?;
     if !x.is_finite() || !y.is_finite() {
         return Err("Pin the comment somewhere on the thumbnail.".to_owned());
     }
@@ -1450,9 +1438,7 @@ pub fn edit_comment(thumb: &mut Thumbnail, id: &str, change: &Value) -> Result<b
             .chars()
             .take(2000)
             .collect();
-        if words.is_empty() {
-            return Err("Write the comment.".to_owned());
-        }
+        crate::reject_if(words.is_empty(), "Write the comment.")?;
         comment.text = words;
     }
     Ok(*comment != before)

@@ -475,9 +475,7 @@ pub fn item_clip(
             let narration = item.text("narration").trim();
             let reuse = reuse_of(item);
             if let Some(link) = reuse {
-                if !format.compilation {
-                    return Err("Only a compilation has reused cases.".to_owned());
-                }
+                crate::reject_if(!format.compilation, "Only a compilation has reused cases.")?;
                 if !script
                     .items("reuses")
                     .iter()

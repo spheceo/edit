@@ -459,9 +459,8 @@ pub fn insert_time(project: &mut Project, at: i64, count: i64) {
             } else if clip.start >= at {
                 2 // moved
             } else if end > at {
-                let short_text = matches!(clip.content, ClipContent::Text { .. })
-                    && !subtitles.contains(&clip.track)
-                    && clip.duration <= short;
+                let short_text =
+                    clip.is_text() && !subtitles.contains(&clip.track) && clip.duration <= short;
                 #[allow(clippy::cast_precision_loss)]
                 let wanted = count as f64 / fps * speed;
                 if is_mark(project, clip, &subtitles, short) || short_text {
@@ -564,12 +563,13 @@ pub fn add_cut_in(project: &mut Project, text: &str, at: i64) -> Result<String, 
         return Err("this project has no script to add a cut-in to".to_owned());
     }
     let words = text.trim().to_owned();
-    if words.is_empty() {
-        return Err("text is the cut-in's narration, word for word".to_owned());
-    }
+    crate::reject_if(
+        words.is_empty(),
+        "text is the cut-in's narration, word for word",
+    )?;
     let lower = tracks_of(project, TrackKind::Video).first().cloned();
     let on_cut = project.clips.iter().any(|clip| {
-        matches!(clip.content, ClipContent::Video { .. })
+        clip.is_video()
             && Some(&clip.track) == lower.as_ref()
             && (clip.end() == at || clip.start == at)
     });
@@ -868,9 +868,7 @@ pub fn finish_case(project: &mut Project, previous: &HashSet<String>) -> Result<
     let first = blocks
         .iter()
         .position(|block| notes_of(block).contains(&tag));
-    let Some(first) = first.filter(|first| receipt.before <= *first) else {
-        return Err("The script changed while the case was importing; retry after restoring its insertion boundary.".to_owned());
-    };
+    let first=first.filter(|first| receipt.before <= *first).ok_or("The script changed while the case was importing; retry after restoring its insertion boundary.")?;
     let added: Vec<ScriptBlock> = blocks
         .get(first..)
         .map(<[ScriptBlock]>::to_vec)

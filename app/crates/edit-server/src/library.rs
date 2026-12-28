@@ -550,7 +550,7 @@ fn place_sound(
     };
     if media.library != Some(sound.kind) || hit.is_some() || others.len() > 1 {
         app.store.update(id, origin, |edited| {
-            let Some(target) = edited.media.iter_mut().find(|item| item.id == media_id) else {
+            let Some(target) = edited.media_mut(&media_id) else {
                 return Ok(());
             };
             target.library = Some(sound.kind);

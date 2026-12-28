@@ -304,9 +304,7 @@ pub async fn call(
     match name {
         "make_graphic" => {
             let code = args.text("code");
-            if code.trim().is_empty() {
-                return Err("code is the graphic's HTML.".to_owned());
-            }
+            crate::reject_if(code.trim().is_empty(), "code is the graphic's HTML.")?;
             if code.encode_utf16().count() > 200_000 {
                 return Err("A graphic's code is at most 200,000 characters: draw it, don't embed pictures in it.".to_owned());
             }
@@ -413,9 +411,7 @@ pub async fn call(
         }
         "use_graphic" => {
             let wanted = args.string("name").map(str::trim).unwrap_or("");
-            if !valid_name(wanted) {
-                return Err("name is one the graphics tool lists.".to_owned());
-            }
+            crate::reject_if(!valid_name(wanted), "name is one the graphics tool lists.")?;
             let taught = taught_graphics(app, turn.channel.as_deref())
                 .await?
                 .into_iter()

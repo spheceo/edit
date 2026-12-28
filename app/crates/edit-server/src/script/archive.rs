@@ -759,9 +759,7 @@ pub fn ask(
         lift(app, data, id)?;
     }
     let dir = store::script_dir(data, id).map_err(|error| error.message)?;
-    let Some(missing) = away(&dir) else {
-        return Err("This script's footage is all here.".to_owned());
-    };
+    let missing = away(&dir).ok_or("This script's footage is all here.")?;
     if links
         .keys()
         .any(|given| !missing.gone.iter().any(|one| slot(one.start_ms) == *given))

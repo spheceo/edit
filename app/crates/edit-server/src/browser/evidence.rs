@@ -427,9 +427,7 @@ fn in_chrome(
                 error.lines().next().unwrap_or("")
             )
         })?;
-    if data.is_null() {
-        return Err("the source page could not be read".to_owned());
-    }
+    crate::reject_if(data.is_null(), "the source page could not be read")?;
     if let Some(error) = data.string("error") {
         return Err(error.to_owned());
     }

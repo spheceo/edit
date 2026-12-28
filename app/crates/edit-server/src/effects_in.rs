@@ -318,7 +318,7 @@ async fn rendered(app: &Arc<App>, id: &str, name: &str, media: &str) -> Result<(
         let key =
             crate::blocking(move || worker.effects.code_now(&worker.store, &project, &own, true))
                 .await?
-                .ok_or_else(|| "its copy is gone".to_owned())?;
+                .ok_or("its copy is gone")?;
         let live = app.store.get(id).ok_or("no such project")?;
         let placed = live
             .project
@@ -334,9 +334,7 @@ async fn rendered(app: &Arc<App>, id: &str, name: &str, media: &str) -> Result<(
                 render::render_now(app, id, name, &key).ok_or("Edit is stopping")?;
             }
         }
-        if began.elapsed() > ready::MOST {
-            return Err("it's still rendering".to_owned());
-        }
+        crate::reject_if(began.elapsed() > ready::MOST, "it's still rendering")?;
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }

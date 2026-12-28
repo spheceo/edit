@@ -46,9 +46,7 @@ async fn report(
     .with_schema(schema)
     .with_images(vec![pdf]);
     let mut found = ask_claude::ask_json(app, q).await?;
-    if found.text("summary").is_empty() {
-        return Err("No readable report.".into());
-    }
+    crate::reject_if(found.text("summary").is_empty(), "No readable report.")?;
     let fields = store::object(&mut found);
     fields.insert(
         "url".into(),

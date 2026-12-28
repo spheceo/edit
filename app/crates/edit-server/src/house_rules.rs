@@ -102,13 +102,12 @@ pub(crate) fn hidden(project: &Project, track: &str) -> bool {
 // ---------------------------------------------------------------------------
 // One line (one_line.ts)
 
-/// How every subtitle's clip name starts (store.ts SUBTITLE_NAME).
-const SUBTITLE_PREFIX: &str = "Subtitle · ";
+use crate::people::SUBTITLE_PREFIX;
 /// The shortest a piece of a split subtitle is on screen (frames: ~0.5 s at 30 fps).
 const MIN_PIECE_FRAMES: i64 = 15;
 
 pub fn is_subtitle(clip: &Clip) -> bool {
-    matches!(clip.content, ClipContent::Text { .. }) && name_of(clip).starts_with(SUBTITLE_PREFIX)
+    clip.is_text() && name_of(clip).starts_with(SUBTITLE_PREFIX)
 }
 
 /// The fonts Edit draws with, as the renderer has them.
@@ -720,7 +719,7 @@ pub fn lift_text_over_blurs(project: &mut Project) -> usize {
         let Some(clip) = project.clips.get(index) else {
             continue;
         };
-        let is_text = matches!(clip.content, ClipContent::Text { .. });
+        let is_text = clip.is_text();
         if (!is_text && !graphic(project, clip)) || hidden(project, &clip.track) {
             continue;
         }
@@ -728,7 +727,7 @@ pub fn lift_text_over_blurs(project: &mut Project) -> usize {
         // A graphic with footage over it is a backdrop: it stays under.
         if !is_text
             && project.clips.iter().any(|other| {
-                matches!(other.content, ClipContent::Video { .. })
+                other.is_video()
                     && !graphic(project, other)
                     && track_level(project, &other.track) > level
                     && overlaps(other, clip)
@@ -775,8 +774,7 @@ pub fn lift_text_over_blurs(project: &mut Project) -> usize {
                 && project.clips.iter().all(|other| {
                     other.track != track.id
                         || if is_text {
-                            matches!(other.content, ClipContent::Text { .. })
-                                && !(other.start < end && start < other.end())
+                            other.is_text() && !(other.start < end && start < other.end())
                         } else {
                             !(other.start < end && start < other.end())
                         }
@@ -891,7 +889,7 @@ fn is_stand_in(clip: &Clip) -> bool {
 }
 
 pub fn is_overlay(clip: &Clip) -> bool {
-    matches!(clip.content, ClipContent::Video { .. })
+    clip.is_video()
         && (name_of(clip).starts_with(&text_prefix())
             || name_of(clip).starts_with(&watermark_prefix()))
 }
@@ -1440,7 +1438,7 @@ pub fn reserved_name_refusal(before: Option<&Project>, after: &Project) -> Optio
         let name = name_of(clip);
         RESERVED.iter().any(|(prefix, video)| {
             let kind = if *video {
-                matches!(clip.content, ClipContent::Video { .. })
+                clip.is_video()
             } else {
                 matches!(clip.content, ClipContent::Adjustment { .. })
             };

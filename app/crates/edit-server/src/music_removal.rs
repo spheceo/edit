@@ -272,18 +272,8 @@ fn audio_at(project: &Project, track: &str, test: impl Fn(&Clip) -> bool) -> Opt
     project
         .clips
         .iter()
-        .find(|clip| {
-            matches!(clip.content, ClipContent::Audio { .. }) && clip.track == track && test(clip)
-        })
+        .find(|clip| clip.is_audio() && clip.track == track && test(clip))
         .map(|clip| clip.id.clone())
-}
-
-fn by_id<'a>(project: &'a Project, id: &str) -> Option<&'a Clip> {
-    project.clips.iter().find(|clip| clip.id == id)
-}
-
-fn by_id_mut<'a>(project: &'a mut Project, id: &str) -> Option<&'a mut Clip> {
-    project.clips.iter_mut().find(|clip| clip.id == id)
 }
 
 /// The part of each sound inside frames from–to plays the cleaned file, the rest staying as it was, with a crossfade
@@ -300,7 +290,9 @@ pub fn move_to_cleaned(
     let places: Vec<(String, i64, i64)> = ids
         .iter()
         .filter_map(|id| {
-            let clip = by_id(project, id).filter(|one| audio_media(one) == Some(original))?;
+            let clip = project
+                .clip(id)
+                .filter(|one| audio_media(one) == Some(original))?;
             if clip.end() <= from || clip.start >= to {
                 return None;
             }
@@ -324,7 +316,7 @@ pub fn move_to_cleaned(
         let Some(inside) = audio_at(project, track, |one| {
             audio_media(one) == Some(original) && one.start == *place_from && one.end() == *place_to
         })
-        .and_then(|id| by_id(project, &id).cloned()) else {
+        .and_then(|id| project.clip(&id).cloned()) else {
             continue;
         };
         let before = audio_at(project, &inside.track, |one| {
@@ -337,13 +329,13 @@ pub fn move_to_cleaned(
                 && audio_media(one) == Some(original)
                 && continues(project, &inside, one)
         });
-        if let Some(clip) = by_id_mut(project, &inside.id) {
+        if let Some(clip) = project.clip_mut(&inside.id) {
             set_media(clip, cleaned);
             if before.is_some() {
                 set_crossfade(clip, FADE_FRAMES);
             }
         }
-        if let Some(clip) = after.and_then(|after| by_id_mut(project, &after)) {
+        if let Some(clip) = after.and_then(|after| project.clip_mut(&after)) {
             set_crossfade(clip, FADE_FRAMES);
         }
         count += 1;
@@ -743,9 +735,7 @@ pub async fn build_file(
 /// Seconds from–to (either open) as the frames that cover them; an empty or reversed span is refused.
 pub fn span_frames(rate: f64, from: Option<f64>, to: Option<f64>) -> Result<(i64, i64), String> {
     if let Some(to) = to {
-        if to <= from.unwrap_or(0.0) {
-            return Err("end must be after start".to_owned());
-        }
+        crate::reject_if(to <= from.unwrap_or(0.0), "end must be after start")?;
     }
     #[allow(clippy::cast_possible_truncation)]
     Ok((
@@ -812,10 +802,7 @@ pub async fn remove_music(
     from: Option<f64>,
     to: Option<f64>,
 ) -> Result<Value, String> {
-    let live = app
-        .store
-        .get(id)
-        .ok_or_else(|| "no such project".to_owned())?;
+    let live = app.store.get(id).ok_or("no such project")?;
     let project = &live.project;
     let (asked, until) = span_frames(project.fps(), from, to)?;
     let muted = muted_tracks(project);
@@ -1065,7 +1052,7 @@ async fn clean_source(
                 .and_then(cleaned_info)
                 .map(|info| info.seams)
                 .unwrap_or_default();
-            let Some(media) = draft.media.iter_mut().find(|one| one.id == new_id) else {
+            let Some(media) = draft.media_mut(&new_id) else {
                 return Err("the cleaned sound went missing".to_owned());
             };
             media.markers.retain(|marker| marker.name != MARK);
@@ -1116,7 +1103,7 @@ fn part_id(project: &Project, id: &str) -> String {
 fn cut_with(project: &Project, clip: &str, frame: i64) -> Vec<String> {
     let crosses = |one: &Clip| one.start < frame && one.end() > frame;
     let mut group: Vec<String> = Vec::new();
-    if !by_id(project, clip).is_some_and(crosses) {
+    if !project.clip(clip).is_some_and(crosses) {
         return group;
     }
     let mut stack = vec![clip.to_owned()];
@@ -1124,7 +1111,7 @@ fn cut_with(project: &Project, clip: &str, frame: i64) -> Vec<String> {
         if group.contains(&at) {
             continue;
         }
-        let Some(one) = by_id(project, &at) else {
+        let Some(one) = project.clip(&at) else {
             continue;
         };
         for other in &project.clips {
@@ -1175,7 +1162,7 @@ pub fn split_linked(project: &mut Project, id: &str, frame: i64) {
     let mut links: HashMap<String, String> = HashMap::new();
     let mut halves: HashMap<String, String> = HashMap::new();
     for part in group {
-        let Some(mut right) = by_id(project, &part).cloned() else {
+        let Some(mut right) = project.clip(&part).cloned() else {
             continue;
         };
         let offset = frame - right.start;
@@ -1232,7 +1219,7 @@ pub fn split_linked(project: &mut Project, id: &str, frame: i64) {
                 key.frame -= by;
             }
         }
-        if let Some(left) = by_id_mut(project, &part) {
+        if let Some(left) = project.clip_mut(&part) {
             left.duration = offset;
             left.fade_out = 0;
         }
@@ -1381,8 +1368,8 @@ fn same_take(project: &Project, before: &Clip, after: &Clip) -> bool {
 /// `left` and `right`, butted at a cut, joined again with whatever's linked to each, when every pair is the same
 /// take: the ids kept, or None if they differ.
 fn join_across(project: &mut Project, left: &str, right: &str) -> Option<Vec<String>> {
-    let left_clip = by_id(project, left)?.clone();
-    let right_clip = by_id(project, right)?.clone();
+    let left_clip = project.clip(left)?.clone();
+    let right_clip = project.clip(right)?.clone();
     let lefts: Vec<Clip> = match &left_clip.link {
         None => vec![left_clip],
         Some(link) => project
@@ -1417,7 +1404,7 @@ fn join_across(project: &mut Project, left: &str, right: &str) -> Option<Vec<Str
     }
     let mut gone: HashMap<String, String> = HashMap::new();
     for (one, other) in &pairs {
-        if let Some(kept) = project.clips.iter_mut().find(|clip| clip.id == one.id) {
+        if let Some(kept) = project.clip_mut(&one.id) {
             kept.duration += other.duration;
             kept.fade_out = other.fade_out;
         }
@@ -1439,11 +1426,11 @@ fn rejoin_at(project: &mut Project, frame: i64) {
     let rights: Vec<String> = project
         .clips
         .iter()
-        .filter(|clip| matches!(clip.content, ClipContent::Audio { .. }) && clip.start == frame)
+        .filter(|clip| clip.is_audio() && clip.start == frame)
         .map(|clip| clip.id.clone())
         .collect();
     for right_id in rights {
-        let Some(track) = by_id(project, &right_id).map(|clip| clip.track.clone()) else {
+        let Some(track) = project.clip(&right_id).map(|clip| clip.track.clone()) else {
             continue;
         };
         let Some(left) = audio_at(project, &track, |clip| clip.end() == frame) else {
@@ -1471,8 +1458,9 @@ fn rejoin_followers(project: &mut Project, frame: i64, parents: &HashSet<String>
         .map(|clip| clip.id.clone())
         .collect();
     for right_id in rights {
-        let Some((track, parent)) =
-            by_id(project, &right_id).map(|clip| (clip.track.clone(), clip.parent.clone()))
+        let Some((track, parent)) = project
+            .clip(&right_id)
+            .map(|clip| (clip.track.clone(), clip.parent.clone()))
         else {
             continue;
         };
@@ -1505,7 +1493,7 @@ fn original_of_piece(project: &Project, clip: &Clip) -> Option<String> {
 }
 
 fn set_seams(project: &mut Project, media: &str, seams: BTreeMap<String, i64>) {
-    let Some(media) = project.media.iter_mut().find(|one| one.id == media) else {
+    let Some(media) = project.media_mut(media) else {
         return;
     };
     let Some(mut info) = cleaned_info(media) else {
@@ -1544,12 +1532,10 @@ pub fn apply_bring_back(
     fade: i64,
     undo: bool,
 ) -> Result<BroughtBack, String> {
-    if until <= asked {
-        return Err("end must be after start".to_owned());
-    }
+    crate::reject_if(until <= asked, "end must be after start")?;
     let snapshot = project.clone();
     let cleaned_sound = |clip: &Clip| {
-        matches!(clip.content, ClipContent::Audio { .. })
+        clip.is_audio()
             && (is_cleaned_media(&snapshot, clip) || original_of_piece(&snapshot, clip).is_some())
     };
     let from = if undo {
@@ -1568,7 +1554,7 @@ pub fn apply_bring_back(
         .clips
         .iter()
         .filter(|clip| {
-            matches!(clip.content, ClipContent::Audio { .. })
+            clip.is_audio()
                 && clip.end() > from
                 && clip.start < to
                 && original_of_piece(project, clip).is_some()
@@ -1576,7 +1562,7 @@ pub fn apply_bring_back(
         .map(|clip| clip.id.clone())
         .collect();
     for piece in pieces {
-        let Some(clip) = by_id(project, &piece).cloned() else {
+        let Some(clip) = project.clip(&piece).cloned() else {
             continue;
         };
         let Some(cleaned) = original_of_piece(project, &clip) else {
@@ -1592,13 +1578,13 @@ pub fn apply_bring_back(
             one.start == clip.end() && audio_media(one) == Some(cleaned.as_str())
         });
         for id in after.iter().chain([&piece]) {
-            if let Some(one) = by_id_mut(project, id) {
+            if let Some(one) = project.clip_mut(id) {
                 let value = kept.remove(&one.id).unwrap_or(0);
                 set_crossfade(one, value);
             }
         }
         set_seams(project, &cleaned, kept);
-        if let Some(one) = by_id_mut(project, &piece) {
+        if let Some(one) = project.clip_mut(&piece) {
             set_media(one, &cleaned);
             one.name = without_label(one.name.as_deref());
         }
@@ -1621,7 +1607,7 @@ pub fn apply_bring_back(
         .clips
         .iter()
         .filter(|clip| {
-            matches!(clip.content, ClipContent::Audio { .. })
+            clip.is_audio()
                 && clip.end() > from
                 && clip.start < to
                 && is_cleaned_media(project, clip)
@@ -1639,13 +1625,13 @@ pub fn apply_bring_back(
     }
     for (id, track, media) in targets {
         split_linked(project, &id, from);
-        let inside = match project.clips.iter().find(|clip| clip.id == id) {
+        let inside = match project.clip(&id) {
             Some(clip) if clip.start >= from => Some(id.clone()),
             _ => project
                 .clips
                 .iter()
                 .find(|one| {
-                    matches!(one.content, ClipContent::Audio { .. })
+                    one.is_audio()
                         && one.track == track
                         && one.start == from
                         && audio_media(one) == Some(media.as_str())
@@ -1660,7 +1646,7 @@ pub fn apply_bring_back(
         .clips
         .iter()
         .filter(|clip| {
-            matches!(clip.content, ClipContent::Audio { .. })
+            clip.is_audio()
                 && clip.start >= from
                 && clip.end() <= to
                 && is_cleaned_media(project, clip)
@@ -1668,7 +1654,7 @@ pub fn apply_bring_back(
         .map(|clip| clip.id.clone())
         .collect();
     for middle in &middles {
-        let Some(clip) = by_id(project, middle).cloned() else {
+        let Some(clip) = project.clip(middle).cloned() else {
             continue;
         };
         let cleaned_id = audio_media(&clip).unwrap_or_default().to_owned();
@@ -1683,11 +1669,11 @@ pub fn apply_bring_back(
         let after = audio_at(project, &clip.track, |one| {
             one.start == clip.end() && audio_media(one) == Some(cleaned_id.as_str())
         })
-        .and_then(|after| by_id(project, &after).cloned());
+        .and_then(|after| project.clip(&after).cloned());
         let mut kept = info.seams.clone();
         let own_fade = crossfade_of(&clip);
         kept.entry(clip.id.clone()).or_insert(own_fade);
-        if let Some(one) = by_id_mut(project, middle) {
+        if let Some(one) = project.clip_mut(middle) {
             set_media(one, &info.of);
             one.name = Some(match &one.name {
                 None => ORIGINAL_SOUND.to_owned(),
@@ -1706,7 +1692,7 @@ pub fn apply_bring_back(
             let after_fade = crossfade_of(&after);
             let carries = continues(project, &clip, &after);
             kept.entry(after.id.clone()).or_insert(after_fade);
-            if let Some(one) = by_id_mut(project, &after.id) {
+            if let Some(one) = project.clip_mut(&after.id) {
                 set_crossfade(
                     one,
                     if carries {
@@ -1779,7 +1765,7 @@ pub fn out_of_fades(
             .iter()
             .filter(|clip| cuts(clip))
             .flat_map(|clip| cut_with(project, &clip.id, at))
-            .filter_map(|id| by_id(project, &id))
+            .filter_map(|id| project.clip(&id))
             .collect();
         if let Some(shaped) = cut.iter().find(|clip| shaped_over_its_length(clip)) {
             at = match side {
@@ -1835,7 +1821,7 @@ pub fn off_word(words: &[Word], time: f64, side: Side) -> f64 {
 
 fn edge_off_word(app: &App, project: &Project, frame: i64, side: Side) -> i64 {
     let Some(clip) = project.clips.iter().find(|one| {
-        matches!(one.content, ClipContent::Audio { .. })
+        one.is_audio()
             && one.start <= frame
             && one.end() >= frame
             && (is_cleaned_media(project, one) || is_original_piece(one))

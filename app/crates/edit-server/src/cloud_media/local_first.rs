@@ -908,9 +908,7 @@ fn registered(
     let mut upload = original_upload(&original, key, &source, item)?;
     upload.upload_original = !ready;
     let proxy = if let Some(proxy) = super::ready_proxy(Some(&record)) {
-        if !super::previewable(&proxy) {
-            return Err("invalid cloud preview key".into());
-        }
+        crate::reject_if(!super::previewable(&proxy), "invalid cloud preview key")?;
         proxy
     } else {
         let proxy = super::proxy_key(&source).ok_or("no proxy key")?;

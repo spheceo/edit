@@ -668,7 +668,7 @@ fn soft_share(media: &Media) -> Option<f64> {
 /// when it's known to be soft): the whole move scaled down, so a punch-in keeps its shape with only its closest point
 /// at the cap. What changed, or `None`.
 pub fn cap_zoom(project: &mut Project, clip_id: &str) -> Option<ZoomCap> {
-    let clip = project.clips.iter().find(|clip| clip.id == clip_id)?;
+    let clip = project.clip(clip_id)?;
     let ClipContent::Video { media, .. } = &clip.content else {
         return None;
     };
@@ -693,7 +693,7 @@ pub fn cap_zoom(project: &mut Project, clip_id: &str) -> Option<ZoomCap> {
         return None;
     }
     let factor = most / largest;
-    let clip = project.clips.iter_mut().find(|clip| clip.id == clip_id)?;
+    let clip = project.clip_mut(clip_id)?;
     if let ClipContent::Video { transform, .. } = &mut clip.content {
         #[allow(clippy::cast_possible_truncation)]
         let scaled = round(f64::from(transform.scale) * factor, 4) as f32;

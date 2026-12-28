@@ -98,7 +98,7 @@ pub(crate) fn heard_sound(project: &Project, end: i64) -> Vec<(&Clip, bool)> {
     let recordings: Vec<(&Clip, bool)> = project
         .clips
         .iter()
-        .filter(|clip| matches!(clip.content, ClipContent::Audio { .. }))
+        .filter(|clip| clip.is_audio())
         .filter(|clip| !known.contains(clip.id.as_str()))
         .filter(|clip| project.track(&clip.track).is_some_and(|track| !track.muted))
         .filter(|clip| {

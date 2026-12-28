@@ -140,7 +140,7 @@ fn cleaned_from(app: &App, source: &str) -> Option<String> {
         let Some(info) = crate::house_rules::cleaned_info(media) else {
             continue;
         };
-        if let Some(original) = live.project.media.iter().find(|one| one.id == info.of) {
+        if let Some(original) = live.project.media(&info.of) {
             return Some(original.path.clone());
         }
     }

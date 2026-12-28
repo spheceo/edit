@@ -727,7 +727,7 @@ impl Exports {
                 .unwrap_or_default()
                 .into_iter()
                 .find(|r| r.path == path)
-                .ok_or_else(|| "not one of this project's exports".to_owned())?
+                .ok_or("not one of this project's exports")?
         };
         // A mounted drive can take seconds to answer. Other projects
         // must be able to list finished renders while this one waits.
@@ -832,7 +832,7 @@ pub fn clip_map(project: &Project) -> Vec<(String, i64, i64)> {
     project
         .clips
         .iter()
-        .filter(|clip| matches!(clip.content, edit_core::ClipContent::Video { .. }))
+        .filter(|clip| clip.is_video())
         .map(|clip| (clip.id.clone(), clip.start, clip.duration))
         .collect()
 }
@@ -2418,7 +2418,7 @@ fn begin(
     let name = path
         .file_name()
         .map(std::ffi::OsStr::to_os_string)
-        .ok_or_else(|| "export needs a file name".to_owned())?;
+        .ok_or("export needs a file name")?;
     let real = std::fs::canonicalize(&folder).map_err(|error| error.to_string())?;
     path = real.join(name);
     if path.exists() {
@@ -3038,11 +3038,7 @@ fn run(app: &Arc<App>, job: Render) {
 
 /// Whether a project is a subtitle video (drive.ts `subtitleVideo`): its edit is captioned footage, no script.
 pub fn subtitle_video(project: &Project) -> bool {
-    project.script.is_none()
-        && project
-            .clips
-            .iter()
-            .any(|clip| matches!(clip.content, edit_core::ClipContent::Text { .. }))
+    project.script.is_none() && project.clips.iter().any(|clip| clip.is_text())
 }
 
 /// A place among the exports for work nobody waits on, given back through `give_way`: none once `stop`ped.

@@ -2,7 +2,7 @@
 // need the actual midpoint, and for a punch-in at most five seconds away.
 use super::{
     onscreen::Files,
-    view::{is_subtitle, is_video, name, source_of, View},
+    view::{is_subtitle, name, source_of, View},
 };
 use crate::faces::{self, Face};
 use edit_core::{Clip, ClipContent, MediaKind, SectionKind};
@@ -90,7 +90,7 @@ pub fn issues(view: &View, files: &Files) -> Vec<Value> {
                     },
                 ));
             }
-        } else if is_video(clip) && inset(clip) {
+        } else if clip.is_video() && inset(clip) {
             if name(clip).contains("black and white") || name(clip).ends_with("· name") {
                 continue;
             }
@@ -100,7 +100,7 @@ pub fn issues(view: &View, files: &Files) -> Vec<Value> {
             let Some(frame) = view
                 .shown()
                 .filter(|c| {
-                    is_video(c)
+                    c.is_video()
                         && !inset(c)
                         && view.level(c) < view.level(clip)
                         && c.start <= middle
@@ -129,7 +129,7 @@ pub fn issues(view: &View, files: &Files) -> Vec<Value> {
                     "move the inset to the side away from the face",
                 ));
             }
-        } else if is_video(clip)
+        } else if clip.is_video()
             && view.on_base(clip)
             && sections.parts.iter().any(|s| {
                 s.kind == SectionKind::Intro && clip.start >= s.start && clip.start < s.end

@@ -99,7 +99,7 @@ pub fn issues(view: &View) -> Option<Value> {
 fn fade(project: &mut Project, edges: &[Edge]) -> usize {
     let mut eased = 0;
     for edge in edges {
-        if let Some(clip) = project.clips.iter_mut().find(|clip| clip.id == edge.clip) {
+        if let Some(clip) = project.clip_mut(&edge.clip) {
             let frames = (clip.duration / 4).clamp(2, FADE);
             if edge.into {
                 clip.fade_in = frames;

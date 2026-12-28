@@ -313,9 +313,7 @@ pub async fn doc_comments(
         && doc
             .chars()
             .all(|char| char.is_ascii_alphanumeric() || char == '_' || char == '-');
-    if !valid {
-        return Err("Which Doc?".to_owned());
-    }
+    crate::reject_if(!valid, "Which Doc?")?;
     let file = google(
         app,
         Method::GET,
@@ -333,9 +331,7 @@ pub async fn doc_comments(
                 .iter()
                 .any(|one| one.as_str() == Some(home.as_str()))
         });
-    if !ours {
-        return Err("That Doc is not one of this script's exports.".to_owned());
-    }
+    crate::reject_if(!ours, "That Doc is not one of this script's exports.")?;
     let mut comments: Vec<Value> = Vec::new();
     let mut page = String::new();
     loop {

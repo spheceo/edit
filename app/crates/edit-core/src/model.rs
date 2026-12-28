@@ -891,6 +891,17 @@ impl Clip {
         }
     }
 
+    pub fn is_video(&self) -> bool {
+        matches!(self.content, ClipContent::Video { .. })
+    }
+    pub fn is_audio(&self) -> bool {
+        matches!(self.content, ClipContent::Audio { .. })
+    }
+    pub fn is_text(&self) -> bool {
+        matches!(self.content, ClipContent::Text { .. })
+    }
+
+    /// Waveforms may also reference files, but they do not play them.
     pub fn media_id(&self) -> Option<&str> {
         match &self.content {
             ClipContent::Video { media, .. } | ClipContent::Audio { media, .. } => Some(media),
@@ -2357,6 +2368,14 @@ impl Project {
 
     pub fn media(&self, id: &str) -> Option<&Media> {
         self.media.iter().find(|media| media.id == id)
+    }
+
+    pub fn media_mut(&mut self, id: &str) -> Option<&mut Media> {
+        self.media.iter_mut().find(|item| item.id == id)
+    }
+
+    pub fn clip_mut(&mut self, id: &str) -> Option<&mut Clip> {
+        self.clips.iter_mut().find(|item| item.id == id)
     }
 
     pub fn clip(&self, id: &str) -> Option<&Clip> {

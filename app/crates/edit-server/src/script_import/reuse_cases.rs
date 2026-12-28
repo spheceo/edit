@@ -283,9 +283,7 @@ pub(super) async fn find(
     media: &edit_core::Media,
     words: &[Word],
 ) -> Result<[f64; 2], String> {
-    if words.is_empty() {
-        return Err("its words couldn't be heard".into());
-    }
+    crate::reject_if(words.is_empty(), "its words couldn't be heard")?;
     let cases = cases_of(app, file, words, media.duration).await?;
     let found = cases
         .iter()
@@ -301,9 +299,7 @@ pub(super) async fn find(
     }
     let peaks = std::fs::read(app.media.paths(&media.path).peaks).unwrap_or_default();
     let span = snap(found, words, &peaks, media.duration, &media.path).await;
-    if span[0] >= span[1] {
-        return Err("its range is outside the video".into());
-    }
+    crate::reject_if(span[0] >= span[1], "its range is outside the video")?;
     Ok(span)
 }
 

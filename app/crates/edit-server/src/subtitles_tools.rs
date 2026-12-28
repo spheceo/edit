@@ -58,9 +58,9 @@ pub fn questioning(
     let Some(given) = given else {
         return Ok(Vec::new());
     };
-    let Some(list) = given.as_array() else {
-        return Err("interrogation: a list of [start, end] seconds".into());
-    };
+    let list = given
+        .as_array()
+        .ok_or("interrogation: a list of [start, end] seconds")?;
     let mut out = Vec::new();
     for stretch in list {
         let pair = match stretch.as_array().map(Vec::as_slice) {

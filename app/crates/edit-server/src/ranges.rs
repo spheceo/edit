@@ -569,9 +569,7 @@ fn run_batch(
             Some(ranges) => ranges.clone(),
             None => {
                 let ranges = marked(&project);
-                if ranges.is_empty() {
-                    return Err("no parts are marked any more".to_owned());
-                }
+                crate::reject_if(ranges.is_empty(), "no parts are marked any more")?;
                 kept.ranges = Some(ranges.clone());
                 ranges
             }

@@ -313,9 +313,7 @@ pub async fn look_up(app: &App, id: &str) -> Option<Value> {
 /// Why `id`'s footage isn't the project's to keep in the cloud now (cleared, archived, a restore asked), asked of the
 /// cloud afresh (what's heard is kept too); `None` when it is. `Err` when the cloud can't be asked: nothing assumed.
 pub async fn footage_state(app: &App, id: &str) -> Result<Option<String>, String> {
-    if !app.cloud.enabled() {
-        return Err("the cloud is off".to_owned());
-    }
+    crate::reject_if(!app.cloud.enabled(), "the cloud is off")?;
     let row = app
         .cloud
         .query("edit:getProject", &json!({ "projectId": id }))

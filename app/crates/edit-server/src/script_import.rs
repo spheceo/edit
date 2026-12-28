@@ -757,9 +757,7 @@ pub(crate) async fn fetch(
             .map(|path| (path, None));
     }
     if let Some(video) = file.strip_prefix("youtube:") {
-        if !source_id(video) {
-            return Err("Invalid YouTube file id".into());
-        }
+        crate::reject_if(!source_id(video), "Invalid YouTube file id")?;
         let dest = drive_dir(app)
             .join("youtube")
             .join(video)
@@ -769,9 +767,7 @@ pub(crate) async fn fetch(
         return Ok((dest, None));
     }
     if let Some(hex) = file.strip_prefix("sha256:") {
-        if !source_id(hex) {
-            return Err("Invalid shared file id".into());
-        }
+        crate::reject_if(!source_id(hex), "Invalid shared file id")?;
         let original = shared_key(project, file)
             .filter(|original| {
                 original.starts_with(&format!("edit/originals/sha256/{hex}/"))

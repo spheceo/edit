@@ -491,16 +491,10 @@ fn described(project: &Project, clip: &edit_core::Clip) -> String {
             speed,
             ..
         } => {
-            let kind = if matches!(clip.content, ClipContent::Video { .. }) {
-                "video"
-            } else {
-                "audio"
-            };
+            let kind = if clip.is_video() { "video" } else { "audio" };
             let name = if label.is_empty() {
                 project
-                    .media
-                    .iter()
-                    .find(|one| &one.id == media)
+                    .media(media)
                     .map_or_else(|| media.clone(), |one| one.name.clone())
             } else {
                 label.clone()
@@ -627,9 +621,7 @@ pub async fn done_review(
     by: &str,
     which: &Which,
 ) -> Result<(Value, Fix), String> {
-    if app.store.get(project).is_none() {
-        return Err("no such project".to_owned());
-    }
+    crate::reject_if(app.store.get(project).is_none(), "no such project")?;
     let id = note_id_of(app, project, given)?;
     let note = note_of(app, &id)
         .filter(|note| note_project(note) == project)
@@ -793,9 +785,7 @@ pub async fn unfixed(app: &App, project: &str, given: &str, reason: &str) -> Res
         .filter(|note| note_project(note) == project)
         .ok_or_else(|| format!("no note {id} on this project's review"))?;
     let details = reason.trim();
-    if details.is_empty() {
-        return Err("a reason is required".to_owned());
-    }
+    crate::reject_if(details.is_empty(), "a reason is required")?;
     let mut args = json!({
         "noteId": id,
         "state": "left",
@@ -1130,13 +1120,13 @@ pub fn fix_message(
                         .map_or_else(String::new, |ms| format!(" @{}s", fixed(ms / 1000.0, 2)))
                 ));
             } else if let Some(clip_id) = pin.string("clipId").filter(|id| !id.is_empty()) {
-                let clip = project.clips.iter().find(|one| one.id == clip_id);
+                let clip = project.clip(clip_id);
                 said.push(match clip {
                     None => format!("on clip {clip_id} (gone from the edit since)"),
                     Some(clip) => {
                         let media = match &clip.content {
                             ClipContent::Video { media, .. } | ClipContent::Audio { media, .. } => {
-                                project.media.iter().find(|one| &one.id == media)
+                                project.media(media)
                             }
                             _ => None,
                         };
@@ -2047,9 +2037,7 @@ pub async fn pull_feedback(call: ToolCall) -> Answer {
 
 /// The review's notes already fixed, each with what was done for it, taking nothing.
 pub async fn done_feedback(app: &Arc<App>, project: &str) -> Result<String, String> {
-    if app.store.get(project).is_none() {
-        return Err("no such project".to_owned());
-    }
+    crate::reject_if(app.store.get(project).is_none(), "no such project")?;
     if app.cloud.enabled() {
         if let Err(error) = reviews::poll(app).await {
             diag::warn!(

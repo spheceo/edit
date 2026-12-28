@@ -448,9 +448,7 @@ pub async fn tagged(tag: &str) -> Result<Release, String> {
         return Err(format!("GitHub answered {code}: {}", body.trim()));
     }
     let value = parse(&body)?;
-    if !value.is_object() {
-        return Err("unexpected answer: not a release".to_owned());
-    }
+    crate::reject_if(!value.is_object(), "unexpected answer: not a release")?;
     offered(&value, false)
         .await?
         .ok_or_else(|| format!("{tag} has no build for this machine ({})", asset_name()))
@@ -475,9 +473,7 @@ async fn ask_any(channel: &str, api: &str, only_ahead: bool) -> Result<Option<Re
             return Err(format!("GitHub answered {code}: {}", body.trim()));
         }
         let value = parse(&body)?;
-        if !value.is_object() {
-            return Err("unexpected answer: not a release".to_owned());
-        }
+        crate::reject_if(!value.is_object(), "unexpected answer: not a release")?;
         return offered(&value, only_ahead).await;
     }
     let (code, body) = fetch_text(&format!("{api}?per_page=30")).await?;
@@ -801,9 +797,7 @@ pub async fn install(app: &Arc<App>, can_restart: Option<CanRestart>) -> Result<
             drop(state);
             return Ok(snapshot(app));
         }
-        let Some(release) = state.latest.clone() else {
-            return Err("Edit is up to date".to_owned());
-        };
+        let release = state.latest.clone().ok_or("Edit is up to date")?;
         state.phase = "downloading";
         state.progress = 0.0;
         state.error = None;
@@ -1101,9 +1095,10 @@ fn programs(unpacked: &Path, server: &str) -> Result<Vec<String>, String> {
             .metadata()
             .map_err(|error| format!("{name}: {error}"))?;
         if !meta.is_file() {
-            if name == "edit-ui" {
-                return Err("the nightly's edit-ui is not a regular file".into());
-            }
+            crate::reject_if(
+                name == "edit-ui",
+                "the nightly's edit-ui is not a regular file",
+            )?;
             continue;
         }
         #[cfg(unix)]

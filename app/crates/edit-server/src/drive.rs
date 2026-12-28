@@ -401,12 +401,10 @@ pub async fn upload(
     if !(200..300).contains(&code) {
         return Err(drive_error(code, &body));
     }
-    let Some(file_id) = serde_json::from_str::<Value>(&body)
+    let file_id = serde_json::from_str::<Value>(&body)
         .ok()
         .and_then(|value| value.get("id")?.as_str().map(str::to_owned))
-    else {
-        return Err("Google Drive didn't say what the uploaded file is".to_owned());
-    };
+        .ok_or("Google Drive didn't say what the uploaded file is")?;
     // A replaced file's link was shared when it was first uploaded.
     if !replaced {
         if let Err(error) = share(app, &file_id).await {
@@ -774,9 +772,7 @@ async fn exists(app: &App, file_id: &str) -> Result<bool, String> {
 /// The project's Drive link, after checking (at most every few minutes) that the file is still there; a link to a
 /// deleted or trashed file is cleared.
 pub async fn checked(app: &App, id: &str) -> Result<Option<DriveFile>, String> {
-    let Some(live) = app.store.get(id) else {
-        return Err("no such project".to_owned());
-    };
+    let live = app.store.get(id).ok_or("no such project")?;
     let Some(file) = live.project.drive.clone() else {
         return Ok(None);
     };

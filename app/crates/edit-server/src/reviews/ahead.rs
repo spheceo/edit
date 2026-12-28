@@ -369,9 +369,7 @@ impl Making {
     ) -> Result<(), String> {
         let _ = std::fs::remove_file(ours);
         loop {
-            if self.over() {
-                return Err("the export ended".to_owned());
-            }
+            crate::reject_if(self.over(), "the export ended")?;
             if std::fs::hard_link(from, ours).is_ok() {
                 return Ok(());
             }
@@ -418,9 +416,7 @@ impl Making {
         let ours = piece.with_extension("from.mp4");
         let _ = std::fs::remove_file(&ours);
         loop {
-            if self.over() {
-                return Err("the export ended".to_owned());
-            }
+            crate::reject_if(self.over(), "the export ended")?;
             if std::fs::hard_link(&chunk.file, &ours).is_ok() {
                 let made = copy::piece(&ours, None, chunk.frames, &piece, behind, &self.stop).await;
                 let _ = std::fs::remove_file(&ours);

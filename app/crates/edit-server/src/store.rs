@@ -44,8 +44,6 @@ const HISTORY_EVERY_MS: u64 = 10 * 60 * 1000;
 const HISTORY_KEEP: usize = 30;
 /// The revision a project new to this machine starts at.
 const FIRST_REV: u64 = 1;
-/// How a subtitle's clip name starts ("Subtitle · <who>").
-const SUBTITLE_NAME: &str = "Subtitle · ";
 
 /// A saved revision. Cheap to clone: the project and its text are shared.
 #[derive(Clone)]
@@ -239,9 +237,7 @@ impl Store {
     /// A preview belongs to one project. Follow a relocated cache, never
     /// a preview folder redirected to another project or elsewhere.
     pub(crate) fn clean_previews(&self, project: &str) -> Result<PathBuf, String> {
-        if !valid_id(project) {
-            return Err("invalid project".to_owned());
-        }
+        crate::reject_if(!valid_id(project), "invalid project")?;
         let mut path = self.cache_dir().canonicalize().map_err(|e| e.to_string())?;
         for part in ["clean-preview", project] {
             path.push(part);
@@ -853,9 +849,7 @@ impl Store {
         origin: &str,
         edit: impl FnOnce(&mut Project) -> Result<T, String>,
     ) -> Result<(Live, T), String> {
-        if !valid_id(id) {
-            return Err("invalid project id".into());
-        }
+        crate::reject_if(!valid_id(id), "invalid project id")?;
         if let Some(gate) = self.gate.get() {
             gate.may_write(id, origin)?;
         }
@@ -1161,40 +1155,37 @@ fn clip_media(clip: &edit_core::Clip) -> Option<&str> {
     }
 }
 
-fn is_subtitle_clip(clip: &edit_core::Clip) -> bool {
-    clip.name
-        .as_deref()
-        .is_some_and(|name| name.starts_with(SUBTITLE_NAME))
-}
-
-/// Footage on the timeline: a picture or sound clip of a video file.
-fn is_footage_clip(project: &Project, clip: &edit_core::Clip) -> bool {
-    if !matches!(
-        clip.content,
-        ClipContent::Video { .. } | ClipContent::Audio { .. }
-    ) {
-        return false;
-    }
-    let Some(media) = clip_media(clip) else {
-        return false;
-    };
-    project
+/// Classify summaries, permissions and subtitle work identically. Only
+/// media clips from a video count as footage. A waveform can refer to
+/// that file without itself being footage.
+pub fn shape_of(project: &Project) -> crate::kinds::Shape {
+    let video: HashSet<_> = project
         .media
         .iter()
-        .any(|one| one.id == media && one.kind == MediaKind::Video)
-}
-
-/// What kinds.rs needs to know of a project: its style, whether it's a subtitled video, or only footage yet.
-pub fn shape_of(project: &Project) -> crate::kinds::Shape {
-    let subtitles = is_subtitled(project);
+        .filter(|m| m.kind == MediaKind::Video)
+        .map(|m| m.id.as_str())
+        .collect();
+    let mut subtitles = false;
+    for clip in &project.clips {
+        if clip
+            .name
+            .as_deref()
+            .is_some_and(|name| name.starts_with(crate::people::SUBTITLE_PREFIX))
+        {
+            subtitles = true;
+        } else if !clip.media_id().is_some_and(|id| video.contains(id)) {
+            return crate::kinds::Shape {
+                style: project.style,
+                subtitles: false,
+                footage_only: false,
+                channel: project.channel.clone(),
+            };
+        }
+    }
     crate::kinds::Shape {
         style: project.style,
         subtitles,
-        footage_only: !subtitles
-            && project
-                .clips
-                .iter()
-                .all(|clip| is_footage_clip(project, clip)),
+        footage_only: !subtitles,
         channel: project.channel.clone(),
     }
 }
@@ -1207,15 +1198,6 @@ pub fn summary_shape(summary: &ProjectSummary) -> crate::kinds::Shape {
         footage_only: summary.footage_only,
         channel: summary.channel.clone(),
     }
-}
-
-/// A subtitled video: subtitles over its footage and nothing else.
-fn is_subtitled(project: &Project) -> bool {
-    project.clips.iter().any(is_subtitle_clip)
-        && project
-            .clips
-            .iter()
-            .all(|clip| is_subtitle_clip(clip) || is_footage_clip(project, clip))
 }
 
 fn summaries_by() -> (u32, String) {
@@ -1243,12 +1225,11 @@ fn absent(media: &[(String, bool)]) -> (Option<usize>, Option<usize>) {
 
 /// A project's summary, and the files its clips play (`Cached::media`).
 fn summary_of(project: &Project, modified_ms: u64) -> (ProjectSummary, Vec<(String, bool)>) {
-    let subtitles = is_subtitled(project);
-    let footage_only = !subtitles
-        && project
-            .clips
-            .iter()
-            .all(|clip| is_footage_clip(project, clip));
+    let crate::kinds::Shape {
+        subtitles,
+        footage_only,
+        ..
+    } = shape_of(project);
     let used: HashSet<&str> = project.clips.iter().filter_map(clip_media).collect();
     let media: Vec<(String, bool)> = project
         .media
@@ -1341,6 +1322,44 @@ fn overlap_hint(before: &Project, after: &Project, why: &str) -> Option<String> 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn permissions_and_subtitle_work_use_the_same_project_shape() {
+        let mut project = Project::new("p".into(), "Review".into(), Settings::default());
+        let check = |project: &Project, subtitles, footage| {
+            let shape = shape_of(project);
+            let (summary, _) = summary_of(project, 1);
+            assert_eq!((shape.subtitles, shape.footage_only), (subtitles, footage));
+            assert_eq!(
+                (summary.subtitles, summary.footage_only),
+                (subtitles, footage)
+            );
+            assert_eq!(crate::subtitles::is_subtitled(project), subtitles);
+        };
+        check(&project, false, true);
+        project.media.push(
+            serde_json::from_value(
+                json!({"id":"m","name":"Clip","kind":"video","path":"clip.mp4","duration":5}),
+            )
+            .unwrap(),
+        );
+        for kind in ["video", "audio"] {
+            project.clips.push(serde_json::from_value(json!({"id":kind,"track":"v1","type":kind,"start":0,"duration":50,"media":"m","source_in":0})).unwrap());
+        }
+        check(&project, false, true);
+        let mut caption: edit_core::Clip = serde_json::from_value(
+            json!({"id":"c","track":"v2","type":"text","text":"Hello","start":0,"duration":50}),
+        )
+        .unwrap();
+        caption.name = Some("Subtitle · Officer".into());
+        project.clips.push(caption);
+        check(&project, true, false);
+        project.clip_mut("c").unwrap().name = Some("Title".into());
+        check(&project, false, false);
+        project.clips.pop();
+        project.media_mut("m").unwrap().kind = MediaKind::Audio;
+        check(&project, false, false);
+    }
 
     #[test]
     fn everyone_asking_at_once_gets_every_project_from_one_reading() {

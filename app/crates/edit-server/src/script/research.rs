@@ -157,9 +157,10 @@ async fn find_case(
         .map(|query| query.chars().take(150).collect())
         .take(4)
         .collect();
-    if queries.is_empty() {
-        return Err("No searches could be made from the footage.".to_owned());
-    }
+    crate::reject_if(
+        queries.is_empty(),
+        "No searches could be made from the footage.",
+    )?;
     let mut urls: Vec<String> = Vec::new();
     let mut problem: Option<String> = None;
     for query in &queries {
@@ -189,9 +190,7 @@ async fn find_case(
             pages.push(page);
         }
     }
-    if pages.is_empty() {
-        return Err("None of the reports found could be read.".to_owned());
-    }
+    crate::reject_if(pages.is_empty(), "None of the reports found could be read.")?;
     let shown: Vec<Value> = pages
         .iter()
         .map(|page| json!({"url": page.url, "title": page.title, "outlet": page.outlet, "published": page.published, "text": page.text.chars().take(PAGE_CHARS).collect::<String>()}))

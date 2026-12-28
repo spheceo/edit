@@ -703,9 +703,9 @@ pub async fn picture_file(
                     .into_iter()
                     .find(|one| &one.id == id);
             }
-            let Some(found) = found else {
-                return Err("that channel's watermark isn't in the Watermarks folder any more: pick it again".to_owned());
-            };
+            let found = found.ok_or(
+                "that channel's watermark isn't in the Watermarks folder any more: pick it again",
+            )?;
             let path = logo_file(app, &found).await?;
             Ok((path, found.code.clone(), format!("{}'s", found.name)))
         }

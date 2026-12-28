@@ -163,7 +163,7 @@ impl super::Exports {
         let record = listed
             .get(id)
             .and_then(|own| own.iter().find(|one| one.path == path))
-            .ok_or_else(|| "not one of this project's exports".to_owned())?;
+            .ok_or("not one of this project's exports")?;
         let claims = listed
             .values()
             .flatten()

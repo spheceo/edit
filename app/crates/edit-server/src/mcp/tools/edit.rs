@@ -182,7 +182,7 @@ pub async fn add_clip(call: ToolCall) -> Answer {
                     .then(|| fields.string("parent"))
                     .flatten()
                     .and_then(|parent| project.clip(parent))
-                    .filter(|parent| matches!(parent.content, ClipContent::Video { .. }))
+                    .filter(|parent| parent.is_video())
                     .map(|parent| parent.track.clone());
                 let track = match parent {
                     Some(parent) => track_above(project, &parent, start, end),
@@ -268,7 +268,7 @@ pub fn with_sound(project: &mut Project, id: &str) -> Option<(String, String)> {
         "link": link,
     });
     let sound = serde_json::from_value::<Clip>(value).ok()?;
-    if let Some(own) = project.clips.iter_mut().find(|own| own.id == id) {
+    if let Some(own) = project.clip_mut(id) {
         own.link = Some(link);
     }
     project.clips.push(sound);
@@ -328,7 +328,7 @@ pub async fn update_clip(call: ToolCall) -> Answer {
         {
             return Err(compounded);
         }
-        if let Some(slot) = project.clips.iter_mut().find(|clip| clip.id == id) {
+        if let Some(slot) = project.clip_mut(&id) {
             *slot = next.clone();
         }
         let capped = crate::sharpness::cap_zoom(project, &id);
@@ -391,7 +391,7 @@ fn label_text(clip: &Clip) -> Option<&str> {
 
 /// Who a text clip's words are (its label, or a subtitle's or quote's name), as people are keyed.
 fn words_key(clip: &Clip) -> Option<String> {
-    if !matches!(clip.content, ClipContent::Text { .. }) {
+    if !clip.is_text() {
         return None;
     }
     relabel_key(label_text(clip), clip.name.as_deref())
@@ -589,7 +589,7 @@ pub async fn update_clips(call: ToolCall) -> Answer {
             {
                 return Err(compounded);
             }
-            if let Some(slot) = project.clips.iter_mut().find(|clip| clip.id == id) {
+            if let Some(slot) = project.clip_mut(&id) {
                 *slot = next;
             }
             capped.extend(crate::sharpness::cap_zoom(project, &id));
@@ -794,9 +794,7 @@ pub async fn set_keyframes(call: ToolCall) -> Answer {
     });
     let (_, capped) = save(&call, |project| {
         let clip = project
-            .clips
-            .iter_mut()
-            .find(|clip| clip.id == clip_id)
+            .clip_mut(&clip_id)
             .ok_or_else(|| format!("no clip {clip_id}"))?;
         let allowed = edit_core::animatable_params(&clip.content);
         if !allowed.contains(&param.as_str()) {
@@ -1323,7 +1321,7 @@ pub fn edit_markers(project: &mut Project, args: &Value) -> Result<Value, String
             on_media = Some((media, time));
         }
         if let Some((id, time)) = on_media {
-            let Some(media) = project.media.iter_mut().find(|media| media.id == id) else {
+            let Some(media) = project.media_mut(&id) else {
                 return Err(fail(&format!("no media {id}")));
             };
             if media.kind != MediaKind::Image && time > media.duration + 0.05 {

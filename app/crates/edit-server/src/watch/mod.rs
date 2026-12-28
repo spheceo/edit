@@ -1726,9 +1726,7 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
     let duration = project.duration();
     let mut sound: Vec<&Clip> = crate::subtitles::footage_sound(&project, 0, duration);
     sound.sort_by_key(|clip| clip.start);
-    if sound.is_empty() {
-        return Err("there is no footage with sound to watch".to_owned());
-    }
+    crate::reject_if(sound.is_empty(), "there is no footage with sound to watch")?;
     let set_segments = options.segments.unwrap_or_else(|| sets_segments(&project));
     // What was watched, to write segments only onto the same timeline.
     let watched_timeline = timeline_of(&project);

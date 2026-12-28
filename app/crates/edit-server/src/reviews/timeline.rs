@@ -34,7 +34,7 @@ const NAME_MOST: usize = 200;
 /// The row a clip is in, "cover" for a cleaned strip over the footage, or `None` for what isn't sent.
 fn kind_of(project: &Project, clip: &Clip) -> Option<&'static str> {
     let track = project.track(&clip.track);
-    let sound = matches!(clip.content, ClipContent::Audio { .. });
+    let sound = clip.is_audio();
     if track.is_some_and(|track| if sound { track.muted } else { track.hidden }) {
         return None;
     }

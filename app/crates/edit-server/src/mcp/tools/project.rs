@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 pub const CAPTION_PREFIX: &str = "Caption · ";
 
 pub fn kind_of(clip: &Clip) -> TrackKind {
-    if matches!(clip.content, ClipContent::Audio { .. }) {
+    if clip.is_audio() {
         TrackKind::Audio
     } else {
         TrackKind::Video
@@ -561,12 +561,4 @@ pub fn linked_with(project: &Project, id: &str) -> Vec<String> {
         .filter(|clip| clip.id != id && clip.link.as_deref() == Some(link.as_str()))
         .map(|clip| clip.id.clone())
         .collect()
-}
-
-/// The media a video or audio clip plays.
-pub fn clip_media(clip: &Clip) -> Option<&str> {
-    match &clip.content {
-        ClipContent::Video { media, .. } | ClipContent::Audio { media, .. } => Some(media.as_str()),
-        _ => None,
-    }
 }

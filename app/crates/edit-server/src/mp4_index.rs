@@ -71,9 +71,7 @@ fn u16_at(bytes: &[u8], at: usize) -> Result<u16, String> {
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> Result<u32, String> {
-    let slice = bytes
-        .get(at..at + 4)
-        .ok_or_else(|| "a box runs past its parent".to_owned())?;
+    let slice = bytes.get(at..at + 4).ok_or("a box runs past its parent")?;
     let mut out = [0_u8; 4];
     out.copy_from_slice(slice);
     Ok(u32::from_be_bytes(out))
@@ -84,18 +82,14 @@ fn i32_at(bytes: &[u8], at: usize) -> Result<i32, String> {
 }
 
 fn u64_at(bytes: &[u8], at: usize) -> Result<u64, String> {
-    let slice = bytes
-        .get(at..at + 8)
-        .ok_or_else(|| "a box runs past its parent".to_owned())?;
+    let slice = bytes.get(at..at + 8).ok_or("a box runs past its parent")?;
     let mut out = [0_u8; 8];
     out.copy_from_slice(slice);
     Ok(u64::from_be_bytes(out))
 }
 
 fn kind_at(bytes: &[u8], at: usize) -> Result<[u8; 4], String> {
-    let slice = bytes
-        .get(at..at + 4)
-        .ok_or_else(|| "a box runs past its parent".to_owned())?;
+    let slice = bytes.get(at..at + 4).ok_or("a box runs past its parent")?;
     let mut out = [0_u8; 4];
     out.copy_from_slice(slice);
     Ok(out)
@@ -241,9 +235,7 @@ fn moov(bytes: &[u8], parent: &Box_) -> Result<Mp4Index, String> {
             tracks.push(track);
         }
     }
-    if tracks.is_empty() {
-        return Err("no picture or sound in its index".to_owned());
-    }
+    crate::reject_if(tracks.is_empty(), "no picture or sound in its index")?;
     let size = tracks
         .iter()
         .map(|one| {
@@ -282,9 +274,7 @@ fn track_of(bytes: &[u8], trak: &Box_, movie_scale: u32) -> Result<Option<Track>
     };
     let wide = u8_at(bytes, mdhd.body)? == 1;
     let scale = f64::from(u32_at(bytes, mdhd.body + if wide { 20 } else { 12 })?);
-    if scale <= 0.0 {
-        return Err("a track with no timescale".to_owned());
-    }
+    crate::reject_if(scale <= 0.0, "a track with no timescale")?;
     let table = |kind: &[u8; 4]| child(bytes, &stbl, kind);
 
     // Sizes.
@@ -381,14 +371,13 @@ fn track_of(bytes: &[u8], trak: &Box_, movie_scale: u32) -> Result<Option<Track>
             chunk += 1;
         }
     }
-    if sample < count {
-        return Err("a track's chunks hold fewer samples than it has".to_owned());
-    }
+    crate::reject_if(
+        sample < count,
+        "a track's chunks hold fewer samples than it has",
+    )?;
 
     // Times: decode deltas, composition offsets, less the edit list's start.
-    let Some(stts) = table(b"stts")? else {
-        return Err("a track with no sample times".to_owned());
-    };
+    let stts = table(b"stts")?.ok_or("a track with no sample times")?;
     let mut ticks = vec![0_f64; count];
     let mut dts = 0_f64;
     let mut last_delta = 0_f64;

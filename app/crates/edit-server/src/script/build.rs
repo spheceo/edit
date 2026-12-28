@@ -295,9 +295,7 @@ impl Draft {
 
     fn set_outline(&self, state: &mut State, args: &Value) -> Result<String, String> {
         let given = args.items("sections");
-        if given.is_empty() {
-            return Err("Give at least one section.".to_owned());
-        }
+        crate::reject_if(given.is_empty(), "Give at least one section.")?;
         if given.len() > MAX_SECTIONS {
             return Err(format!("At most {MAX_SECTIONS} sections: join some."));
         }
@@ -318,9 +316,7 @@ impl Draft {
             return Err("Give the FOIA script's opening: one-run or two-split.".to_owned());
         }
         let report = args.text("report").trim().to_owned();
-        if report.is_empty() {
-            return Err("Give your report for the producer.".to_owned());
-        }
+        crate::reject_if(report.is_empty(), "Give your report for the producer.")?;
         let said = format!(
             "Outline set: {} sections. End your turn now.",
             sections.len()
@@ -336,9 +332,7 @@ impl Draft {
     /// The items a call brings, each checked where it will sit.
     fn checked(&self, state: &State, at: usize, args: &Value) -> Result<Vec<Value>, String> {
         let items = args.items("items");
-        if items.is_empty() {
-            return Err("Give at least one item.".to_owned());
-        }
+        crate::reject_if(items.is_empty(), "Give at least one item.")?;
         if items.len() > MAX_ITEMS_PER_CALL {
             return Err(format!(
                 "At most {MAX_ITEMS_PER_CALL} items a call: split it."
@@ -541,9 +535,7 @@ impl Draft {
         blockers: Vec<Value>,
     ) -> Result<String, String> {
         let report = given.trim();
-        if report.is_empty() {
-            return Err("Give your report for the producer.".to_owned());
-        }
+        crate::reject_if(report.is_empty(), "Give your report for the producer.")?;
         let (mut said, mut outcome) = self.review(state, true);
         // The second finish refused only for the date: kept without it, and the producer told.
         if outcome.is_none() && state.undated_finishes >= 2 {

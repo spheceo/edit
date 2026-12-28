@@ -454,9 +454,7 @@ pub fn parse(name: &str, text: &str) -> Result<(bool, Map<String, Value>), Strin
     let data = text.get(start + OPEN.len()..end).unwrap_or("");
     let given: Value =
         serde_json::from_str(data).map_err(|error| format!("its data isn't JSON ({error})"))?;
-    let Some(fields) = given.as_object() else {
-        return Err("its data isn't an object".to_owned());
-    };
+    let fields = given.as_object().ok_or("its data isn't an object")?;
     if fields.get("v") != Some(&json!(1)) {
         return Err(format!(
             "it's version {} of an add-on, and this Edit reads 1",
@@ -465,9 +463,7 @@ pub fn parse(name: &str, text: &str) -> Result<(bool, Map<String, Value>), Strin
                 .map_or("undefined".to_owned(), Value::to_string)
         ));
     }
-    let Some(on) = fields.boolean("on") else {
-        return Err("on isn't true or false".to_owned());
-    };
+    let on = fields.boolean("on").ok_or("on isn't true or false")?;
     // A setting Edit has since dropped (muted-words' `list`, Dec 2026) is left out, not the whole item with it.
     let mut given = fields.get("settings").cloned();
     if let (Some(Value::Object(settings)), Some(own)) = (given.as_mut(), built_in(name)) {

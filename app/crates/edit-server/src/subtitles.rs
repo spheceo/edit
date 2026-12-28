@@ -86,7 +86,7 @@ pub(crate) fn voiceover_sound(project: &Project, from: i64, to: i64) -> Vec<&Cli
         .clips
         .iter()
         .filter(|clip| {
-            matches!(clip.content, ClipContent::Audio { .. })
+            clip.is_audio()
                 && clip.start < to
                 && clip.end() > from
                 && project.track(&clip.track).is_some_and(|track| !track.muted)
@@ -1108,23 +1108,7 @@ pub struct Options {
 /// nothing else (an edit's subtitles carry the same name, among cut-ins,
 /// B-roll and sound).
 pub fn is_subtitled(project: &Project) -> bool {
-    let prefix = format!("{NAME} · ");
-    let subtitle = |clip: &Clip| {
-        clip.name
-            .as_deref()
-            .is_some_and(|name| name.starts_with(&prefix))
-    };
-    let footage = |clip: &Clip| match &clip.content {
-        ClipContent::Video { media, .. } | ClipContent::Audio { media, .. } => project
-            .media(media)
-            .is_some_and(|media| media.kind == MediaKind::Video),
-        _ => false,
-    };
-    project.clips.iter().any(subtitle)
-        && project
-            .clips
-            .iter()
-            .all(|clip| subtitle(clip) || footage(clip))
+    crate::store::shape_of(project).subtitles
 }
 
 /// Segments covering `[0, duration)`: the gaps between `given` (sorted) as
@@ -1681,9 +1665,7 @@ pub async fn repack_subtitles(
         faces,
         burned_in,
     } = options;
-    if to <= from {
-        return Err("the span is empty".into());
-    }
+    crate::reject_if(to <= from, "the span is empty")?;
     let mut sound: Vec<&Clip> = footage_sound(&project, from, to);
     sound.sort_by_key(|clip| clip.start);
     let mut transcripts: HashMap<String, crate::transcribe::Transcript> = HashMap::new();
@@ -2532,9 +2514,7 @@ pub async fn mute_house_words(
     extra: &[String],
     keep: &[f64],
 ) -> Result<Value, String> {
-    if to <= from {
-        return Err("the span is empty".into());
-    }
+    crate::reject_if(to <= from, "the span is empty")?;
     let project = app.store.get(project_id).ok_or("no such project")?.project;
     let fps = project.fps();
     let mut star_extras = starred_words(&project);
@@ -2556,7 +2536,7 @@ pub async fn mute_house_words(
             return Err(format!("no house word is muted near {seconds:.2}s"));
         };
         let clip_id = best.text("clip");
-        let Some(clip) = project.clips.iter().find(|clip| clip.id == clip_id) else {
+        let Some(clip) = project.clip(clip_id) else {
             continue;
         };
         let ClipContent::Audio {
@@ -2582,9 +2562,7 @@ pub async fn mute_house_words(
             .store
             .update(project_id, crate::mcp::ORIGIN, |project| {
                 for (media_id, seconds, term) in &marks {
-                    if let Some(media) =
-                        project.media.iter_mut().find(|media| &media.id == media_id)
-                    {
+                    if let Some(media) = project.media_mut(media_id) {
                         media.markers.push(edit_core::Marker {
                             time: *seconds,
                             name: NOT_MUTED.into(),

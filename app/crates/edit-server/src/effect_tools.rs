@@ -708,9 +708,7 @@ fn picture_into(
     let live = app.store.get(project).ok_or("no such project")?;
     let media = live
         .project
-        .media
-        .iter()
-        .find(|one| one.id == media_id)
+        .media(media_id)
         .ok_or_else(|| format!("no media {media_id}"))?;
     if media.kind == edit_core::MediaKind::Audio {
         return Err(format!("{media_id} is a sound: an effect takes pictures"));

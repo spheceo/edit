@@ -62,14 +62,6 @@ pub fn sound_source<'a>(project: &'a Project, media: &'a Media) -> &'a Media {
         .unwrap_or(media)
 }
 
-/// A clip's media id, for picture and sound.
-fn clip_media(clip: &Clip) -> Option<&str> {
-    match &clip.content {
-        ClipContent::Audio { media, .. } | ClipContent::Video { media, .. } => Some(media),
-        _ => None,
-    }
-}
-
 /// The loudness of a stretch of a file and its sample peak (library.ts `levels`): integrated over more than 3 s,
 /// else the loudest moment; "silent" when neither is above -70.
 pub(crate) fn levels(path: &Path, from: f64, seconds: f64) -> Result<(f64, f64), String> {
@@ -198,7 +190,7 @@ pub async fn set_loudness(call: ToolCall) -> Answer {
     .await?;
     save(&call, |project| {
         for (id, gain) in &gains {
-            if let Some(clip) = project.clips.iter_mut().find(|clip| clip.id == *id) {
+            if let Some(clip) = project.clip_mut(id) {
                 if let ClipContent::Audio { volume_db, .. } = &mut clip.content {
                     *volume_db = f32_of(*gain);
                 }
@@ -405,7 +397,7 @@ fn level_footage_of(
         let mut distance = i64::MAX;
         for (other, them) in measured.iter().zip(&clips) {
             let clip = &them.clip;
-            if other.0.is_none() || clip_media(clip) != clip_media(own) {
+            if other.0.is_none() || clip.media_id() != own.media_id() {
                 continue;
             }
             let away = (clip.start - end(own))
@@ -1363,13 +1355,10 @@ async fn swap_in_smooth(
                     id
                 }
             };
-            if let Some(made) = project.media.iter_mut().find(|media| media.id == smooth) {
+            if let Some(made) = project.media_mut(&smooth) {
                 crate::slowed::mark_smoothed(made, &made_from);
             }
-            let clip = project
-                .clips
-                .iter_mut()
-                .find(|clip| clip.id == rendered.id)
+            let clip = project.clip_mut(&rendered.id)
                 .ok_or("the clip went away")?;
             #[allow(clippy::cast_precision_loss)]
             let seconds = clip.duration as f64 / fps;

@@ -227,20 +227,7 @@ impl Span {
     }
 }
 
-fn is_subtitle(clip: &Clip) -> bool {
-    matches!(clip.content, ClipContent::Text { .. })
-        && clip
-            .name
-            .as_deref()
-            .is_some_and(|name| name.starts_with(NAME))
-}
-
-fn text_of(clip: &Clip) -> &str {
-    match &clip.content {
-        ClipContent::Text { text, .. } => text,
-        _ => "",
-    }
-}
+use crate::checks::view::{is_subtitle, text_of};
 
 fn file(home: &Path, id: &str) -> PathBuf {
     home.join("projects")

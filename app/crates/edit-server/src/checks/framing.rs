@@ -20,9 +20,7 @@ use edit_core::{
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
-use super::view::{
-    float, is_text, is_video, joined, name, opacity_of, pattern, text_of, two, whole, View,
-};
+use super::view::{float, joined, name, opacity_of, pattern, text_of, two, whole, View};
 
 /// Shares of a picture that are black border on each side.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -191,7 +189,7 @@ pub fn pending(view: &View, folder_of: impl Fn(&str) -> PathBuf) -> Vec<String> 
     let mut seen: Vec<&str> = Vec::new();
     for media in view
         .clips()
-        .filter(|clip| is_video(clip))
+        .filter(|clip| clip.is_video())
         .filter_map(|clip| view.media(clip))
     {
         if seen.contains(&media.path.as_str())
@@ -308,12 +306,12 @@ fn graded(clip: &Clip) -> bool {
 pub fn letterboxed<'a>(view: &View<'a>) -> Vec<(&'a Clip, &'a Media)> {
     let pictures: Vec<(&Clip, i64, bool)> = view
         .shown()
-        .filter(|clip| is_video(clip) || matches!(clip.content, ClipContent::Solid { .. }))
+        .filter(|clip| clip.is_video() || matches!(clip.content, ClipContent::Solid { .. }))
         .map(|clip| {
             let fills = opacity_of(clip) >= 0.99
                 && match view.media(clip) {
                     Some(media) => media.kind != MediaKind::Audio && covers(view, clip, media),
-                    None => !is_video(clip) && !is_backing(clip) && !graded(clip),
+                    None => !clip.is_video() && !is_backing(clip) && !graded(clip),
                 };
             (clip, view.level(clip), fills)
         })
@@ -461,7 +459,7 @@ pub fn fill_frame(
     }
     let ids: Vec<String> = changed.iter().map(|clip| clip.id.clone()).collect();
     for clip in changed {
-        if let Some(own) = project.clips.iter_mut().find(|own| own.id == clip.id) {
+        if let Some(own) = project.clip_mut(&clip.id) {
             *own = clip;
         }
     }
@@ -481,7 +479,7 @@ pub fn blur_bars(project: &mut Project, only: Option<&[String]>) -> Value {
     {
         let view = View::new(project);
         let (width, height) = view.frame();
-        for clip in view.clips().filter(|clip| is_video(clip)) {
+        for clip in view.clips().filter(|clip| clip.is_video()) {
             let Some(media) = view
                 .media(clip)
                 .filter(|media| media.kind == MediaKind::Video)
@@ -542,7 +540,7 @@ pub fn blur_bars(project: &mut Project, only: Option<&[String]>) -> Value {
             transform.rotation = 0.0;
         }
         project.clips.push(plate);
-        if let Some(own) = project.clips.iter_mut().find(|own| own.id == clip.id) {
+        if let Some(own) = project.clip_mut(&clip.id) {
             still(own);
             if let ClipContent::Video {
                 transform, crop, ..
@@ -603,7 +601,7 @@ pub fn interrogation(view: &View, parts: &[Section]) -> Vec<Value> {
     let teasers: Vec<(&Clip, &Media)> = view
         .clips()
         .filter(|clip| {
-            is_video(clip)
+            clip.is_video()
                 && view.on_base(clip)
                 && intro
                     .iter()
@@ -652,7 +650,7 @@ pub fn interrogation(view: &View, parts: &[Section]) -> Vec<Value> {
     for clip in view.clips().filter(|clip| {
         close > 1.0
             && share > 0.0
-            && is_video(clip)
+            && clip.is_video()
             && !view.on_base(clip)
             && name(clip).contains("B-roll:")
     }) {
@@ -704,7 +702,7 @@ pub fn interrogation(view: &View, parts: &[Section]) -> Vec<Value> {
             continue;
         }
         let mapped = view.clips().any(|clip| {
-            is_video(clip)
+            clip.is_video()
                 && clip.end() > part.start
                 && clip.start < part.end
                 && view.media(clip).is_some_and(|media| MAP.is(&media.name))
@@ -736,7 +734,7 @@ pub fn interrogation(view: &View, parts: &[Section]) -> Vec<Value> {
 
 /// Whether a clip is a picture of what's said rather than the room.
 fn pictures(view: &View, clip: &Clip) -> bool {
-    if is_text(clip) {
+    if clip.is_text() {
         return !NO_PICTURE.is(name(clip));
     }
     let (ClipContent::Video { frame, .. }, Some(media)) = (&clip.content, view.media(clip)) else {
@@ -772,7 +770,7 @@ fn not_introduced(view: &View) -> Vec<Value> {
         let mut faint = Vec::new();
         for clip in view.clips() {
             // On a channel a name callout is an effect: its clip says whose it is.
-            if is_video(clip)
+            if clip.is_video()
                 && view.media(clip).is_some_and(|media| media.effect.is_some())
                 && named(name(clip))
             {

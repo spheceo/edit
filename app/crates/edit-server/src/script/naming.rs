@@ -171,9 +171,7 @@ pub async fn name_voices(
         question.schema = Some(schema());
         let answer = ask_claude::ask_json(app, question).await?;
         let (labels, named) = read(&answer, &counts);
-        if labels.is_empty() {
-            return Err("The model named no speakers.".to_owned());
-        }
+        crate::reject_if(labels.is_empty(), "The model named no speakers.")?;
         for (id, label) in labels {
             speakers.entry(id).or_insert_with(|| json!(label));
         }

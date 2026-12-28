@@ -1112,9 +1112,7 @@ async fn claude_models(app: &Arc<App>, refresh: bool) -> Result<Catalog, String>
 }
 
 async fn fetch_models(app: &Arc<App>) -> Result<Catalog, String> {
-    let found = binary(app)
-        .await
-        .ok_or_else(|| "Claude Code isn't installed".to_owned())?;
+    let found = binary(app).await.ok_or("Claude Code isn't installed")?;
     let workspace = app.agent.workspace();
     let models = claude::list_models(&found, &workspace, claude::MODELS_TIME).await?;
     let catalog = Catalog {
@@ -1650,9 +1648,7 @@ fn chat_lock(app: &App, key: &str) -> Arc<tokio::sync::Mutex<()>> {
 
 /// Sends a turn (agent.ts `sendTurn`): queued while one runs, else started and followed in the background.
 pub async fn send_turn(app: &Arc<App>, key: &str, turn: Turn) -> Result<Option<Queued>, String> {
-    if app.store.get(project_of(key)).is_none() {
-        return Err("no such project".to_owned());
-    }
+    crate::reject_if(app.store.get(project_of(key)).is_none(), "no such project")?;
     ensure_loaded(app, key).await;
     {
         let mut state = app.agent.state.lock();
@@ -1828,10 +1824,7 @@ async fn start_turn(
     send_id: Option<String>,
 ) -> Result<(), String> {
     let project = project_of(key).to_owned();
-    let live = app
-        .store
-        .get(&project)
-        .ok_or_else(|| "no such project".to_owned())?;
+    let live = app.store.get(&project).ok_or("no such project")?;
     // The attached pictures as pictures, the rest named.
     let given = pictures::attached(app, &live.project, &turn.attached).await;
     let shown: Vec<String> = given.iter().map(|one| one.media.clone()).collect();
@@ -3072,24 +3065,18 @@ async fn until_ended(app: &Arc<App>, key: &str) -> Result<(), String> {
     };
     let grace = app.agent.timing().stop_grace + Duration::from_secs(5);
     let _ = tokio::time::timeout(grace, waiting).await;
-    if app.agent.running(key) {
-        return Err("the running turn didn't stop".to_owned());
-    }
+    crate::reject_if(app.agent.running(key), "the running turn didn't stop")?;
     Ok(())
 }
 
 /// Steer: the running turn stopped, and once it has ended the queued message `id` sent at once, in the same
 /// conversation. With nothing running it's sent now.
 pub async fn steer(app: &Arc<App>, key: &str, id: &str) -> Result<(), String> {
-    if app.store.get(project_of(key)).is_none() {
-        return Err("no such project".to_owned());
-    }
+    crate::reject_if(app.store.get(project_of(key)).is_none(), "no such project")?;
     ensure_loaded(app, key).await;
     {
         let mut state = app.agent.state.lock();
-        if state.steering.contains(key) {
-            return Err("already steering; a moment".to_owned());
-        }
+        crate::reject_if(state.steering.contains(key), "already steering; a moment")?;
         if !chat_mut(&mut state, app, key)
             .queue
             .iter()
@@ -3207,9 +3194,7 @@ fn abandon(app: &Arc<App>, key: &str, error: &str) {
 /// Pause (#134): the running turn interrupted after its current call, its conversation and queue kept.
 pub async fn pause(app: &Arc<App>, key: &str) -> Result<(), String> {
     let root = project_of(key).to_owned();
-    if app.store.get(&root).is_none() {
-        return Err("no such project".to_owned());
-    }
+    crate::reject_if(app.store.get(&root).is_none(), "no such project")?;
     {
         let mut state = app.agent.state.lock();
         state.paused.insert(root);
@@ -3230,9 +3215,7 @@ pub async fn pause(app: &Arc<App>, key: &str) -> Result<(), String> {
 
 /// Resume a paused project: a new turn on the same conversation, told what it was doing.
 pub async fn resume(app: &Arc<App>, key: &str) -> Result<(), String> {
-    if !unpause(app, project_of(key)) {
-        return Err("the agent isn't paused".to_owned());
-    }
+    crate::reject_if(!unpause(app, project_of(key)), "the agent isn't paused")?;
     carry_on_chat(app, key).await
 }
 

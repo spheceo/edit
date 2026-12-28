@@ -297,9 +297,10 @@ async fn fetch(
         } else {
             proxy.to_owned()
         };
-        if proxy.is_empty() {
-            return Err("The YouTube proxy isn't available just now.".to_owned());
-        }
+        crate::reject_if(
+            proxy.is_empty(),
+            "The YouTube proxy isn't available just now.",
+        )?;
         reqwest::Client::builder()
             .proxy(
                 reqwest::Proxy::all(&proxy)
@@ -377,11 +378,10 @@ pub async fn grab(
             late.join(", ")
         ));
     }
-    let Some(stream) = found.stream.clone() else {
-        return Err(
-            "YouTube offers no picture stream for this video to take frames from.".to_owned(),
-        );
-    };
+    let stream = found
+        .stream
+        .clone()
+        .ok_or("YouTube offers no picture stream for this video to take frames from.")?;
     let port = app.port();
     if port == 0 {
         return Err("Edit isn't listening on a port for FFmpeg to read the video from.".to_owned());

@@ -905,9 +905,7 @@ pub async fn add_note(
 /// A reply under a note, signed with the person's name.
 pub async fn reply(app: &App, data: &Path, note: &str, given: &str) -> Result<(), String> {
     let text = given.trim();
-    if text.is_empty() {
-        return Err("Write the reply first.".to_owned());
-    }
+    crate::reject_if(text.is_empty(), "Write the reply first.")?;
     call(
         app,
         "mutation",

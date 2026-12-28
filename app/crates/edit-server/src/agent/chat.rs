@@ -39,9 +39,7 @@ pub fn read_attached(given: Option<&str>) -> Result<Vec<Attached>, String> {
     };
     let value: Value =
         serde_json::from_str(given).map_err(|_| "attachments: not JSON".to_owned())?;
-    let list = value
-        .as_array()
-        .ok_or_else(|| "attachments: expected a list".to_owned())?;
+    let list = value.as_array().ok_or("attachments: expected a list")?;
     if list.len() > ATTACHED_MOST {
         return Err(format!(
             "attachments: at most {ATTACHED_MOST} files with one message"
@@ -486,7 +484,7 @@ pub fn read_chat(text: &str) -> Result<Chat, String> {
     let value: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
     let given = value
         .as_object()
-        .ok_or_else(|| "invalid type: expected struct Chat".to_owned())?;
+        .ok_or("invalid type: expected struct Chat")?;
     let option = |name: &str| -> Result<Option<String>, String> {
         match given.get(name) {
             None | Some(Value::Null) => Ok(None),
@@ -511,7 +509,7 @@ pub fn read_chat(text: &str) -> Result<Chat, String> {
     if let Some(entries) = given.get("entries") {
         let list = entries
             .as_array()
-            .ok_or_else(|| "entries: invalid type, expected a sequence".to_owned())?;
+            .ok_or("entries: invalid type, expected a sequence")?;
         let mut used: std::collections::HashSet<String> = list
             .iter()
             .filter_map(|one| one.get("id")?.as_str().map(str::to_owned))
@@ -519,7 +517,7 @@ pub fn read_chat(text: &str) -> Result<Chat, String> {
         for (index, item) in list.iter().enumerate() {
             let fields = item
                 .as_object()
-                .ok_or_else(|| "entries: invalid type, expected struct Entry".to_owned())?;
+                .ok_or("entries: invalid type, expected struct Entry")?;
             // A legacy synced transcript can contain just the speaker and text.
             // Preserve its messages with stable IDs without loosening validation for tool calls.
             let id = match fields.get("id") {
@@ -536,9 +534,7 @@ pub fn read_chat(text: &str) -> Result<Chat, String> {
                 }
                 _ => return Err("missing field `id`".to_owned()),
             };
-            let kind = fields
-                .string("kind")
-                .ok_or_else(|| "missing field `kind`".to_owned())?;
+            let kind = fields.string("kind").ok_or("missing field `kind`")?;
             let text_of = |name: &str| fields.owned_string(name);
             chat.entries.push(Entry {
                 id,

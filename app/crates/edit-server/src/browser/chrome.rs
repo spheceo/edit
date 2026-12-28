@@ -787,9 +787,7 @@ impl ChromePage {
         session: Option<&str>,
         wait: Duration,
     ) -> Result<Value, String> {
-        if self.closed() {
-            return Err("Chrome closed".to_owned());
-        }
+        crate::reject_if(self.closed(), "Chrome closed")?;
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let (answer, answered) = mpsc::channel();
         self.pending.lock().insert(id, answer);

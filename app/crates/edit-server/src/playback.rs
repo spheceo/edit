@@ -1005,9 +1005,7 @@ fn render(app: &Arc<App>, project: &Project, cancel: &Arc<AtomicBool>) -> Result
     let mut own = crate::missing_media::playable(app.store.home(), project);
     own.id = format!("{}.playback", project.id);
     let mut plan = edit_engine::render::export_plan(&own, &options)?;
-    if plan.end <= plan.start {
-        return Err("nothing on the timeline to play".to_owned());
-    }
+    crate::reject_if(plan.end <= plan.start, "nothing on the timeline to play")?;
     let focus = app.playback.state.lock().focus.remove(&project.id);
     if focus.is_some() {
         plan.focus = focus;

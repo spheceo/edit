@@ -20,7 +20,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 
 use super::speech::Heard;
-use super::view::{is_text, is_video, name, one, pattern, View};
+use super::view::{name, one, pattern, View};
 use crate::App;
 
 /// The smallest type a phone can read, at 1080p.
@@ -286,7 +286,7 @@ impl Shown<'_> {
 /// Each effect on the timeline, at the first clip that plays it.
 fn effects<'a>(view: &View<'a>) -> Vec<(&'a str, &'a Clip)> {
     let mut out: Vec<(&str, &Clip)> = Vec::new();
-    for clip in view.clips().filter(|clip| is_video(clip)) {
+    for clip in view.clips().filter(|clip| clip.is_video()) {
         let Some(effect) = view.media(clip).and_then(|media| media.effect.as_deref()) else {
             continue;
         };
@@ -303,7 +303,7 @@ fn effects<'a>(view: &View<'a>) -> Vec<(&'a str, &'a Clip)> {
 fn graphics<'a>(view: &View<'a>, pages: &HashMap<String, String>) -> Vec<Shown<'a>> {
     let mut out: Vec<Shown> = view
         .clips()
-        .filter(|clip| is_text(clip) && !view.on_subtitles(clip) && !SPEECH_OR_DATE.is(name(clip)))
+        .filter(|clip| clip.is_text() && !view.on_subtitles(clip) && !SPEECH_OR_DATE.is(name(clip)))
         .filter_map(|clip| {
             let ClipContent::Text { text, .. } = &clip.content else {
                 return None;

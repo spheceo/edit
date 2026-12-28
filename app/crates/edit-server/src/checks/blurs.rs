@@ -17,7 +17,7 @@ use edit_core::{BlurPurpose, BlurShape, BlurStyle, Clip, ClipContent, MediaKind,
 use serde_json::{json, Value};
 
 use super::onscreen::Files;
-use super::view::{float, is_text, is_video, name, pattern, source_of, two, whole, View};
+use super::view::{float, name, pattern, source_of, two, whole, View};
 use crate::speaker_captions::RATE;
 
 pub const WIDE: f64 = 0.75;
@@ -282,7 +282,7 @@ fn over_face<'a>(
     level: i64,
 ) -> Option<(&'a str, i64)> {
     view.shown()
-        .filter(|clip| is_video(clip) && view.level(clip) < level)
+        .filter(|clip| clip.is_video() && view.level(clip) < level)
         .find_map(|clip| {
             let media = view
                 .media(clip)
@@ -333,10 +333,10 @@ pub fn within(picture: Rect, part: [f32; 4]) -> Rect {
 fn over_graphic<'a>(view: &View<'a>, cover: &Clip, level: i64) -> Option<(&'a str, i64)> {
     view.shown()
         .filter(|clip| {
-            let ours = is_text(clip)
+            let ours = clip.is_text()
                 || view
                     .media(clip)
-                    .is_some_and(|media| is_video(clip) && media.kind == MediaKind::Image);
+                    .is_some_and(|media| clip.is_video() && media.kind == MediaKind::Image);
             ours && clip.id != cover.id && view.level(clip) < level
         })
         .find_map(|clip| {
@@ -418,7 +418,7 @@ pub fn bind(project: &mut Project, ids: &[String]) -> Vec<String> {
     }
     let mut bound = Vec::new();
     for (id, parent, region) in changes {
-        let Some(clip) = project.clips.iter_mut().find(|clip| clip.id == id) else {
+        let Some(clip) = project.clip_mut(&id) else {
             continue;
         };
         clip.parent = Some(parent);

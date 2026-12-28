@@ -236,10 +236,10 @@ fn clip_of<'a>(project: &'a Project, name: &str) -> Option<&'a Clip> {
         .media
         .iter()
         .find(|one| one.effect.as_deref() == Some(name))?;
-    project.clips.iter().find(|one| {
-        matches!(one.content, ClipContent::Video { .. })
-            && one.media_id() == Some(media.id.as_str())
-    })
+    project
+        .clips
+        .iter()
+        .find(|one| one.is_video() && one.media_id() == Some(media.id.as_str()))
 }
 
 /// The video tracks below `clip`'s.
@@ -421,7 +421,7 @@ pub(crate) fn graphics_below(project: &Project, name: &str) -> Vec<String> {
         .collect();
     let mut found: Vec<String> = Vec::new();
     for one in &project.clips {
-        if !matches!(one.content, ClipContent::Video { .. })
+        if !one.is_video()
             || !below.contains(one.track.as_str())
             || one.start >= clip.end()
             || one.end() <= clip.start
@@ -599,9 +599,7 @@ fn render(
     .and_then(|result| result);
     drop(done);
     let _ = timer.join();
-    if app.effects.renders.stopped() {
-        return Err("Edit is stopping".into());
-    }
+    crate::reject_if(app.effects.renders.stopped(), "Edit is stopping")?;
     if cancel.load(Ordering::Acquire) {
         return Err(format!(
             "its render took more than {} minutes",

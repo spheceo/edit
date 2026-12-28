@@ -104,12 +104,11 @@ pub async fn send_agent(app: &App, report: &str) -> Result<String, String> {
 }
 
 async fn send_report(app: &App, report: &str, keep_copy: bool) -> Result<String, String> {
-    if report.trim().is_empty() {
-        return Err("the report is empty".to_owned());
-    }
-    if !app.accounts.has_session() {
-        return Err("Sign in to Edit to send a report.".to_owned());
-    }
+    crate::reject_if(report.trim().is_empty(), "the report is empty")?;
+    crate::reject_if(
+        !app.accounts.has_session(),
+        "Sign in to Edit to send a report.",
+    )?;
     let now = now_ms();
     let text = body(app, report, now);
     let key = format!("{PREFIX}{}/{}-{now}.txt", day(now), slug(&app.machine));

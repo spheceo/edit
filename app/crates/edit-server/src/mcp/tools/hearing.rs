@@ -32,9 +32,7 @@ pub fn display(value: f64) -> String {
 }
 
 fn media_arg<'a>(project: &'a Project, call: &ToolCall) -> Result<&'a Media, String> {
-    let Some(id) = call.string("media_id") else {
-        return Err("media_id is required".to_owned());
-    };
+    let id = call.string("media_id").ok_or("media_id is required")?;
     project.media(id).ok_or_else(|| format!("no media {id}"))
 }
 

@@ -164,9 +164,7 @@ impl Trial {
         } else {
             let n = args.unsigned("frame").ok_or("Missing frame number")?;
             let t = n as f64 / self.info.fps;
-            if t >= self.info.duration {
-                return Err("Frame outside this excerpt".into());
-            }
+            crate::reject_if(t >= self.info.duration, "Frame outside this excerpt")?;
             let mut flags: Vec<String> = [
                 "-an",
                 "-frames:v",

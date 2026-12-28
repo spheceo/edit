@@ -227,9 +227,7 @@ async fn ask(app: &App, title: &str, given: &[Source]) -> Result<Vec<String>, St
         .with_effort("low");
     question.timeout = Some(LIMIT);
     let answer = ask_json(app, question).await?;
-    if !answer.is_object() {
-        return Err("the answer isn't a list of names".into());
-    }
+    crate::reject_if(!answer.is_object(), "the answer isn't a list of names")?;
     let said: Vec<String> = given
         .iter()
         .map(|source| format!("{} {}", source.title, source.text))

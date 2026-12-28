@@ -503,9 +503,7 @@ pub(super) fn wanted(script: &Value, given: &[String]) -> Result<Vec<Value>, Str
             out.push(reuse.clone());
         }
     }
-    if out.is_empty() {
-        return Err("Every reused case is already imported.".to_owned());
-    }
+    crate::reject_if(out.is_empty(), "Every reused case is already imported.")?;
     if parts.len() + out.len() > MOST_PARTS {
         return Err("A compilation holds up to twenty videos and twenty reused cases.".to_owned());
     }

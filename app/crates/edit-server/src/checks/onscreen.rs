@@ -22,7 +22,7 @@ use edit_engine::seats;
 use serde_json::{json, Value};
 
 use super::blurs::{area, box_at, covers_a_mark, purpose, share, Rect};
-use super::view::{float, head, is_text, is_video, name, one, pattern, source_of, whole, View};
+use super::view::{float, head, name, one, pattern, source_of, whole, View};
 use crate::clean::Looked;
 use crate::clean_view::{covers_of, pieces_of, seen_rect, Cover};
 use crate::speaker_captions::{in_frame, RATE};
@@ -100,7 +100,7 @@ fn seconds_of((from, to): (f64, f64)) -> std::ops::Range<i64> {
 /// The footage seen: not pictures, not Edit's own graphics.
 fn footage<'a>(view: &View<'a>) -> Vec<(&'a Clip, &'a Media)> {
     view.shown()
-        .filter(|clip| is_video(clip))
+        .filter(|clip| clip.is_video())
         .filter_map(|clip| Some((clip, view.media(clip)?)))
         .filter(|(_, media)| {
             media.kind == MediaKind::Video && media.duration >= 2.0 && media.effect.is_none()
@@ -765,7 +765,7 @@ pub fn issues(view: &View, files: &Files, held: bool) -> Vec<Value> {
     let ours: Vec<&Clip> = view
         .clips()
         .filter(|clip| {
-            is_text(clip) && (view.on_subtitles(clip) || name(clip).starts_with("Subtitle"))
+            clip.is_text() && (view.on_subtitles(clip) || name(clip).starts_with("Subtitle"))
         })
         .collect();
     let unread = File::default();

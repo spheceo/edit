@@ -118,9 +118,7 @@ async fn allowed(app: &App, j: &Job) -> Result<(), String> {
         return Err("clean expired or edit changed since".into());
     }
     if j.kind == "share" {
-        if !share(j, now_ms()) {
-            return Err("share expired".into());
-        }
+        crate::reject_if(!share(j, now_ms()), "share expired")?;
         let target = j.args.string("into").unwrap_or(id);
         if target != id.as_str() {
             available(app, target).await?;

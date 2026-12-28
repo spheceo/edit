@@ -971,9 +971,7 @@ pub async fn add(app: &Arc<App>, project: &str, name: &str) -> Result<(String, f
         .update(project, "agent", move |edited| {
             let (width, height) = (edited.settings.width, edited.settings.height);
             let media = edited
-                .media
-                .iter_mut()
-                .find(|one| one.id == media_id)
+                .media_mut(&media_id)
                 .ok_or_else(|| format!("media {media_id} is gone"))?;
             media.effect = Some(name_owned.clone());
             media.name = name_owned;

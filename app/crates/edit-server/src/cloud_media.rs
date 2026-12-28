@@ -1105,9 +1105,7 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
             .head(&upload.original_key)
             .await
             .map_err(|e| e.to_string())?;
-        if upload.size == 0 {
-            return Err("the original is empty".into());
-        }
+        crate::reject_if(upload.size == 0, "the original is empty")?;
         if let Some(head) = there {
             if master {
                 size = adopt_landed_master(app, upload, head.size).await?;
@@ -1133,9 +1131,7 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
             {
                 let app = Arc::clone(app);
                 let actual = crate::blocking(move || sha256_file(&app, &file)).await??;
-                if actual != hash {
-                    return Err("the original changed before upload".into());
-                }
+                crate::reject_if(actual != hash, "the original changed before upload")?;
             }
             let mut lost = false;
             if !drive_copy::attempt(app, upload, job).await? {
@@ -1145,9 +1141,7 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
                     let changed = crate::blocking(move || drive_copy::changed(&check, &row.args))
                         .await?
                         .map_err(|why| why.to_string())?;
-                    if changed {
-                        return Err("the Drive recording changed before upload".into());
-                    }
+                    crate::reject_if(changed, "the Drive recording changed before upload")?;
                 }
                 let (jobs, key) = (app.jobs.shared(), job.to_owned());
                 let report: crate::cloud::Report = Arc::new(move |_, _| jobs.progressed(&key));
@@ -1226,9 +1220,7 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
             .await
             .map_err(|e| e.to_string())?
             .len();
-        if size == 0 {
-            return Err("the working copy is empty".to_owned());
-        }
+        crate::reject_if(size == 0, "the working copy is empty")?;
         let present = app.cloud.head(proxy).await.map_err(|e| e.to_string())?;
         // Another device may have encoded these frames at a different
         // bitrate. Replacing an existing key would corrupt cached ranges.
@@ -1272,9 +1264,7 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
 /// The cloud key names the first complete master. Replace even a same-size
 /// local encode so cached files, project sizes and cloud ranges agree.
 async fn adopt_landed_master(app: &Arc<App>, upload: &Upload, size: u64) -> Result<u64, String> {
-    if size == 0 {
-        return Err("the cloud master is empty".to_owned());
-    }
+    crate::reject_if(size == 0, "the cloud master is empty")?;
     let cache = app.store.cache_dir();
     let dest = local_path(&cache, &upload.original_key);
     // Use the retained source when present. Two valid masters may round
@@ -1472,7 +1462,7 @@ pub(crate) async fn put_hashed(
     let proxy = ready
         .clone()
         .or_else(|| proxy_key(&source))
-        .ok_or_else(|| "no proxy key".to_owned())?;
+        .ok_or("no proxy key")?;
     if ready.is_some() {
         if need_original {
             upload_now(app, path, &original).await?;
@@ -3041,7 +3031,7 @@ async fn prepare_round(app: &Arc<App>, id: &str) -> Result<(usize, Vec<String>),
         let (app, id) = (Arc::clone(app), id.to_owned());
         crate::blocking(move || app.store.get(&id)).await?
     }
-    .ok_or_else(|| "no such project".to_owned())?;
+    .ok_or("no such project")?;
     let mut wanted = Vec::new();
     let mut errors = Vec::new();
     for media in &live.project.media {
@@ -3176,8 +3166,7 @@ async fn prepare_round(app: &Arc<App>, id: &str) -> Result<(usize, Vec<String>),
                 worker.store.update(&id, "cloud", move |project| {
                     let mut replaced = 0;
                     for (media_id, key, local, source) in &found_now {
-                        let Some(media) = project.media.iter_mut().find(|one| one.id == *media_id)
-                        else {
+                        let Some(media) = project.media_mut(media_id) else {
                             continue;
                         };
                         let Some(cloud) = media.cloud.as_mut() else {
@@ -3335,9 +3324,7 @@ pub async fn backfill(app: &Arc<App>, id: &str) -> Result<Value, String> {
             .await
             .unwrap_or(false)
     };
-    if !here {
-        return Err("no such project".to_owned());
-    }
+    crate::reject_if(!here, "no such project")?;
     if !app.cloud.enabled() {
         return Err("cloud is off here (this build has no cloud token)".to_owned());
     }
@@ -4182,7 +4169,7 @@ pub async fn restore_here(app: &Arc<App>, id: &str) -> Result<Vec<String>, Strin
         let (app, id) = (Arc::clone(app), id.to_owned());
         crate::blocking(move || app.store.get(&id)).await?
     }
-    .ok_or_else(|| "no such project".to_owned())?;
+    .ok_or("no such project")?;
     let mut away = Vec::new();
     for media in live
         .project

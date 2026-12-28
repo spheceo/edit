@@ -595,9 +595,7 @@ impl Session {
         let mut line = message.to_string();
         line.push('\n');
         let mut stdin = self.process.stdin.lock().await;
-        let pipe = stdin
-            .as_mut()
-            .ok_or_else(|| "Claude Code's input is closed".to_owned())?;
+        let pipe = stdin.as_mut().ok_or("Claude Code's input is closed")?;
         pipe.write_all(line.as_bytes())
             .await
             .map_err(|error| format!("writing to Claude Code: {error}"))?;

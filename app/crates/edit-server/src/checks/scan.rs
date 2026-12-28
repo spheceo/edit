@@ -20,7 +20,7 @@ use futures_util::StreamExt;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
-use super::view::{float, is_audio, is_text, is_video, opacity_of, source_of, two, View};
+use super::view::{float, opacity_of, source_of, two, View};
 use crate::store::Live;
 use crate::App;
 
@@ -69,7 +69,7 @@ fn opacity_at(clip: &Clip, frame: i64) -> f64 {
 }
 
 fn is_graphic(view: &View, clip: &Clip) -> bool {
-    is_video(clip) && view.media(clip).is_some_and(|media| media.effect.is_some())
+    clip.is_video() && view.media(clip).is_some_and(|media| media.effect.is_some())
 }
 
 /// The first stretch of three frames or more of [from, to) where the clip is opaque.
@@ -106,7 +106,7 @@ pub fn under_footage(view: &View) -> Vec<Value> {
     let mut out = Vec::new();
     for clip in view
         .shown()
-        .filter(|clip| is_text(clip) || is_graphic(view, clip))
+        .filter(|clip| clip.is_text() || is_graphic(view, clip))
     {
         // A dissolve or a fade over a graphic is meant to show it through: only an opaque stretch hides it.
         let hidden = covers
@@ -195,7 +195,7 @@ fn black_card(view: &View, frame: i64) -> bool {
     };
     view.shown()
         .filter(on)
-        .any(|clip| is_text(clip) && opacity_at(clip, frame) > 0.2)
+        .any(|clip| clip.is_text() && opacity_at(clip, frame) > 0.2)
         && view
             .shown()
             .filter(on)
@@ -224,7 +224,7 @@ pub fn skipped(view: &View, [from, middle, to]: Window) -> bool {
     if from <= second || to >= view.total - second {
         return true;
     }
-    view.shown().filter(|clip| !is_audio(clip)).any(|clip| {
+    view.shown().filter(|clip| !clip.is_audio()).any(|clip| {
         (clip.start - middle).abs() <= 1
             || (clip.end() - middle).abs() <= 1
             || (from < clip.end()
@@ -236,7 +236,7 @@ pub fn skipped(view: &View, [from, middle, to]: Window) -> bool {
 /// The files drawn in the windows.
 fn under<'a>(view: &View<'a>, windows: &[Window]) -> Vec<&'a Media> {
     let mut found: BTreeMap<&str, &Media> = BTreeMap::new();
-    for clip in view.shown().filter(|clip| is_video(clip)) {
+    for clip in view.shown().filter(|clip| clip.is_video()) {
         let drawn = |[from, _, to]: &Window| *from < clip.end() && clip.start <= *to;
         if let Some(media) = view.media(clip).filter(|_| windows.iter().any(drawn)) {
             found.insert(&media.name, media);
@@ -550,7 +550,7 @@ pub fn pops(frames: &Frames, windows: &[Window]) -> Vec<Value> {
 fn source_at<'a>(view: &View<'a>, frame: i64) -> Option<(&'a Clip, &'a Media, f64)> {
     let clip = view
         .shown()
-        .filter(|clip| is_video(clip) && frame >= clip.start && frame < clip.end())
+        .filter(|clip| clip.is_video() && frame >= clip.start && frame < clip.end())
         .filter(|clip| opacity_at(clip, frame) > 0.05)
         .filter(|clip| {
             view.media(clip).is_some_and(|media| {
@@ -727,13 +727,13 @@ fn signature(project: &Project) -> u64 {
     {
         add(Some(format!("{} {}", track.id, track.hidden)));
     }
-    for clip in project.clips.iter().filter(|clip| !is_audio(clip)) {
+    for clip in project.clips.iter().filter(|clip| !clip.is_audio()) {
         add(serde_json::to_string(clip).ok());
     }
     let used: BTreeSet<&str> = project
         .clips
         .iter()
-        .filter(|clip| is_video(clip))
+        .filter(|clip| clip.is_video())
         .filter_map(Clip::media_id)
         .collect();
     for media in used.iter().filter_map(|id| project.media(id)) {

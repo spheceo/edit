@@ -183,9 +183,7 @@ pub fn place_sound(
     sound: &Placing,
 ) -> Result<String, String> {
     let fps = project.fps();
-    let Some(media) = project.media.iter_mut().find(|own| own.id == media_id) else {
-        return Err("sound media vanished".to_owned());
-    };
+    let media = project.media_mut(media_id).ok_or("sound media vanished")?;
     if media.markers.is_empty() {
         media.markers = given.to_vec();
     }
@@ -268,7 +266,7 @@ pub fn place_sound(
                     moment_of(project, clip)
                 };
                 clip.name.as_deref() == Some(name)
-                    && matches!(clip.content, ClipContent::Audio { .. })
+                    && clip.is_audio()
                     && (at - time * fps).abs() <= 0.5 * fps
             })
             .map(|clip| clip.id.clone())
@@ -552,16 +550,14 @@ pub async fn voice_polish(call: ToolCall) -> Answer {
             let Some(clip) = project.clip(&id) else {
                 return Err(format!("no clip {id}").into());
             };
-            let found: Vec<String> = if matches!(clip.content, ClipContent::Audio { .. }) {
+            let found: Vec<String> = if clip.is_audio() {
                 vec![clip.id.clone()]
             } else {
                 project
                     .clips
                     .iter()
                     .filter(|other| {
-                        matches!(other.content, ClipContent::Audio { .. })
-                            && clip.link.is_some()
-                            && other.link == clip.link
+                        other.is_audio() && clip.link.is_some() && other.link == clip.link
                     })
                     .map(|other| other.id.clone())
                     .collect()
@@ -826,7 +822,7 @@ pub async fn media_masks(call: ToolCall) -> Answer {
         serde_json::from_value(Value::Array(masks)).map_err(|error| format!("masks: {error}"))?;
     let count = parsed.len();
     save(&call, |project| {
-        if let Some(found) = project.media.iter_mut().find(|own| own.id == id) {
+        if let Some(found) = project.media_mut(&id) {
             found.masks = parsed;
         }
         Ok(())

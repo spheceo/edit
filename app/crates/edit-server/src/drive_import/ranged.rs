@@ -180,9 +180,7 @@ async fn metadata(app: &App, id: &str) -> Result<Remote, String> {
     let size = meta
         .get("size")
         .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
-    if size == Some(0) {
-        return Err("The Google Drive file has no bytes".into());
-    }
+    crate::reject_if(size == Some(0), "The Google Drive file has no bytes")?;
     let md5 = meta
         .string("md5Checksum")
         .filter(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()))
@@ -420,9 +418,7 @@ impl Transfer<'_> {
     }
 
     async fn parts(&self, source: String, has_md5: bool) -> Result<(), String> {
-        let Some(size) = self.size else {
-            return Err("Missing Drive file size".into());
-        };
+        let size = self.size.ok_or("Missing Drive file size")?;
         let mark = marker(self.path);
         let actual = fs::metadata(self.path).await.map_or(0, |m| m.len());
         let prior = fs::read(&mark).await.ok();

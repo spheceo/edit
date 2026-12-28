@@ -8,8 +8,7 @@ use edit_core::{Clip, ClipContent, Media, MediaKind, ScriptBlock};
 use serde_json::{json, Value};
 
 use super::view::{
-    is_audio, is_narration, is_video, joined, name, one, pattern, shared, source_of, two,
-    uncovered, whole, View,
+    is_narration, joined, name, one, pattern, shared, source_of, two, uncovered, whole, View,
 };
 
 /// Seconds a B-roll shot may hold before the check asks for a new one.
@@ -82,7 +81,7 @@ pub fn issues(view: &View, varied_transitions: bool, held_broll: bool) -> Vec<Va
     let mut issues = Vec::new();
     let faces: HashSet<&str> = view
         .clips()
-        .filter(|clip| is_video(clip) && FACE_WINDOW.is(name(clip)))
+        .filter(|clip| clip.is_video() && FACE_WINDOW.is(name(clip)))
         .filter_map(Clip::media_id)
         .collect();
     repeated_pictures(view, &faces, &mut issues);
@@ -90,9 +89,9 @@ pub fn issues(view: &View, varied_transitions: bool, held_broll: bool) -> Vec<Va
     windows_overused(view, &mut issues);
     links_misaligned(view, &mut issues);
     for clip in view.clips() {
-        let shortest = if is_video(clip) { 8 } else { 3 };
+        let shortest = if clip.is_video() { 8 } else { 3 };
         if clip.duration < shortest
-            && !is_audio(clip)
+            && !clip.is_audio()
             && !matches!(clip.content, ClipContent::Adjustment { .. })
         {
             issues.push(json!({ "kind": "sliver", "clip": clip.id, "start": clip.start, "frames": clip.duration }));
@@ -120,7 +119,7 @@ pub fn issues(view: &View, varied_transitions: bool, held_broll: bool) -> Vec<Va
 fn repeated_pictures(view: &View, faces: &HashSet<&str>, issues: &mut Vec<Value>) {
     type Places<'a> = (&'a str, Vec<(i64, i64)>);
     let mut shown: BTreeMap<String, Places> = BTreeMap::new();
-    for clip in view.shown().filter(|clip| is_video(clip)) {
+    for clip in view.shown().filter(|clip| clip.is_video()) {
         let Some(media) = view.media(clip).filter(|media| {
             media.kind == MediaKind::Image
                 && !GRAPHICS.is(&media.path)
@@ -160,7 +159,7 @@ fn faces_overused(view: &View, faces: &HashSet<&str>, issues: &mut Vec<Value>) {
         return;
     }
     let mut seen: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
-    for clip in view.shown().filter(|clip| is_video(clip)) {
+    for clip in view.shown().filter(|clip| clip.is_video()) {
         // The window's own frame (a File Viewer's chrome) is no one's face.
         let Some(media) = view.media(clip).filter(|media| {
             faces.contains(media.id.as_str())
@@ -210,8 +209,8 @@ fn links_misaligned(view: &View, issues: &mut Vec<Value>) {
         }
     }
     for (link, clips) in links {
-        for video in clips.iter().filter(|clip| is_video(clip)) {
-            for audio in clips.iter().filter(|clip| is_audio(clip)) {
+        for video in clips.iter().filter(|clip| clip.is_video()) {
+            for audio in clips.iter().filter(|clip| clip.is_audio()) {
                 if video.start != audio.start || video.duration != audio.duration {
                     issues.push(json!({ "kind": "linked_audio_misaligned", "link": link, "video": video.id, "audio": audio.id, "start": video.start }));
                 }
@@ -378,7 +377,7 @@ fn repeated_broll(view: &View, issues: &mut Vec<Value>) {
     let apart = view.frames(2.0);
     let shots: Vec<(&Clip, &str, f64, f64)> = view
         .clips()
-        .filter(|clip| is_video(clip) && !view.on_base(clip))
+        .filter(|clip| clip.is_video() && !view.on_base(clip))
         .filter_map(|clip| {
             let media = view
                 .media(clip)
@@ -437,7 +436,7 @@ fn bare_cards(view: &View, issues: &mut Vec<Value>) {
         let bottom = view.level(card);
         let over = view
             .shown()
-            .filter(|clip| is_video(clip) && view.level(clip) > bottom)
+            .filter(|clip| clip.is_video() && view.level(clip) > bottom)
             .map(|clip| (clip.start, clip.end()))
             .collect();
         let bare: i64 = uncovered(card.start, card.end(), over)
@@ -506,14 +505,12 @@ fn long_broll(view: &View, issues: &mut Vec<Value>) {
     let over: Vec<&Clip> = view
         .shown()
         .filter(|clip| {
-            (is_video(clip) && !name(clip).contains("B-roll:"))
-                || (matches!(clip.content, ClipContent::Text { .. })
-                    && !WORDS_ONLY.is(name(clip))
-                    && !view.on_subtitles(clip))
+            (clip.is_video() && !name(clip).contains("B-roll:"))
+                || (clip.is_text() && !WORDS_ONLY.is(name(clip)) && !view.on_subtitles(clip))
         })
         .collect();
     for clip in view.clips().filter(|clip| {
-        is_video(clip)
+        clip.is_video()
             && !view.on_base(clip)
             && name(clip).contains("B-roll:")
             && clip.duration > longest
@@ -545,12 +542,12 @@ fn long_broll(view: &View, issues: &mut Vec<Value>) {
 fn pause_jumps(view: &View, issues: &mut Vec<Value>) {
     for pause in view
         .shown()
-        .filter(|clip| is_video(clip) && name(clip) == "Pause")
+        .filter(|clip| clip.is_video() && name(clip) == "Pause")
     {
         let before = view
             .shown()
             .filter(|clip| {
-                is_video(clip)
+                clip.is_video()
                     && clip.media_id() == pause.media_id()
                     && (clip.end() - pause.start).abs() <= 1
                     && name(clip) != "Pause"

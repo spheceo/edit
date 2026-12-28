@@ -561,7 +561,7 @@ pub async fn place_subtitles(app: &App, id: &str, from: i64, to: i64) -> Result<
     let (live, moved) = app.store.update(id, "agent", |project| {
         let mut moved = 0;
         for (id, was, spot) in &moves {
-            let clip = project.clips.iter_mut().find(|clip| clip.id == *id);
+            let clip = project.clip_mut(id);
             if let Some(ClipContent::Text { transform, .. }) = clip.map(|clip| &mut clip.content) {
                 // Moved meanwhile (by hand): theirs stands.
                 if transform == was {

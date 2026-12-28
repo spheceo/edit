@@ -390,9 +390,7 @@ pub fn undo(store: &Store, id: &str, which: Undo, origin: &str) -> Result<String
             chosen
         }
     };
-    if chosen.is_empty() {
-        return Err("nothing to undo".to_owned());
-    }
+    crate::reject_if(chosen.is_empty(), "nothing to undo")?;
     // Each against what came after it and stays: undone over a later change to the same thing, that change would be lost.
     let undone: HashSet<u64> = chosen.iter().map(|one| one.rev).collect();
     for one in &chosen {

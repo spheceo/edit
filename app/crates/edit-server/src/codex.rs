@@ -354,7 +354,7 @@ impl Session {
             .and_then(|thread| thread.get("id"))
             .and_then(Value::as_str)
             .map(str::to_owned)
-            .ok_or_else(|| "Codex didn't start a thread".to_owned())?;
+            .ok_or("Codex didn't start a thread")?;
         *self.thread_id.lock() = Some(thread_id.clone());
         let mut input = Vec::new();
         for image in &self.options.images {
@@ -528,9 +528,7 @@ async fn write_json_line(
     value: &Value,
 ) -> Result<(), String> {
     let mut guard = stdin.lock().await;
-    let Some(pipe) = guard.as_mut() else {
-        return Err("Codex's input is closed".to_owned());
-    };
+    let pipe = guard.as_mut().ok_or("Codex's input is closed")?;
     let mut line =
         serde_json::to_string(value).map_err(|error| format!("writing to Codex: {error}"))?;
     line.push('\n');

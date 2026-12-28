@@ -122,9 +122,7 @@ async fn cut_sheets(dir: &std::path::Path) -> Result<Vec<PathBuf>, String> {
         }
     }
     paths.sort();
-    if paths.is_empty() {
-        return Err("the sample's frames couldn't be taken".into());
-    }
+    crate::reject_if(paths.is_empty(), "the sample's frames couldn't be taken")?;
     Ok(paths)
 }
 
@@ -166,9 +164,7 @@ fn sample_of(call: &ToolCall) -> Result<(Sample, f64, f64), String> {
     let fps = project.fps();
     let from = (start * fps).round() as i64;
     let to = project.duration().min((end * fps).round() as i64);
-    if to <= from {
-        return Err("sample is outside the edit".to_owned());
-    }
+    crate::reject_if(to <= from, "sample is outside the edit")?;
     let question = call
         .string("question")
         .unwrap_or(DEFAULT_QUESTION)

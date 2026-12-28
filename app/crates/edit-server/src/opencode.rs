@@ -292,9 +292,7 @@ impl Session {
     /// Sends the prompt and closes stdin, which is how `opencode run` starts reading it.
     pub async fn send(&self, text: &str) -> Result<(), String> {
         let mut stdin = self.process.stdin.lock().await;
-        let Some(mut pipe) = stdin.take() else {
-            return Err("OpenCode's input is closed".to_owned());
-        };
+        let mut pipe = stdin.take().ok_or("OpenCode's input is closed")?;
         let mut owned = text.to_owned();
         owned.push('\n');
         pipe.write_all(owned.as_bytes())

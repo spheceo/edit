@@ -235,7 +235,7 @@ pub(crate) async fn projects_for_visible(
                     continue;
                 };
                 let edited = copy.get_or_insert_with(|| (**project).clone());
-                if let Some(media) = edited.media.iter_mut().find(|media| media.id == *media_id) {
+                if let Some(media) = edited.media_mut(media_id) {
                     media.path.clone_from(file);
                     media.kind = MediaKind::Image;
                     media.width = width;

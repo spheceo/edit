@@ -46,24 +46,12 @@ pub fn name(clip: &Clip) -> &str {
 
 /// A subtitle, by its name ("Subtitle · …").
 pub fn is_subtitle(clip: &Clip) -> bool {
-    matches!(clip.content, ClipContent::Text { .. }) && name(clip).starts_with("Subtitle")
-}
-
-pub fn is_video(clip: &Clip) -> bool {
-    matches!(clip.content, ClipContent::Video { .. })
-}
-
-pub fn is_audio(clip: &Clip) -> bool {
-    matches!(clip.content, ClipContent::Audio { .. })
-}
-
-pub fn is_text(clip: &Clip) -> bool {
-    matches!(clip.content, ClipContent::Text { .. })
+    clip.is_text() && name(clip).starts_with("Subtitle")
 }
 
 /// Edit's own narration, by the name every voice-over is laid under.
 pub fn is_narration(clip: &Clip) -> bool {
-    is_audio(clip) && clip.name.as_deref() == Some("Voice-over")
+    clip.is_audio() && clip.name.as_deref() == Some("Voice-over")
 }
 
 /// Where a footage or sound clip starts in its source, and how fast it plays.
@@ -207,7 +195,7 @@ impl<'a> View<'a> {
     }
 
     pub fn is_footage(&self, clip: &Clip) -> bool {
-        is_video(clip)
+        clip.is_video()
             && self
                 .media(clip)
                 .is_some_and(|media| media.kind == MediaKind::Video && media.effect.is_none())
@@ -215,7 +203,7 @@ impl<'a> View<'a> {
 
     /// A clip that plays music: the team library's, or any sound file a song long that isn't narration or footage's.
     pub fn is_music(&self, clip: &Clip) -> bool {
-        is_audio(clip) && !is_narration(clip) && self.source(clip).is_some_and(is_music_file)
+        clip.is_audio() && !is_narration(clip) && self.source(clip).is_some_and(is_music_file)
     }
 
     /// A clip's value for an animated parameter at `frame` of it.
@@ -277,7 +265,7 @@ impl<'a> View<'a> {
     /// The footage's own sound as heard, its music taken out or not.
     pub fn footage_sound(&self) -> impl Iterator<Item = &'a Clip> + '_ {
         self.project.clips.iter().filter(move |clip| {
-            is_audio(clip)
+            clip.is_audio()
                 && self.heard(clip)
                 && self
                     .source(clip)

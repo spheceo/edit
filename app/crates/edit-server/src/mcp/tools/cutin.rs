@@ -16,7 +16,7 @@ use super::{
 use crate::{
     checks::{
         framing, onscreen, speech,
-        view::{float, is_text, is_video, name, View},
+        view::{float, name, View},
     },
     mcp::registry::{text, Answer, ToolCall},
 };
@@ -292,7 +292,7 @@ fn find(project: &Project, which: &Value) -> Result<Cut, String> {
         let linked = project
             .clips
             .iter()
-            .filter(|c| is_video(c) && c.link.is_some() && !name(c).contains("B-roll"));
+            .filter(|c| c.is_video() && c.link.is_some() && !name(c).contains("B-roll"));
         start = linked
             .clone()
             .map(|c| c.end())
@@ -370,7 +370,7 @@ fn clear(project: &mut Project, cut: &Cut, prefix: &str) -> Vec<String> {
         }
         if let Some(card) = &card {
             if c.id == card.id
-                || is_text(c)
+                || c.is_text()
                     && ((card.link.is_some() && c.link == card.link)
                         || (c.start == card.start && c.duration == card.duration))
             {
@@ -406,9 +406,9 @@ fn move_voice(project: &mut Project, id: &str) -> Option<Value> {
                 c.id != id && c.track == t.id && c.start < voice.end() && voice.start < c.end()
             })
         });
-    if let Some(track) = free {
-        let own = project.clips.iter_mut().find(|c| c.id == id)?;
-        own.track.clone_from(&track.id);
+    if let Some(track) = free.map(|track| track.id.clone()) {
+        let own = project.clip_mut(id)?;
+        own.track = track;
         own.color = ClipColor::Purple;
         Some(json!({"clip":id,"moved_to_a1":true}))
     } else {
@@ -479,9 +479,7 @@ pub fn operation(
 ) -> Result<Value, String> {
     let args: Args = serde_json::from_value(Value::Object(args.clone()))
         .map_err(|e| format!("arguments: {e}"))?;
-    if args.shots.is_empty() {
-        return Err("give at least one shot".into());
-    }
+    crate::reject_if(args.shots.is_empty(), "give at least one shot")?;
     for (i, shot) in args.shots.iter().enumerate() {
         if shot.media.is_none() && shot.desktop.is_none() {
             return Err(format!("shot {}: give footage or a picture", i + 1));

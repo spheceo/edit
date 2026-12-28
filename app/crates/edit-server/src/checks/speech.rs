@@ -11,8 +11,8 @@ use edit_core::{Clip, ClipContent, MediaKind, ScriptBlock};
 use serde_json::{json, Value};
 
 use super::view::{
-    float, head, is_audio, is_narration, is_subtitle, is_text, is_video, joined, name, one,
-    pattern, shared, source_of, text_of, two, whole, View,
+    float, head, is_narration, is_subtitle, joined, name, one, pattern, shared, source_of, text_of,
+    two, whole, View,
 };
 use crate::subtitles::{role_of, tokens};
 use crate::transcribe::{Transcript, Word};
@@ -204,7 +204,7 @@ fn words_heard(view: &View, heard: &Heard, footage: bool, begun: bool) -> Vec<(i
     let mut out: Vec<(i64, String)> = Vec::new();
     for clip in view
         .clips()
-        .filter(|clip| is_audio(clip) && view.heard(clip))
+        .filter(|clip| clip.is_audio() && view.heard(clip))
     {
         if footage
             && view
@@ -265,7 +265,7 @@ fn callouts_off(view: &View, all: &[(i64, String)]) -> Vec<Value> {
     let mut issues = Vec::new();
     for clip in view
         .clips()
-        .filter(|clip| is_text(clip) && !view.on_subtitles(clip) && !SPOKEN_LINE.is(name(clip)))
+        .filter(|clip| clip.is_text() && !view.on_subtitles(clip) && !SPOKEN_LINE.is(name(clip)))
     {
         let text = text_of(clip).trim();
         if !(text.starts_with(['“', '"']) && text.ends_with(['”', '"'])) {
@@ -369,7 +369,7 @@ fn text_late(view: &View, all: &[(i64, String)]) -> Vec<Value> {
     let mut issues = Vec::new();
     for clip in view
         .clips()
-        .filter(|clip| is_text(clip) && !FOLLOWS_SPEECH.is(name(clip)) && !view.on_subtitles(clip))
+        .filter(|clip| clip.is_text() && !FOLLOWS_SPEECH.is(name(clip)) && !view.on_subtitles(clip))
     {
         if let Some(first) = late(clip.start, clip.end(), text_of(clip)) {
             issues.push(json!({ "kind": "text_late", "clip": clip.id, "start": clip.start, "said_at": first, "start_by": (first - lead).max(0), "text": text_of(clip) }));
@@ -405,7 +405,9 @@ fn uncaptioned<'a>(view: &View<'a>, heard: &'a Heard) -> Coverage<'a> {
     // Stacked lines (people talking over each other) sit on tracks of their own.
     let captioned = joined(
         view.shown()
-            .filter(|clip| is_text(clip) && (view.on_subtitles(clip) || SPOKEN_LINE.is(name(clip))))
+            .filter(|clip| {
+                clip.is_text() && (view.on_subtitles(clip) || SPOKEN_LINE.is(name(clip)))
+            })
             .map(|clip| (clip.start, clip.end()))
             .collect(),
         0,
@@ -640,7 +642,7 @@ fn text_not_said(view: &View, heard: &Heard) -> Vec<Value> {
     );
     let mut lines: Vec<&Clip> = view
         .clips()
-        .filter(|clip| is_text(clip) && SPOKEN_LINE.is(name(clip)))
+        .filter(|clip| clip.is_text() && SPOKEN_LINE.is(name(clip)))
         .collect();
     lines.sort_by_key(|clip| clip.start);
     let longest = lines.iter().map(|clip| clip.duration).max().unwrap_or(0);
@@ -993,12 +995,12 @@ fn off_script(view: &View, heard: &Heard) -> Vec<Value> {
             .clips()
             .filter(|clip| {
                 if call {
-                    is_audio(clip)
+                    clip.is_audio()
                         && view
                             .source(clip)
                             .is_some_and(|media| media.id == range.media)
                 } else {
-                    is_video(clip)
+                    clip.is_video()
                         && view.on_base(clip)
                         && clip.media_id().is_some_and(|id| view.footage_id(id) == own)
                 }
@@ -1162,7 +1164,7 @@ fn playing<'a, 'v>(
     let own = view.footage_id(range.media);
     view.clips().filter(move |clip| {
         let (from, to, _) = span(view, clip);
-        is_video(clip)
+        clip.is_video()
             && view.on_base(clip)
             && clip.media_id().is_some_and(|id| view.footage_id(id) == own)
             && from < range.to - 0.1
@@ -1182,7 +1184,7 @@ fn narration_in_footage(view: &View, heard: &Heard) -> Vec<Value> {
     let narrations: Vec<&Clip> = view
         .clips()
         .filter(|clip| {
-            is_audio(clip)
+            clip.is_audio()
                 && volume(clip) > -30.0
                 && view.heard(clip)
                 && crate::mcp::tools::footage::is_voiceover(view.project, clip)
@@ -1268,7 +1270,7 @@ pub(crate) fn footage_ahead(view: &View, intro_end: i64) -> Vec<Value> {
     let ranges = ranges(view);
     let sounds: Vec<&Clip> = view
         .clips()
-        .filter(|clip| is_audio(clip) && volume(clip) > -30.0)
+        .filter(|clip| clip.is_audio() && volume(clip) > -30.0)
         .collect();
     // Where each range first plays, with its sound.
     let placed: Vec<(&Range, &str, i64)> = ranges
@@ -1292,7 +1294,7 @@ pub(crate) fn footage_ahead(view: &View, intro_end: i64) -> Vec<Value> {
     let mut issues = Vec::new();
     for clip in view
         .clips()
-        .filter(|clip| is_video(clip) && clip.start >= intro_end)
+        .filter(|clip| clip.is_video() && clip.start >= intro_end)
     {
         let Some(own) = clip.media_id().map(|id| view.footage_id(id)) else {
             continue;
@@ -1390,7 +1392,7 @@ fn no_arrest(view: &View, heard: &Heard, teasers: &[(i64, i64)]) -> Vec<Value> {
     let mut said = String::new();
     for clip in view
         .clips()
-        .filter(|clip| is_audio(clip) && clip.end() > window && clip.start < end)
+        .filter(|clip| clip.is_audio() && clip.end() > window && clip.start < end)
     {
         let (source, _, speed) = span(view, clip);
         let at = |frame: i64| source + view.seconds(frame - clip.start) * speed;

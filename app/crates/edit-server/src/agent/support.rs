@@ -510,9 +510,7 @@ impl Support {
         mut output: impl FnMut(&str),
         env: Vec<(String, Option<String>)>,
     ) -> Result<(Option<i32>, String), String> {
-        let (program, args) = argv
-            .split_first()
-            .ok_or_else(|| "nothing to run".to_owned())?;
+        let (program, args) = argv.split_first().ok_or("nothing to run")?;
         let mut command = tokio::process::Command::new(program);
         command
             .args(args)
@@ -717,9 +715,7 @@ impl Support {
             .await?;
         self.inner.lock().status.version = Some(safe_detail(version.trim()));
         self.check("Executable", code == Some(0), &format!("{path}: {version}"));
-        if code != Some(0) {
-            return Err("Claude Code could not start.".to_owned());
-        }
+        crate::reject_if(code != Some(0), "Claude Code could not start.")?;
         let (_, auth) = self
             .run(
                 &[path.clone(), "auth".into(), "status".into()],

@@ -420,7 +420,7 @@ pub async fn bring_in(app: &Arc<App>, id: &str, raw: &str) -> Result<Value, Stri
             format!("{}.{ext}", got.name)
         };
         let (live, ()) = app.store.update(&project, "link", |edited| {
-            if let Some(one) = edited.media.iter_mut().find(|one| one.id == media) {
+            if let Some(one) = edited.media_mut(&media) {
                 one.name.clone_from(&named);
             }
             Ok(())

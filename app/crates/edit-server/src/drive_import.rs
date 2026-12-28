@@ -702,9 +702,7 @@ pub(crate) async fn download(
     let partial = crate::cloud::partial_path(&dest);
     let _pins = crate::file_pins::pin([dir]);
     if let Ok(meta) = tokio::fs::symlink_metadata(&dest).await {
-        if !meta.is_file() {
-            return Err("Drive destination is not a regular file".into());
-        }
+        crate::reject_if(!meta.is_file(), "Drive destination is not a regular file")?;
         if meta.len() > 0 && !ranged::unfinished(&dest).await {
             return Ok(dest);
         }
@@ -713,15 +711,14 @@ pub(crate) async fn download(
         .await
         .map_err(|e| e.to_string())?;
     if let Ok(meta) = tokio::fs::symlink_metadata(&partial).await {
-        if !meta.is_file() {
-            return Err("Drive partial is not a regular file".into());
-        }
+        crate::reject_if(!meta.is_file(), "Drive partial is not a regular file")?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            if meta.nlink() != 1 {
-                return Err("Drive partial is shared with another file".into());
-            }
+            crate::reject_if(
+                meta.nlink() != 1,
+                "Drive partial is shared with another file",
+            )?;
         }
     }
     ranged::read(app, &partial, id, key, stop).await?;
@@ -799,9 +796,7 @@ async fn import_now(
         }
         (None, None) => return Err("that isn't a Google Drive folder or file link".to_owned()),
     };
-    if files.is_empty() {
-        return Err("there's no video in that Drive folder".to_owned());
-    }
+    crate::reject_if(files.is_empty(), "there's no video in that Drive folder")?;
     let root = app.store.uploads_dir(id).join("drive");
     // The size scan and a possible foreground cleanup both do blocking disk I/O.
     let owner = Arc::clone(app);

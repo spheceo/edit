@@ -167,14 +167,15 @@ pub fn key_of(project: &str, file: &str) -> String {
 pub(crate) fn repair_key(project: &str, file: &str) -> Result<String, String> {
     let name = render_effect(file)
         .filter(|name| !name.contains(['/', '\\']))
-        .ok_or_else(|| "invalid render filename".to_owned())?;
+        .ok_or("invalid render filename")?;
     let mut bytes = [0u8; 8];
     getrandom::fill(&mut bytes).map_err(|error| format!("naming the repair: {error}"))?;
     let revision = u64::from_be_bytes(bytes) >> 16;
     let repaired = format!("{name}-{revision:012x}.mp4");
-    if repaired == file {
-        return Err("the replacement needs a different object key".to_owned());
-    }
+    crate::reject_if(
+        repaired == file,
+        "the replacement needs a different object key",
+    )?;
     Ok(key_of(project, &repaired))
 }
 

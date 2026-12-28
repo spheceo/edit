@@ -121,17 +121,11 @@ async fn run_json(app: &App, args: &[&str], target: &str) -> Result<Value, Strin
     serde_json::from_str(&said).map_err(|_| "YouTube's answer didn't read; try again".to_owned())
 }
 
-fn field<'a>(value: &'a Value, name: &str) -> &'a Value {
-    value.get(name).unwrap_or(&Value::Null)
-}
-
-fn or_value(value: &Value, first: &str, then: &str) -> Value {
-    let one = field(value, first);
-    if one.is_null() {
-        field(value, then).clone()
-    } else {
-        one.clone()
-    }
+fn channel(video: &Value) -> &Value {
+    video
+        .get("channel")
+        .filter(|v| !v.is_null())
+        .unwrap_or_else(|| video.child("uploader"))
 }
 
 /// The videos YouTube finds for `query`, at most `limit`, live streams left out.
@@ -142,52 +136,44 @@ pub async fn search(app: &App, query: &str, limit: u64) -> Result<Vec<Value>, St
         &format!("ytsearch{limit}:{query}"),
     )
     .await?;
-    Ok(field(&data, "entries")
-        .as_array()
-        .map(|entries| {
-            entries
-                .iter()
-                .filter(|entry| {
-                    entry.get("id").is_some_and(Value::is_string)
-                        && !matches!(entry.string("live_status"), Some("is_live" | "is_upcoming"))
-                })
-                .map(|entry| {
-                    let id = entry.text("id");
-                    json!({
-                        "id": id,
-                        "url": format!("https://www.youtube.com/watch?v={id}"),
-                        "title": field(entry, "title"),
-                        "channel": or_value(entry, "channel", "uploader"),
-                        "duration": field(entry, "duration"),
-                        "views": field(entry, "view_count"),
-                        "thumbnail": format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"),
-                    })
-                })
-                .collect()
+    Ok(data
+        .items("entries")
+        .iter()
+        .filter(|entry| {
+            entry.string("id").is_some()
+                && !matches!(entry.string("live_status"), Some("is_live" | "is_upcoming"))
         })
-        .unwrap_or_default())
+        .map(|entry| {
+            let id = entry.text("id");
+            json!({
+                "id": id,
+                "url": format!("https://www.youtube.com/watch?v={id}"),
+                "title": entry.child("title"),
+                "channel": channel(entry),
+                "duration": entry.child("duration"),
+                "views": entry.child("view_count"),
+                "thumbnail": format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"),
+            })
+        })
+        .collect())
 }
 
 /// A json3 caption track's lines, each at its second.
 fn caption_lines(track: &Value) -> Vec<Value> {
-    field(track, "events")
-        .as_array()
-        .map(|events| {
-            events
+    track
+        .items("events")
+        .iter()
+        .filter_map(|event| {
+            let said: String = event
+                .items("segs")
                 .iter()
-                .filter_map(|event| {
-                    let said: String = field(event, "segs")
-                        .as_array()?
-                        .iter()
-                        .filter_map(|seg| seg.string("utf8"))
-                        .collect();
-                    let said = said.trim();
-                    let at = event.number_or_zero("tStartMs") / 1000.0;
-                    (!said.is_empty()).then(|| json!({ "at": at, "text": said }))
-                })
-                .collect()
+                .filter_map(|seg| seg.string("utf8"))
+                .collect();
+            let said = said.trim();
+            let at = event.number_or_zero("tStartMs") / 1000.0;
+            (!said.is_empty()).then(|| json!({ "at": at, "text": said }))
         })
-        .unwrap_or_default()
+        .collect()
 }
 
 /// A video's details, English captions and top comments, read once into `dir` (source.json) and from there after;
@@ -201,9 +187,7 @@ pub async fn source(app: &App, id: &str, dir: &Path) -> Result<(Value, bool), St
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
     {
         // None kept: read again. A copy from before comments were read is read once more.
-        let lines = field(&kept, "lines")
-            .as_array()
-            .is_some_and(|lines| !lines.is_empty());
+        let lines = !kept.items("lines").is_empty();
         if lines && kept.get("comments").is_some_and(Value::is_array) {
             return Ok((kept, false));
         }
@@ -244,30 +228,27 @@ pub async fn source(app: &App, id: &str, dir: &Path) -> Result<(Value, bool), St
             }
         }
     }
-    let comments: Vec<Value> = field(&info, "comments")
-        .as_array()
-        .map(|all| {
-            all.iter()
-                .take(20)
-                .map(|one| {
-                    json!({
-                        "author": field(one, "author"),
-                        "text": field(one, "text"),
-                        "likes": field(one, "like_count"),
-                        "at": field(one, "timestamp"),
-                    })
-                })
-                .collect()
+    let comments: Vec<Value> = info
+        .items("comments")
+        .iter()
+        .take(20)
+        .map(|one| {
+            json!({
+                "author": one.child("author"),
+                "text": one.child("text"),
+                "likes": one.child("like_count"),
+                "at": one.child("timestamp"),
+            })
         })
-        .unwrap_or_default();
+        .collect();
     let out = json!({
         "url": format!("https://www.youtube.com/watch?v={id}"),
-        "title": field(&info, "title"),
-        "channel": or_value(&info, "channel", "uploader"),
-        "date": field(&info, "upload_date"),
-        "duration": field(&info, "duration"),
-        "views": field(&info, "view_count"),
-        "description": field(&info, "description"),
+        "title": info.child("title"),
+        "channel": channel(&info),
+        "date": info.child("upload_date"),
+        "duration": info.child("duration"),
+        "views": info.child("view_count"),
+        "description": info.child("description"),
         "lines": caption_lines(&track),
         "comments": comments,
     });
@@ -351,45 +332,38 @@ pub async fn read_broll_source(call: ToolCall) -> Answer {
             project,
             format!("source:{id}"),
             json!({
-                "url": field(&read, "url"),
-                "title": field(&read, "title"),
-                "channel": field(&read, "channel"),
-                "date": field(&read, "date"),
+                "url": read.child("url"),
+                "title": read.child("title"),
+                "channel": read.child("channel"),
+                "date": read.child("date"),
             }),
         )
         .await?;
     }
     let from = call.number_or_zero("start");
     let until = call.number("end").unwrap_or(f64::INFINITY);
-    let words: Vec<String> = call
-        .string("phrase")
-        .map(|phrase| {
-            phrase
-                .to_lowercase()
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    let lines: Vec<Value> = field(&read, "lines")
-        .as_array()
-        .map(|lines| {
-            lines
-                .iter()
-                .filter(|line| {
-                    let at = line.number_or_zero("at");
-                    let said = line.text("text").to_lowercase();
-                    at >= from
-                        && at <= until
-                        && (words.is_empty() || words.iter().any(|word| said.contains(word)))
-                })
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-    let omitted = lines.len().saturating_sub(140);
+    let words = call.search_words("phrase");
+    let mut lines = Vec::new();
+    let mut omitted = 0usize;
+    for line in read.items("lines") {
+        let at = line.number_or_zero("at");
+        if !(from..=until).contains(&at) {
+            continue;
+        }
+        if !words.is_empty() {
+            let said = line.text("text").to_lowercase();
+            if !words.iter().any(|word| said.contains(word)) {
+                continue;
+            }
+        }
+        if lines.len() < 140 {
+            lines.push(line.clone());
+        } else {
+            omitted += 1;
+        }
+    }
     if let Some(fields) = read.as_object_mut() {
-        fields.put("lines", Value::Array(lines.into_iter().take(140).collect()));
+        fields.put("lines", Value::Array(lines));
         fields.put("omitted", json!(omitted));
         fields.put("note", "Automatic captions guide the search; they do not prove what is visible. Narrow by phrase/start/end, then inspect an imported range.");
     }

@@ -926,21 +926,12 @@ pub async fn library_tool(call: Call) -> Answer {
     project_of(app, project)?;
     cloud_on(app)?;
     let kind = kind_arg(args.get("kind"))?;
-    let words: Vec<String> = args
-        .string("query")
-        .map(|query| {
-            query
-                .to_lowercase()
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
+    let words = args.search_words("query");
     let here = place_here(app, project).await;
     if args.get("name").is_some_and(Value::is_string) && kind != "font" {
         return read_one(&call, kind, &library_name(args.get("name"), "name")?, &here).await;
     }
-    let all = library::list(app, kind, args.get("archived") == Some(&Value::Bool(true))).await?;
+    let all = library::list(app, kind, args.is_true("archived")).await?;
     let listed: Vec<Item> = if kind == "font" {
         all
     } else {

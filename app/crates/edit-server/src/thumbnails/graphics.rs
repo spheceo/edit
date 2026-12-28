@@ -320,16 +320,7 @@ pub async fn call(
         }
         "graphic_code" => code_of(app, &image(args.get("image"))?).await,
         "graphics" => {
-            let words: Vec<String> = args
-                .string("query")
-                .map(|query| {
-                    query
-                        .to_lowercase()
-                        .split_whitespace()
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let words = args.search_words("query");
             let all = taught_graphics(app, turn.channel.as_deref()).await?;
             if all.is_empty() {
                 return Ok(if turn.channel.is_none() {

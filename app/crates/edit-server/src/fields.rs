@@ -100,6 +100,15 @@ pub(crate) trait Fields {
         self.string(key).map(str::trim).filter(|s| !s.is_empty())
     }
 
+    /// Split the same way we match titles, library notes and spoken words.
+    fn search_words(&self, key: &str) -> Vec<String> {
+        self.text(key)
+            .to_lowercase()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect()
+    }
+
     fn required_text(&self, key: &str) -> Result<&str, String> {
         self.trimmed(key)
             .ok_or_else(|| format!("{key} is required"))

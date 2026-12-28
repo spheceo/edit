@@ -866,7 +866,7 @@ pub async fn ensure_loaded(app: &Arc<App>, key: &str) {
 
 fn emit(app: &App, events: Vec<Value>) {
     for event in events {
-        app.store.events.emit_value(&event);
+        app.store.events.emit_value(event);
     }
 }
 

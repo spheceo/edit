@@ -18,9 +18,8 @@
 use super::{
     already_made, begin_place, chunk_folder, export_bar, free_on, made_of, render_all, undrawn,
     with_mark, Arc, AtomicBool, Duration, ExportOptions, Failure, Instant, Mark, Mutex, Ordering,
-    Path, PathBuf, Project, Sizes, Value, VecDeque,
+    Path, PathBuf, Project, Sizes, VecDeque,
 };
-use crate::fields::Fields as _;
 use crate::{cloud_media::local_first::any_coming, App, ResultMessage};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU64;
@@ -144,21 +143,14 @@ fn kept(app: &App, project: &str) -> Option<Kept> {
 
 /// Hears turns end and edits change.
 pub fn watch(app: &Arc<App>) {
-    let weak = Arc::downgrade(app);
-    let mut events = app.store.events.subscribe();
+    let mut events = crate::events::listen(app);
     tokio::spawn(async move {
-        loop {
-            let event = match events.recv().await {
-                Ok(event) => event,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
-            };
-            let Some(app) = weak.upgrade() else { return };
+        while let Some((app, event)) = events.next().await {
             let after_turn = app.exports.ahead.after_turn_ms.load(Ordering::Relaxed);
             if after_turn == 0 {
                 continue;
             }
-            if let Some(change) = &event.change {
+            if let Some(change) = event.change() {
                 let making = app.exports.ahead.making().as_deref() == Some(change.id.as_str());
                 if making {
                     app.exports.ahead.stop(&change.id);
@@ -174,21 +166,10 @@ pub fn watch(app: &Arc<App>) {
                 }
                 continue;
             }
-            if !event.text.contains("\"type\":\"agent\"") {
-                continue;
-            }
-            let Ok(said) = serde_json::from_str::<Value>(&event.text) else {
+            let Some((project, running)) = event.agent_turn() else {
                 continue;
             };
-            if said.string("event") != Some("status") {
-                continue;
-            }
-            let Some(project) = said.string("project") else {
-                continue;
-            };
-            // A sub-agent's turns (`<project>~review`) are the project's.
-            let project = project.split('~').next().unwrap_or(project);
-            if said.get("running") == Some(&Value::Bool(false)) {
+            if !running {
                 ask_after(&app, project, Duration::from_millis(after_turn));
             } else {
                 app.exports.ahead.moved(project);

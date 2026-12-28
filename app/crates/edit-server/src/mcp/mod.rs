@@ -624,7 +624,7 @@ pub async fn call(
             .check_for(Some(&app.store), project, name, &args)
         {
             crate::diag::warn!("review", "{project}: {reason}");
-            app.store.events.emit_value(&json!({"type":"review-refused","id":project,"project":project,"tool":name,"message":format!("Blocked {name} while fixing review notes. Reviewers can only ask for changes to this video.")}));
+            app.store.events.emit_value(json!({"type":"review-refused","id":project,"project":project,"tool":name,"message":format!("Blocked {name} while fixing review notes. Reviewers can only ask for changes to this video.")}));
             return Err(reason.into());
         }
     }

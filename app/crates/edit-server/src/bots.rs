@@ -1148,7 +1148,7 @@ fn watch_questions(app: &Arc<App>) {
             tokio::select! {
                 event = heard.recv() => match event {
                     Ok(event) => {
-                        saved.extend(event.change.as_ref().map(|change| change.id.clone()));
+                        saved.extend(event.change().map(|change| change.id.clone()));
                         continue;
                     }
                     Err(RecvError::Lagged(_)) => continue,

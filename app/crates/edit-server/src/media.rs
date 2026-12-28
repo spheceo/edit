@@ -379,7 +379,7 @@ impl Processor {
         for id in told {
             self.shared
                 .events
-                .emit_value(&json!({"type":"native-sources","id":id}));
+                .emit_value(json!({"type":"native-sources","id":id}));
         }
     }
 
@@ -405,7 +405,7 @@ impl Processor {
         for id in told {
             self.shared
                 .events
-                .emit_value(&json!({"type": "native-sources", "id": id}));
+                .emit_value(json!({"type": "native-sources", "id": id}));
         }
     }
 
@@ -469,7 +469,7 @@ impl Processor {
                     app.media
                         .shared
                         .events
-                        .emit_value(&json!({"type":"media","path":source,"status":status}));
+                        .emit_value(json!({"type":"media","path":source,"status":status}));
                 });
             }
             _ => {}
@@ -543,7 +543,7 @@ impl Processor {
             change(entry);
             entry.clone()
         };
-        self.shared.events.emit_value(&json!({
+        self.shared.events.emit_value(json!({
             "type": "media",
             "path": source,
             "status": self.proxy_status(source,status),
@@ -1020,7 +1020,7 @@ mod tests {
         media.preview_landed("first");
         media.preview_landed("first");
         assert!(updates.try_recv().is_ok_and(
-            |event| event.text.contains("native-sources") && event.text.contains("\"a\"")
+            |event| event.text().contains("native-sources") && event.text().contains("\"a\"")
         ));
         assert!(updates.try_recv().is_err());
         assert!(media.is_native("a"));

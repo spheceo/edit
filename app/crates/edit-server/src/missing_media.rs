@@ -152,7 +152,7 @@ pub(crate) async fn came_back(app: &Arc<App>, id: &str, outcomes: Vec<(Media, Op
         Ok(Ok(true)) => app
             .store
             .events
-            .emit_value(&json!({ "type": "footage-missing", "id": id })),
+            .emit_value(json!({ "type": "footage-missing", "id": id })),
         Ok(Ok(false)) => {}
         Ok(Err(why)) => diag::warn!("cloud", "{id}: noting its lost footage: {why}"),
         Err(why) => diag::warn!("cloud", "{id}: noting its lost footage: {why}"),

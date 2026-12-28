@@ -4155,7 +4155,7 @@ pub fn follow(app: &Arc<App>) {
             };
             match received {
                 Some(Ok(event)) => {
-                    let Some(change) = &event.change else {
+                    let Some(change) = event.change() else {
                         continue;
                     };
                     if change.origin == "clean" || change.origin == "cloud" {

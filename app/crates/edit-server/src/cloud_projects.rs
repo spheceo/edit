@@ -1162,7 +1162,7 @@ impl CloudProjects {
 
     pub fn emit(&self, id: &str) {
         if let Some(app) = self.app() {
-            app.store.events.emit_value(&json!({
+            app.store.events.emit_value(json!({
                 "type": "cloud",
                 "id": id,
                 "status": self.status(id),
@@ -2172,7 +2172,7 @@ async fn keep_ours(app: &Arc<App>, id: &str, took_over: Option<&str>) -> Result<
         entry.saved.attempt = None;
         entry.note = None;
     });
-    app.store.events.emit_value(&json!({
+    app.store.events.emit_value(json!({
         "type": "cloud-conflict",
         "id": id,
         "message": message,
@@ -2249,7 +2249,7 @@ async fn own_save(app: &Arc<App>, id: &str) -> bool {
 fn took_over(app: &App, id: &str, holder: &str) {
     let name = display_name(holder);
     diag::info!("cloud", "{id}: {name} took over");
-    app.store.events.emit_value(&json!({
+    app.store.events.emit_value(json!({
         "type": "cloud-lost",
         "id": id,
         "holder": name,

@@ -5078,7 +5078,7 @@ async fn script_import_resumes_after_disk_pressure_without_repeating_finished_wo
     assert!(project_script::laid_out(&finished));
     let mut saw_encode = false;
     while let Ok(event) = events.try_recv() {
-        let event: Value = serde_json::from_str(&event.text).unwrap();
+        let event: Value = serde_json::from_str(event.text()).unwrap();
         if event["type"] == "script" && event["id"] == id {
             saw_encode |= event["job"]["preparing"]["percent"].is_number();
         }

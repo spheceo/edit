@@ -988,7 +988,7 @@ async fn the_line_watches_pings_reconnects_and_carries_the_teams_feed() {
     let told = tokio::time::timeout(PATIENCE, async {
         loop {
             let event = events.recv().await.unwrap();
-            let value: Value = serde_json::from_str(&event.text).unwrap();
+            let value: Value = serde_json::from_str(event.text()).unwrap();
             if value["type"] == "team" {
                 return value;
             }
@@ -1274,7 +1274,7 @@ async fn share_it(client: Client, id: String, mock: &Mock) -> Shared720 {
             .await
             .expect("the export ends");
         let Ok(event) = event else { continue };
-        let value: Value = serde_json::from_str(&event.text).unwrap_or_default();
+        let value: Value = serde_json::from_str(event.text()).unwrap_or_default();
         if value["type"] == "export" && value["id"] == json!(id) {
             assert_ne!(value["state"], "failed", "{value}");
             if value["state"] == "done" {
@@ -3586,7 +3586,7 @@ async fn the_door_takes_good_tokens_keeps_a_session_and_answers_remote() {
     let told = tokio::time::timeout(PATIENCE, async {
         loop {
             let event = events.recv().await.unwrap();
-            let value: Value = serde_json::from_str(&event.text).unwrap();
+            let value: Value = serde_json::from_str(event.text()).unwrap();
             if value["type"] == "remote-say" {
                 return value;
             }

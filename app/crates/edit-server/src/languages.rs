@@ -212,7 +212,7 @@ pub fn told(app: &App, id: &str) {
         fields.insert("type".to_owned(), json!("languages"));
         fields.insert("id".to_owned(), json!(id));
     }
-    app.store.events.emit_value(&event);
+    app.store.events.emit_value(event);
 }
 
 /// Counted as going while it lives, however it ends.

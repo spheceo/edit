@@ -1278,7 +1278,7 @@ fn need_cloud(app: &App) -> Result<(), String> {
 fn notes_changed(app: &App, project: &str) {
     app.store
         .events
-        .emit_value(&json!({ "type": "notes", "id": project }));
+        .emit_value(json!({ "type": "notes", "id": project }));
 }
 
 /// The id the agent was given, as the cloud has it (None: not one of the team's notes).

@@ -859,7 +859,7 @@ fn changed(app: &Arc<App>) {
     app.agent.claude.invalidate();
     let support = app.agent.support.status();
     app.store.events.emit_value(
-        &json!({ "type": "agent", "project": "", "event": "claude", "support": support }),
+        json!({ "type": "agent", "project": "", "event": "claude", "support": support }),
     );
 }
 

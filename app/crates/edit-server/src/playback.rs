@@ -458,7 +458,7 @@ fn publish(app: &App, id: &str) {
     let (kind, id) = cut::script_id(id).map_or(("playback", id), |id| ("script-playback", id));
     app.store
         .events
-        .emit_value(&json!({ "type": kind, "id": id, "status": status }));
+        .emit_value(json!({ "type": kind, "id": id, "status": status }));
 }
 
 /// Progress at most twice a second.
@@ -1365,64 +1365,40 @@ pub fn stop(app: &App) {
 pub fn attach(app: &Arc<App>) {
     let _ = app.playback.runtime.set(tokio::runtime::Handle::current());
     cut::attach(app);
-    let mut events = app.store.events.subscribe();
-    let weak = Arc::downgrade(app);
+    let mut events = crate::events::listen(app);
     tokio::spawn(async move {
-        loop {
-            let event = match events.recv().await {
-                Ok(event) => event,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
-            };
-            let Some(app) = weak.upgrade() else {
-                return;
-            };
-            if let Some(change) = &event.change {
+        while let Some((app, event)) = events.next().await {
+            if let Some(change) = event.change() {
                 let id = change.id.clone();
                 let _ = crate::spawn_blocking(move || publish(&app, &id)).await;
                 continue;
             }
-            let quick = event.text.contains("\"type\":\"export\"")
-                || event.text.contains("\"type\":\"agent\"");
-            if !quick {
-                continue;
-            }
-            let Ok(value) = serde_json::from_str::<Value>(&event.text) else {
-                continue;
-            };
-            match value.string("type") {
-                Some("export") => {
-                    let state = value.text("state");
-                    if state != "running" && state != "queued" {
-                        let _ = crate::spawn_blocking(move || next(&app)).await;
-                    }
+            if let Some(value) = event
+                .message()
+                .filter(|value| value.string("type") == Some("export"))
+            {
+                if !matches!(value.text("state"), "running" | "queued") {
+                    let _ = crate::spawn_blocking(move || next(&app)).await;
                 }
-                Some("agent") if value.string("event") == Some("status") => {
-                    let Some(project) = value.string("project") else {
-                        continue;
-                    };
-                    // A sub-agent's turns (`<project>~review`) are the project's.
-                    let project = project.split('~').next().unwrap_or(project).to_owned();
-                    let turn = {
-                        let mut state = app.playback.state.lock();
-                        let turn = state.turns.entry(project.clone()).or_insert(0);
-                        *turn += 1;
-                        *turn
-                    };
-                    if value.get("running") != Some(&Value::Bool(false)) {
-                        continue;
-                    }
-                    let after =
-                        Duration::from_millis(app.playback.after_turn_ms.load(Ordering::Relaxed));
-                    app.after(after, async move |app| {
-                        if app.playback.state.lock().turns.get(&project) != Some(&turn) {
-                            return;
-                        }
-                        let _ =
-                            crate::spawn_blocking(move || request_quietly(&app, &project)).await;
-                    });
+            } else if let Some((project, running)) = event.agent_turn() {
+                let project = project.to_owned();
+                let turn = {
+                    let mut state = app.playback.state.lock();
+                    let turn = state.turns.entry(project.clone()).or_insert(0);
+                    *turn += 1;
+                    *turn
+                };
+                if running {
+                    continue;
                 }
-                _ => {}
+                let after =
+                    Duration::from_millis(app.playback.after_turn_ms.load(Ordering::Relaxed));
+                app.after(after, async move |app| {
+                    if app.playback.state.lock().turns.get(&project) != Some(&turn) {
+                        return;
+                    }
+                    let _ = crate::spawn_blocking(move || request_quietly(&app, &project)).await;
+                });
             }
         }
     });

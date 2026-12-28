@@ -1735,11 +1735,11 @@ async fn export_end(
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ended::Silent,
                 };
-                let Ok(value) = serde_json::from_str::<Value>(&event.text) else { continue };
+                let Some(value) = event.message() else { continue };
                 if value.string("type") != Some("export") || value.string("id") != Some(project) {
                     continue;
                 }
-                app.reviews.export_status(project, &value);
+                app.reviews.export_status(project, value);
                 let Some(state) = value.string("state") else { continue };
                 if state == "running" {
                     app.jobs.beat(&share_key(project));
@@ -4078,7 +4078,7 @@ async fn reconcile_round(app: &Arc<App>, round: Option<&crate::outages::Round<'_
             shared.string("url").unwrap_or_default()
         );
         crate::diag::error("review", &message);
-        app.store.events.emit_value(&json!({ "type": "review-missed", "project": project, "notes": missed.len(), "message": message }));
+        app.store.events.emit_value(json!({ "type": "review-missed", "project": project, "notes": missed.len(), "message": message }));
         found.push(project.clone());
     }
     found
@@ -4602,7 +4602,7 @@ mod tests {
             loop {
                 app.store
                     .events
-                    .emit_value(&json!({"type":"export","id":"other","state":"running"}));
+                    .emit_value(json!({"type":"export","id":"other","state":"running"}));
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         };

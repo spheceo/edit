@@ -1519,7 +1519,7 @@ fn publish(app: &App, id: &str, state: &'static str, progress: f64, extra: Map<S
             map.put_some("queue_behind", behind.map(Value::String));
         }
     }
-    app.store.events.emit_value(&event);
+    app.store.events.emit_value(event);
 }
 
 /// An export that isn't in the registry said: a queued one cancelled, one still waiting for what it shows.
@@ -1537,7 +1537,7 @@ fn publish_ended(app: &App, activity: Activity) {
         .lock()
         .recent
         .insert(activity.id.clone(), activity);
-    app.store.events.emit_value(&event);
+    app.store.events.emit_value(event);
 }
 
 /// What an export waiting for its graphics is cancelled with.

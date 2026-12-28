@@ -137,7 +137,7 @@ fn change(app: &App, id: &str, edit: impl FnOnce(&mut Map<String, Value>)) {
         }
         app.store
             .events
-            .emit_value(&json!({"type":"script","id":id,"job":job}));
+            .emit_value(json!({"type":"script","id":id,"job":job}));
     });
 }
 

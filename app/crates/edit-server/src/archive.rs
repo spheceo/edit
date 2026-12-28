@@ -376,7 +376,7 @@ fn said(app: &App, id: &str, job: &Value) {
     }
     app.store
         .events
-        .emit_value(&json!({ "type": "script", "id": id, "job": job }));
+        .emit_value(json!({ "type": "script", "id": id, "job": job }));
 }
 
 /// Brings `id`'s cleared footage back (one at a time a project): each source fetched again from where it came from, or

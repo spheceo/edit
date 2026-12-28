@@ -152,7 +152,7 @@ fn schedule(app: &Arc<App>, topic: &'static str) {
         };
         app.store
             .events
-            .emit_value(&json!({ "type": "team", "topics": [topic] }));
+            .emit_value(json!({ "type": "team", "topics": [topic] }));
         for refresh in refreshes {
             refresh();
         }

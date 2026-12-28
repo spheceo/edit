@@ -31,6 +31,7 @@ use crate::config::current_build;
 use crate::events::{matches, Event};
 use crate::files::now_ms;
 use crate::App;
+use axum::extract::ws::Utf8Bytes;
 
 /// The page's beat.
 const PING_EVERY: Duration = Duration::from_secs(20);
@@ -123,14 +124,14 @@ async fn websocket(
 }
 
 /// The text a connection is sent for `event`: a save as its patch when it takes patches (made off the async workers, once).
-async fn text_for(event: Arc<Event>, patches: bool) -> String {
-    if !patches || event.change.is_none() {
-        return event.text.clone();
+async fn text_for(event: Arc<Event>, patches: bool) -> Utf8Bytes {
+    if !patches || event.change().is_none() {
+        return event.text().clone();
     }
     let made = Arc::clone(&event);
-    match crate::spawn_blocking(move || made.patch_text().to_owned()).await {
+    match crate::spawn_blocking(move || made.patch_text().clone()).await {
         Ok(text) => text,
-        Err(_) => event.text.clone(),
+        Err(_) => event.text().clone(),
     }
 }
 
@@ -148,19 +149,19 @@ async fn page(app: Arc<App>, mut socket: WebSocket, patches: bool, desktop: bool
     let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
     loop {
         let text = tokio::select! {
-            text = desktop_open(&mut requests), if requests.is_some() => text,
-            Some(notice) = viewer.inbox.recv() => notice,
+            text = desktop_open(&mut requests), if requests.is_some() => text.into(),
+            Some(notice) = viewer.inbox.recv() => notice.into(),
             event = heard.recv() => match event {
                 Ok(event) => text_for(event, patches).await,
                 // Fell behind: the page reloads what it has.
-                Err(RecvError::Lagged(_)) => json!({ "type": "resync" }).to_string(),
+                Err(RecvError::Lagged(_)) => json!({ "type": "resync" }).to_string().into(),
                 Err(RecvError::Closed) => break,
             },
             // `team: true` while the team's live feed is up (team_feed.rs): the page then trusts its notices.
             _ = beat.tick() => if crate::team_feed::live(&app) {
-                json!({ "type": "ping", "team": true }).to_string()
+                json!({ "type": "ping", "team": true }).to_string().into()
             } else {
-                json!({ "type": "ping" }).to_string()
+                json!({ "type": "ping" }).to_string().into()
             },
             said = socket.recv() => match said {
                 Some(Ok(Message::Close(_)) | Err(_)) | None => break,
@@ -170,7 +171,7 @@ async fn page(app: Arc<App>, mut socket: WebSocket, patches: bool, desktop: bool
             // The server is stopping: the page reconnects to the next one.
             () = app.platform.closing() => break,
         };
-        if socket.send(Message::Text(text.into())).await.is_err() {
+        if socket.send(Message::Text(text)).await.is_err() {
             break;
         }
     }

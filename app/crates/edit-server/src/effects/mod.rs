@@ -984,24 +984,15 @@ pub fn start(app: &Arc<App>) {
         }
     });
     // Every change to a project made the new way brings its renders up to date (not the renders' own saves).
-    let mut changes = app.store.events.subscribe();
-    let weak = Arc::downgrade(app);
+    let mut events = crate::events::listen(app);
     tokio::spawn(async move {
-        loop {
-            let event = match changes.recv().await {
-                Ok(event) => event,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            };
-            let Some(change) = event.change.as_ref() else {
+        while let Some((app, event)) = events.next().await {
+            let Some(change) = event.change() else {
                 continue;
             };
             if change.origin == "effects" {
                 continue;
             }
-            let Some(app) = weak.upgrade() else {
-                break;
-            };
             if app.effects.renders.stopped() {
                 break;
             }

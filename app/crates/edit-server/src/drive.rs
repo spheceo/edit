@@ -619,7 +619,7 @@ pub fn start(app: &Arc<App>, project: &Project, path: &str) {
             if let (Some(event), Some(extra)) = (event.as_object_mut(), extra.as_object()) {
                 event.extend(extra.clone());
             }
-            app.store.events.emit_value(&event);
+            app.store.events.emit_value(event);
         };
         emit("uploading", json!({ "progress": 0.0 }));
         let (weak, beat_key) = (Arc::downgrade(&app), key.clone());
@@ -631,7 +631,7 @@ pub fn start(app: &Arc<App>, project: &Project, path: &str) {
                 if let Some(app) = weak.upgrade() {
                     if DRIVE.uploads.lock().get(&id)!=Some(&number){return;}
                     app.jobs.beat(&beat_key);
-                    app.store.events.emit_value(&json!({ "type": "drive", "id": id, "state": "uploading", "name": name, "progress": share }));
+                    app.store.events.emit_value(json!({ "type": "drive", "id": id, "state": "uploading", "name": name, "progress": share }));
                 }
             }) as Progress
         };

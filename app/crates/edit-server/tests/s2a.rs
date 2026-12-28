@@ -653,7 +653,7 @@ async fn the_pages_events_and_stopped_jobs_are_said_on_the_feed() {
     edit_server::events::attach(&app);
     let id = client.new_project("Bridged").await;
     let mut heard = app.feed.subscribe();
-    let emit = |value: Value| app.store.events.emit_value(&value);
+    let emit = |value: Value| app.store.events.emit_value(value);
     emit(json!({ "type": "export", "id": id, "state": "running", "progress": 0.05 }));
     let started = next_of(&mut heard, "export").await;
     assert_eq!(started.text, "exporting");

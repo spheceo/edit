@@ -1027,7 +1027,7 @@ pub(super) fn start(app: &Arc<App>) {
             tokio::select! {
                 event=events.recv()=>match event{
                     Ok(event)=>{
-                        if let Some(change)=event.change.as_ref().filter(|c| !matches!(c.origin.as_str(),"script"|"cloud"|"ui-home")){
+                        if let Some(change)=event.change().filter(|c| !matches!(c.origin.as_str(),"script"|"cloud"|"ui-home")){
                             if let Some(id)=script_id(&change.after.project){
                                 queue.entry(id.to_owned()).or_insert((Instant::now(),None)).0=Instant::now()+delay;
                             }

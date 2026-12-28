@@ -124,7 +124,7 @@ pub fn watch(app: &Arc<App>, project: &str) {
             };
             app.store
                 .events
-                .emit_value(&json!({ "type": "effects", "id": id, "effects": listed }));
+                .emit_value(json!({ "type": "effects", "id": id, "effects": listed }));
             super::render::render_soon(&app, &id);
         });
     });

@@ -260,7 +260,7 @@ impl Network {
                 "the VPN isn't in the way any more: something got through, or it's off",
             );
         }
-        app.store.events.emit_value(&self.event());
+        app.store.events.emit_value(self.event());
     }
 }
 
@@ -476,7 +476,7 @@ mod tests {
         assert_eq!(app.network.why(), VPN_DEAD);
         assert!(gone(&app).await);
         assert_eq!(
-            heard.recv().await.unwrap().text,
+            heard.recv().await.unwrap().text().as_str(),
             r#"{"type":"network","vpn_dead":true}"#
         );
 

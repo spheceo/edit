@@ -668,7 +668,7 @@ async fn reset_edit(call: ToolCall) -> Answer {
     }
     let answered = call.app.platform.resets.ask(&call.project);
     let events = &call.app.store.events;
-    events.emit_value(&json!({"type": "reset", "id": call.project, "state": "asking"}));
+    events.emit_value(json!({"type": "reset", "id": call.project, "state": "asking"}));
     let name = if project.name.is_empty() {
         "Untitled"
     } else {
@@ -685,7 +685,7 @@ async fn reset_edit(call: ToolCall) -> Answer {
     let accepted = matches!(tokio::time::timeout(wait, answered).await, Ok(Ok(true)));
     // A timed-out receiver is gone. Never decline a newer question that replaced it.
     if call.app.platform.resets.pending(&call.project).is_none() {
-        events.emit_value(&json!({"type": "reset", "id": call.project, "state": if accepted { "accepted" } else { "declined" }}));
+        events.emit_value(json!({"type": "reset", "id": call.project, "state": if accepted { "accepted" } else { "declined" }}));
     }
     if !accepted {
         return Ok(text("The user didn't accept the reset (rejected, or no answer in 10 minutes): the edit is as it was. Stop here."));

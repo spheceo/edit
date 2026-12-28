@@ -2483,7 +2483,7 @@ pub(crate) fn proxy_available(app: &App, key: &str) {
     for (id, _) in app.store.proxy_users(key) {
         app.store
             .events
-            .emit_value(&json!({"type":"native-sources","id":id}));
+            .emit_value(json!({"type":"native-sources","id":id}));
     }
 }
 

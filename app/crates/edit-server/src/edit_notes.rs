@@ -157,7 +157,7 @@ async fn project_of(app: &Arc<App>, id: &str) -> ApiResult<Option<Arc<Project>>>
 fn changed(app: &App, project: &str) {
     app.store
         .events
-        .emit_value(&json!({ "type": "notes", "id": project }));
+        .emit_value(json!({ "type": "notes", "id": project }));
 }
 
 /// The project's notes, each placed on the timeline now.

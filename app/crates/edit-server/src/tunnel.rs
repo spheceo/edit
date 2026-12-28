@@ -1673,7 +1673,7 @@ async fn admin(app: &Arc<App>, by: &str, body: &Map<String, Value>) -> Response 
     let tell = |text: &str| {
         app.store
             .events
-            .emit_value(&json!({ "type": "remote-say", "by": by, "text": text }));
+            .emit_value(json!({ "type": "remote-say", "by": by, "text": text }));
     };
     let ok = |detail: &str| answered(json!({ "ok": true, "detail": detail }));
     let text = |name: &str| body.string(name).map(str::trim).unwrap_or("").to_owned();

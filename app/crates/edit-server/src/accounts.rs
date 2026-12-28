@@ -894,7 +894,7 @@ impl Accounts {
     /// Tells every open page the account as it is now (an `account` event).
     pub fn announce(&self) {
         self.events
-            .emit_value(&json!({ "type": "account", "account": self.status_json() }));
+            .emit_value(json!({ "type": "account", "account": self.status_json() }));
     }
 
     /// A notice for the person, said once in ten minutes a key: on the page, and on this computer's desktop.
@@ -908,7 +908,7 @@ impl Accounts {
             }
             noticed.push((key.to_owned(), now));
         }
-        self.events.emit_value(&json!({
+        self.events.emit_value(json!({
             "type": "notice",
             "how": "toast",
             "notice": { "key": key, "title": title, "body": body, "path": "/" },
@@ -2315,7 +2315,7 @@ mod tests {
         assert_eq!(keys.looks.load(Ordering::Acquire), looks);
         let mut told = Vec::new();
         while let Ok(event) = events.try_recv() {
-            let value: Value = serde_json::from_str(&event.text).unwrap();
+            let value: Value = serde_json::from_str(event.text()).unwrap();
             if value["type"] == "account" {
                 told.push(value["account"]["available"].clone());
             }

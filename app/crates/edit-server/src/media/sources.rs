@@ -48,6 +48,21 @@ pub fn sound_source<'a>(project: &'a Project, media: &'a Media) -> &'a Media {
         .unwrap_or(media)
 }
 
+/// Source seconds and timeline seconds differ for stretched audio.
+pub(crate) struct Sound<'a> {
+    pub clip: &'a Clip,
+    pub media: &'a Media,
+    pub from: f64,
+    pub speed: f64,
+    pub length: f64,
+}
+
+impl Sound<'_> {
+    pub fn seconds(&self) -> f64 {
+        self.length * self.speed
+    }
+}
+
 pub(crate) struct Sources<'a> {
     pub project: &'a Project,
     files: HashMap<&'a str, &'a Media>,
@@ -76,6 +91,28 @@ impl<'a> Sources<'a> {
         } else {
             self.files.get(id).copied()
         }
+    }
+
+    /// All sound with a known source, in project order. Some tools also
+    /// measure muted tracks, so only the playing iterator excludes them.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn sounds(&self) -> impl Iterator<Item = Sound<'a>> + '_ {
+        let fps = self.project.fps();
+        self.project.clips.iter().filter_map(move |clip| {
+            let (id, from, speed) = clip.audio_source()?;
+            Some(Sound {
+                clip,
+                media: self.file(id)?,
+                from,
+                speed,
+                length: clip.duration as f64 / fps,
+            })
+        })
+    }
+
+    pub fn playing(&self) -> impl Iterator<Item = Sound<'a>> + '_ {
+        self.sounds()
+            .filter(|s| !self.project.track(&s.clip.track).is_some_and(|t| t.muted))
     }
 
     pub fn is_voiceover(&self, clip: &Clip) -> bool {

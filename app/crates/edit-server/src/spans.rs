@@ -1,5 +1,21 @@
 //! Half-open intervals shared by the timeline, downloads and transcript coverage.
 //! Callers set the gap and boundary rules for their units.
+/// Narrow a search only when both bounds are monotone. Callers apply
+/// the same exact predicate to the candidates and to an unordered input.
+pub(crate) fn candidates<T>(
+    items: &[T],
+    ordered: bool,
+    before: impl Fn(&T) -> bool,
+    through: impl Fn(&T) -> bool,
+) -> &[T] {
+    if !ordered {
+        return items;
+    }
+    let first = items.partition_point(before);
+    let stop = items.partition_point(through);
+    items.get(first..stop).unwrap_or_default()
+}
+
 /// Coalesce sorted byte, frame or time intervals in place. Each caller
 /// decides whether the next start is close enough to the current end.
 pub(crate) fn join_sorted<T: Copy>(

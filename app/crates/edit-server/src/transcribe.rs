@@ -102,12 +102,13 @@ impl<'a> WordTimes<'a> {
         before: impl Fn(&Word) -> bool,
         through: impl Fn(&Word) -> bool,
     ) -> &'a [Word] {
-        if !self.ordered {
-            return self.words;
-        }
-        let first = self.words.partition_point(before);
-        let stop = self.words.partition_point(through);
-        self.words.get(first..stop).unwrap_or_default()
+        crate::spans::candidates(self.words, self.ordered, before, through)
+    }
+    /// The timeline includes a word at the instant it starts, even if a cut interrupts it.
+    pub fn starting(self, from: f64, to: f64) -> impl Iterator<Item = &'a Word> {
+        self.candidates(|w| w.start < from, |w| w.start < to)
+            .iter()
+            .filter(move |w| w.start >= from && w.start < to)
     }
     pub fn between(self, from: f64, to: f64) -> impl DoubleEndedIterator<Item = &'a Word> {
         self.candidates(|w| w.end <= from, |w| w.start < to)
@@ -299,8 +300,7 @@ impl Transcript {
 
     /// The transcript kept at `path` (blocking); None without one or when it doesn't read.
     pub fn read(path: &Path) -> Option<Self> {
-        let bytes = std::fs::read(path).ok()?;
-        let value: Value = serde_json::from_slice(&bytes).ok()?;
+        let value = crate::files::read_json(path)?;
         let transcript = Self::from_json(&value)?;
         // Older Edit transcripts predate coverage. Script and ideas caches
         // also use these models and keep their own speaker annotations.
@@ -1868,6 +1868,9 @@ mod tests {
                     let (from, to) = (f64::from(a) / 10., f64::from(b) / 10.);
                     let expected = words.iter().filter(|w| w.end > from && w.start < to);
                     assert!(times.between(from, to).eq(expected));
+                    assert!(times
+                        .starting(from, to)
+                        .eq(words.iter().filter(|w| w.start >= from && w.start < to)));
                     let bounds = words
                         .iter()
                         .position(|w| w.start >= from)

@@ -3268,6 +3268,8 @@ fn limit_review(project: &mut Project, clips: &mut Value, end: i64) {
 }
 
 fn transcript(project: &Project, heard: &crate::checks::speech::Heard) -> Option<Vec<u8>> {
+    let times = crate::checks::speech::word_times(heard);
+    let sources = crate::media::Sources::new(project);
     let fps = project.fps();
     let mut words = Vec::new();
     for clip in &project.clips {
@@ -3287,19 +3289,18 @@ fn transcript(project: &Project, heard: &crate::checks::speech::Heard) -> Option
             continue;
         }
         let Some(t) = heard.get(media) else { continue };
-        let narrator = project.media(media).is_some_and(|m| {
+        let narrator = sources.file(media).is_some_and(|m| {
             m.kind == edit_core::MediaKind::Audio && crate::house_rules::cleaned_info(m).is_none()
         });
         let to = source_in + clip.duration as f64 / fps * speed;
         let at = |sec: f64| {
             ((clip.start as f64 / fps + (sec - source_in) / speed) * 1000.).round() as i64
         };
-        let first = t.words.partition_point(|w| w.start < *source_in);
-        for word in t
-            .words
-            .iter()
-            .skip(first)
-            .take_while(|w| w.start < to)
+        let Some(times) = times.get(media.as_str()) else {
+            continue;
+        };
+        for word in times
+            .starting(*source_in, to)
             .filter(|w| w.end <= to && !mutes.iter().any(|m| m.from < w.end && m.to > w.start))
         {
             let voice = word.speaker.as_deref().unwrap_or_default();
@@ -4958,6 +4959,10 @@ mod tests {
         let mut kept = crate::transcribe::Word::new("yes", 10.5, 11.);
         kept.speaker = Some("v1".into());
         heard.speakers.insert("v1".into(), "Witness".into());
+        // An overlapping speaker can arrive out of time order.
+        heard
+            .words
+            .push(crate::transcribe::Word::new("later", 12., 12.4));
         heard.words.push(kept);
         heard
             .words

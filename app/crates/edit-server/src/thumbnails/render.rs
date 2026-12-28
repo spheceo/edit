@@ -208,18 +208,29 @@ pub type Drawn = (Vec<u8>, Vec<String>);
 pub type DrawHook =
     Arc<dyn Fn(String, Design, Options) -> BoxFuture<'static, Result<Drawn, String>> + Send + Sync>;
 
-/// The one Chrome thumbnails are drawn in, kept open between drawings, and when it was last used.
+/// One shared Chrome page and one idle timer, including when the caller
+/// disconnects before its drawing finishes on the blocking worker.
 #[derive(Default)]
 pub struct Renderer {
-    page: Arc<Mutex<Option<(Page, String)>>>,
-    used: Arc<Mutex<Option<Instant>>>,
+    page: Mutex<Option<(Page, String)>>,
+    idle: Arc<crate::timers::Timers>,
 }
 
 impl Renderer {
-    /// Chrome closed (Edit stopping).
     pub fn close(&self) {
+        self.idle.stop();
         let open = self.page.lock().take();
         drop(open);
+    }
+
+    fn close_idle(&self) {
+        let Some(mut page) = self.page.try_lock() else {
+            return;
+        };
+        // A new draw could have finished while this close was waiting for a worker.
+        if !self.idle.pending("close") {
+            page.take();
+        }
     }
 }
 
@@ -280,93 +291,83 @@ async fn on_page<T: Send + 'static>(
     app: &Arc<App>,
     work: impl Fn(&Page) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    let held = Arc::clone(&app.thumbnails.renderer.page);
-    let used = Arc::clone(&app.thumbnails.renderer.used);
     let weak = Arc::downgrade(app);
-    let answer = crate::blocking(move || {
-        let Some(app) = weak.upgrade() else {
+    let runtime = tokio::runtime::Handle::current();
+    crate::blocking(move || {
+        let app = weak.upgrade().ok_or("Edit is stopping.")?;
+        let renderer = &app.thumbnails.renderer;
+        let mut page = renderer.page.lock();
+        if renderer.idle.stopped() {
             return Err("Edit is stopping.".to_owned());
-        };
-        let mut open = held.lock();
-        // Cancel any outstanding idle close before using this page again.
-        // Check and clear under the same lock as the actual close.
-        *app.thumbnails.renderer.used.lock() = None;
-        let origin = origin(&app);
-        for attempt in 0..2 {
-            let warm = open
-                .as_ref()
-                .is_some_and(|(page, at)| !page.closed() && *at == origin);
-            if !warm {
-                *open = None;
-                match launch(&app, &origin) {
-                    Ok(page) => *open = Some((page, origin.clone())),
-                    Err(error) if attempt == 0 && !error.contains("needs Chrome") => {
-                        diag::warn!(
-                            "thumbnails",
-                            "starting Chrome to draw: {error}; trying again"
-                        );
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            let Some((page, _)) = open.as_ref() else {
-                continue;
-            };
-            let started = Instant::now();
-            match work(page) {
-                Ok(answer) => {
-                    diag::record(
-                        "thumbnails",
-                        "draw",
-                        started.elapsed().as_secs_f64() * 1000.0,
-                        None,
-                    );
-                    return Ok(answer);
-                }
-                // A drawing's own error (a graphic's code) is its caller's; Chrome gone is tried again once.
-                Err(error) => {
-                    if !lost_page(page.closed(), &error) {
-                        return Err(error);
-                    }
-                    *open = None;
-                    if attempt >= 1 {
-                        return Err(error);
-                    }
-                }
-            }
         }
-        Err("Chrome drew nothing".to_owned())
+        renderer.idle.cancel("close");
+        let answer = draw_on(&app, &mut page, work);
+        if page.is_some() {
+            renderer.idle.replace(&runtime, "close", IDLE, async move {
+                let _ = crate::spawn_blocking(move || {
+                    if let Some(app) = weak.upgrade() {
+                        app.thumbnails.renderer.close_idle();
+                    }
+                })
+                .await;
+            });
+        }
+        answer
     })
-    .await?;
-    *used.lock() = Some(Instant::now());
-    // Closed once it's been idle a while.
-    let weak = Arc::downgrade(app);
-    tokio::spawn(async move {
-        tokio::time::sleep(IDLE).await;
-        let Some(app) = weak.upgrade() else {
-            return;
-        };
-        let idle = app
-            .thumbnails
-            .renderer
-            .used
-            .lock()
-            .is_some_and(|at| at.elapsed() >= IDLE);
-        if idle {
-            let held = Arc::clone(&app.thumbnails.renderer.page);
-            let used = Arc::clone(&app.thumbnails.renderer.used);
-            let _ = crate::spawn_blocking(move || {
-                if let Some(mut open) = held.try_lock() {
-                    if used.lock().is_some_and(|at| at.elapsed() >= IDLE) {
-                        open.take();
-                    }
+    .await?
+}
+
+fn draw_on<T>(
+    app: &App,
+    open: &mut Option<(Page, String)>,
+    work: impl Fn(&Page) -> Result<T, String>,
+) -> Result<T, String> {
+    let origin = origin(app);
+    for attempt in 0..2 {
+        let warm = open
+            .as_ref()
+            .is_some_and(|(page, at)| !page.closed() && *at == origin);
+        if !warm {
+            *open = None;
+            match launch(app, &origin) {
+                Ok(page) => *open = Some((page, origin.clone())),
+                Err(error) if attempt == 0 && !error.contains("needs Chrome") => {
+                    diag::warn!(
+                        "thumbnails",
+                        "starting Chrome to draw: {error}; trying again"
+                    );
+                    continue;
                 }
-            })
-            .await;
+                Err(error) => return Err(error),
+            }
         }
-    });
-    answer
+        let Some((page, _)) = open.as_ref() else {
+            continue;
+        };
+        let started = Instant::now();
+        match work(page) {
+            Ok(answer) => {
+                diag::record(
+                    "thumbnails",
+                    "draw",
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    None,
+                );
+                return Ok(answer);
+            }
+            // A drawing's own error (a graphic's code) is its caller's; Chrome gone is tried again once.
+            Err(error) => {
+                if !lost_page(page.closed(), &error) {
+                    return Err(error);
+                }
+                *open = None;
+                if attempt >= 1 {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    Err("Chrome drew nothing".to_owned())
 }
 
 fn lost_page(closed: bool, error: &str) -> bool {

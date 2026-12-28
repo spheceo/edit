@@ -54,6 +54,14 @@ impl Timers {
         true
     }
 
+    pub(crate) fn pending(&self, key: &str) -> bool {
+        self.0.lock().tasks.contains_key(key)
+    }
+
+    pub(crate) fn stopped(&self) -> bool {
+        self.0.lock().stopped
+    }
+
     pub(crate) fn cancel(&self, key: &str) {
         if let Some(task) = self.0.lock().tasks.remove(key) {
             task.abort();
@@ -94,6 +102,7 @@ mod tests {
         let stale = timers.0.lock().tasks["A"].id();
         timers.replace(&rt, "A", Duration::ZERO, record(2));
         assert!(!timers.take("A", stale));
+        assert!(timers.pending("A"));
         timers.replace(&rt, "B", delay, record(3));
         timers.cancel("B");
         let next = tokio::time::timeout(Duration::from_secs(2), seen.recv())

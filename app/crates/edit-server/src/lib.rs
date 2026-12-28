@@ -116,6 +116,7 @@ pub mod log_read;
 pub mod log_ship;
 pub mod machines_line;
 pub mod map_tiles;
+mod markup;
 pub mod mcp;
 pub mod media;
 pub mod memory;

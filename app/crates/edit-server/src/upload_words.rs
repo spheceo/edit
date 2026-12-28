@@ -122,58 +122,22 @@ fn elsewhere(path: &Path, ext: &str, name: &str) -> Result<String, String> {
     )))
 }
 
-fn replaced(text: &str, pattern: &str, with: &str) -> String {
-    regex::Regex::new(pattern).map_or_else(
-        |_| text.to_owned(),
-        |re| re.replace_all(text, with).into_owned(),
-    )
-}
-
 /// XML or HTML's text: a line for each paragraph, break and cell, the tags gone, the entities read.
 pub fn text_of(markup: &str) -> String {
-    let text = replaced(
-        markup,
-        r"(?is)<script\b.*?</script>|<style\b.*?</style>",
-        "",
-    );
-    let text = replaced(
-        &text,
-        r"(?i)</(w:p|text:p|text:h|p|div|li|tr|h[1-6])>|<(w:br|w:tab|text:line-break|br)\b[^>]*>",
-        "\n",
-    );
-    let text = replaced(&text, r"<[^>]+>", "");
-    let entities = regex::Regex::new(r"(?i)&(#x?[0-9a-f]+|[a-z]+);");
-    let text = match entities {
-        Ok(re) => re
-            .replace_all(&text, |found: &regex::Captures| {
-                let whole = found.get(0).map_or("", |m| m.as_str()).to_owned();
-                let name = found.get(1).map_or("", |m| m.as_str());
-                if let Some(code) = name.strip_prefix('#') {
-                    let number = match code.strip_prefix(['x', 'X']) {
-                        Some(hex) => u32::from_str_radix(hex, 16).ok(),
-                        None => code.parse::<u32>().ok(),
-                    };
-                    return number.and_then(char::from_u32).map_or(whole, String::from);
-                }
-                match name.to_lowercase().as_str() {
-                    "amp" => "&".to_owned(),
-                    "lt" => "<".to_owned(),
-                    "gt" => ">".to_owned(),
-                    "quot" => "\"".to_owned(),
-                    "apos" => "'".to_owned(),
-                    "nbsp" => " ".to_owned(),
-                    _ => whole,
-                }
-            })
-            .into_owned(),
-        Err(_) => text,
-    };
-    tidy(&text)
+    crate::re!(static SKIP = r"(?is)<script\b.*?</script>|<style\b.*?</style>");
+    crate::re!(static BREAKS = r"(?i)</(w:p|text:p|text:h|p|div|li|tr|h[1-6])>|<(w:br|w:tab|text:line-break|br)\b[^>]*>");
+    crate::re!(static TAG = r"<[^>]+>");
+    let text = SKIP.replace_all(markup, "");
+    let text = BREAKS.replace_all(&text, "\n");
+    let text = TAG.replace_all(&text, "");
+    tidy(&crate::markup::Markup::Upload.decode(&text))
 }
 
 fn tidy(text: &str) -> String {
-    let text = replaced(text, r"[ \t]+\n", "\n");
-    replaced(&text, r"\n{3,}", "\n\n").trim().to_owned()
+    crate::re!(static TRAILING = r"[ \t]+\n");
+    crate::re!(static BLANKS = r"\n{3,}");
+    let text = TRAILING.replace_all(text, "\n");
+    BLANKS.replace_all(&text, "\n\n").trim().to_owned()
 }
 
 /// Groups whose words aren't the document's: tables of fonts and colours, styles, pictures, its metadata.

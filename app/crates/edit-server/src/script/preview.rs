@@ -354,63 +354,8 @@ fn unwrap_google_redirect(href: &str) -> String {
     href.to_owned()
 }
 
-fn named_entity(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "amp" => "&",
-        "lt" => "<",
-        "gt" => ">",
-        "quot" => "\"",
-        "apos" | "rsquo" | "lsquo" => "'",
-        "nbsp" => " ",
-        "ldquo" | "rdquo" => "\"",
-        "ndash" => "–",
-        "mdash" => "—",
-        "hellip" => "…",
-        _ => return None,
-    })
-}
-
 pub fn decode_entities(text: &str) -> String {
-    if !text.contains('&') {
-        return text.to_owned();
-    }
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(rest.get(..amp).unwrap_or(""));
-        let after = rest.get(amp + 1..).unwrap_or("");
-        let Some(semi) = after.find(';').filter(|semi| *semi < 11) else {
-            out.push('&');
-            rest = after;
-            continue;
-        };
-        let entity = after.get(..semi).unwrap_or("");
-        let tail = after.get(semi + 1..).unwrap_or("");
-        let decoded = named_entity(entity).map(str::to_owned).or_else(|| {
-            let code = entity
-                .strip_prefix("#x")
-                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-                .or_else(|| {
-                    entity
-                        .strip_prefix('#')
-                        .and_then(|decimal| decimal.parse::<u32>().ok())
-                });
-            code.and_then(char::from_u32)
-                .map(|char| if char == '\u{a0}' { ' ' } else { char }.to_string())
-        });
-        match decoded {
-            Some(decoded) => {
-                out.push_str(&decoded);
-                rest = tail;
-            }
-            None => {
-                out.push('&');
-                rest = after;
-            }
-        }
-    }
-    out.push_str(rest);
-    out
+    crate::markup::Markup::Script.decode(text)
 }
 
 /// Google Docs' HTML export: its title, paragraphs, links, and the comments at the end.

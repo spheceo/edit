@@ -12,14 +12,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::http::StatusCode;
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 
 use crate::cloud::{ConvexFailure, ConvexKind};
 use crate::cloud_projects::{display_name, SyncTiming};
 use crate::files::write_atomic;
-use crate::http::error::{ApiError, ApiResult};
+use crate::http::error::{bad, ApiError, ApiResult};
 use crate::{diag, App};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -293,14 +292,12 @@ impl Locks {
             return Ok(());
         };
         if let Some(paused) = lease_risk(lock, now, t) {
-            return Err(ApiError::new(StatusCode::LOCKED, paused));
+            return Err(ApiError::locked(paused));
         }
         if lock.state != State::Elsewhere {
             return Ok(());
         }
-        Err(ApiError::new(
-            StatusCode::LOCKED,
-            format!(
+        Err(ApiError::locked(format!(
                 "{} is editing this script, so it's read-only here until they close it (or you take over).",
                 display_name(lock.holder.as_deref().unwrap_or("Someone"))
             ),
@@ -530,9 +527,7 @@ pub async fn reserve_channel_move(app: &Arc<App>, id: &str, holder: &str) -> Api
     if state != State::Held {
         acquire(app, id, holder, false).await;
     } else if renewed.is_none_or(|at| now.saturating_sub(at) >= t.renew_every) {
-        renew(app, id, holder)
-            .await
-            .map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, error))?;
+        renew(app, id, holder).await.map_err(bad)?;
     }
     require_channel_lease(app, id)
 }
@@ -550,8 +545,7 @@ pub fn require_channel_lease(app: &App, id: &str) -> ApiResult<()> {
     if ok {
         Ok(())
     } else {
-        Err(ApiError::new(
-            StatusCode::CONFLICT,
+        Err(ApiError::conflict(
             "Couldn't reserve this script for the change. Try again in a moment.",
         ))
     }

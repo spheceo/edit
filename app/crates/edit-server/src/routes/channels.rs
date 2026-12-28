@@ -34,7 +34,7 @@ use crate::http::{Reply, Target};
 use std::sync::Arc;
 
 use axum::extract::{RawQuery, Request, State};
-use axum::http::{header, HeaderName, HeaderValue, StatusCode};
+use axum::http::{header, HeaderName, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -45,7 +45,7 @@ use crate::channels::{
     self, archived_of, key_of, mutation, need_cloud, need_teacher, query, title_of,
 };
 use crate::http::body::{bounded, Body};
-use crate::http::error::{bad, failed, ApiError, ApiResult};
+use crate::http::error::{bad, failed, not_found, ApiError, ApiResult};
 use crate::http::host::query_param;
 use crate::routes::blocking;
 use crate::{diag, App};
@@ -242,10 +242,7 @@ async fn link(Target(app, key): Target, request: Request) -> Reply {
 async fn videos(Target(app, key): Target, RawQuery(raw): RawQuery) -> Reply {
     need_cloud(&app)?;
     let Some(channel) = channels::get(&app, &key).await? else {
-        return Err(ApiError::new(
-            StatusCode::NOT_FOUND,
-            format!("no channel {key}"),
-        ));
+        return Err(not_found(format!("no channel {key}")));
     };
     let Some(youtube) = channel.string("youtubeId") else {
         let why = if channel.get("masked") == Some(&Value::Bool(true)) {
@@ -274,8 +271,7 @@ fn check_move_turn(app: &App, id: &str) -> ApiResult<()> {
         .iter()
         .any(|project| project == id)
     {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
+        return Err(ApiError::conflict(
             "Its agent is working: move it once the turn is done.",
         ));
     }
@@ -288,8 +284,7 @@ async fn move_project(Target(app, (key, id)): Target<(String, String)>) -> Reply
         blocking(move || app.store.get(&id)).await?
     };
     let Some(found) = found else {
-        return Err(ApiError::new(
-            StatusCode::NOT_FOUND,
+        return Err(not_found(
             "This edit isn't on this computer: open it here once, then move it.",
         ));
     };
@@ -302,7 +297,7 @@ async fn move_project(Target(app, (key, id)): Target<(String, String)>) -> Reply
     if !has_channel {
         let channel = channels::active_channel(&app, &key).await?;
         if !channels::token_carries(&app, &[key_of(&channel).to_owned()]).await {
-            return Err(ApiError::new(StatusCode::FORBIDDEN, channels::NOT_GIVEN));
+            return Err(ApiError::forbidden(channels::NOT_GIVEN));
         }
         let moved = channels::convert(&app, &id, &channel).await?;
         return Ok(ok(json!({ "project": moved })));
@@ -311,7 +306,7 @@ async fn move_project(Target(app, (key, id)): Target<(String, String)>) -> Reply
     let channel = channels::get(&app, &key)
         .await?
         .filter(|channel| !archived_of(channel))
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("no channel {key}")))?;
+        .ok_or_else(|| not_found(format!("no channel {key}")))?;
     let channel_key = key_of(&channel).to_owned();
     let title = title_of(&channel).to_owned();
     let moved = {
@@ -337,10 +332,7 @@ async fn move_project(Target(app, (key, id)): Target<(String, String)>) -> Reply
 async fn read(Target(app, key): Target) -> Reply {
     need_cloud(&app)?;
     let Some(channel) = channels::get(&app, &key).await? else {
-        return Err(ApiError::new(
-            StatusCode::NOT_FOUND,
-            format!("no channel {key}"),
-        ));
+        return Err(not_found(format!("no channel {key}")));
     };
     let own = key_of(&channel).to_owned();
     let group = match channel.string("group") {
@@ -488,17 +480,14 @@ async fn put_away(Target(app, key): Target) -> Reply {
 async fn restore(Target(app, key): Target) -> Reply {
     need_cloud(&app)?;
     let Some(mut channel) = channels::get(&app, &key).await? else {
-        return Err(ApiError::new(
-            StatusCode::NOT_FOUND,
-            "That channel isn't in Edit, or isn't shown to your account: ask an admin to give it to you.",
+        return Err(not_found("That channel isn't in Edit, or isn't shown to your account: ask an admin to give it to you.",
         ));
     };
     if !archived_of(&channel) {
         return Ok(ok(json!({ "channel": channel })));
     }
     if channel.get("masked") == Some(&Value::Bool(true)) {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
+        return Err(ApiError::forbidden(
             "Only someone who sees this channel in full can bring it back: ask an admin.",
         ));
     }
@@ -535,7 +524,7 @@ async fn read_group(Target(app, key): Target) -> Reply {
                 .find(|one| one.string("key") == Some(key.as_str()))
         })
         .cloned()
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("no group {key}")))?;
+        .ok_or_else(|| not_found(format!("no group {key}")))?;
     let taught = channels::taught_of(&app, &key).await?;
     Ok(ok(
         json!({ "group": group, "taught": taught, "teacher": channels::teacher(&app) }),
@@ -683,7 +672,7 @@ async fn watermark_picture(Target(app, key): Target) -> Reply {
     let path = channel_marks::channel_picture(&app, &channel)
         .await
         .map_err(failed)?
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "This channel has no watermark."))?;
+        .ok_or_else(|| not_found("This channel has no watermark."))?;
     let kind = match path.extension().and_then(|ext| ext.to_str()) {
         Some("jpg" | "jpeg") => "image/jpeg",
         Some("webp") => "image/webp",
@@ -971,10 +960,7 @@ async fn later(State(app): State<Arc<App>>) -> Reply {
         .await
         .map_err(|failure| {
             diag::warn!("later", "done: list: {}", failure.message());
-            ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                format!("Done didn't load: {}", failure.message()),
-            )
+            ApiError::gateway(format!("Done didn't load: {}", failure.message()))
         })?;
     let entries: Vec<Value> = rows
         .as_array()
@@ -1009,8 +995,7 @@ async fn later(State(app): State<Arc<App>>) -> Reply {
 
 async fn mark_later(State(app): State<Arc<App>>, request: Request) -> Reply {
     if !app.cloud.enabled() {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
+        return Err(ApiError::conflict(
             "Sign in to mark things done: Done is the team's, kept in the cloud.",
         ));
     }
@@ -1040,10 +1025,10 @@ async fn mark_later(State(app): State<Arc<App>>, request: Request) -> Reply {
     if let Err(failure) = asked {
         let doing = if back { "move back" } else { "mark done" };
         diag::warn!("later", "done: {doing} {key}: {}", failure.message());
-        return Err(ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            format!("Done didn't take it: {}", failure.message()),
-        ));
+        return Err(ApiError::gateway(format!(
+            "Done didn't take it: {}",
+            failure.message()
+        )));
     }
     Ok(ok(if back {
         json!({ "key": key, "back": true })
@@ -1062,6 +1047,7 @@ async fn mark_later(State(app): State<Arc<App>>, request: Request) -> Reply {
 mod tests {
     use super::*;
     use crate::channels::asked;
+    use axum::http::StatusCode;
 
     #[test]
     fn keys_are_checked() {

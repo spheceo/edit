@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, Query, Request, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get};
 use axum::{Json, Router};
@@ -28,7 +28,7 @@ use crate::config::current_build;
 use crate::events::Severity;
 use crate::files::now_ms;
 use crate::http::body::Body as JsonBody;
-use crate::http::error::{bad, ApiError, ApiResult};
+use crate::http::error::{bad, not_found, ApiError, ApiResult};
 use crate::routes::blocking;
 use crate::waits::{self, OutcomeState, Spec, THE_MACHINE};
 use crate::App;
@@ -57,10 +57,9 @@ fn local_cli(peer: Option<SocketAddr>, headers: &HeaderMap) -> ApiResult<()> {
         || headers.contains_key(header::ORIGIN)
         || headers.contains_key("sec-fetch-site")
     {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            format!("Use the local CLI on {THE_MACHINE} running this Edit."),
-        ));
+        return Err(ApiError::forbidden(format!(
+            "Use the local CLI on {THE_MACHINE} running this Edit."
+        )));
     }
     Ok(())
 }
@@ -244,7 +243,7 @@ async fn remove(Target(app, id): Target, request: Request) -> Reply {
     local_cli(peer_of(&request), request.headers())?;
     let removed = blocking(move || waits::remove_watch(&app, &id))
         .await?
-        .map_err(|why| ApiError::new(StatusCode::NOT_FOUND, why))?;
+        .map_err(not_found)?;
     Ok(Json(json!({ "removed": removed })).into_response())
 }
 

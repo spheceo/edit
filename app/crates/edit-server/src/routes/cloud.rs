@@ -142,7 +142,7 @@ async fn backfill(Target(app, id): Target) -> Reply {
     cloud_media::backfill(&app, &id)
         .await
         .map(json_of)
-        .map_err(|why| ApiError::new(StatusCode::BAD_REQUEST, why))
+        .map_err(bad)
 }
 
 async fn held(State(app): State<Arc<App>>) -> Response {
@@ -186,8 +186,7 @@ async fn preview(
     let Some(mut response) =
         cloud_media::stream_key_from_cloud(&app, &method, &headers, &key).await
     else {
-        return Err(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
+        return Err(ApiError::unavailable(
             "cloud previews need Edit's cloud connection",
         ));
     };
@@ -354,16 +353,13 @@ async fn footage(Target(app, id): Target) -> Reply {
 async fn footage_back(Target(app, id): Target, request: Request) -> Reply {
     here_or_404(&app, &id).await?;
     if archive::back_running(&app, &id) {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "Its footage is already coming back.",
-        ));
+        return Err(ApiError::conflict("Its footage is already coming back."));
     }
     {
         let (projects, id) = (Arc::clone(&app.cloud_projects), id.clone());
         blocking(move || projects.may_write_blocking(&id, false, false))
             .await?
-            .map_err(|why| ApiError::new(StatusCode::LOCKED, why))?;
+            .map_err(ApiError::locked)?;
     }
     let body = Body::optional(request).await?;
     let replacements: BTreeMap<String, String> = body
@@ -384,8 +380,7 @@ async fn footage_back(Target(app, id): Target, request: Request) -> Reply {
             "{url} isn't a Google Drive file, a YouTube video or a post."
         )));
     }
-    let worker =
-        archive::reserve_back(&app, &id).map_err(|why| ApiError::new(StatusCode::CONFLICT, why))?;
+    let worker = archive::reserve_back(&app, &id).map_err(ApiError::conflict)?;
     tokio::spawn(async move {
         if let Err(why) = worker.run(&replacements).await {
             crate::diag::warn!("cloud", "{id}: bringing its footage back: {why}");
@@ -417,7 +412,7 @@ async fn footage_idle(State(app): State<Arc<App>>, RawQuery(query): RawQuery) ->
     footage_map::idle_report(&app, fresh)
         .await
         .map(json_of)
-        .map_err(|why| ApiError::new(StatusCode::BAD_GATEWAY, why))
+        .map_err(ApiError::gateway)
 }
 
 async fn footage_where(Target(app, id): Target) -> Response {

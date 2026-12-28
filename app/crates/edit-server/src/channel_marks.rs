@@ -29,7 +29,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::http::StatusCode;
 use edit_core::Project;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -37,7 +36,7 @@ use sha2::{Digest, Sha256};
 
 use crate::channels::{self, key_of, title_of};
 use crate::files::now_ms;
-use crate::http::error::{bad, ApiError, ApiResult};
+use crate::http::error::{bad, not_found, ApiResult};
 use crate::{diag, App};
 
 /// The team's Watermarks folder (Drive): one picture per channel.
@@ -976,11 +975,10 @@ pub async fn preview(app: &Arc<App>, channel: &Value, ask: PreviewAsk) -> ApiRes
                 return Err(bad("A watermark is a PNG, JPEG or WebP picture."));
             };
             let sha256 = sha256_hex(&bytes);
-            let path = app
-                .store
-                .cache_dir()
-                .join("watermarks")
-                .join(format!("preview-{}.{ext}", sha256.chars().take(16).collect::<String>()));
+            let path = app.store.cache_dir().join("watermarks").join(format!(
+                "preview-{}.{ext}",
+                sha256.chars().take(16).collect::<String>()
+            ));
             let writing = path.clone();
             blocking(move || write_file(&writing, &bytes))
                 .await
@@ -990,15 +988,10 @@ pub async fn preview(app: &Arc<App>, channel: &Value, ask: PreviewAsk) -> ApiRes
         }
         None => match channel_picture(app, channel).await.map_err(bad)? {
             Some(path) => (path, key_of(channel).to_owned()),
-            None => {
-                return Err(ApiError::new(
-                    StatusCode::NOT_FOUND,
-                    format!(
-                        "{} has no watermark yet: upload one first, or pass --file to preview a picture.",
-                        title_of(channel)
-                    ),
-                ))
-            }
+            None => return Err(not_found(format!(
+                "{} has no watermark yet: upload one first, or pass --file to preview a picture.",
+                title_of(channel)
+            ))),
         },
     };
     let probe = probe_picture(&path).await?;
@@ -1020,9 +1013,11 @@ pub async fn preview(app: &Arc<App>, channel: &Value, ask: PreviewAsk) -> ApiRes
         );
         blocking(move || -> ApiResult<Option<crate::store::Live>> {
             if let Some(id) = asked {
-                return app.store.get(&id).map(Some).ok_or_else(|| {
-                    ApiError::new(StatusCode::NOT_FOUND, format!("no project {id}"))
-                });
+                return app
+                    .store
+                    .get(&id)
+                    .map(Some)
+                    .ok_or_else(|| not_found(format!("no project {id}")));
             }
             Ok(app
                 .store

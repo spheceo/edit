@@ -288,17 +288,11 @@ async fn append(
                 let (kept, _) = buffer.split_at_mut(part.len());
                 file.read_exact(kept).map_err(io)?;
                 if part != kept {
-                    return Err(ApiError::new(
-                        StatusCode::CONFLICT,
-                        "The upload changed during transfer.",
-                    ));
+                    return Err(ApiError::conflict("The upload changed during transfer."));
                 }
             }
         } else {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "Upload parts arrived out of order.",
-            ));
+            return Err(ApiError::conflict("Upload parts arrived out of order."));
         }
         upload.last = Instant::now();
         Ok::<_, ApiError>(upload.written)

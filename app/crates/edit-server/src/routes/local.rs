@@ -90,8 +90,7 @@ async fn marked(
             .get(&id)
             .ok_or_else(|| not_found("no such project"))?;
         if test_only && live.project.origin.as_deref() != Some("dev") {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
+            return Err(ApiError::conflict(
                 "not a test project: it's on Home already",
             ));
         }
@@ -100,7 +99,7 @@ async fn marked(
                 change(project);
                 Ok(())
             })
-            .map_err(|error| ApiError::new(StatusCode::CONFLICT, error))?;
+            .map_err(ApiError::conflict)?;
         Ok(Json(json!({ "ok": true })).into_response())
     })
     .await?
@@ -158,8 +157,7 @@ async fn reset_answer(Target(app, id): Target, request: Request) -> Reply {
         return Err(bad("accept: true or false"));
     };
     if !app.platform.resets.answer(&id, accept) {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
+        return Err(ApiError::conflict(
             "nothing is asking to reset this project",
         ));
     }

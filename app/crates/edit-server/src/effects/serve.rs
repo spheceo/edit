@@ -21,7 +21,7 @@ use axum::response::{IntoResponse, Response};
 use parking_lot::Mutex;
 
 use super::{folder, fonts, FACES, FONTS, RUNTIME, WATCH};
-use crate::http::error::{not_found, ApiError, ApiResult};
+use crate::http::error::{bad, not_found, ApiError, ApiResult};
 use crate::App;
 
 /// Where a page fetches the still it just drew from (`edit-look/<handle>` in its own folder).
@@ -304,7 +304,7 @@ pub async fn picture(
         .await
         .ok()
         .filter(|bytes| bytes.len() == size)
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "not a whole picture"))?;
+        .ok_or_else(|| bad("not a whole picture"))?;
     to.send((frame, bytes)).map_err(|_| gone())?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -328,7 +328,7 @@ pub async fn file(
         return Err(not_found("no such project"));
     }
     if let Some(why) = app.store.unavailable(project) {
-        return Err(ApiError::new(StatusCode::FORBIDDEN, why));
+        return Err(ApiError::forbidden(why));
     }
     let dir = folder(&app.store, project, name).map_err(|_| not_found("no such effect"))?;
     if parts.is_empty() || parts.len() > 8 {

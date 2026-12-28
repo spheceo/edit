@@ -217,8 +217,7 @@ fn prepare(app: &App, id: &str, prepare: bool) -> ApiResult<Option<String>> {
     let probe = edit_engine::media::probe(&proxy).map_err(bad)?;
     let (live, cut) = build(&key, &script, &proxy, probe)?;
     if stamp(&script_path) != Some(saved) || stamp(&proxy) != Some(video) {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
+        return Err(ApiError::conflict(
             "the script changed, ask for playback again",
         ));
     }

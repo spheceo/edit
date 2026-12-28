@@ -18,7 +18,6 @@ use crate::http::{Reply, Target};
 use std::sync::Arc;
 
 use axum::extract::Request;
-use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, put};
 use axum::{Json, Router};
@@ -147,7 +146,7 @@ fn placed(project: Option<&Project>, note: Value) -> Value {
 /// Why a note's call failed, as the route says it.
 fn refused(failure: &ConvexFailure) -> ApiError {
     if failure.paused {
-        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, ONE_SHOT_PAUSED)
+        ApiError::unavailable(ONE_SHOT_PAUSED)
     } else {
         bad(failure.message())
     }

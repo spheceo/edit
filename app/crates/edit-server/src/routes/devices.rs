@@ -198,7 +198,7 @@ async fn preview(State(app): State<Arc<App>>, request: Request) -> Reply {
 }
 
 fn unavailable(why: impl Into<String>) -> ApiError {
-    ApiError::new(StatusCode::BAD_GATEWAY, why)
+    ApiError::gateway(why)
 }
 
 fn sign_in() -> ApiError {
@@ -365,10 +365,10 @@ async fn destination(app: &App, machine: &str) -> ApiResult<(String, String, Str
         .find(|d| d.machine == machine)
         .ok_or_else(|| not_found("This computer isn't signed in to your account."))?;
     if device.online == Some(false) {
-        return Err(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!("{} is offline. Open Edit on it and try again.", device.name),
-        ));
+        return Err(ApiError::unavailable(format!(
+            "{} is offline. Open Edit on it and try again.",
+            device.name
+        )));
     }
     let token = app.accounts.token_when_ready().await.ok_or_else(sign_in)?;
     if app.accounts.person().as_ref() != Some(&person) {

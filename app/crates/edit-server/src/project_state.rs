@@ -30,7 +30,6 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::{RawQuery, Request, State};
-use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -734,7 +733,7 @@ pub async fn answer(app: &Arc<App>, id: &str, question: &str, value: &str) -> Ap
     let said = value.trim().to_owned();
     crate::agent::may_write(app, id)
         .await
-        .map_err(|why| ApiError::new(StatusCode::LOCKED, why))?;
+        .map_err(ApiError::locked)?;
     let lower = said.to_lowercase();
     if found.string("kind") == Some("import") {
         if !matches!(lower.as_str(), "retry" | "again" | "yes") {
@@ -1359,9 +1358,7 @@ pub async fn resolve_script(app: &Arc<App>, query: &str) -> ApiResult<Option<Val
     };
     let data = script_store::data_dir(app.store.home());
     if !crate::script::cloud::bring_first(app, &data, &id, Duration::from_secs(120)).await {
-        return Err(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "That script is in the cloud but didn't come down to this computer within 2 minutes: try again shortly.",
+        return Err(ApiError::unavailable("That script is in the cloud but didn't come down to this computer within 2 minutes: try again shortly.",
         ));
     }
     Ok(list_scripts(app, false)
@@ -1768,18 +1765,15 @@ async fn script_mark(app: &Arc<App>, reference: &str, given: &Value) -> ApiResul
         .cloned()
         .unwrap_or(Value::Null);
     if !reviews::is_open(&note) && given.get("replace") != Some(&Value::Bool(true)) {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            format!(
-                "That note is done already: \"{}\" (--replace marks it again).",
-                note.string("fixSummary").unwrap_or("")
-            ),
-        ));
+        return Err(ApiError::conflict(format!(
+            "That note is done already: \"{}\" (--replace marks it again).",
+            note.string("fixSummary").unwrap_or("")
+        )));
     }
     if action == "unfixed" {
         reviews::agent_reply(app, &data, note_id, &words)
             .await
-            .map_err(|why| ApiError::new(StatusCode::BAD_GATEWAY, why))?;
+            .map_err(ApiError::gateway)?;
         return Ok(json!({ "note": note_id, "script": id, "status": "left open" }));
     }
     let dir = script_store::script_dir(&data, &id)?;

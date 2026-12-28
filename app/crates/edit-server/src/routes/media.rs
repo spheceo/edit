@@ -401,7 +401,7 @@ async fn media_file(
         if crate::drives::drive_of(path).is_some() {
             crate::drives::present(path)
                 .await
-                .map_err(|why| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, why.to_string()))?;
+                .map_err(|why| ApiError::unavailable(why.to_string()))?;
         }
         return timeline_frames(app, media, &query).await;
     }
@@ -415,28 +415,22 @@ async fn media_file(
             &kind,
         )
         .await
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "cloud previews need Edit's cloud connection",
-            )
-        });
+        .ok_or_else(|| ApiError::unavailable("cloud previews need Edit's cloud connection"));
     }
     let (file, lasting) = {
         let (app, media, kind) = (Arc::clone(&app), media.clone(), kind.clone());
         blocking(move || {
             let (file, lasting) = chosen_file(&app, &media, &kind, &query)?;
             let present = crate::drives::present_blocking(&file)
-                .map_err(|why| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, why.to_string()))?;
+                .map_err(|why| ApiError::unavailable(why.to_string()))?;
             if present {
                 return Ok((file, lasting));
             }
             if kind == "peaks" {
                 let path = std::path::Path::new(&media.path);
                 if crate::drives::drive_of(path).is_some() {
-                    crate::drives::present_blocking(path).map_err(|why| {
-                        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, why.to_string())
-                    })?;
+                    crate::drives::present_blocking(path)
+                        .map_err(|why| ApiError::unavailable(why.to_string()))?;
                 }
             }
             // A waveform this computer has none of, made now from wherever the sound is read.
@@ -559,7 +553,7 @@ async fn library_list(State(app): State<Arc<App>>, RawQuery(query): RawQuery) ->
     let refresh = refresh_query(query.as_deref().unwrap_or(""))?;
     let listing = library::list(&app, refresh)
         .await
-        .map_err(|error| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, error))?;
+        .map_err(ApiError::unavailable)?;
     Ok(Json(&*listing).into_response())
 }
 

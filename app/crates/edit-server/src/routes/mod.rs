@@ -120,10 +120,7 @@ pub fn live_or_404(app: &App, id: &str) -> ApiResult<Live> {
         .get(id)
         .ok_or_else(|| not_found("no such project"))?;
     if let Some(why) = app.store.unavailable(id) {
-        return Err(crate::http::error::ApiError::new(
-            StatusCode::FORBIDDEN,
-            why,
-        ));
+        return Err(crate::http::error::ApiError::forbidden(why));
     }
     Ok(live)
 }
@@ -171,9 +168,7 @@ pub async fn project_guard(
         .unwrap_or("")
         .to_owned();
     if app.cloud_projects.someone_elses(&id, &who) {
-        return crate::http::error::ApiError::new(
-            StatusCode::FORBIDDEN,
-            "Someone else signed out here with changes to this that aren't in the cloud yet. They need to sign in here once.",
+        return crate::http::error::ApiError::forbidden("Someone else signed out here with changes to this that aren't in the cloud yet. They need to sign in here once.",
         )
         .into_response();
     }
@@ -188,7 +183,7 @@ pub async fn project_guard(
         }
     };
     if let Some(why) = live.and_then(|live| app.store.unavailable_of(&live.project)) {
-        return crate::http::error::ApiError::new(StatusCode::FORBIDDEN, why).into_response();
+        return crate::http::error::ApiError::forbidden(why).into_response();
     }
     next.run(request).await
 }

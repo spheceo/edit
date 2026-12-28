@@ -546,8 +546,7 @@ async fn move_storage(State(app): State<Arc<App>>, request: Request) -> Reply {
                 .person()
                 .is_some_and(|person| person.sub == who.sub)
     }) {
-        return Err(crate::http::error::ApiError::new(
-            StatusCode::FORBIDDEN,
+        return Err(crate::http::error::ApiError::forbidden(
             "Only the signed-in person's bot on this computer can move its storage.",
         ));
     }

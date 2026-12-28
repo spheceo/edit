@@ -30,7 +30,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Request, State};
-use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
@@ -83,9 +82,7 @@ async fn export_route(State(app): State<Arc<App>>, request: Request) -> Reply {
     };
     crate::channels::need_cloud(&app)?;
     if !crate::channels::teacher(&app) {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "Exporting the lessons is a teacher's: an admin can make you one at accounts.spheceo.com.",
+        return Err(ApiError::forbidden("Exporting the lessons is a teacher's: an admin can make you one at accounts.spheceo.com.",
         ));
     }
     Ok(Json(export(&app, keys).await?).into_response())
@@ -623,7 +620,7 @@ async fn export(app: &Arc<App>, keys: Option<Vec<String>>) -> ApiResult<Value> {
         missing.push(place.trim_start_matches("library/").to_owned());
     }
     missing.sort();
-    let code_of = coded.map_err(|error| ApiError::new(StatusCode::BAD_GATEWAY, error))?;
+    let code_of = coded.map_err(ApiError::gateway)?;
 
     let now = day(crate::files::now_ms());
     let mut texts: BTreeMap<String, String> = BTreeMap::new();

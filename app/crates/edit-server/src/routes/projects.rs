@@ -90,10 +90,7 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> Reply {
         return made.await;
     }
     if !crate::kinds::may_start(style, app.store.signed.granted().as_deref()) {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            crate::kinds::CANT_MAKE,
-        ));
+        return Err(ApiError::forbidden(crate::kinds::CANT_MAKE));
     }
     let live = blocking(move || {
         let live = app
@@ -197,7 +194,7 @@ async fn put(app: Arc<App>, id: String, body: Body) -> Reply {
             Err(UpdateError::NotFound(_)) => Err(not_found("no such project")),
             Err(UpdateError::Invalid(why)) => Err(bad(why)),
             // A cloud project someone else is editing.
-            Err(UpdateError::Refused(why)) => Err(ApiError::new(StatusCode::LOCKED, why)),
+            Err(UpdateError::Refused(why)) => Err(ApiError::locked(why)),
             Err(UpdateError::Conflict(_, live)) => Ok(conflict(live.rev, &live.json)),
         }
     })
@@ -265,7 +262,7 @@ async fn remove(Target(app, id): Target) -> Reply {
         let (app, id) = (Arc::clone(&app), id.clone());
         blocking(move || {
             if let Some(why) = app.store.unavailable(&id) {
-                return Err(ApiError::new(StatusCode::FORBIDDEN, why));
+                return Err(ApiError::forbidden(why));
             }
             let live = app.store.get(&id);
             let renders: Vec<String> = live
@@ -280,7 +277,7 @@ async fn remove(Target(app, id): Target) -> Reply {
     let in_cloud = if app.cloud_projects.on() {
         crate::cloud_projects::remove(&app, &id)
             .await
-            .map_err(|why| ApiError::new(StatusCode::CONFLICT, why))?
+            .map_err(ApiError::conflict)?
     } else {
         false
     };

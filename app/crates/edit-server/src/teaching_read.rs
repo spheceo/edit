@@ -25,7 +25,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::extract::{RawQuery, Request};
-use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -564,10 +563,9 @@ async fn newer(
             Ok(text) => there = text,
             Err(error) => {
                 if here.is_none() {
-                    return Err(ApiError::new(
-                        StatusCode::BAD_GATEWAY,
-                        format!("the cloud's copy couldn't be read: {error}"),
-                    ));
+                    return Err(ApiError::gateway(format!(
+                        "the cloud's copy couldn't be read: {error}"
+                    )));
                 }
                 diag::warn!(
                     "teaching",

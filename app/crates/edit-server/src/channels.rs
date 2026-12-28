@@ -19,7 +19,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::http::StatusCode;
 use axum::response::Response;
 use edit_core::{Settings, Style};
 use parking_lot::Mutex;
@@ -28,7 +27,7 @@ use serde_json::{json, Value};
 use crate::cloud::{readable, ConvexFailure};
 use crate::files::now_ms;
 use crate::http::body::Body;
-use crate::http::error::{bad, ApiError, ApiResult};
+use crate::http::error::{bad, not_found, ApiError, ApiResult};
 use crate::routes::{blocking, live_json};
 use crate::{diag, kinds, App};
 
@@ -352,9 +351,7 @@ pub fn need_teacher(app: &App) -> ApiResult<()> {
     if teacher(app) {
         Ok(())
     } else {
-        Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "Adding a channel or changing one is a teacher's: an admin can make you one at accounts.spheceo.com.",
+        Err(ApiError::forbidden("Adding a channel or changing one is a teacher's: an admin can make you one at accounts.spheceo.com.",
         ))
     }
 }
@@ -377,13 +374,12 @@ pub fn asked(said: &str) -> ApiError {
     .any(|word| lower.contains(word));
     if offline {
         diag::warn("channels", &message);
-        return ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
+        return ApiError::unavailable(
             "Couldn't reach Edit's cloud: check the connection, then try again in a moment.",
         );
     }
     if lower.contains("teacher") || lower.contains("forbidden") || lower.contains("403") {
-        ApiError::new(StatusCode::FORBIDDEN, message)
+        ApiError::forbidden(message)
     } else {
         bad(message)
     }
@@ -528,7 +524,7 @@ pub async fn read(app: &App, key: &str) -> ApiResult<Value> {
     need_cloud(app)?;
     get(app, key)
         .await?
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("no channel {key}")))
+        .ok_or_else(|| not_found(format!("no channel {key}")))
 }
 
 /// A channel work may be made for: there for this person, and not put away.
@@ -610,7 +606,7 @@ pub async fn create_channel_project(
     let style = style_of(&channel);
     let channel_key = key_of(&channel).to_owned();
     if !token_carries(app, std::slice::from_ref(&channel_key)).await {
-        return Err(ApiError::new(StatusCode::FORBIDDEN, NOT_GIVEN));
+        return Err(ApiError::forbidden(NOT_GIVEN));
     }
     let compilation = body.boolean("compilation")?;
     tokio::join!(refresh(app), crate::skills::refresh(app));
@@ -928,8 +924,7 @@ pub async fn convert(app: &Arc<App>, id: &str, channel: &Value) -> ApiResult<Val
     let id = id.to_owned();
     blocking(move || {
         if app.store.get(&id).is_none() {
-            return Err(ApiError::new(
-                StatusCode::NOT_FOUND,
+            return Err(not_found(
                 "This edit isn't on this computer: open it here once, then move it.",
             ));
         }
@@ -937,10 +932,9 @@ pub async fn convert(app: &Arc<App>, id: &str, channel: &Value) -> ApiResult<Val
         // moved (cloud_projects.rs).
         app.cloud_projects
             .may_write_blocking(&id, false, false)
-            .map_err(|why| ApiError::new(StatusCode::CONFLICT, why))?;
+            .map_err(ApiError::conflict)?;
         let Some(before) = app.store.get(&id) else {
-            return Err(ApiError::new(
-                StatusCode::NOT_FOUND,
+            return Err(not_found(
                 "This edit isn't on this computer: open it here once, then move it.",
             ));
         };
@@ -953,8 +947,7 @@ pub async fn convert(app: &Arc<App>, id: &str, channel: &Value) -> ApiResult<Val
             if has == key {
                 return Ok(json!({ "id": id, "channel": key, "rev": before.rev }));
             }
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
+            return Err(ApiError::conflict(
                 "This project already has a channel. Open it again.",
             ));
         }
@@ -968,7 +961,7 @@ pub async fn convert(app: &Arc<App>, id: &str, channel: &Value) -> ApiResult<Val
                 Some(given),
             )
         }) {
-            return Err(ApiError::new(StatusCode::FORBIDDEN, refused));
+            return Err(ApiError::forbidden(refused));
         }
         let running = work_for(&app, &id);
         if !running.is_empty() {
@@ -977,13 +970,10 @@ pub async fn convert(app: &Arc<App>, id: &str, channel: &Value) -> ApiResult<Val
             } else {
                 ("are", "they're")
             };
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                format!(
-                    "{} {verb} under way on this edit: move it once {it} done.",
-                    capital(&listed(&running))
-                ),
-            ));
+            return Err(ApiError::conflict(format!(
+                "{} {verb} under way on this edit: move it once {it} done.",
+                capital(&listed(&running))
+            )));
         }
         let moved = app.store.update(&id, MOVE_ORIGIN, |project| {
             match project.channel.as_deref().filter(|has| !has.is_empty()) {
@@ -996,7 +986,7 @@ pub async fn convert(app: &Arc<App>, id: &str, channel: &Value) -> ApiResult<Val
                 }
             }
         });
-        let (live, changed) = moved.map_err(|why| ApiError::new(StatusCode::CONFLICT, why))?;
+        let (live, changed) = moved.map_err(ApiError::conflict)?;
         if changed {
             diag::info!(
                 "channels",
@@ -1050,8 +1040,7 @@ pub(crate) async fn destination(
     };
     let found = active_channel(app, choice).await?;
     if !token_carries(app, &[key_of(&found).to_owned()]).await {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
+        return Err(ApiError::forbidden(
             "Ask an admin to give you this channel, or choose another.",
         ));
     }
@@ -1100,6 +1089,7 @@ pub async fn prepare_edit(app: &Arc<App>, id: &str, choice: Option<Value>) -> Ap
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::StatusCode;
 
     #[test]
     fn old_channel_settings_never_select_a_retired_style() {

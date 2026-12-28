@@ -83,7 +83,7 @@ fn guard(app: &App) -> ApiResult<()> {
     if may_ideas(app.store.signed.granted().as_deref()) {
         Ok(())
     } else {
-        Err(ApiError::new(StatusCode::FORBIDDEN, NO_IDEAS))
+        Err(ApiError::forbidden(NO_IDEAS))
     }
 }
 
@@ -91,7 +91,7 @@ fn guard_workspace(app: &App, workspace: &str) -> ApiResult<()> {
     if may_workspace(workspace, app.store.signed.granted().as_deref()) {
         return Ok(());
     }
-    Err(ApiError::new(StatusCode::FORBIDDEN, NOT_THEIR_IDEA))
+    Err(ApiError::forbidden(NOT_THEIR_IDEA))
 }
 
 pub(super) async fn guard_id(app: &Arc<App>, id: &str) -> ApiResult<()> {
@@ -337,7 +337,7 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> Reply {
     match (&channel, &channel_key) {
         (Some(_), Some(key)) => {
             if !channels::token_carries(&app, std::slice::from_ref(key)).await {
-                return Err(ApiError::new(StatusCode::FORBIDDEN, channels::NOT_GIVEN));
+                return Err(ApiError::forbidden(channels::NOT_GIVEN));
             }
         }
         _ => guard_workspace(&app, &workspace)?,
@@ -1310,7 +1310,7 @@ async fn send(Target(app, id): Target, request: Request) -> Reply {
                 )
                 .await
                 .map_err(failed)?;
-            return Err(ApiError::new(StatusCode::CONFLICT, said));
+            return Err(ApiError::conflict(said));
         }
     }
     let card = board::send(&app, &found, &lane, &who)
@@ -1411,7 +1411,7 @@ async fn upload(
     }
     let key = cloud::put_picture(app, &format!("edit/ideas/{id}"), bytes, &kind, extension)
         .await
-        .map_err(|error| ApiError::new(StatusCode::BAD_GATEWAY, error))?;
+        .map_err(ApiError::gateway)?;
     let named = crate::patterns::replaced(crate::re!(r"(?i)\.[a-z0-9]{2,5}$"), name, "");
     let named = crate::patterns::replaced(crate::re!(r"[^\p{L}\p{N} _-]+"), &named, " ");
     let named: String = named.trim().chars().take(80).collect();
@@ -1497,12 +1497,12 @@ async fn picture(app: &App, key: Option<&str>, url: Option<&str>) -> Reply {
             None,
         )
         .await
-        .map_err(|error| ApiError::new(StatusCode::BAD_GATEWAY, error.message()))?;
+        .map_err(|error| ApiError::gateway(error.message()))?;
     if !(200..300).contains(&answer.status) {
-        return Err(ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            format!("The board's picture: {}", answer.status),
-        ));
+        return Err(ApiError::gateway(format!(
+            "The board's picture: {}",
+            answer.status
+        )));
     }
     let kind = answer
         .headers

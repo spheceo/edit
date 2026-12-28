@@ -74,9 +74,7 @@ fn chat_key(id: &str, query: Option<&str>) -> ApiResult<String> {
 
 /// The agent edits the project: a cloud project needs this machine's lock (423 without it).
 async fn may_write(app: &Arc<App>, id: &str) -> ApiResult<()> {
-    agent::may_write(app, id)
-        .await
-        .map_err(|why| ApiError::new(StatusCode::LOCKED, why))
+    agent::may_write(app, id).await.map_err(ApiError::locked)
 }
 
 async fn status(State(app): State<Arc<App>>) -> Response {

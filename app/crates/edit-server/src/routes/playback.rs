@@ -180,10 +180,7 @@ async fn playback_file(
             )
             .await
             .ok_or_else(|| {
-                ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "smooth playback needs Edit's cloud connection",
-                )
+                ApiError::unavailable("smooth playback needs Edit's cloud connection")
             })?;
             if response.status() == StatusCode::NOT_FOUND {
                 blocking(move || playback::forget_missing(&app, &id, &key)).await?;

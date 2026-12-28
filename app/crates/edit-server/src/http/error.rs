@@ -24,6 +24,26 @@ impl ApiError {
         }
     }
 
+    pub(crate) fn conflict(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, message)
+    }
+
+    pub(crate) fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, message)
+    }
+
+    pub(crate) fn gateway(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_GATEWAY, message)
+    }
+
+    pub(crate) fn unavailable(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, message)
+    }
+
+    pub(crate) fn locked(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::LOCKED, message)
+    }
+
     pub fn plain(status: StatusCode, message: impl Into<String>) -> Self {
         Self {
             status,
@@ -38,14 +58,11 @@ impl crate::team_docs::Failure {
         match self {
             Self::Invalid(message) => bad(message),
             Self::Missing(message) => not_found(message),
-            Self::Conflict(_) => ApiError::new(
-                StatusCode::CONFLICT,
-                format!(
-                    "Someone else changed this {} at the same moment: try again.",
-                    D::PROJECT_TYPE
-                ),
-            ),
-            other => ApiError::new(StatusCode::BAD_GATEWAY, other.message()),
+            Self::Conflict(_) => ApiError::conflict(format!(
+                "Someone else changed this {} at the same moment: try again.",
+                D::PROJECT_TYPE
+            )),
+            other => ApiError::gateway(other.message()),
         }
     }
 }

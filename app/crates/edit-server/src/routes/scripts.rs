@@ -80,16 +80,13 @@ async fn attach(Target(app, id): Target, request: Request) -> Reply {
         .filter(|error| !error.is_empty());
     // One script per edit: never over one importing or already laid out (it would double the timeline).
     if app.project_scripts.working(&id) {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
+        return Err(ApiError::conflict(
             "a script is importing into this project: wait for it, or make a new project",
         ));
     }
     if let Some(live) = app.store.get(&id) {
         if project_script::laid_out(&live.project) {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "this project already has a script laid out: make a new project for another script, or Re-cut this one",
+            return Err(ApiError::conflict("this project already has a script laid out: make a new project for another script, or Re-cut this one",
             ));
         }
         let given = app.store.signed.granted();
@@ -98,10 +95,7 @@ async fn attach(Target(app, id): Target, request: Request) -> Reply {
             live.project.channel.as_deref(),
             given.as_deref(),
         ) {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                crate::kinds::CANT_MAKE,
-            ));
+            return Err(ApiError::forbidden(crate::kinds::CANT_MAKE));
         }
     }
     let parsed = preview::read(&app, &url).await.map_err(bad)?;
@@ -138,14 +132,11 @@ fn project_reply(app: &App, id: &str, live: &crate::store::Live) -> Response {
 async fn detach(Target(app, id): Target) -> Reply {
     live_or_404(&app, &id)?;
     if app.project_scripts.working(&id) {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
+        return Err(ApiError::conflict(
             "its script is importing now: wait for it (edit wait import), then detach",
         ));
     }
-    may_write(&app, &id)
-        .await?
-        .map_err(|why| ApiError::new(StatusCode::LOCKED, why))?;
+    may_write(&app, &id).await?.map_err(ApiError::locked)?;
     let worker = Arc::clone(&app);
     let project = id.clone();
     let (live, (source, blocks), scripts) = crate::routes::blocking(move || {
@@ -169,7 +160,7 @@ async fn detach(Target(app, id): Target) -> Reply {
     .await?
     .map_err(|why| {
         if why == "this project has no script to detach" {
-            ApiError::new(StatusCode::CONFLICT, why)
+            ApiError::conflict(why)
         } else {
             bad(why)
         }
@@ -232,16 +223,13 @@ fn recut_of(query: Option<&str>) -> ApiResult<bool> {
 async fn resume(Target(app, id): Target, RawQuery(query): RawQuery) -> Reply {
     let recut = recut_of(query.as_deref())?;
     live_or_404(&app, &id)?;
-    may_write(&app, &id)
-        .await?
-        .map_err(|why| ApiError::new(StatusCode::LOCKED, why))?;
+    may_write(&app, &id).await?.map_err(ApiError::locked)?;
     let live = live_or_404(&app, &id)?;
     if !recut
         && project_script::laid_out(&live.project)
         && !project_script::pending_case(&live.project)
     {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
+        return Err(ApiError::conflict(
             "this script's import finished: Re-cut to lay it out again",
         ));
     }

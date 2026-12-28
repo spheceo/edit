@@ -89,7 +89,7 @@ pub(super) fn guard(app: &App) -> ApiResult<()> {
     if may_ideas(app.store.signed.granted().as_deref()) {
         Ok(())
     } else {
-        Err(ApiError::new(StatusCode::FORBIDDEN, NO_THUMBNAILS))
+        Err(ApiError::forbidden(NO_THUMBNAILS))
     }
 }
 
@@ -100,10 +100,6 @@ pub(super) async fn guard_id(app: &Arc<App>, id: &str) -> ApiResult<()> {
 
 fn failed(error: Failure) -> ApiError {
     error.for_page::<Thumbnail>()
-}
-
-fn gateway(message: impl Into<String>) -> ApiError {
-    ApiError::new(StatusCode::BAD_GATEWAY, message)
 }
 
 /// `String(value)` as the page's own words would show it.
@@ -167,7 +163,7 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> Reply {
     if let Some(channel) = &channel {
         let key = channels::key_of(channel).to_owned();
         if !channels::token_carries(&app, std::slice::from_ref(&key)).await {
-            return Err(ApiError::new(StatusCode::FORBIDDEN, channels::NOT_GIVEN));
+            return Err(ApiError::forbidden(channels::NOT_GIVEN));
         }
     }
     let who = by(&app);
@@ -258,7 +254,7 @@ async fn font(Path(name): Path<String>) -> Reply {
 async fn openart_state(State(app): State<Arc<App>>) -> Reply {
     guard(&app)?;
     let Some(credits) = openart::total_credits(&app).await else {
-        return Err(gateway("OpenArt didn't answer."));
+        return Err(ApiError::gateway("OpenArt didn't answer."));
     };
     let list = openart::image_models(&app, None)
         .await
@@ -338,7 +334,8 @@ async fn page(Target(app, id): Target) -> Reply {
     let Some((thumb, rev)) = app.thumbnails.docs.get(&id).await.map_err(failed)? else {
         return Err(deleted());
     };
-    let mut shown = serde_json::to_value(&thumb).map_err(|error| gateway(error.to_string()))?;
+    let mut shown =
+        serde_json::to_value(&thumb).map_err(|error| ApiError::gateway(error.to_string()))?;
     // Going on a Mac that stopped renewing its lease: stopped, not "running" for good.
     if let Some(turn) = &thumb.run {
         let live = app.thumbnails.runs.live_of(&thumb.id);
@@ -346,7 +343,7 @@ async fn page(Target(app, id): Target) -> Reply {
             Some(_) => serde_json::to_value(turn),
             None => serde_json::to_value(run::stale(turn)),
         }
-        .map_err(|error| gateway(error.to_string()))?;
+        .map_err(|error| ApiError::gateway(error.to_string()))?;
         if let (Some(Value::Object(live)), Some(object)) = (live, run_value.as_object_mut()) {
             object.extend(live);
         }
@@ -579,7 +576,7 @@ async fn add_image(Target(app, id): Target, RawQuery(query): RawQuery, request: 
     let who = by(&app);
     let key = cloud::put(&app, &id, bytes.clone(), &kind, extension)
         .await
-        .map_err(gateway)?;
+        .map_err(ApiError::gateway)?;
     // The chat shows it, and Claude reads it, a moment from now: neither waits to download it again.
     if let Err(error) = assets::keep(&app.store.cache_dir(), &key, &bytes) {
         crate::diag::warn!("thumbnails", "keeping {key} here: {error}");
@@ -653,10 +650,10 @@ async fn drawing(Target(app, id): Target) -> Reply {
     }
     let (bytes, _) = render::draw(&app, &thumb.id, &thumb.design, render::Options::default())
         .await
-        .map_err(gateway)?;
+        .map_err(ApiError::gateway)?;
     let key = cloud::put(&app, &thumb.id, bytes.clone(), "image/png", "png")
         .await
-        .map_err(gateway)?;
+        .map_err(ApiError::gateway)?;
     let (before, design) = (
         thumb.render.as_ref().map(|render| render.key.clone()),
         thumb.design.clone(),

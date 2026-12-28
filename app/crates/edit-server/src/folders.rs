@@ -363,13 +363,10 @@ async fn new_folder(State(_app): State<Arc<App>>, request: Request) -> Response 
         if let Err(error) = std::fs::create_dir(&made) {
             if error.kind() == std::io::ErrorKind::AlreadyExists {
                 let folder = std::fs::metadata(&made).is_ok_and(|meta| meta.is_dir());
-                return Err(Failure::Api(ApiError::new(
-                    StatusCode::CONFLICT,
-                    format!(
-                        "There's already {} called “{name}” here",
-                        if folder { "a folder" } else { "a file" }
-                    ),
-                )));
+                return Err(Failure::Api(ApiError::conflict(format!(
+                    "There's already {} called “{name}” here",
+                    if folder { "a folder" } else { "a file" }
+                ))));
             }
             return Err(match refusal_here(&error) {
                 Some(how) => Failure::Refused(how, place),

@@ -24,7 +24,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
-use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
 use futures_util::{stream, StreamExt, TryStreamExt};
@@ -90,10 +89,9 @@ pub(crate) async fn for_channels(
 ) -> ApiResult<ByChannel> {
     let listed = crate::cloud_projects::list(app).await;
     if let Some(error) = listed.string("error") {
-        return Err(ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            format!("the projects couldn't be listed: {error}"),
-        ));
+        return Err(ApiError::gateway(format!(
+            "the projects couldn't be listed: {error}"
+        )));
     }
     let there: HashSet<String> = app
         .cloud

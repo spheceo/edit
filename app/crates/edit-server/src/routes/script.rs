@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{RawQuery, Request, State};
-use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::http::{header, HeaderMap, Method};
 use axum::response::Response;
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -358,7 +358,7 @@ async fn prepare(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> R
                 .get("sharing")
                 .is_some_and(|one| !one.is_null())
     };
-    let conflict = |message: &str| Err(ApiError::new(StatusCode::CONFLICT, message));
+    let conflict = |message: &str| Err(ApiError::conflict(message));
     if busy(&app) {
         return conflict("Work is running on this script. Try again once it's finished.");
     }

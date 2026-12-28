@@ -613,7 +613,7 @@ async fn socket(
                 text = super::streams::desktop_open(&mut requests), if requests.is_some() => {
                     if here.send(Message::Text(text.into())).await.is_err() { break; }
                 },
-                change = changes.recv() => if !matches!(change, Ok(crate::accounts::SessionChange::Renewed)) { break; },
+                _ = crate::accounts::session_changed(&mut changes) => break,
                 said = here.recv() => match said {
                     Some(Ok(Message::Text(text))) => if remote.send(Remote::Text(text.to_string().into())).await.is_err() { break; },
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => {},

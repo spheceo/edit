@@ -335,11 +335,8 @@ pub fn start(app: &Arc<App>) {
     let mut changes = app.accounts.subscribe();
     let weak = Arc::downgrade(app);
     tokio::spawn(async move {
-        while let Ok(change) = changes.recv().await {
+        while crate::accounts::session_changed(&mut changes).await {
             let Some(app) = weak.upgrade() else { return };
-            if change == crate::accounts::SessionChange::Renewed {
-                continue;
-            }
             app.tunnel.forget_callers();
             app.support.forget();
             // Another person, or nobody: this tunnel was the last one's.

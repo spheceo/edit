@@ -100,6 +100,18 @@ pub enum SessionChange {
     SignedOut,
 }
 
+/// Personal streams can survive a token renewal. A missed sign-out
+/// invalidates the old grants too. Only channel closure ends the watcher.
+pub(crate) async fn session_changed(changes: &mut broadcast::Receiver<SessionChange>) -> bool {
+    loop {
+        match changes.recv().await {
+            Ok(SessionChange::Renewed) => {}
+            Err(broadcast::error::RecvError::Closed) => return false,
+            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => return true,
+        }
+    }
+}
+
 /// Where this server signs in, and how it's started (tests point these at their own mocks).
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -2172,6 +2184,26 @@ pub fn attach(app: &Arc<crate::App>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missed_sign_out_invalidates_grants_and_the_watcher_keeps_listening() {
+        use futures_util::FutureExt as _;
+        use SessionChange::{Renewed, SignedIn, SignedOut};
+        let (send, mut changes) = broadcast::channel(2);
+        for change in [SignedOut, Renewed, Renewed] {
+            send.send(change).unwrap();
+        }
+        assert_eq!(session_changed(&mut changes).now_or_never(), Some(true));
+        assert_eq!(changes.try_recv().unwrap(), Renewed);
+        send.send(SignedIn).unwrap();
+        assert_eq!(session_changed(&mut changes).now_or_never(), Some(true));
+        assert!(changes.is_empty());
+        send.send(SignedOut).unwrap();
+        assert_eq!(session_changed(&mut changes).now_or_never(), Some(true));
+        send.send(Renewed).unwrap();
+        drop(send);
+        assert_eq!(session_changed(&mut changes).now_or_never(), Some(false));
+    }
 
     #[test]
     fn base64url_round_trips() {

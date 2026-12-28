@@ -60,14 +60,8 @@ async fn session_ended(app: Arc<App>, caller: Option<Extension<crate::tunnel::Ca
     {
         return;
     }
-    let renewed = async {
-        while matches!(
-            changes.recv().await,
-            Ok(crate::accounts::SessionChange::Renewed)
-        ) {}
-    };
     tokio::select! {
-        () = renewed => {},
+        _ = crate::accounts::session_changed(&mut changes) => {},
         () = tokio::time::sleep(Duration::from_millis(caller.expires.saturating_sub(now_ms()))) => {},
     }
 }

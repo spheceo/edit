@@ -341,7 +341,7 @@ pub async fn add_footage(
     let brought = bring(app, job, id, dir, urls, &asked.files, &mut failed)
         .await
         .map_err(|error| scripting::failed(job, dir, error, None))?;
-    let now = store::read(dir).map_err(|error| error.message)?;
+    let now = store::read(dir)?;
     let unit = if store::truthy(now.get("compilation")) {
         "Video"
     } else {
@@ -423,7 +423,7 @@ async fn bring(
     files: &[String],
     failed: &mut Vec<String>,
 ) -> Result<Vec<Piece>, String> {
-    let have = keys_in(&store::read(dir).map_err(|error| error.message)?);
+    let have = keys_in(&store::read(dir)?);
     let mut pieces = Vec::new();
     if !urls.is_empty() {
         job.stage("Looking at what was linked");
@@ -763,7 +763,7 @@ pub async fn add_videos(
         })
         .collect();
     let failed = add_all(app, job, id, dir, &pieces).await?;
-    let script = store::read(dir).map_err(|error| error.message)?;
+    let script = store::read(dir)?;
     let found = pieces
         .iter()
         .filter_map(|piece| {
@@ -823,7 +823,7 @@ async fn add_all(
     dir: &Path,
     pieces: &[Piece],
 ) -> Result<Vec<String>, String> {
-    let script = store::read(dir).map_err(|error| error.message)?;
+    let script = store::read(dir)?;
     if store::truthy(script.get("commentary")) {
         return Err("A commentary takes its videos as sources: add them under Sources.".to_owned());
     }
@@ -929,7 +929,7 @@ async fn join_on(
     let proxy = store::proxy_path(dir);
     let gate = app.ideas.downloads.gate(&proxy).lock_owned();
     let _preview = scripting::or_stopped(job, gate).await?;
-    let before = store::read(dir).map_err(|error| error.message)?;
+    let before = store::read(dir)?;
     let what = match ready {
         [one] => format!("“{}”", one.title),
         _ => format!("{} recordings", ready.len()),
@@ -964,7 +964,7 @@ async fn join_on(
         .map_or(total, |made| made.duration_ms);
     let peaks = joined_peaks(dir, &base, base_ms, ready).await;
     // Into the script as it is now: only the footage and its words are this job's to write.
-    let now = store::read(dir).map_err(|error| error.message)?;
+    let now = store::read(dir)?;
     let same = |field: &str| now.get(field) == before.get(field);
     if !same("revision")
         || !same("durationMs")
@@ -1069,7 +1069,7 @@ async fn join_on(
     let gate = app.script.save_lock(dir);
     let _held = gate.lock();
     job.check()?;
-    let current = store::read(dir).map_err(|e| e.message)?;
+    let current = store::read(dir)?;
     if current.get("revision") != before.get("revision")
         || current.get("channel") != before.get("channel")
         || store::words(&current) != store::words(&before)
@@ -1079,37 +1079,34 @@ async fn join_on(
             "The script changed before the joined footage could be saved. Ask again.".into(),
         );
     }
-    let saved = app
-        .script
-        .update(
-            dir,
-            |script| {
-                let fields = store::object(script);
-                fields.insert("parts".to_owned(), json!(parts));
-                fields.insert("words".to_owned(), json!(words));
-                fields.insert("durationMs".to_owned(), json!(duration));
-                fields.insert("originalPath".to_owned(), json!(original));
-                fields.insert("overview".to_owned(), json!(tidy::overview(&peaks, 800)));
-                fields.put_value("speakers", speakers.as_ref().cloned());
-                if !exact.is_empty() {
-                    let mut spans = fields.items("exact").to_vec();
-                    if spans.is_empty() {
-                        fields.insert("exactKeyterms".to_owned(), json!(names));
-                    }
-                    spans.append(&mut exact);
-                    fields.insert("exact".to_owned(), json!(spans));
+    let saved = app.script.update(
+        dir,
+        |script| {
+            let fields = store::object(script);
+            fields.insert("parts".to_owned(), json!(parts));
+            fields.insert("words".to_owned(), json!(words));
+            fields.insert("durationMs".to_owned(), json!(duration));
+            fields.insert("originalPath".to_owned(), json!(original));
+            fields.insert("overview".to_owned(), json!(tidy::overview(&peaks, 800)));
+            fields.put_value("speakers", speakers.as_ref().cloned());
+            if !exact.is_empty() {
+                let mut spans = fields.items("exact").to_vec();
+                if spans.is_empty() {
+                    fields.insert("exactKeyterms".to_owned(), json!(names));
                 }
-                // Not written yet: its one clip still spans the whole footage, as the import laid it out.
-                if !written {
-                    fields.insert(
-                        "clips".to_owned(),
-                        json!([{"id": crate::ids::uuid(), "startMs": 0, "endMs": duration}]),
-                    );
-                }
-            },
-            false,
-        )
-        .map_err(|error| error.message)?;
+                spans.append(&mut exact);
+                fields.insert("exact".to_owned(), json!(spans));
+            }
+            // Not written yet: its one clip still spans the whole footage, as the import laid it out.
+            if !written {
+                fields.insert(
+                    "clips".to_owned(),
+                    json!([{"id": crate::ids::uuid(), "startMs": 0, "endMs": duration}]),
+                );
+            }
+        },
+        false,
+    )?;
     if let Err(error) = std::fs::rename(&joined, &proxy) {
         // The preview stayed as it was: so does the script's footage.
         let _ = app.script.update(
@@ -1181,7 +1178,7 @@ pub(super) async fn rejoin(
 ) -> Result<(), String> {
     let Late { source, url, title } = late;
     let key = key_of(url).ok_or("The recovered recording has no link.")?;
-    let before = store::read(dir).map_err(|e| e.message)?;
+    let before = store::read(dir)?;
     crate::reject_if(store::written(&before), "The script has been written.")?;
     if place_of(&before, &key).is_some() {
         return Ok(());
@@ -1198,7 +1195,7 @@ pub(super) async fn rejoin(
     };
     let ready = prepare(app, job, dir, &piece, &[]).await?;
     job.check()?;
-    let fresh = store::read(dir).map_err(|e| e.message)?;
+    let fresh = store::read(dir)?;
     if store::written(&fresh) || fresh.get("revision") != before.get("revision") {
         return Err("The script changed while its footage was coming in.".into());
     }

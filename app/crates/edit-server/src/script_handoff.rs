@@ -386,9 +386,7 @@ pub async fn list(app: &Arc<App>) -> Result<Vec<Value>, String> {
         return Err("script mode's scripts need Edit's cloud (the relay token)".to_owned());
     }
     let data = crate::script::data_of(app);
-    let rows = crate::script::cloud::cloud_scripts(app, &data)
-        .await
-        .map_err(|problem| problem.message)?;
+    let rows = crate::script::cloud::cloud_scripts(app, &data).await?;
     let made = imports(app.store.home());
     let gone = crate::script::cloud::being_deleted(&data);
     let mut out: Vec<Value> = rows
@@ -481,8 +479,7 @@ pub async fn fetch_script(app: &App, id: &str) -> Result<Value, String> {
         "scripts:getScript",
         json!({"scriptId": id}),
     )
-    .await
-    .map_err(|problem| problem.message)?
+    .await?
     {
         crate::script::cloud::Answer::Ok(row) => row,
         crate::script::cloud::Answer::Refused { code, .. } => {
@@ -493,8 +490,7 @@ pub async fn fetch_script(app: &App, id: &str) -> Result<Value, String> {
         .string("bodyKey")
         .ok_or("no such script in script mode's cloud")?;
     let bytes = crate::script::cloud::get_bytes(app, key)
-        .await
-        .map_err(|e| e.message)?
+        .await?
         .ok_or("The script didn't download (HTTP 404)")?;
     serde_json::from_slice(&bytes).map_err(|_| "The script in the cloud isn't readable".to_owned())
 }
@@ -679,11 +675,7 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
         .or_else(|| given.nonempty("channel"))
         .map(str::to_owned);
     let channel = match &channel_key {
-        Some(key) => Some(
-            crate::channels::read(app, key)
-                .await
-                .map_err(|error| error.message)?,
-        ),
+        Some(key) => Some(crate::channels::read(app, key).await?),
         None => None,
     };
     let style = match &channel {
@@ -710,7 +702,7 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
             }
             match crate::script::exact::refine(app, &dir).await {
                 Err(error) if crate::script::exact::waits(app, id) => return Err(error),
-                Ok(()) => given = store::read(&dir).map_err(|e| e.message)?,
+                Ok(()) => given = store::read(&dir)?,
                 Err(error) => diag::warn!("script", "{id}: starting with rough words: {error}"),
             }
         }
@@ -776,8 +768,7 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
         carry_names(&maker, &script, &project);
         Ok(project)
     })
-    .await
-    .map_err(|error| error.message)??;
+    .await??;
     crate::script::sync::link(app, id, &project, &given);
     crate::project_script::start(app, &project, false);
     let mut made = imports(app.store.home());

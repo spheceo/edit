@@ -102,7 +102,7 @@ impl Task {
                 cost,
                 review,
             } => {
-                let saved = store::read(dir).map_err(|e| e.message)?;
+                let saved = store::read(dir)?;
                 match exact::resume_cut(app, dir, &saved, &job).await {
                     Ok(Some(said)) => report.push_str(&format!("\n\n{said}")),
                     Ok(None) => {}
@@ -124,7 +124,7 @@ impl Task {
                 }
                 checkpoint(
                     &job,
-                    &store::read(dir).map_err(|e| e.message)?,
+                    &store::read(dir)?,
                     Some(Self::Fresh {
                         report: report.clone(),
                         cost,
@@ -236,7 +236,7 @@ pub(crate) fn start(app: &Arc<App>, id: &str, task: Task) -> Result<Value, Strin
 
 fn launch(app: &Arc<App>, id: &str, script: &Value, saved: Kept) -> Result<Value, String> {
     let data = super::data_of(app);
-    let dir = store::script_dir(&data, id).map_err(|e| e.message)?;
+    let dir = store::script_dir(&data, id)?;
     let (doing, which, owned) = (app.clone(), id.to_owned(), data.clone());
     let work = saved.task.work();
     let resumed = saved.attempts > 0;
@@ -256,10 +256,7 @@ fn launch(app: &Arc<App>, id: &str, script: &Value, saved: Kept) -> Result<Value
                     return Err("The script is open elsewhere. Finish the work there.".into());
                 }
                 job.check()?;
-                let current = doing
-                    .script
-                    .read_for(&doing, &owned, &which)
-                    .map_err(|e| e.message)?;
+                let current = doing.script.read_for(&doing, &owned, &which)?;
                 if !saved.valid(&current, now_ms()) || doing.script.importing(&which) {
                     return Err(CHANGED.into());
                 }
@@ -348,7 +345,7 @@ pub(crate) fn stop(app: &App, id: &str) -> Result<bool, String> {
         app.script.jobs.stop(id)?;
     } else if pending {
         let data = super::data_of(app);
-        let dir = store::script_dir(&data, id).map_err(|e| e.message)?;
+        let dir = store::script_dir(&data, id)?;
         let path = dir.join("build.json");
         let status = json!({"running":false,"stage":"Stopped","error":super::jobs::STOPPED,"finishedAt":now_ms()});
         crate::files::write_atomic(&path, status.to_string().as_bytes())
@@ -372,11 +369,8 @@ pub(super) fn legacy(app: &Arc<App>, listed: crate::jobs::Job) -> Result<(), Str
         return Err(CHANGED.into());
     }
     let data = super::data_of(app);
-    let script = app
-        .script
-        .read_for(app, &data, id)
-        .map_err(|error| error.message)?;
-    let dir = store::script_dir(&data, id).map_err(|error| error.message)?;
+    let script = app.script.read_for(app, &data, id)?;
+    let dir = store::script_dir(&data, id)?;
     if app.script.jobs.running(id) || app.script.importing(id) {
         return Err(CHANGED.into());
     }

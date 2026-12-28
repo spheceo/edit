@@ -1165,8 +1165,7 @@ pub async fn other_channels(
             .collect::<Vec<_>>()
     };
     let others: Vec<Value> = crate::channels::list(app, false)
-        .await
-        .map_err(|error| error.message)?
+        .await?
         .into_iter()
         .filter(|one| one.text("key") != mine)
         .collect();

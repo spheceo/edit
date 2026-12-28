@@ -79,6 +79,12 @@ pub struct Problem {
     pub gone: bool,
 }
 
+impl From<Problem> for String {
+    fn from(problem: Problem) -> Self {
+        problem.message
+    }
+}
+
 impl Problem {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
@@ -881,9 +887,7 @@ pub async fn remove_under(app: &App, prefix: &str, keys: &[String]) -> Result<us
             None => json!({"prefix": prefix}),
             Some(cursor) => json!({"prefix": prefix, "cursor": cursor}),
         };
-        let answer = call(app, "r2/list", &body)
-            .await
-            .map_err(|problem| problem.message)?;
+        let answer = call(app, "r2/list", &body).await?;
         for object in answer.items("objects") {
             let key = object.text("key");
             if key.starts_with(prefix) && !found.iter().any(|one| one == key) {

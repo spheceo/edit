@@ -1133,7 +1133,7 @@ pub fn report(chosen: &Chosen, added: &HashMap<String, links::Added>, failed: &[
 /// and a row in the job table until it ends. The request is said in the chat by its caller.
 pub fn start(app: &Arc<App>, id: &str, asked: &Message, build: bool) -> Result<Value, String> {
     let data = super::data_of(app);
-    let dir = store::script_dir(&data, id).map_err(|error| error.message)?;
+    let dir = store::script_dir(&data, id)?;
     if app.script.jobs.running(id) {
         return Err("Claude is already writing this script.".to_owned());
     }
@@ -1216,7 +1216,7 @@ fn launch(app: &Arc<App>, id: &str, dir: &Path, title: &str) -> Result<Value, St
 async fn run(app: &Arc<App>, job: &Job, id: &str, dir: &Path) -> Outcome {
     let key = crate::jobs::key_of(KIND, id, "");
     let mut hunting = kept(dir).ok_or_else(|| "The footage search's notes are gone.".to_owned())?;
-    let script = store::read(dir).map_err(|error| error.message)?;
+    let script = store::read(dir)?;
     let plan = match hunting.plan.clone() {
         Some(plan) => plan,
         None => {

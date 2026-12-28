@@ -386,7 +386,7 @@ pub(super) async fn manual(
     dir: &Path,
     job: &super::jobs::Job,
 ) -> super::jobs::Outcome {
-    let script = store::read(dir).map_err(|e| e.message)?;
+    let script = store::read(dir)?;
     if !store::truthy(script.get("rough")) && !store::truthy(script.get("captions")) {
         return Err(
             "Only footage with rough words (YouTube's captions or Apple's) needs hearing exactly."
@@ -652,7 +652,7 @@ pub(super) async fn refine_with(
         Some(job) => scripting::or_stopped(job, gate.lock()).await?,
         None => gate.lock().await,
     };
-    let script = store::read(dir).map_err(|e| e.message)?;
+    let script = store::read(dir)?;
     if build
         .as_ref()
         .is_some_and(|b| script.get("revision") != Some(&b.revision))
@@ -835,8 +835,7 @@ async fn run(
     let clips = super::edits::check_clips(
         store::clips(&changed).to_vec(),
         changed.number_or_zero("durationMs"),
-    )
-    .map_err(|e| e.message)?;
+    )?;
     let mut exact = changed.items("exact").to_vec();
     let kept = changed.array("exactKeyterms");
     let shared = terms
@@ -859,7 +858,7 @@ async fn run(
     // Hold only for local persistence. Never block a correction on transcription.
     let gate = app.script.save_lock(dir);
     let _save = gate.lock();
-    let fresh = store::read(dir).map_err(|e| e.message)?;
+    let fresh = store::read(dir)?;
     if let Some(job) = job {
         job.check()?;
     }
@@ -869,31 +868,28 @@ async fn run(
     {
         return Err(CHANGED.into());
     }
-    let saved = app
-        .script
-        .update(
-            dir,
-            |kept| {
-                let fields = store::object(kept);
-                fields.insert("exact".into(), Value::Array(exact));
-                fields.insert("exactKeyterms".into(), json!(shared));
-                fields.insert("words".into(), json!(store::words(&changed)));
-                fields.insert("clips".into(), Value::Array(clips));
-                if let Some(labels) = changed.object("speakers") {
-                    let saved = fields.entry("speakers").or_insert_with(|| json!({}));
-                    for (id, label) in labels {
-                        store::object(saved)
-                            .entry(id.clone())
-                            .or_insert_with(|| label.clone());
-                    }
+    let saved = app.script.update(
+        dir,
+        |kept| {
+            let fields = store::object(kept);
+            fields.insert("exact".into(), Value::Array(exact));
+            fields.insert("exactKeyterms".into(), json!(shared));
+            fields.insert("words".into(), json!(store::words(&changed)));
+            fields.insert("clips".into(), Value::Array(clips));
+            if let Some(labels) = changed.object("speakers") {
+                let saved = fields.entry("speakers").or_insert_with(|| json!({}));
+                for (id, label) in labels {
+                    store::object(saved)
+                        .entry(id.clone())
+                        .or_insert_with(|| label.clone());
                 }
-                if is_build {
-                    super::audit::with_mute_notes(kept);
-                }
-            },
-            false,
-        )
-        .map_err(|e| e.message)?;
+            }
+            if is_build {
+                super::audit::with_mute_notes(kept);
+            }
+        },
+        false,
+    )?;
     super::versions::keep(dir, super::versions::Author::Claude, &fresh, &saved);
     if let Some(job) = job {
         super::recovery::checkpoint(job, &saved, None);

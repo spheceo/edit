@@ -837,9 +837,7 @@ async fn shared_original(
     tokio::fs::create_dir_all(dir)
         .await
         .map_err(|error| error.to_string())?;
-    let url = crate::script::cloud::presign(app, original, "GET")
-        .await
-        .map_err(|problem| problem.message)?;
+    let url = crate::script::cloud::presign(app, original, "GET").await?;
     let answer = app
         .relay
         .http()

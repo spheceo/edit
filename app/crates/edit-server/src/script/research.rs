@@ -499,8 +499,8 @@ pub fn line(found: &Value) -> String {
 /// Looks for the case's news again: never fails on what it can't find (the research says why); the producer's own
 /// notes stay first.
 pub async fn again(app: &App, data: &Path, id: &str) -> Result<Value, String> {
-    let dir = store::script_dir(data, id).map_err(|error| error.message)?;
-    let script = store::read(&dir).map_err(|error| error.message)?;
+    let dir = store::script_dir(data, id)?;
+    let script = store::read(&dir)?;
     if store::words(&script).is_empty() {
         return Err("Transcribe the footage before researching it.".to_owned());
     }

@@ -166,10 +166,7 @@ fn save(
     {
         return Err(CHANGED.into());
     }
-    let after = app
-        .script
-        .update(dir, change, false)
-        .map_err(|error| error.message)?;
+    let after = app.script.update(dir, change, false)?;
     versions::keep(dir, versions::Author::Claude, &before, &after);
     Ok((before, after))
 }
@@ -392,16 +389,13 @@ async fn build_once(
     let mut script = style_named(app, dir, read(dir)?, note)?;
     let kind = asked.kind.as_deref().unwrap_or_default();
     if !kind.is_empty() && kind != script.text("kind") && !super::can::is_channel_script(&script) {
-        script = app
-            .script
-            .update(
-                dir,
-                |now| {
-                    store::object(now).insert("kind".to_owned(), json!(kind));
-                },
-                true,
-            )
-            .map_err(|error| error.message)?;
+        script = app.script.update(
+            dir,
+            |now| {
+                store::object(now).insert("kind".to_owned(), json!(kind));
+            },
+            true,
+        )?;
     }
     crate::clean::prepare::script(app, dir, &script, job.flag());
     let script = named_voices(app, dir, script, job).await?;
@@ -685,22 +679,19 @@ async fn settle(
             }
         }
     }
-    let script = app
-        .script
-        .update(
-            dir,
-            |script| {
-                let mut blockers = ready::left(script);
-                if let Some(why) = &unread {
-                    blockers.push(ready::unread(&format!(
-                        "The final read didn't finish: {why}"
-                    )));
-                }
-                ready::set(script, blockers, false);
-            },
-            true,
-        )
-        .map_err(|error| error.message)?;
+    let script = app.script.update(
+        dir,
+        |script| {
+            let mut blockers = ready::left(script);
+            if let Some(why) = &unread {
+                blockers.push(ready::unread(&format!(
+                    "The final read didn't finish: {why}"
+                )));
+            }
+            ready::set(script, blockers, false);
+        },
+        true,
+    )?;
     let open: Vec<String> = ready::standing(&script)
         .iter()
         .map(|one| one.text("reason").to_owned())

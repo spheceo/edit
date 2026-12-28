@@ -796,8 +796,7 @@ pub async fn review_found(
                 &origin_import,
             )
         })
-        .await
-        .map_err(|error| error.message)??;
+        .await??;
         let Some(media_id) = imported.added.first().cloned() else {
             return Err(format!(
                 "couldn't add it to the media bin: {:?}",

@@ -186,8 +186,7 @@ async fn call(
             session.reading(Read::Other)?;
             let (app, args, id) = (Arc::clone(app), args.clone(), session.id.clone());
             crate::routes::blocking(move || other_projects::answer(&app, &args, &id, Asker::Script))
-                .await
-                .map_err(|error| error.message)??
+                .await??
         }
         "pull_feedback" => {
             session.reading(Read::Notes)?;
@@ -446,7 +445,7 @@ async fn find_images(app: &App, session: &Session, args: &Value) -> Result<Vec<V
 
 async fn pull_feedback(app: &App, session: &Session) -> Result<String, String> {
     let (data, id) = (session.data.as_path(), session.id.as_str());
-    let script = store::read(&session.dir()?).map_err(|error| error.message)?;
+    let script = store::read(&session.dir()?)?;
     let Some(review) = script.get("review").filter(|review| review.is_object()) else {
         return Ok("This script hasn't been shared for review, so there's no feedback on a review link. Say so.".to_owned());
     };
@@ -520,7 +519,7 @@ async fn pull_feedback(app: &App, session: &Session) -> Result<String, String> {
 /// The review's notes already fixed, each with what was done for it: read back, taking nothing.
 async fn done_feedback(app: &App, session: &Session) -> Result<String, String> {
     let (data, id) = (session.data.as_path(), session.id.as_str());
-    let script = store::read(&session.dir()?).map_err(|error| error.message)?;
+    let script = store::read(&session.dir()?)?;
     if !script.get("review").is_some_and(Value::is_object) {
         return Ok(
             "This script hasn't been shared for review, so no review notes were fixed on it."

@@ -156,8 +156,8 @@ pub async fn export_doc(
     draft: bool,
     docx: &str,
 ) -> Result<Value, String> {
-    let dir = store::script_dir(data, id).map_err(|error| error.message)?;
-    let script = store::read(&dir).map_err(|error| error.message)?;
+    let dir = store::script_dir(data, id)?;
+    let script = store::read(&dir)?;
     let title = script.text("title").to_owned();
     let docx = base64::engine::general_purpose::STANDARD
         .decode(docx.trim())
@@ -228,8 +228,7 @@ pub async fn export_doc(
                             );
                         },
                         false,
-                    )
-                    .map_err(|error| error.message)?;
+                    )?;
             }
             Ok(doc)
         }

@@ -704,7 +704,7 @@ fn changed(script: &Value, link: &Value) -> bool {
 // racing the read is detected inside the project's own write lock.
 fn reconcile(app: &App, id: &str) -> Result<Option<Narration>, String> {
     let mut speech = Narration::default();
-    let dir = store::script_dir(&super::data_of(app), id).map_err(|e| e.message)?;
+    let dir = store::script_dir(&super::data_of(app), id)?;
     let gate = app.script.save_lock(&dir);
     let _held = gate.lock();
     let Ok(script) = app.script.read_for(app, &super::data_of(app), id) else {
@@ -735,8 +735,7 @@ fn reconcile(app: &App, id: &str) -> Result<Option<Narration>, String> {
     super::edits::check_clips(
         store::clips(&script).to_vec(),
         script.number_or_zero("durationMs"),
-    )
-    .map_err(|e| e.message)?;
+    )?;
     let mut project_rev = live.rev;
     let mut next = script.clone();
     let mut agreed = link.clone();
@@ -768,10 +767,7 @@ fn reconcile(app: &App, id: &str) -> Result<Option<Narration>, String> {
         let mut current = live.project.clone();
         let mut probe = (*current).clone();
         if edited || comments(&mut probe, &next) {
-            app.script
-                .locks
-                .may_write(id, &app.script.timing())
-                .map_err(|e| e.message)?;
+            app.script.locks.may_write(id, &app.script.timing())?;
             let saved = app
                 .store
                 .update(project, "script", |p| {
@@ -799,20 +795,17 @@ fn reconcile(app: &App, id: &str) -> Result<Option<Narration>, String> {
         {
             return Ok(None);
         }
-        let saved = app
-            .script
-            .update(
-                &dir,
-                |s| {
-                    let fields = store::object(s);
-                    fields.insert("edit".into(), agreed);
-                    if moved {
-                        fields.insert("clips".into(), json!(store::clips(&next)));
-                    }
-                },
-                !moved,
-            )
-            .map_err(|e| e.message)?;
+        let saved = app.script.update(
+            &dir,
+            |s| {
+                let fields = store::object(s);
+                fields.insert("edit".into(), agreed);
+                if moved {
+                    fields.insert("clips".into(), json!(store::clips(&next)));
+                }
+            },
+            !moved,
+        )?;
         if moved {
             versions::keep(&dir, versions::Author::Edit, &script, &saved);
         }
@@ -860,7 +853,7 @@ fn adopt(app: &App, project: &str, id: &str) -> Result<(), String> {
         return Ok(());
     }
     let data = super::data_of(app);
-    let dir = store::script_dir(&data, id).map_err(|e| e.message)?;
+    let dir = store::script_dir(&data, id)?;
     let gate = app.script.save_lock(&dir);
     let _held = gate.lock();
     let Ok(script) = app.script.read_for(app, &data, id) else {
@@ -881,10 +874,7 @@ fn adopt(app: &App, project: &str, id: &str) -> Result<(), String> {
     if !same_blocks(blocks(&live.project), &parsed.blocks) {
         return Ok(());
     }
-    app.script
-        .locks
-        .may_write(id, &app.script.timing())
-        .map_err(|e| e.message)?;
+    app.script.locks.may_write(id, &app.script.timing())?;
     let mut current = live.project;
     if blocks(&current).iter().all(|b| origin(b).is_none()) {
         current = app
@@ -913,15 +903,13 @@ fn adopt(app: &App, project: &str, id: &str) -> Result<(), String> {
         return Ok(());
     }
     let agreed = baseline(project, &script, Some(&current));
-    app.script
-        .update(
-            &dir,
-            |s| {
-                store::object(s).insert("edit".into(), agreed);
-            },
-            true,
-        )
-        .map_err(|e| e.message)?;
+    app.script.update(
+        &dir,
+        |s| {
+            store::object(s).insert("edit".into(), agreed);
+        },
+        true,
+    )?;
     Ok(())
 }
 

@@ -163,14 +163,14 @@ struct Weighed {
 
 /// Weighs script `id`'s footage here: `free` and `edit cache` go by the same answer.
 fn weigh(app: &App, data: &Path, id: &str, now: u64, idle: u64) -> Result<Weighed, String> {
-    let dir = store::script_dir(data, id).map_err(|error| error.message)?;
+    let dir = store::script_dir(data, id)?;
     let names = footage_files(&dir, false);
     if names.is_empty() {
         return Ok(Weighed::default());
     }
     let row = match app.script.lists.row_of(&dir) {
         Some(row) => row,
-        None => store::read(&dir).map_err(|error| error.message)?,
+        None => store::read(&dir)?,
     };
     let updated = row.number_or_zero("updatedAt") as u64;
     let mut out = Weighed {
@@ -299,7 +299,7 @@ fn let_go(
 ) -> Result<Weighed, String> {
     let mut weighed = weigh(app, data, id, now, idle)?;
     if let Some(whole) = whole {
-        let dir = store::script_dir(data, id).map_err(|error| error.message)?;
+        let dir = store::script_dir(data, id)?;
         weighed
             .leaving
             .retain(|name| whole.contains(&dir.join(name)));
@@ -313,9 +313,9 @@ fn let_go(
     if weighed.leaving.is_empty() {
         return Ok(weighed);
     }
-    let dir = store::script_dir(data, id).map_err(|error| error.message)?;
+    let dir = store::script_dir(data, id)?;
     // The cloud's copy must be of a script that reads here, and nothing may have started on it meanwhile.
-    store::read(&dir).map_err(|error| error.message)?;
+    store::read(&dir)?;
     if busy(app, id) {
         weighed.leaving.clear();
         weighed.leaving_bytes = 0;
@@ -561,8 +561,8 @@ fn making_beside(proxy: &Path) -> PathBuf {
 /// Only invoked for an absent preview, never on a timeout or sign-in error.
 /// A path sent by another computer is usable only inside this script's own folder.
 pub(crate) async fn remake_preview(app: &Arc<App>, data: &Path, id: &str) -> Result<(), String> {
-    let dir = store::script_dir(data, id).map_err(|e| e.message)?;
-    let script = app.script.read_for(app, data, id).map_err(|e| e.message)?;
+    let dir = store::script_dir(data, id)?;
+    let script = app.script.read_for(app, data, id)?;
     let proxy = store::proxy_path(&dir);
     let _pins = crate::file_pins::pin([&dir]);
     if proxy.is_file() {
@@ -596,7 +596,7 @@ pub(crate) async fn remake_preview(app: &Arc<App>, data: &Path, id: &str) -> Res
                 duration,
             ));
         }
-        if store::read(&dir).map_err(|e| e.message)? != script {
+        if store::read(&dir)? != script {
             return Err("the script changed while its preview was being made".into());
         }
         partial
@@ -616,12 +616,12 @@ pub async fn recordings(
     id: &str,
     job: Option<&jobs::Job>,
 ) -> Result<Vec<String>, String> {
-    let dir = store::script_dir(data, id).map_err(|error| error.message)?;
+    let dir = store::script_dir(data, id)?;
     let (script, went) = {
         let dir = dir.clone();
         crate::blocking(move || (store::read(&dir), archive::away(&dir))).await?
     };
-    let script = script.map_err(|error| error.message)?;
+    let script = script?;
     let title = script.text("title").to_owned();
     let mut missing = Vec::new();
     // The recording itself, as the import kept it (its path as the Mac that imported it wrote it).
@@ -684,7 +684,7 @@ pub async fn preview_here(
     job: Option<&jobs::Job>,
     must: bool,
 ) -> Result<PathBuf, String> {
-    let dir = store::script_dir(data, id).map_err(|error| error.message)?;
+    let dir = store::script_dir(data, id)?;
     let proxy = store::proxy_path(&dir);
     if proxy.is_file() {
         return Ok(proxy);
@@ -770,7 +770,7 @@ pub async fn come_back(
     away: &archive::Away,
     must: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<archive::Gone>, String> {
-    let dir = store::script_dir(data, id).map_err(|error| error.message)?;
+    let dir = store::script_dir(data, id)?;
     let proxy = store::proxy_path(&dir);
     let _pins = crate::file_pins::pin([&dir]);
     let fresh = !proxy.is_file()
@@ -895,7 +895,7 @@ async fn planned(
 ) -> Result<Vec<Plan>, String> {
     let (dir, links) = (dir.to_path_buf(), links.clone());
     crate::blocking(move || {
-        let mut script = store::read(&dir).map_err(|error| error.message)?;
+        let mut script = store::read(&dir)?;
         take_links(&mut script, &links.into_iter().collect::<Vec<_>>());
         Ok(plans_of(&script, &dir))
     })

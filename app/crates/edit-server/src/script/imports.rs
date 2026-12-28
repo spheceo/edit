@@ -1085,7 +1085,7 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
 /// Starts script `id`'s import again (or puts it in line) when it's still importing and wasn't stopped.
 pub fn carry_on(app: &Arc<App>, id: &str) -> Result<(), String> {
     let data = super::data_of(app);
-    let dir = store::script_dir(&data, id).map_err(|error| error.message)?;
+    let dir = store::script_dir(&data, id)?;
     let script = store::read(&dir).map_err(|_| "the script is gone".to_owned())?;
     if store::truthy(script.get("stoppedAt")) && script.text("status") != "processing" {
         return Err("it was stopped".to_owned());

@@ -797,8 +797,8 @@ async fn poll_lately(app: &App, data: &Path) {
 /// A script's review as the page shows it: its notes, its blocks as shared, its approval.
 pub async fn review_state(app: &App, data: &Path, id: &str) -> Result<Value, String> {
     poll_lately(app, data).await;
-    let dir = store::script_dir(data, id).map_err(|error| error.message)?;
-    let script = store::read(&dir).map_err(|error| error.message)?;
+    let dir = store::script_dir(data, id)?;
+    let script = store::read(&dir)?;
     let page = sheet(data, id);
     Ok(json!({
         "notes": page.notes,
@@ -809,8 +809,8 @@ pub async fn review_state(app: &App, data: &Path, id: &str) -> Result<Value, Str
 
 /// Approves the script's latest shared version: the link takes no more notes; every note stays.
 pub async fn approve(app: &App, data: &Path, id: &str) -> Result<Value, String> {
-    let dir = store::script_dir(data, id).map_err(|error| error.message)?;
-    let script = store::read(&dir).map_err(|error| error.message)?;
+    let dir = store::script_dir(data, id)?;
+    let script = store::read(&dir)?;
     let version = script
         .get("review")
         .and_then(|review| review.get("version"))
@@ -938,8 +938,8 @@ pub async fn add_note(
     if text.is_empty() && intent != Some("suggestion") {
         return Err("Write the note first.".to_owned());
     }
-    let dir = store::script_dir(data, id).map_err(|error| error.message)?;
-    let script = store::read(&dir).map_err(|error| error.message)?;
+    let dir = store::script_dir(data, id)?;
+    let script = store::read(&dir)?;
     let link = script
         .get("review")
         .filter(|one| one.is_object())
@@ -1534,8 +1534,8 @@ pub async fn compress(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, St
             "Claude is still working on this script. Make it v1 when that's done.".to_owned(),
         );
     }
-    let dir = store::script_dir(data, id).map_err(|error| error.message)?;
-    let script = store::read(&dir).map_err(|error| error.message)?;
+    let dir = store::script_dir(data, id)?;
+    let script = store::read(&dir)?;
     let link = script
         .get("review")
         .filter(|one| one.is_object())
@@ -1552,8 +1552,7 @@ pub async fn compress(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, St
         script.to_string().into_bytes(),
         "application/json",
     )
-    .await
-    .map_err(|problem| problem.message)?;
+    .await?;
     let meta = meta_of(app, data, id, &script, &found, false)
         .await
         .map_err(|stopped| stopped.message())?;
@@ -1586,21 +1585,18 @@ pub async fn compress(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, St
         link.text("url")
     );
     let revision = script.get("revision").cloned().unwrap_or(json!(1));
-    let now = app
-        .script
-        .update(
-            &dir,
-            |kept| {
-                let mut review = link.clone();
-                let fields = store::object(&mut review);
-                fields.insert("version".to_owned(), json!(1));
-                fields.insert("revision".to_owned(), revision);
-                fields.insert("sharedAt".to_owned(), json!(now_ms()));
-                store::object(kept).insert("review".to_owned(), review);
-            },
-            true,
-        )
-        .map_err(|error| error.message)?;
+    let now = app.script.update(
+        &dir,
+        |kept| {
+            let mut review = link.clone();
+            let fields = store::object(&mut review);
+            fields.insert("version".to_owned(), json!(1));
+            fields.insert("revision".to_owned(), revision);
+            fields.insert("sharedAt".to_owned(), json!(now_ms()));
+            store::object(kept).insert("review".to_owned(), review);
+        },
+        true,
+    )?;
     app.script.reviews.shares.lock().insert(
         id.to_owned(),
         Share::Ended(Arc::new(Ended {
@@ -1628,9 +1624,8 @@ pub async fn remove_link(app: &Arc<App>, data: &Path, id: &str) -> Result<Value,
             "Claude is still working on this script. Delete the link when that's done.".to_owned(),
         );
     }
-    let dir = store::script_dir(data, id).map_err(|error| error.message)?;
-    let link = store::read(&dir)
-        .map_err(|error| error.message)?
+    let dir = store::script_dir(data, id)?;
+    let link = store::read(&dir)?
         .get("review")
         .filter(|one| one.is_object())
         .cloned()
@@ -1648,16 +1643,13 @@ pub async fn remove_link(app: &Arc<App>, data: &Path, id: &str) -> Result<Value,
     let deleted = cloud::remove_under(app, &format!("{SCRIPT_KEYS}reviews/{id}/"), &keys)
         .await
         .unwrap_or(0);
-    let now = app
-        .script
-        .update(
-            &dir,
-            |kept| {
-                store::object(kept).remove("review");
-            },
-            true,
-        )
-        .map_err(|error| error.message)?;
+    let now = app.script.update(
+        &dir,
+        |kept| {
+            store::object(kept).remove("review");
+        },
+        true,
+    )?;
     let _ = std::fs::remove_file(dir.join(SHARED_TEXT));
     let review = link.text("reviewId").to_owned();
     change(data, |known| {

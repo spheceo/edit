@@ -114,11 +114,8 @@ async fn revise_route(Target(app, id): Target, bytes: Bytes) -> Response {
 
 fn script_of(app: &App, id: &str) -> Result<(PathBuf, PathBuf, Value), String> {
     let data = crate::script::data_of(app);
-    let script = app
-        .script
-        .read_for(app, &data, id)
-        .map_err(|error| error.message)?;
-    let dir = store::script_dir(&data, id).map_err(|error| error.message)?;
+    let script = app.script.read_for(app, &data, id)?;
+    let dir = store::script_dir(&data, id)?;
     Ok((data, dir, script))
 }
 

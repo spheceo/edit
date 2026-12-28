@@ -430,8 +430,8 @@ fn read(app: &App, one: &Other, asker: Asker, room: Room) -> Result<String, Stri
         return Ok(format!("{head}\n\n{chat}{clips}"));
     }
     let data = crate::script::data_of(app);
-    let dir = store::script_dir(&data, &one.id).map_err(|error| error.message)?;
-    let script = store::read(&dir).map_err(|error| error.message)?;
+    let dir = store::script_dir(&data, &one.id)?;
+    let script = store::read(&dir)?;
     can::require_script(&script, &app.store.signed.snapshot())?;
     Ok(format!(
         "{head}\n\n{}\n\n{}",

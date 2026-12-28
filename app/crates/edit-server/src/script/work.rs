@@ -28,8 +28,8 @@ const UPLOAD_KEPT_MS: u64 = 2 * 24 * 3_600_000;
 
 pub(super) fn script_of(app: &App, id: &str) -> Result<(PathBuf, PathBuf, Value), String> {
     let data = super::data_of(app);
-    let dir = store::script_dir(&data, id).map_err(|error| error.message)?;
-    let script = store::read(&dir).map_err(|error| error.message)?;
+    let dir = store::script_dir(&data, id)?;
+    let script = store::read(&dir)?;
     Ok((data, dir, script))
 }
 
@@ -181,7 +181,7 @@ pub(super) async fn complete_now(
     id: &str,
     dir: &Path,
 ) -> Result<(String, f64), String> {
-    let script = store::read(dir).map_err(|error| error.message)?;
+    let script = store::read(dir)?;
     if script.text("status") != "ready" {
         return Err("Finish or retry the import before completing its transcription.".to_owned());
     }
@@ -355,7 +355,7 @@ pub(super) async fn complete_now(
     job.check()?;
     let gate = app.script.save_lock(dir);
     let _held = gate.lock();
-    let fresh = store::read(dir).map_err(|error| error.message)?;
+    let fresh = store::read(dir)?;
     if fresh.value_or_null("revision") != revision
         || store::words(&fresh) != store::words(&script)
         || fresh.get("channel") != script.get("channel")
@@ -363,24 +363,21 @@ pub(super) async fn complete_now(
         return Err("The project changed during transcription. The transcripts are saved; complete transcription again to apply them.".to_owned());
     }
     let count = words.len();
-    let saved = app
-        .script
-        .update(
-            dir,
-            |kept| {
-                let fields = store::object(kept);
-                fields.insert("words".to_owned(), json!(words));
-                if before == 0 {
-                    for key in ["speakers", "suspects", "notes"] {
-                        fields.put_value(key, checked.get(key).cloned());
-                    }
-                    fields.remove("rough");
-                    fields.remove("exact");
+    let saved = app.script.update(
+        dir,
+        |kept| {
+            let fields = store::object(kept);
+            fields.insert("words".to_owned(), json!(words));
+            if before == 0 {
+                for key in ["speakers", "suspects", "notes"] {
+                    fields.put_value(key, checked.get(key).cloned());
                 }
-            },
-            false,
-        )
-        .map_err(|error| error.message)?;
+                fields.remove("rough");
+                fields.remove("exact");
+            }
+        },
+        false,
+    )?;
     versions::keep(dir, versions::Author::Claude, &fresh, &saved);
     Ok((
         format!(
@@ -415,7 +412,7 @@ pub(super) async fn speakers_now(
     job: Job,
     dir: &Path,
 ) -> Result<(String, f64), String> {
-    let script = store::read(dir).map_err(|error| error.message)?;
+    let script = store::read(dir)?;
     let revision = script.value_or_null("revision");
     job.stage("Reading who says each line");
     let mut checked = script.clone();
@@ -471,27 +468,24 @@ pub(super) async fn speakers_now(
     job.check()?;
     let gate = app.script.save_lock(dir);
     let _held = gate.lock();
-    let fresh = store::read(dir).map_err(|e| e.message)?;
+    let fresh = store::read(dir)?;
     if fresh.value_or_null("revision") != revision
         || store::words(&fresh) != store::words(&script)
         || fresh.get("channel") != script.get("channel")
     {
         return Err("The script changed while checking speakers. Retry to apply them.".into());
     }
-    let saved = app
-        .script
-        .update(
-            dir,
-            |kept| {
-                for field in ["words", "speakers", "notes", "suspects"] {
-                    if let Some(value) = checked.get(field) {
-                        store::object(kept).insert(field.into(), value.clone());
-                    }
+    let saved = app.script.update(
+        dir,
+        |kept| {
+            for field in ["words", "speakers", "notes", "suspects"] {
+                if let Some(value) = checked.get(field) {
+                    store::object(kept).insert(field.into(), value.clone());
                 }
-            },
-            false,
-        )
-        .map_err(|e| e.message)?;
+            }
+        },
+        false,
+    )?;
     applied(dir);
     versions::keep(dir, versions::Author::Claude, &fresh, &saved);
     Ok((result, 0.0))

@@ -305,13 +305,11 @@ pub(crate) fn progress(app: &App, id: &str, done: u64, total: u64) {
 
 async fn restore(app: &Arc<App>, id: &str) -> Result<(), String> {
     let data = script::data_of(app);
-    let dir = store::script_dir(&data, id).map_err(|e| e.message)?;
+    let dir = store::script_dir(&data, id)?;
     // On the Mac working on the script, footage that's gone plays black rather than holding the rest up. One that only
     // looks makes the preview for itself, or waits for the other's.
     if script::locks::may_push(app, id, &script::cloud::lock_holder(app)).await {
-        app.script
-            .check_for(app, &data, id)
-            .map_err(|e| e.message)?;
+        app.script.check_for(app, &data, id)?;
         return script::storage::preview_here(app, &data, id, None, false)
             .await
             .map(|_| ());
@@ -322,9 +320,7 @@ async fn restore(app: &Arc<App>, id: &str) -> Result<(), String> {
         .gate(&store::proxy_path(&dir))
         .lock_owned()
         .await;
-    app.script
-        .check_for(app, &data, id)
-        .map_err(|e| e.message)?;
+    app.script.check_for(app, &data, id)?;
     match script::cloud::fetch_checked(app, &data, id, "proxy.mp4").await {
         Ok(_) => Ok(()),
         Err(problem) if problem.gone => script::storage::remake_preview(app, &data, id).await,
@@ -390,8 +386,7 @@ pub(crate) async fn waiting(
             restore(&app, &id).await?;
             let app = app.clone();
             crate::blocking(move || prepare(&app, &id, true))
-                .await?
-                .map_err(|e| e.message)?
+                .await??
                 .ok_or_else(|| "the preview is still missing".to_owned())
         }
         .await;

@@ -430,7 +430,7 @@ pub async fn on_open(app: Arc<App>, id: String) {
 /// Takes the archive off: the script syncs again, its row naming no dead key (a share would wait on it, and the sweep
 /// would take the script again as if it had footage in the cloud), and what went is listed beside it to come back.
 fn lift(app: &Arc<App>, data: &Path, id: &str) -> Result<(), String> {
-    let dir = store::script_dir(data, id).map_err(|error| error.message)?;
+    let dir = store::script_dir(data, id)?;
     free_here(app, data, id, &dir);
     let went = gone_now(app, data, id, &dir);
     // First what's missing, then the archive off: a quit between the two only does this again.
@@ -540,13 +540,11 @@ pub fn preview_lost(dir: &Path) -> Result<(), String> {
 
 /// Starts the script's missing footage coming back, unless it is already.
 fn start_back(app: &Arc<App>, data: &Path, id: &str) -> Result<(), String> {
-    let dir = store::script_dir(data, id).map_err(|error| error.message)?;
+    let dir = store::script_dir(data, id)?;
     if away(&dir).is_none() || app.script.footage.running(id) {
         return Ok(());
     }
-    let title = store::read(&dir)
-        .map(|script| script.text("title").to_owned())
-        .map_err(|error| error.message)?;
+    let title = store::read(&dir).map(|script| script.text("title").to_owned())?;
     let (doing, data_in, id_in) = (Arc::clone(app), data.to_path_buf(), id.to_owned());
     app.script
         .footage
@@ -706,7 +704,7 @@ pub async fn wait_back(
     must: bool,
 ) -> Result<(), String> {
     let _wanted = must.then(|| Wanted::new(app, id));
-    let dir = store::script_dir(data, id).map_err(|error| error.message)?;
+    let dir = store::script_dir(data, id)?;
     for _ in 0..if must { 2 } else { 1 } {
         let (app_in, data_in, id_in) = (Arc::clone(app), data.to_path_buf(), id.to_owned());
         crate::blocking(move || {
@@ -758,7 +756,7 @@ pub fn ask(
     if archived(data, id) {
         lift(app, data, id)?;
     }
-    let dir = store::script_dir(data, id).map_err(|error| error.message)?;
+    let dir = store::script_dir(data, id)?;
     let missing = away(&dir).ok_or("This script's footage is all here.")?;
     if links
         .keys()

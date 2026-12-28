@@ -1453,15 +1453,13 @@ async fn learn_now(
     let use_here = yes("use_here") || building;
     if use_here {
         // Its revision kept: a turn that read it before isn't refused for this.
-        app.script
-            .update(
-                dir,
-                |now| {
-                    store::object(now).insert("style".to_owned(), json!(name));
-                },
-                true,
-            )
-            .map_err(|error| error.message)?;
+        app.script.update(
+            dir,
+            |now| {
+                store::object(now).insert("style".to_owned(), json!(name));
+            },
+            true,
+        )?;
     }
     let is_default = lanes::default_style(app, channel).as_deref() == Some(name.as_str());
     let mut said = vec![
@@ -1566,7 +1564,7 @@ pub(super) async fn learn(
     let learned = if let Some(done) = learned {
         done
     } else {
-        let script = store::read(dir).map_err(|error| error.message)?;
+        let script = store::read(dir)?;
         let request = asked.text.trim();
         let attached = links::attached_names(dir, &asked.files);
         chat::asked(dir, &scripting::said_of(request, build), resumed, &attached);

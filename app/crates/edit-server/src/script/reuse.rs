@@ -550,7 +550,7 @@ pub(super) async fn run(
 }
 
 async fn bring_in(app: &Arc<App>, job: &Job, id: &str, dir: &Path, chosen: &[Value]) -> Outcome {
-    let before = store::read(dir).map_err(|error| error.message)?;
+    let before = store::read(dir)?;
     super::storage::preview_here(app, &super::data_of(app), id, Some(job), true).await?;
     let mut cases = Vec::new();
     let mut failed = Vec::new();
@@ -571,7 +571,7 @@ async fn bring_in(app: &Arc<App>, job: &Job, id: &str, dir: &Path, chosen: &[Val
         }
     }
     failed.extend(links::add_reused(app, job, id, dir, &cases).await?);
-    let now = store::read(dir).map_err(|error| error.message)?;
+    let now = store::read(dir)?;
     let came: Vec<String> = chosen
         .iter()
         .filter(|reuse| {
@@ -667,7 +667,7 @@ pub async fn picked(app: &Arc<App>, job: &Job, dir: &Path, script: Value) -> Res
 /// Picks the moments of every reused case's footage that has none yet, and saves them. Fails only when the job is
 /// stopped or the script can't be read or saved.
 async fn pick_missing(app: &Arc<App>, job: &Job, dir: &Path) -> Result<Picked, String> {
-    let script = store::read(dir).map_err(|error| error.message)?;
+    let script = store::read(dir)?;
     let words = tidy::words_of(&script);
     let mut done = Picked::default();
     let mut found: Vec<(Value, Vec<Value>)> = Vec::new();
@@ -697,7 +697,7 @@ async fn pick_missing(app: &Arc<App>, job: &Job, dir: &Path) -> Result<Picked, S
     let gate = app.script.save_lock(dir);
     let _held = gate.lock();
     job.check()?;
-    let current = store::read(dir).map_err(|e| e.message)?;
+    let current = store::read(dir)?;
     if current.get("revision") != script.get("revision")
         || current.get("channel") != script.get("channel")
         || store::words(&current) != store::words(&script)
@@ -707,27 +707,24 @@ async fn pick_missing(app: &Arc<App>, job: &Job, dir: &Path) -> Result<Picked, S
             "The reused footage changed before its moments could be saved. Ask again.".into(),
         );
     }
-    let saved = app
-        .script
-        .update(
-            dir,
-            |now| {
-                let parts = store::object(now)
-                    .get_mut("parts")
-                    .and_then(Value::as_array_mut);
-                for part in parts.into_iter().flatten().filter(|part| unpicked(part)) {
-                    let moments = found.iter().find(|(known, _)| {
-                        known.get("reuse") == part.get("reuse")
-                            && known.get("startMs") == part.get("startMs")
-                    });
-                    if let Some((_, moments)) = moments {
-                        store::object(part).insert("highlights".to_owned(), json!(moments));
-                    }
+    let saved = app.script.update(
+        dir,
+        |now| {
+            let parts = store::object(now)
+                .get_mut("parts")
+                .and_then(Value::as_array_mut);
+            for part in parts.into_iter().flatten().filter(|part| unpicked(part)) {
+                let moments = found.iter().find(|(known, _)| {
+                    known.get("reuse") == part.get("reuse")
+                        && known.get("startMs") == part.get("startMs")
+                });
+                if let Some((_, moments)) = moments {
+                    store::object(part).insert("highlights".to_owned(), json!(moments));
                 }
-            },
-            true,
-        )
-        .map_err(|error| error.message)?;
+            }
+        },
+        true,
+    )?;
     super::recovery::checkpoint(job, &saved, None);
     Ok(done)
 }

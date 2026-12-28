@@ -15,6 +15,13 @@ pub struct ApiError {
     pub plain: bool,
 }
 
+/// Script jobs and agent tools return the same explanation without an HTTP status.
+impl From<ApiError> for String {
+    fn from(error: ApiError) -> Self {
+        error.message
+    }
+}
+
 impl ApiError {
     pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
         Self {

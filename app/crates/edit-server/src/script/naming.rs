@@ -6,6 +6,7 @@ use crate::fields::Fields as _;
 use edit_formats::JoinText as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::fields::required_object;
 use serde_json::{json, Map, Value};
 
 use super::audit::courtroom_now;
@@ -32,15 +33,14 @@ fn system(script: &Value) -> String {
 }
 
 fn schema() -> Value {
-    json!({
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-            "speakers": { "type": "array", "maxItems": 20, "items": { "type": "object", "additionalProperties": false, "properties": { "id": { "type": "string" }, "name": { "type": ["string", "null"] }, "role": { "type": "string" } }, "required": ["id", "name", "role"] } },
-            "suspects": { "type": "array", "maxItems": 4, "items": { "type": "string" } },
-        },
-        "required": ["speakers", "suspects"],
-    })
+    required_object! {
+        "speakers": { "type": "array", "maxItems": 20, "items": required_object! {
+            "id": { "type": "string" },
+            "name": { "type": ["string", "null"] },
+            "role": { "type": "string" },
+        } },
+        "suspects": { "type": "array", "maxItems": 4, "items": { "type": "string" } },
+    }
 }
 
 /// The transcript as it's sampled: lines that break on a new speaker, after 15 s or at 65 words; the first 80, then up

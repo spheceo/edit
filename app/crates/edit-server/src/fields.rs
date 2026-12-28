@@ -158,6 +158,20 @@ impl OptionalFields for Map<String, Value> {
     }
 }
 
+/// The model must supply every named field and no others. Keep the declared
+/// order in "required", even when the JSON map sorts its keys for the cache.
+macro_rules! required_object {
+    ($($key:literal: $field:tt),+ $(,)?) => {
+        ::serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": [$($key),+],
+            "properties": { $($key: $field),+ },
+        })
+    };
+}
+pub(crate) use required_object;
+
 /// Some tool responses can be either a record or a scalar. Only annotate records.
 pub(crate) trait ObjectField {
     fn put_if_object(&mut self, key: &str, value: Value);
@@ -174,6 +188,30 @@ impl ObjectField for Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn required_fields_follow_declaration_order_including_nested_answers() {
+        let names = ["Kate", "Ben"];
+        let schema = required_object! {
+            "speakers": { "type": "array", "maxItems": 6, "items": required_object! {
+                "name": { "type": "string", "enum": names },
+                "face": { "type": ["string","null"] },
+            } },
+            "count": { "type": "integer" },
+        };
+        assert_eq!(schema["required"], json!(["speakers", "count"]));
+        assert_eq!(schema["additionalProperties"], false);
+        let list = &schema["properties"]["speakers"];
+        assert_eq!(list["maxItems"], 6);
+        let entry = &list["items"];
+        assert_eq!(entry["required"], json!(["name", "face"]));
+        assert_eq!(entry["additionalProperties"], false);
+        assert_eq!(entry["properties"]["name"]["enum"], json!(names));
+        assert_eq!(
+            entry["properties"]["face"]["type"],
+            json!(["string", "null"])
+        );
+    }
 
     #[test]
     fn nested_reads_keep_the_last_field_strict() {

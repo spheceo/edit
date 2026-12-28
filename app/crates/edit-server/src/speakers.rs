@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
-use serde_json::{json, Value};
+use crate::fields::required_object;
+use serde_json::Value;
 
 use crate::ask_claude::{self, Question};
 use crate::files::write_atomic;
@@ -305,27 +306,14 @@ pub fn parse_named(answer: &Value) -> Result<Vec<Speaker>, String> {
 }
 
 fn schema() -> Value {
-    json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["speakers"],
-        "properties": {
-            "speakers": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["id", "name", "title", "role"],
-                    "properties": {
-                        "id": {"type": "string"},
-                        "name": {"type": ["string", "null"]},
-                        "title": {"type": "string"},
-                        "role": {"type": "string", "enum": ROLES},
-                    },
-                },
-            },
-        },
-    })
+    required_object! {
+        "speakers": { "type": "array", "items": required_object! {
+            "id": { "type": "string" },
+            "name": { "type": ["string", "null"] },
+            "title": { "type": "string" },
+            "role": { "type": "string", "enum": ROLES },
+        } },
+    }
 }
 
 /// Names the voices in `words` (a script's, on its own clock): Opus reads the conversation as it reads a

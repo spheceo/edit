@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
+use crate::fields::required_object;
 use edit_core::{Project, ScriptBlock};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -98,27 +99,14 @@ fn system() -> String {
 }
 
 fn schema() -> Value {
-    json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["people"],
-        "properties": {
-            "people": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["name", "title", "role", "members"],
-                    "properties": {
-                        "name": { "type": ["string", "null"] },
-                        "title": { "type": "string" },
-                        "role": { "type": "string", "enum": ROLES },
-                        "members": { "type": "array", "items": { "type": "integer" } },
-                    },
-                },
-            },
-        },
-    })
+    required_object! {
+        "people": { "type": "array", "items": required_object! {
+            "name": { "type": ["string", "null"] },
+            "title": { "type": "string" },
+            "role": { "type": "string", "enum": ROLES },
+            "members": { "type": "array", "items": { "type": "integer" } },
+        } },
+    }
 }
 
 /// Each footage file's case ("Case 2", from its script blocks' notes), when the script has more than one case; empty

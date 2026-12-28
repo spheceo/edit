@@ -13,6 +13,7 @@ use crate::fields::Fields as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
+use crate::fields::required_object;
 use edit_core::Media;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -267,25 +268,12 @@ async fn look(
         prompt,
         "Claude opus following the speakers",
     )
-    .with_schema(json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["stills"],
-        "properties": {
-            "stills": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["still", "people"],
-                    "properties": {
-                        "still": { "type": "integer" },
-                        "people": seats::people_schema(people),
-                    },
-                },
-            },
-        },
-    }))
+    .with_schema(required_object! {
+        "stills": { "type": "array", "items": required_object! {
+            "still": { "type": "integer" },
+            "people": (seats::people_schema(people)),
+        } },
+    })
     .with_images(images);
     let answer = ask_claude::ask_json(app, question).await?;
     let stills = answer

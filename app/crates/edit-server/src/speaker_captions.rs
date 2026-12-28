@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::fields::required_object;
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::StatusCode;
 use axum::routing::post;
@@ -78,35 +79,14 @@ const INSTRUCTIONS: &str = "You look at police footage (bodycam, interviews, int
 
 fn schema() -> Value {
     let boxed = json!({ "type": "array", "items": { "type": "number" } });
-    json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["lines"],
-        "properties": {
-            "lines": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["n", "above", "people", "overlays"],
-                    "properties": {
-                        "n": { "type": "integer" },
-                        "above": { "type": "boolean" },
-                        "people": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "additionalProperties": false,
-                                "required": ["who", "face"],
-                                "properties": { "who": { "type": "string" }, "face": boxed },
-                            },
-                        },
-                        "overlays": { "type": "array", "items": boxed },
-                    },
-                },
-            },
-        },
-    })
+    required_object! {
+        "lines": { "type": "array", "items": required_object! {
+            "n": { "type": "integer" },
+            "above": { "type": "boolean" },
+            "people": { "type": "array", "items": required_object! { "who": { "type": "string" }, "face": boxed } },
+            "overlays": { "type": "array", "items": boxed },
+        } },
+    }
 }
 
 /// Where a caption sits by a face `[top, left, bottom, right]` (project pixels from the centre), kept on screen.

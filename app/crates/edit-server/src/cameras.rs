@@ -14,7 +14,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use crate::fields::required_object;
+use serde_json::Value;
 
 use crate::ask_claude::{ask_json, Question, OPUS};
 use crate::transcribe::Transcript;
@@ -137,17 +138,9 @@ fn question(count: usize) -> Question {
         "This sheet has {count} tiles in red borders, numbered 0 to {} left to right, top to bottom. Each is the top and bottom edge of one frame of police or security footage. For each tile give the camera's device ID or serial from the overlay burned into the picture (in \"AXON BODY 4 D01A2379M\" it is \"D01A2379M\"; the date, time and maker are not the ID), exactly as shown, or \"\" when the tile shows none. Answer every tile.",
         count - 1
     );
-    let schema = json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["tiles"],
-        "properties": {"tiles": {"type": "array", "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["n", "id"],
-            "properties": {"n": {"type": "integer"}, "id": {"type": "string"}},
-        }}},
-    });
+    let schema = required_object! {
+        "tiles": { "type": "array", "items": required_object! { "n": { "type": "integer" }, "id": { "type": "string" } } },
+    };
     Question::new(OPUS, "", prompt, "Claude opus reading the bodycams' IDs")
         .with_schema(schema)
         .with_effort("low")

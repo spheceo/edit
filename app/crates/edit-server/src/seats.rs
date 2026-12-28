@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+use crate::fields::required_object;
 use edit_engine::seats::{FPS, HIGH, WIDE};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
@@ -448,12 +449,7 @@ async fn look(
         prompt,
         "Claude opus placing the speakers",
     )
-    .with_schema(json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["people"],
-        "properties": { "people": people_schema(people) },
-    }))
+    .with_schema(required_object! { "people": (people_schema(people)) })
     .with_images(images);
     let answer = ask_claude::ask_json(app, question).await?;
     Ok(sightings(&answer))
@@ -465,18 +461,10 @@ pub fn listed(told: &[String]) -> String {
 
 /// The answer's list of named faces.
 pub fn people_schema(people: &[String]) -> Value {
-    json!({
-        "type": "array",
-        "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["name", "face"],
-            "properties": {
-                "name": { "type": "string", "enum": people },
-                "face": { "type": "array", "items": { "type": "number" } },
-            },
-        },
-    })
+    json!({ "type": "array", "items": required_object! {
+        "name": { "type": "string", "enum": people },
+        "face": { "type": "array", "items": { "type": "number" } },
+    } })
 }
 
 /// The people in an answer whose box is a real box, as shares of the picture.

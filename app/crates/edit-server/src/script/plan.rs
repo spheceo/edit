@@ -15,6 +15,7 @@
 use crate::fields::{Fields as _, OptionalFields as _};
 use std::sync::OnceLock;
 
+use crate::fields::required_object;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
@@ -68,7 +69,7 @@ pub fn notes_schema() -> Value {
         "type": "array",
         "maxItems": 6,
         "description": "Notes for the video editor on this item, only where the channel asks for them (a photo or map where the narration names a person or place, a zoom on a line): on is the exact words the note is about, copied from this cut-in's narration or from what's said in this clip, and text says what to do there. A note is never written into the narration.",
-        "items": { "type": "object", "additionalProperties": false, "properties": { "on": { "type": "string" }, "text": { "type": "string" } }, "required": ["on", "text"] },
+        "items": required_object! { "on": { "type": "string" }, "text": { "type": "string" } },
     })
 }
 

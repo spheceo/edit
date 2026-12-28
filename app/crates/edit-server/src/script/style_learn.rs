@@ -28,6 +28,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
+use crate::fields::required_object;
 use futures_util::StreamExt;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -624,18 +625,17 @@ fn marked_of(answer: &Value, count: usize) -> Result<Marked, String> {
 }
 
 fn mark_schema() -> Value {
-    let stretch = json!({ "type": "object", "additionalProperties": false, "properties": { "from": { "type": "integer" }, "to": { "type": "integer" } }, "required": ["from", "to"] });
-    json!({
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-            "narrator": { "type": "string" },
-            "voices": { "type": "array", "items": { "type": "object", "additionalProperties": false, "properties": { "voice": { "type": "string" }, "who": { "type": "string" } }, "required": ["voice", "who"] } },
-            "narration": { "type": "array", "items": stretch },
-            "furniture": { "type": "array", "items": { "type": "object", "additionalProperties": false, "properties": { "from": { "type": "integer" }, "to": { "type": "integer" }, "what": { "type": "string" } }, "required": ["from", "to", "what"] } },
-        },
-        "required": ["narrator", "voices", "narration", "furniture"],
-    })
+    let stretch = required_object! { "from": { "type": "integer" }, "to": { "type": "integer" } };
+    required_object! {
+        "narrator": { "type": "string" },
+        "voices": { "type": "array", "items": required_object! { "voice": { "type": "string" }, "who": { "type": "string" } } },
+        "narration": { "type": "array", "items": stretch },
+        "furniture": { "type": "array", "items": required_object! {
+            "from": { "type": "integer" },
+            "to": { "type": "integer" },
+            "what": { "type": "string" },
+        } },
+    }
 }
 
 async fn details_of(app: &App, id: &str) -> Result<Details, youtube::Unanswered> {
@@ -909,15 +909,17 @@ fn mark_prompt(details: &Details, lines: &[Line], voiced: bool) -> String {
 
 fn learn_schema() -> Value {
     let (said, yes) = (json!({ "type": "string" }), json!({ "type": "boolean" }));
-    json!({
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-            "asks_style": yes, "name": said, "guide": said, "default": yes, "use_here": yes,
-            "channel_only": yes, "also": said, "reply": said, "sample": said,
-        },
-        "required": ["asks_style", "name", "guide", "default", "use_here", "channel_only", "also", "reply", "sample"],
-    })
+    required_object! {
+        "asks_style": yes,
+        "name": said,
+        "guide": said,
+        "default": yes,
+        "use_here": yes,
+        "channel_only": yes,
+        "also": said,
+        "reply": said,
+        "sample": said,
+    }
 }
 
 /// What was learned: the style's title, what the chat says of it, and what else the message asks.
@@ -1259,9 +1261,7 @@ async fn learn_now(
         effort: "low".to_owned(),
         system: INTENT_SYSTEM.to_owned(),
         prompt: format!("THE MESSAGE\n{words}"),
-        schema: Some(
-            json!({ "type": "object", "additionalProperties": false, "properties": { "learn": { "type": "boolean" } }, "required": ["learn"] }),
-        ),
+        schema: Some(required_object! { "learn": { "type": "boolean" } }),
         label: "Claude sonnet reading a style ask".to_owned(),
         ..Turn::default()
     };

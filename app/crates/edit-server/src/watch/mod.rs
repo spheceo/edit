@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use crate::fields::required_object;
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::StatusCode;
 use axum::routing::post;
@@ -365,58 +366,29 @@ pub fn read_answer(value: &Value) -> Result<Answer, String> {
 }
 
 fn schema() -> Value {
-    json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["people", "lines", "segments", "background"],
-        "properties": {
-            "people": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["id", "look", "where", "on_screen", "name", "role"],
-                    "properties": {
-                        "id": { "type": "string" },
-                        "look": { "type": "string" },
-                        "where": { "type": "string" },
-                        "on_screen": { "type": "boolean" },
-                        "name": { "type": "string" },
-                        "role": { "type": "string", "enum": crate::speakers::ROLES },
-                    },
-                },
-            },
-            "lines": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["n", "who", "sure", "or"],
-                    "properties": {
-                        "n": { "type": "integer" },
-                        "who": { "type": "string" },
-                        "sure": { "type": "string", "enum": ["high", "medium", "low"] },
-                        "or": { "type": ["string", "null"] },
-                    },
-                },
-            },
-            "segments": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["start", "end", "kind", "note"],
-                    "properties": {
-                        "start": { "type": "number" },
-                        "end": { "type": "number" },
-                        "kind": { "type": "string", "enum": ["footage", "captioned", "narration", "other"] },
-                        "note": { "type": "string" },
-                    },
-                },
-            },
-            "background": { "type": "array", "items": { "type": "integer" } },
-        },
-    })
+    required_object! {
+        "people": { "type": "array", "items": required_object! {
+            "id": { "type": "string" },
+            "look": { "type": "string" },
+            "where": { "type": "string" },
+            "on_screen": { "type": "boolean" },
+            "name": { "type": "string" },
+            "role": { "type": "string", "enum": crate::speakers::ROLES },
+        } },
+        "lines": { "type": "array", "items": required_object! {
+            "n": { "type": "integer" },
+            "who": { "type": "string" },
+            "sure": { "type": "string", "enum": ["high", "medium", "low"] },
+            "or": { "type": ["string", "null"] },
+        } },
+        "segments": { "type": "array", "items": required_object! {
+            "start": { "type": "number" },
+            "end": { "type": "number" },
+            "kind": { "type": "string", "enum": ["footage", "captioned", "narration", "other"] },
+            "note": { "type": "string" },
+        } },
+        "background": { "type": "array", "items": { "type": "integer" } },
+    }
 }
 
 /// "4:05", "1:02:03".

@@ -1,6 +1,7 @@
 //! Locate a numbered case in a finished video. Keep the old version 2 answers
 //! so importing a project again does not incur another model call.
 
+use crate::fields::required_object;
 use crate::keyed_locks::KeyedLocks;
 use crate::ResultMessage;
 use crate::{
@@ -10,7 +11,7 @@ use crate::{
 };
 use edit_formats::JoinText as _;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -156,12 +157,21 @@ async fn cases_of(app: &App, file: &str, words: &[Word], length: f64) -> Result<
         })
         .join_text("\n");
     let prompt=format!("The video runs {}. Its transcript, one line per sentence or stretch of speech, as <line> [<time>] <voice>: <words>:\n\n{transcript}",stamp(length));
-    let question=Question::new(OPUS,SYSTEM,prompt,"Claude opus finding a reused video's cases").with_schema(json!({
-        "type":"object","additionalProperties":false,"required":["cases"],"properties":{"cases":{"type":"array","items":{
-            "type":"object","additionalProperties":false,"required":["number","first_line","last_line","about","sure"],
-            "properties":{"number":{"type":"integer"},"first_line":{"type":"integer"},"last_line":{"type":"integer"},"about":{"type":"string"},"sure":{"type":"boolean"}}
-        }}}
-    }));
+    let question = Question::new(
+        OPUS,
+        SYSTEM,
+        prompt,
+        "Claude opus finding a reused video's cases",
+    )
+    .with_schema(required_object! {
+        "cases": { "type": "array", "items": required_object! {
+            "number": { "type": "integer" },
+            "first_line": { "type": "integer" },
+            "last_line": { "type": "integer" },
+            "about": { "type": "string" },
+            "sure": { "type": "boolean" },
+        } },
+    });
     let answer = tokio::time::timeout(
         Duration::from_secs(300),
         ask_claude::ask_json(app, question),
@@ -291,6 +301,7 @@ pub(super) async fn find(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::sync::Arc;
 
     #[test]

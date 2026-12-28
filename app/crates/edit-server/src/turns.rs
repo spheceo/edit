@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::fields::required_object;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -310,17 +311,13 @@ async fn ask(app: &App, text: &str, dir: &Path) -> Vec<Cut> {
 }
 
 async fn ask_now(app: &App, text: &str, file: &Path) -> Vec<Cut> {
-    let schema = json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["cuts"],
-        "properties": {"cuts": {"type": "array", "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["line", "first", "second"],
-            "properties": {"line": {"type": "integer"}, "first": {"type": "string"}, "second": {"type": "string"}},
-        }}},
-    });
+    let schema = required_object! {
+        "cuts": { "type": "array", "items": required_object! {
+            "line": { "type": "integer" },
+            "first": { "type": "string" },
+            "second": { "type": "string" },
+        } },
+    };
     let mut question = Question::new(OPUS, SYSTEM, text, "Claude opus putting spilled words back")
         .with_schema(schema)
         .with_effort("low");

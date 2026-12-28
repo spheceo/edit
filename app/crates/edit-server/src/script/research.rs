@@ -9,6 +9,7 @@ use crate::fields::Fields as _;
 use edit_formats::JoinText as _;
 use std::path::Path;
 
+use crate::fields::required_object;
 use serde_json::{json, Value};
 
 use super::store;
@@ -135,7 +136,9 @@ async fn find_case(
     shorter: &str,
     video: Option<usize>,
 ) -> Result<(Vec<Value>, Vec<String>), String> {
-    let queries_schema = json!({"type": "object", "additionalProperties": false, "properties": {"queries": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "string"}}}, "required": ["queries"]});
+    let queries_schema = required_object! {
+        "queries": { "type": "array", "minItems": 1, "maxItems": 4, "items": { "type": "string" } },
+    };
     let asked = ask_claude::ask_json(
         app,
         Question::new(
@@ -192,7 +195,13 @@ async fn find_case(
         .iter()
         .map(|page| json!({"url": page.url, "title": page.title, "outlet": page.outlet, "published": page.published, "text": page.text.chars().take(PAGE_CHARS).collect::<String>()}))
         .collect();
-    let pick_schema = json!({"type": "object", "additionalProperties": false, "properties": {"articles": {"type": "array", "items": {"type": "object", "additionalProperties": false, "properties": {"url": {"type": "string"}, "summary": {"type": "string"}, "facts": {"type": "array", "maxItems": 12, "items": {"type": "string"}}}, "required": ["url", "summary", "facts"]}}}, "required": ["articles"]});
+    let pick_schema = required_object! {
+        "articles": { "type": "array", "items": required_object! {
+            "url": { "type": "string" },
+            "summary": { "type": "string" },
+            "facts": { "type": "array", "maxItems": 12, "items": { "type": "string" } },
+        } },
+    };
     let chosen = ask_claude::ask_json(
         app,
         Question::new(

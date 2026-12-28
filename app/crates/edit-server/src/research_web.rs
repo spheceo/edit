@@ -125,12 +125,9 @@ pub fn results(page: &str) -> Vec<Found> {
 
 async fn html(url: &str) -> Result<String, String> {
     let answer = research::fetch(url, None, Duration::from_secs(20)).await?;
-    if !answer.status().is_success() {
-        return Err(format!(
-            "the site answered {}; use another source",
-            answer.status().as_u16()
-        ));
-    }
+    crate::service::check_status(&answer, |code| {
+        format!("the site answered {code}; use another source")
+    })?;
     let bytes =
         crate::service::read_at_most(answer, 16 * 1024 * 1024, "that page is too large to read")
             .await?;

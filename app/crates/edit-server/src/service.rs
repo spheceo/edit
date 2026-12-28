@@ -185,6 +185,20 @@ pub fn words(error: &reqwest::Error) -> String {
     crate::diag::scrub(&said)
 }
 
+/// Reject every non-2xx response, including an unfollowed redirect. Each
+/// service supplies the action to take. Never print a signed request URL.
+pub(crate) fn check_status(
+    answer: &reqwest::Response,
+    refused: impl FnOnce(u16) -> String,
+) -> Result<(), String> {
+    let status = answer.status();
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(refused(status.as_u16()))
+    }
+}
+
 /// Fail before buffering an oversized download, even if the server omits its size.
 /// The caller keeps its own status, timeout, decoding and user-facing size limit.
 pub(crate) async fn read_at_most(
@@ -322,6 +336,22 @@ mod tests {
         assert!(!message.is_empty());
         assert!(!message.contains("private-file"));
         assert!(!message.contains("secret-value"));
+    }
+
+    #[test]
+    fn a_redirect_is_not_a_successful_download() {
+        for status in [200, 201, 204, 206, 302, 403, 429, 503] {
+            let response = axum::http::Response::builder()
+                .status(status)
+                .body("")
+                .unwrap();
+            let result = check_status(&response.into(), |code| format!("HTTP {code}"));
+            if status < 300 {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(result.unwrap_err(), format!("HTTP {status}"));
+            }
+        }
     }
 
     #[test]

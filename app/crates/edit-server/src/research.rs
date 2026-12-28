@@ -306,10 +306,7 @@ pub(crate) async fn fetch(
         if let Some(referer) = referer.filter(|referer| !referer.is_empty()) {
             ask = ask.header(reqwest::header::REFERER, referer);
         }
-        let answer = ask
-            .send()
-            .await
-            .map_err(|error| crate::service::words(&error))?;
+        let answer = ask.send().await.map_err(crate::service::request_error)?;
         let location = answer
             .headers()
             .get(reqwest::header::LOCATION)
@@ -392,17 +389,14 @@ pub async fn image_search(query: &str, per_query: usize) -> Result<Vec<Hit>, Str
             format!("{base}/images/async?q={encoded}&first={first}&count={PAGE}&mmasync=1")
         };
         let page = match fetch(&url, None, Duration::from_secs(20)).await {
-            Ok(answer) => answer
-                .text()
-                .await
-                .map_err(|error| crate::service::words(&error))?,
+            Ok(answer) => answer.text().await.map_err(crate::service::request_error)?,
             Err(_) => {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 fetch(&url, None, Duration::from_secs(20))
                     .await?
                     .text()
                     .await
-                    .map_err(|error| crate::service::words(&error))?
+                    .map_err(crate::service::request_error)?
             }
         };
         let found = image_hits(&page);

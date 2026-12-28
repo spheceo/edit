@@ -1037,12 +1037,9 @@ async fn download(
         .send()
         .await
         .map_err(|error| format!("download failed: {}", crate::service::words(&error)))?;
-    if !answer.status().is_success() {
-        return Err(format!(
-            "download failed: GitHub answered {}",
-            answer.status().as_u16()
-        ));
-    }
+    crate::service::check_status(&answer, |code| {
+        format!("download failed: GitHub answered {code}")
+    })?;
     let size = if size == 0 {
         answer.content_length().unwrap_or(0)
     } else {

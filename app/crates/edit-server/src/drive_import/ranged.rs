@@ -170,9 +170,9 @@ async fn metadata(app: &App, id: &str) -> Result<Remote, String> {
         .timeout(IDLE)
         .send()
         .await
-        .map_err(|e| crate::service::words(&e))?;
+        .map_err(crate::service::request_error)?;
     let status = answer.status().as_u16();
-    let body = answer.text().await.map_err(|e| crate::service::words(&e))?;
+    let body = answer.text().await.map_err(crate::service::request_error)?;
     if status != 200 {
         return Err(drive_error(status, &body));
     }

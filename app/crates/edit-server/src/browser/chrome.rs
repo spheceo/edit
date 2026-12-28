@@ -155,10 +155,10 @@ async fn fetch_newest_shell(browsers: &Browsers, root: &Path) -> Result<(), Stri
         .timeout(Duration::from_secs(30))
         .send()
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(crate::service::request_error)?
         .bytes()
         .await
-        .map_err(|error| error.to_string())
+        .map_err(crate::service::request_error)
         .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|error| error.to_string()))?;
     let stable = index
         .pointer("/channels/Stable")
@@ -225,10 +225,8 @@ async fn unpack_shell(
             .get(url)
             .send()
             .await
-            .map_err(|error| error.to_string())?;
-        if !response.status().is_success() {
-            return Err(format!("{} for {url}", response.status().as_u16()));
-        }
+            .map_err(crate::service::request_error)?;
+        crate::service::check_status(&response, |code| format!("{code} for {url}"))?;
         let md5 = shell_md5(response.headers())
             .map(str::to_owned)
             .ok_or("Google's storage gave no checksum for it")?;
@@ -237,7 +235,11 @@ async fn unpack_shell(
         let mut file = std::fs::File::create(&zip).map_err(|error| error.to_string())?;
         let mut hasher = md5::Md5::new();
         let mut bytes = 0_u64;
-        while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(crate::service::request_error)?
+        {
             hasher.update(&chunk);
             file.write_all(&chunk).map_err(|error| error.to_string())?;
             bytes += chunk.len() as u64;

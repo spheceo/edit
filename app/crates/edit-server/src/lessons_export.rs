@@ -409,10 +409,10 @@ async fn fetch_code(base: &str, build: &str, to: &Path) -> Result<String, String
     if build != "v0.0.0" {
         refs.insert(0, format!("refs/tags/{build}"));
     }
-    let words = |error: &reqwest::Error| {
+    let words = |error| {
         format!(
             "Edit's code couldn't be downloaded from GitHub: {}",
-            crate::service::words(error)
+            crate::service::request_error(error)
         )
     };
     for one in &refs {
@@ -420,17 +420,17 @@ async fn fetch_code(base: &str, build: &str, to: &Path) -> Result<String, String
             .get(format!("{base}/{one}"))
             .send()
             .await
-            .map_err(|error| words(&error))?;
+            .map_err(words)?;
         if answer.status() == reqwest::StatusCode::NOT_FOUND {
             continue;
         }
-        let answer = answer.error_for_status().map_err(|error| words(&error))?;
+        let answer = answer.error_for_status().map_err(words)?;
         let mut file = tokio::fs::File::create(to)
             .await
             .map_err(|error| error.to_string())?;
         let mut body = answer.bytes_stream();
         while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(|error| words(&error))?;
+            let chunk = chunk.map_err(words)?;
             tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
                 .await
                 .map_err(|error| error.to_string())?;

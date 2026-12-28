@@ -567,7 +567,7 @@ async fn share(app: &App, file_id: &str) -> Result<(), String> {
         .timeout(Duration::from_secs(30))
         .send()
         .await
-        .map_err(|error| crate::service::words(&error))?;
+        .map_err(crate::service::request_error)?;
     let code = answer.status().as_u16();
     if code != 200 {
         return Err(drive_error(code, &answer.text().await.unwrap_or_default()));
@@ -764,7 +764,7 @@ async fn exists(app: &App, file_id: &str) -> Result<bool, String> {
         .timeout(Duration::from_secs(20))
         .send()
         .await
-        .map_err(|error| crate::service::words(&error))?;
+        .map_err(crate::service::request_error)?;
     let code = answer.status().as_u16();
     answer_exists(code, &answer.text().await.unwrap_or_default())
 }

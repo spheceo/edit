@@ -248,13 +248,13 @@ pub async fn scan(
         let path = dir.join(format!("storyboard-{:02}.jpg", index + 1));
         if !path.exists() {
             let answer = fetch(app, &sheet.url, found.way, &found.proxy, None).await?;
-            if !answer.status().is_success() {
-                return Err(format!(
-                    "YouTube refused a storyboard sheet ({})",
-                    answer.status().as_u16()
-                ));
-            }
-            let bytes = answer.bytes().await.map_err(|error| error.to_string())?;
+            crate::service::check_status(&answer, |code| {
+                format!("YouTube refused a storyboard sheet ({code})")
+            })?;
+            let bytes = answer
+                .bytes()
+                .await
+                .map_err(crate::service::request_error)?;
             std::fs::write(&path, &bytes).map_err(|error| error.to_string())?;
         }
         out.push(Scanned {
@@ -316,7 +316,7 @@ async fn fetch(
         request = request.header("range", range);
     }
     request.send().await.map_err(|error| {
-        let said = error.to_string();
+        let said = crate::service::request_error(error);
         crate::diag::scrub(&crate::patterns::replaced(
             crate::re!(r"https?://[^\s@]*@[^\s]*"),
             &said,

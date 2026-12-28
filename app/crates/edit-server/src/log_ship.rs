@@ -553,13 +553,8 @@ async fn put(app: &App, key: &str, text: &str) -> Result<(), String> {
         .timeout(PUT)
         .send()
         .await
-        .map_err(|error| crate::service::words(&error))?;
-    if !answer.status().is_success() {
-        return Err(format!(
-            "R2 answered {} for {key}",
-            answer.status().as_u16()
-        ));
-    }
+        .map_err(crate::service::request_error)?;
+    crate::service::check_status(&answer, |code| format!("R2 answered {code} for {key}"))?;
     Ok(())
 }
 

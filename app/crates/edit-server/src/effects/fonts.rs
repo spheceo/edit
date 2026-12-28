@@ -559,30 +559,24 @@ pub async fn fetch_google(
         }
     };
     let http = client();
-    let fetch = |url: String| {
-        let http = http.clone();
-        async move {
-            http.get(url)
-                .send()
-                .await
-                .map_err(|error| error.to_string())
-        }
+    let fetch = async |url: &str| {
+        http.get(url)
+            .send()
+            .await
+            .map_err(crate::service::request_error)
     };
-    let mut answer = fetch(query(true)).await?;
+    let mut answer = fetch(&query(true)).await?;
     // A weight the family hasn't: its own instead.
     if answer.status().as_u16() == 400 && !asked.is_empty() {
-        answer = fetch(query(false)).await?;
+        answer = fetch(&query(false)).await?;
     }
     if answer.status().as_u16() == 400 {
         return Err(format!("Google Fonts has no family \"{name}\": check its name on fonts.google.com (search_web), spelled as there"));
     }
-    if !answer.status().is_success() {
-        return Err(format!(
-            "Google Fonts answered {} for {name}",
-            answer.status().as_u16()
-        ));
-    }
-    let css = answer.text().await.map_err(|error| error.to_string())?;
+    crate::service::check_status(&answer, |code| {
+        format!("Google Fonts answered {code} for {name}")
+    })?;
+    let css = answer.text().await.map_err(crate::service::request_error)?;
     let mut found: Vec<(u32, String, String)> = Vec::new();
     for block in FACE_BLOCK.captures_iter(&css) {
         let body = block.get(1).map_or("", |body| body.as_str());
@@ -616,13 +610,10 @@ pub async fn fetch_google(
     std::fs::create_dir_all(&partial).map_err(|error| error.to_string())?;
     let mut faces = Vec::new();
     for (weight, style, url) in found {
-        let got = fetch(url.clone()).await?;
-        if !got.status().is_success() {
-            return Err(format!(
-                "Google Fonts' file for {name} {weight} answered {}",
-                got.status().as_u16()
-            ));
-        }
+        let got = fetch(&url).await?;
+        crate::service::check_status(&got, |code| {
+            format!("Google Fonts' file for {name} {weight} answered {code}")
+        })?;
         let extension = FONT_EXTENSION
             .captures(&url)
             .and_then(|found| found.get(1))
@@ -633,7 +624,7 @@ pub async fn fetch_google(
             name.replace(' ', ""),
             if style == "italic" { "i" } else { "" }
         );
-        let bytes = got.bytes().await.map_err(|error| error.to_string())?;
+        let bytes = got.bytes().await.map_err(crate::service::request_error)?;
         std::fs::write(partial.join(&file), &bytes).map_err(|error| error.to_string())?;
         faces.push(Face {
             weight,

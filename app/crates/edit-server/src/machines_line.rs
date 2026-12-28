@@ -447,7 +447,7 @@ pub(crate) async fn open_socket(
         .bearer_auth(token)
         .send()
         .await
-        .map_err(|error| crate::service::words(&error))?;
+        .map_err(crate::service::request_error)?;
     if answer.status().as_u16() != 101 {
         return Err(format!("the relay answered {}", answer.status().as_u16()));
     }
@@ -465,7 +465,7 @@ pub(crate) async fn open_socket(
     let upgraded = answer
         .upgrade()
         .await
-        .map_err(|error| crate::service::words(&error))?;
+        .map_err(crate::service::request_error)?;
     Ok(WebSocketStream::from_raw_socket(upgraded, Role::Client, None).await)
 }
 

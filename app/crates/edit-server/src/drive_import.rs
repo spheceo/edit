@@ -505,7 +505,7 @@ async fn public_file(
         let response = tokio::time::timeout(Duration::from_secs(60), request.send())
             .await
             .map_err(|_| "Google Drive timed out".to_owned())?
-            .map_err(|error| crate::service::words(&error))?;
+            .map_err(crate::service::request_error)?;
         let status = response.status().as_u16();
         if !matches!(status, 200 | 206 | 416) {
             return Err(drive_error(status, ""));

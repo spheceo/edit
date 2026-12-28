@@ -621,12 +621,9 @@ async fn support(args: Vec<String>) -> Result<(), String> {
     let page = client.head(format!("{url}/")).send().await.map_err(|_| {
         "The shared Edit could not be reached. Check the endpoint and Tailscale access."
     })?;
-    if !page.status().is_success() {
-        return Err(format!(
-            "The shared Edit page refused the request ({}).",
-            page.status().as_u16()
-        ));
-    }
+    crate::service::check_status(&page, |code| {
+        format!("The shared Edit page refused the request ({code}).")
+    })?;
     let session = support_session(page.headers());
     let request = |path: String, payload: Option<Value>| {
         let client = client.clone();

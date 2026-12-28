@@ -141,17 +141,14 @@ async fn cesium_file(cache: &Path, path: &str) -> Result<Option<PathBuf>, String
                 .timeout(Duration::from_secs(60))
                 .send()
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(crate::service::request_error)?;
             if got.status().as_u16() == 404 {
                 return Ok(());
             }
-            if !got.status().is_success() {
-                return Err(format!(
-                    "jsDelivr answered {} for {path}",
-                    got.status().as_u16()
-                ));
-            }
-            let bytes = got.bytes().await.map_err(|error| error.to_string())?;
+            crate::service::check_status(&got, |code| {
+                format!("jsDelivr answered {code} for {path}")
+            })?;
+            let bytes = got.bytes().await.map_err(crate::service::request_error)?;
             let local = local.clone();
             crate::blocking(move || {
                 crate::files::ensure_parent(&local)?;

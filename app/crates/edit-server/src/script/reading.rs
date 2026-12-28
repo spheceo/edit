@@ -135,7 +135,7 @@ async fn public_google_text(app: &App, url: &str) -> Result<Text, String> {
         .timeout(Duration::from_secs(30))
         .send()
         .await
-        .map_err(|e| crate::service::words(&e))?;
+        .map_err(crate::service::request_error)?;
     response_text(answer).await
 }
 

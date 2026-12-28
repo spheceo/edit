@@ -283,7 +283,7 @@ async fn post(
         },
         None => asked.await,
     }
-    .map_err(|error| format!("OpenArt: {error}"))?;
+    .map_err(|error| format!("OpenArt: {}", crate::service::request_error(error)))?;
     let header = |name: &str| {
         answer
             .headers()
@@ -297,7 +297,7 @@ async fn post(
     let text = answer
         .text()
         .await
-        .map_err(|error| format!("OpenArt: {error}"))?;
+        .map_err(|error| format!("OpenArt: {}", crate::service::request_error(error)))?;
     Ok(Reply {
         status,
         session,
@@ -610,22 +610,16 @@ async fn upload(
     else {
         return Err("OpenArt gave no upload address.".to_owned());
     };
-    let put = app
-        .relay
-        .http()
-        .put(sign_url)
-        .header("content-type", &reference.content_type)
-        .body(reference.bytes.clone())
-        .timeout(Duration::from_secs(120))
-        .send()
-        .await
-        .map_err(|error| format!("OpenArt refused the picture ({error})."))?;
-    if !put.status().is_success() {
-        return Err(format!(
-            "OpenArt refused the picture ({}).",
-            put.status().as_u16()
-        ));
-    }
+    picture_request(
+        app.relay
+            .http()
+            .put(sign_url)
+            .header("content-type", &reference.content_type)
+            .body(reference.bytes.clone())
+            .timeout(Duration::from_secs(120)),
+        |error| format!("OpenArt refused the picture ({error})."),
+    )
+    .await?;
     let confirmed = tool(
         app,
         "openart_upload_metadata_get",
@@ -1283,26 +1277,29 @@ async fn make_on(
     })
 }
 
+// Both signed transfers must keep the service URL out of chat on failure.
+async fn picture_request(
+    request: reqwest::RequestBuilder,
+    failure: impl Fn(&str) -> String,
+) -> Result<reqwest::Response, String> {
+    let response = request
+        .send()
+        .await
+        .map_err(|error| failure(&crate::service::request_error(error)))?;
+    crate::service::check_status(&response, |code| failure(&code.to_string()))?;
+    Ok(response)
+}
+
 /// OpenArt's picture (always on https; tests' stand-in first): its bytes and type.
 async fn download(app: &App, url: &str) -> Result<(Vec<u8>, String), String> {
     let hook = app.thumbnails.hooks.lock().download.clone();
     if let Some(hook) = hook {
         return hook(url.to_owned()).await;
     }
-    let answer = app
-        .relay
-        .http()
-        .get(url)
-        .timeout(Duration::from_secs(120))
-        .send()
-        .await
-        .map_err(|error| format!("OpenArt's picture didn't download ({error}). Ask for it again: it isn't paid for twice."))?;
-    if !answer.status().is_success() {
-        return Err(format!(
-            "OpenArt's picture didn't download ({}). Ask for it again: it isn't paid for twice.",
-            answer.status().as_u16()
-        ));
-    }
+    let answer = picture_request(
+        app.relay.http().get(url).timeout(Duration::from_secs(120)),
+        |error| format!("OpenArt's picture didn't download ({error}). Ask for it again: it isn't paid for twice."),
+    ).await?;
     let content_type = answer
         .headers()
         .get("content-type")
@@ -1315,7 +1312,7 @@ async fn download(app: &App, url: &str) -> Result<(Vec<u8>, String), String> {
     let bytes = answer
         .bytes()
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(crate::service::request_error)?
         .to_vec();
     Ok((bytes, content_type))
 }

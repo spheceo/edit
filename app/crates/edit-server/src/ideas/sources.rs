@@ -178,14 +178,14 @@ async fn fetch_picture(app: &App, url: &str) -> Result<Vec<u8>, String> {
             .timeout(Duration::from_secs(20))
             .send()
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(crate::service::request_error)?;
         if !answer.status().is_success() {
             return Ok(Vec::new());
         }
         return Ok(answer
             .bytes()
             .await
-            .map_err(|error| error.to_string())?
+            .map_err(crate::service::request_error)?
             .to_vec());
     }
     let answer = app

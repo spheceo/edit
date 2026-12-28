@@ -241,21 +241,18 @@ pub async fn capture(
             .header("user-agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .send()
             .await
-            .map_err(|error| format!("the PDF did not download: {error}"))?;
-        if !answer.status().is_success() {
-            return Err(format!(
-                "the PDF did not download: the PDF answered {}",
-                answer.status().as_u16()
-            ));
-        }
-        let bytes = answer
-            .bytes()
-            .await
-            .map_err(|error| format!("the PDF did not download: {error}"))?;
-        if bytes.len() > 80_000_000 {
-            return Err("the PDF is over 80 MB: give the page as a screenshot instead".to_owned());
-        }
-        Some(bytes.to_vec())
+            .map_err(|error| format!("the PDF did not download: {}", crate::service::request_error(error)))?;
+        crate::service::check_status(&answer, |code| {
+            format!("the PDF did not download: the PDF answered {code}")
+        })?;
+        Some(
+            crate::service::read_at_most(
+                answer,
+                80_000_000,
+                "the PDF is over 80 MB: give the page as a screenshot instead",
+            )
+            .await?,
+        )
     } else {
         None
     };

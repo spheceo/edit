@@ -806,14 +806,12 @@ async fn fetch_cloudflared(app: &App, name: &str, sum: &str, kept: &Path) -> Res
         .timeout(Duration::from_secs(300))
         .send()
         .await
-        .map_err(|error| crate::service::words(&error))?;
-    if !answer.status().is_success() {
-        return Err(format!("GitHub answered {}", answer.status().as_u16()));
-    }
+        .map_err(crate::service::request_error)?;
+    crate::service::check_status(&answer, |code| format!("GitHub answered {code}"))?;
     let bytes = answer
         .bytes()
         .await
-        .map_err(|error| crate::service::words(&error))?;
+        .map_err(crate::service::request_error)?;
     let got = hex(&Sha256::digest(&bytes));
     if got != sum {
         return Err(format!("its SHA-256 was {got}, not the release's"));

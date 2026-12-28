@@ -6,7 +6,7 @@ import type { TeamRun, TeamTool, TeamTurn } from "@edit/types/chat";
 import type { AgentEntry } from "./agent";
 import { rate, type Project } from "./types";
 import { traceEntries, toolStatus } from "./chatTrace";
-import { WEB_TOOLS, argsOf, joinPhrases, kindPhrase, stepKind, stepTitle, type StepKind } from "./steps";
+import { WEB_TOOLS, argsOf, joinPhrases, kindPhrase, many as plural, stepActivity, stepKind, stepTitle, type StepKind } from "./steps";
 
 export type TurnPart =
   | { kind: "group"; id: string; calls: AgentEntry[] }
@@ -106,20 +106,18 @@ export function keepUnchanged(before: Turn[], after: Turn[]): Turn[] {
 
 /** A tool argument as words: a string or number as itself, anything else (missing, an object) as `fallback`. */
 const word = (value: unknown, fallback: string): string => (typeof value === "string" || typeof value === "number" ? String(value) : fallback);
-const plural = (count: number, one: string, many = `${one}s`) => `${count === 1 ? "a" : count} ${count === 1 ? one : many}`;
-
 /** What the idea page's tools did, when they said nothing of themselves. */
-const IDEA_TOOLS: Record<string, string> = {
+const IDEA_TOOLS = new Map(Object.entries<string>({
   save_titles: "Saved titles",
   remove_titles: "Removed titles",
   rename_title: "Renamed a title",
   set_main_title: "Chose the main title",
   save_thumbnail_guide: "Wrote the thumbnail guide",
   save_summary: "Wrote the summary",
-};
+}));
 
 /** A thumbnail tool, as what it is doing and what it did. */
-const THUMB_TOOLS: Record<string, [string, string]> = {
+const THUMB_TOOLS = new Map(Object.entries<[string, string]>({
   make_picture: ["Making a picture on OpenArt", "Made a picture"],
   picture_prompt: ["Reading the picture's prompt", "Read the picture's prompt"],
   new_version: ["Starting another version", "Started another version"],
@@ -153,7 +151,7 @@ const THUMB_TOOLS: Record<string, [string, string]> = {
   scan_video: ["Looking through the video", "Looked through the video"],
   grab_frames: ["Taking pictures from the video", "Took pictures from the video"],
   Read: ["Looking closely at a picture", "Looked at a picture"],
-};
+}));
 
 /**
  * Words for Claude between its steps, in place of the same "Thinking" over and
@@ -200,44 +198,19 @@ export function shortSpan(ms: number): string {
 export function thumbActivity(run: TeamRun | null, now = Date.now()): string {
   if (run === null || run.state === "queued") return "Waiting for a turn";
   const calls = run.trace?.flatMap((part) => (part.kind === "tools" ? part.calls : [])) ?? run.tools ?? [];
-  const live = [...calls].reverse().find((call) => call.state === "running");
-  if (live !== undefined) return (THUMB_TOOLS[live.name] ?? WEB_TOOLS[live.name])?.[0] ?? "Working";
+  const live = calls.findLast((call) => call.state === "running");
+  if (live !== undefined) return (THUMB_TOOLS.get(live.name) ?? WEB_TOOLS.get(live.name))?.[0] ?? "Working";
   if (run.trace?.at(-1)?.kind === "text") return "Writing";
   return thinkingWord(run.startedAt, now - run.startedAt);
 }
 
-/** What Edit V2's agent is doing, in the stage words its viewer shows while it works. */
-const HQ_STAGES: Record<string, string> = {
-  import_link: "Bringing the video in",
-  wait: "Bringing the video in",
-  get_edit_context: "Reading the edit",
-  skill: "Reading its notes",
-  look_at_media: "Studying the reference",
-  media_transcript: "Studying the reference",
-  listen: "Studying the reference",
-  read_transcript: "Studying the reference",
-  Read: "Reading its code",
-  Glob: "Reading its code",
-  Grep: "Reading its code",
-  ToolSearch: "Finding a tool",
-  Write: "Writing the graphic",
-  Edit: "Writing the graphic",
-  effect_picture: "Bringing a picture in",
-  look_at_effect: "Looking at what it made",
-  effect_settings: "Checking graphic settings",
-  add_effect: "Placing it",
-  add_clip: "Placing it",
-  apply_edit_plan: "Placing it",
-  batch: "Working",
-};
-
 /** The stage an HQ turn is at, from its chat: the tool running, else writing its reply, else thinking. */
 export function hqActivity(entries: readonly AgentEntry[], now = Date.now()): string {
-  const live = [...entries].reverse().find((entry) => entry.status === "running");
-  if (live?.kind === "tool" && live.tool !== undefined) return HQ_STAGES[live.tool] ?? "Working";
+  const live = entries.findLast((entry) => entry.status === "running");
+  if (live?.kind === "tool" && live.tool !== undefined) return stepActivity(live.tool);
   if (live?.kind === "assistant") return "Writing to you";
   if (live?.kind === "compact") return "Compacting context";
-  const asked = [...entries].reverse().find((entry) => entry.kind === "user");
+  const asked = entries.findLast((entry) => entry.kind === "user");
   const since = asked?.at ?? now;
   return thinkingWord(since, now - since);
 }
@@ -317,22 +290,24 @@ export function agentSpot(entries: readonly AgentEntry[], project: Project | nul
   return null;
 }
 
-const FIXED_TITLES: Record<string, string> = {
+const FIXED_TITLES = new Map(Object.entries<string>({
   skip_case: "Skipped the case",
   get_project: "Read the project",
   list_projects: "Listed projects",
   read_transcript: "Read the transcript",
   export: "Started an export",
   transcribe: "Started transcribing",
-};
+}));
 
 /** A short, human title for one call. */
 export function callTitle(entry: AgentEntry): string {
   if (entry.title) return entry.title;
-  if (entry.tool && Object.hasOwn(FIXED_TITLES, entry.tool)) return FIXED_TITLES[entry.tool]!;
-  if (entry.tool && Object.hasOwn(IDEA_TOOLS, entry.tool)) return entry.text || IDEA_TOOLS[entry.tool]!;
-  // Claude Code's Read is a picture to the thumbnail agent; a file of code to Edit V2's.
-  const thumb = entry.tool !== undefined && !(entry.tool === "Read" && readsCode(entry)) ? THUMB_TOOLS[entry.tool] : undefined;
+  const name = entry.tool ?? "";
+  const fixed = FIXED_TITLES.get(name);
+  if (fixed) return fixed;
+  const idea = IDEA_TOOLS.get(name);
+  if (idea) return entry.text || idea;
+  const thumb = readsCode(entry) ? undefined : THUMB_TOOLS.get(name);
   if (thumb !== undefined) return entry.status === "running" ? thumb[0] : thumb[1];
   const a = argsOf(entry);
   switch (entry.tool) {
@@ -363,12 +338,14 @@ export function callTitle(entry: AgentEntry): string {
   }
 }
 
-const readsCode = (entry: AgentEntry) => {
+/** Claude's Read can be a reference picture or a file of code. */
+export const readsCode = (entry: AgentEntry) => {
+  if (entry.tool !== "Read") return false;
   const path = argsOf(entry).file_path;
   return typeof path === "string" && path !== "" && !/\.(png|jpe?g|webp|gif|avif)$/iu.test(path);
 };
 
-const GROUPS: Record<string, string> = {
+const GROUPS = new Map(Object.entries<string>({
   add_text: "title",
   add_clip: "clip",
   update_clip: "change",
@@ -381,44 +358,31 @@ const GROUPS: Record<string, string> = {
   Read: "picture",
   make_picture: "made",
   picture_prompt: "read a picture's prompt",
-};
+}));
 
 function bucket(tool?: string) {
   if (!tool) return;
-  if (Object.hasOwn(GROUPS, tool)) return GROUPS[tool];
-  const label = FIXED_TITLES[tool] ?? IDEA_TOOLS[tool] ?? (stepKind(tool) === "other" ? THUMB_TOOLS[tool]?.[1] : undefined);
+  const group = GROUPS.get(tool);
+  if (group) return group;
+  const label = FIXED_TITLES.get(tool) ?? IDEA_TOOLS.get(tool) ?? (stepKind(tool) === "other" ? THUMB_TOOLS.get(tool)?.[1] : undefined);
   if (typeof label === "string") return label.charAt(0).toLowerCase() + label.slice(1);
 }
 
 /** "Read the project, added 2 titles, looked at a frame". */
 export function groupSummary(calls: AgentEntry[]): string {
-  const order: string[] = [];
-  const counts = new Map<string, number>();
-  // Steps of no house bucket: by their kind (steps.ts), "edited 2 files".
-  const kinds = new Map<StepKind, AgentEntry[]>();
-  // Calls under each phrase, to keep the biggest when there are many.
-  const steps = new Map<string, number>();
+  type Group = { key: string; kind: StepKind | undefined; calls: AgentEntry[] };
+  const groups = new Map<string, Group>();
   for (const call of calls) {
-    const key = call.tool === "Read" && readsCode(call) ? undefined : bucket(call.tool);
-    if (key === undefined) {
-      const kind = stepKind(call.tool);
-      const group = kinds.get(kind);
-      const key = `kind:${kind}`;
-      if (group) group.push(call);
-      else {
-        order.push(key);
-        kinds.set(kind, [call]);
-      }
-      steps.set(key, group?.length ?? 1);
-      continue;
-    }
-    if (!counts.has(key)) order.push(key);
-    steps.set(key, (steps.get(key) ?? 0) + 1);
-    const sheet = call.tool === "contact_sheet" ? argsOf(call) : undefined;
-    const count = sheet ? Number(sheet.count ?? (Array.isArray(sheet.times) ? sheet.times.length : 12)) : 1;
-    counts.set(key, (counts.get(key) ?? 0) + count);
+    const label = readsCode(call) ? undefined : bucket(call.tool);
+    const kind = label === undefined ? stepKind(call.tool) : undefined;
+    const key = label ?? `kind:${kind}`;
+    const group = groups.get(key);
+    if (group) group.calls.push(call);
+    else groups.set(key, { key, kind, calls: [call] });
   }
-  const phrase = (key: string, count: number) => {
+  const phrase = ({ key, kind, calls }: Group) => {
+    if (kind) return kindPhrase(kind, calls);
+    const count = calls.length;
     switch (key) {
       case "title":
         return `added ${plural(count, "title")}`;
@@ -434,25 +398,28 @@ export function groupSummary(calls: AgentEntry[]): string {
         return `imported media`;
       case "sound":
         return `added ${plural(count, "sound effect")}`;
-      case "frame":
-        return `looked at ${plural(count, "frame")}`;
+      case "frame": {
+        const frames = calls.reduce((sum, call) => {
+          if (call.tool !== "contact_sheet") return sum + 1;
+          const sheet = argsOf(call);
+          return sum + Number(sheet.count ?? (Array.isArray(sheet.times) ? sheet.times.length : 12));
+        }, 0);
+        return `looked at ${plural(frames, "frame")}`;
+      }
       case "picture":
         return `looked at ${plural(count, "picture")}`;
       case "made":
         return `made ${plural(count, "picture")}`;
       default:
-        return key.startsWith("kind:") ? kindPhrase(key.slice(5) as StepKind, kinds.get(key.slice(5) as StepKind) ?? []) : key;
+        return key;
     }
   };
-  // Past three kinds: the two with the most steps (in order), the rest as a count of steps.
-  let keys = order;
-  let rest = 0;
-  if (order.length > 3) {
-    const kept = new Set([...order].sort((a, b) => (steps.get(b) ?? 0) - (steps.get(a) ?? 0)).slice(0, 2));
-    keys = order.filter((key) => kept.has(key));
-    rest = order.filter((key) => !kept.has(key)).reduce((sum, key) => sum + (steps.get(key) ?? 0), 0);
-  }
-  const phrases = keys.map((key) => phrase(key, counts.get(key) ?? 1));
+  // Keep the two biggest groups in their original order when there are more than three.
+  const all = [...groups.values()];
+  const biggest = all.length > 3 ? new Set([...all].sort((a, b) => b.calls.length - a.calls.length).slice(0, 2)) : null;
+  const shown = biggest ? all.filter((group) => biggest.has(group)) : all;
+  const rest = calls.length - shown.reduce((n, group) => n + group.calls.length, 0);
+  const phrases = shown.map(phrase);
   const text = joinPhrases(rest > 0 ? [...phrases, rest === 1 ? "one more step" : `${rest} more steps`] : phrases);
   return text.charAt(0).toUpperCase() + text.slice(1);
 }

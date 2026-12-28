@@ -7,7 +7,7 @@
 import type { AgentEntry } from "./agent";
 
 /** What every chat can open (the server's web_tools.rs), as what it is doing and what it did. */
-export const WEB_TOOLS: Record<string, [string, string]> = {
+export const WEB_TOOLS = new Map(Object.entries<[string, string]>({
   read_youtube: ["Looking at a YouTube video", "Looked at a YouTube video"],
   channel_videos: ["Looking at a YouTube channel", "Looked at a YouTube channel"],
   search_youtube: ["Searching YouTube", "Searched YouTube"],
@@ -16,68 +16,43 @@ export const WEB_TOOLS: Record<string, [string, string]> = {
   read_kanban: ["Looking at Kanban", "Looked at Kanban"],
   change_card: ["Changing the card on Kanban", "Changed the card on Kanban"],
   add_card: ["Adding a card to Kanban", "Added a card to Kanban"],
-};
+}));
 
 export type StepKind = "command" | "read" | "search" | "change" | "reference" | "graphic" | "web" | "edit" | "notes" | "picture" | "wait" | "other";
 
-const KINDS: Record<string, StepKind> = {
-  Bash: "command",
-  Read: "read",
-  Glob: "search",
-  Grep: "search",
-  Write: "change",
-  Edit: "change",
-  MultiEdit: "change",
-  look_at_media: "reference",
-  media_transcript: "reference",
-  listen: "reference",
-  find_in_footage: "reference",
-  look_at_effect: "graphic",
-  effect_settings: "graphic",
-  review_motion: "graphic",
-  search_web: "web",
-  read_page: "web",
-  search_youtube: "web",
-  read_youtube: "web",
-  channel_videos: "web",
-  pull_feedback: "notes",
-  find_images: "picture",
-  WebSearch: "web",
-  WebFetch: "web",
-  case_articles: "web",
-  case_files: "picture",
-  add_effect: "edit",
-  add_clip: "edit",
-  update_clip: "edit",
-  update_clips: "edit",
-  delete_clips: "edit",
-  apply_edit_plan: "edit",
-  Agent: "edit",
-  extend_clip: "edit",
-  cover_cut_in: "edit",
-  add_cut_in: "edit",
-  remove_time: "edit",
-  set_ranges: "edit",
-  set_in_out: "edit",
-  undo_changes: "edit",
-  get_edit_context: "notes",
-  get_project: "notes",
-  read_skill: "notes",
-  skill: "notes",
-  read_transcript: "notes",
-  edit_history: "notes",
-  library: "notes",
-  list_library: "notes",
-  effect_picture: "picture",
-  effect_footage: "picture",
-  effect_beneath: "picture",
-  use_found: "picture",
-  look_at_found: "picture",
-  collect_images: "picture",
-  wait: "wait",
-};
+/** Tools with the same behaviour share an entry. A provider can send any tool name. */
+export function byTool<T>(groups: [T, ...string[]][]): Map<string, T> {
+  return new Map(groups.flatMap(([value, ...tools]) => tools.map((name) => [name, value] as const)));
+}
 
-export const stepKind = (tool?: string): StepKind => KINDS[tool ?? ""] ?? "other";
+/** A step's summary kind and its optional live stage in the Edit viewer. */
+const STEPS = byTool<{ kind: StepKind; stage?: string }>([
+  [{ kind: "command" }, "Bash"],
+  [{ kind: "read", stage: "Reading its code" }, "Read"],
+  [{ kind: "search", stage: "Reading its code" }, "Glob", "Grep"],
+  [{ kind: "change", stage: "Writing the graphic" }, "Write", "Edit"],
+  [{ kind: "change" }, "MultiEdit"],
+  [{ kind: "reference", stage: "Studying the reference" }, "look_at_media", "media_transcript", "listen"],
+  [{ kind: "reference" }, "find_in_footage"],
+  [{ kind: "graphic", stage: "Looking at what it made" }, "look_at_effect"],
+  [{ kind: "graphic", stage: "Checking graphic settings" }, "effect_settings"],
+  [{ kind: "graphic" }, "review_motion"],
+  [{ kind: "web" }, "search_web", "read_page", "search_youtube", "read_youtube", "channel_videos", "WebSearch", "WebFetch", "case_articles"],
+  [{ kind: "notes" }, "pull_feedback", "get_project", "read_skill", "edit_history", "library", "list_library"],
+  [{ kind: "picture" }, "find_images", "case_files", "effect_footage", "effect_beneath", "use_found", "look_at_found", "collect_images"],
+  [{ kind: "edit", stage: "Placing it" }, "add_effect", "add_clip", "apply_edit_plan"],
+  [{ kind: "edit" }, "update_clip", "update_clips", "delete_clips", "Agent", "extend_clip", "cover_cut_in", "add_cut_in", "remove_time", "set_ranges", "set_in_out", "undo_changes"],
+  [{ kind: "notes", stage: "Reading the edit" }, "get_edit_context"],
+  [{ kind: "notes", stage: "Reading its notes" }, "skill"],
+  [{ kind: "notes", stage: "Studying the reference" }, "read_transcript"],
+  [{ kind: "picture", stage: "Bringing a picture in" }, "effect_picture"],
+  [{ kind: "wait", stage: "Bringing the video in" }, "wait"],
+  [{ kind: "other", stage: "Bringing the video in" }, "import_link"],
+  [{ kind: "other", stage: "Finding a tool" }, "ToolSearch"],
+]);
+
+export const stepKind = (tool?: string): StepKind => STEPS.get(tool ?? "")?.kind ?? "other";
+export const stepActivity = (tool: string) => STEPS.get(tool)?.stage ?? "Working";
 
 export const argsOf = (entry: AgentEntry): Record<string, unknown> => {
   try {
@@ -108,12 +83,12 @@ const host = (url: string) => {
     return url;
   }
 };
-const many = (n: number, one: string, more = `${one}s`) => (n === 1 ? `a ${one}` : `${n} ${more}`);
+export const many = (n: number, one: string, more = `${one}s`) => (n === 1 ? `a ${one}` : `${n} ${more}`);
 
 /** One step as a line: what it did, from its arguments. */
 export function stepTitle(entry: AgentEntry): string {
   const tool = entry.tool === "WebSearch" ? "search_web" : entry.tool === "WebFetch" ? "read_page" : (entry.tool ?? "step");
-  const web = Object.hasOwn(WEB_TOOLS, tool) ? WEB_TOOLS[tool] : undefined;
+  const web = WEB_TOOLS.get(tool);
   if (web && entry.status === "running") return web[0];
   const a = argsOf(entry);
   switch (tool) {
@@ -206,9 +181,10 @@ export function kindPhrase(kind: StepKind, calls: AgentEntry[]): string {
     case "command":
       return `ran ${many(n, "command")}`;
     case "read":
-      return `read ${many(new Set(calls.map((call) => str(argsOf(call).file_path))).size, "file")}`;
-    case "change":
-      return `edited ${many(new Set(calls.map((call) => str(argsOf(call).file_path))).size, "file")}`;
+    case "change": {
+      const files = new Set(calls.map((call) => str(argsOf(call).file_path)));
+      return `${kind === "read" ? "read" : "edited"} ${many(files.size, "file")}`;
+    }
     case "search":
       return times("searched the code");
     case "reference":
@@ -233,7 +209,10 @@ export function kindPhrase(kind: StepKind, calls: AgentEntry[]): string {
 /** The kind most of a group's steps are (the first such, on a tie): its icon. */
 export function groupKind(calls: AgentEntry[]): StepKind {
   const counts = new Map<StepKind, number>();
-  for (const call of calls) counts.set(stepKind(call.tool), (counts.get(stepKind(call.tool)) ?? 0) + 1);
+  for (const call of calls) {
+    const kind = stepKind(call.tool);
+    counts.set(kind, (counts.get(kind) ?? 0) + 1);
+  }
   let best: StepKind = "other";
   let most = 0;
   for (const [kind, n] of counts) {

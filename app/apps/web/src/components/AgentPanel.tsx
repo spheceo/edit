@@ -24,8 +24,8 @@ import {
   type AgentEntry,
   type QueuedMessage,
 } from "../lib/agent";
-import { buildTurns, callTitle, formatWorked, groupSummary, isWorking, keepUnchanged, shortSpan, thinkingWord, type Turn, type TurnPart } from "../lib/agentTurns";
-import { argsOf, groupKind, shortTokens, stepKind, type StepKind } from "../lib/steps";
+import { buildTurns, callTitle, formatWorked, groupSummary, isWorking, keepUnchanged, readsCode, shortSpan, thinkingWord, type Turn, type TurnPart } from "../lib/agentTurns";
+import { argsOf, byTool, groupKind, shortTokens, stepKind, type StepKind } from "../lib/steps";
 import { useFollowUps, type FollowUps } from "../lib/followUps";
 import { cancelSent, editSent, retrySent, useSentNow } from "../lib/sentNow";
 import { useNow } from "../lib/now";
@@ -737,84 +737,30 @@ function LiveStatus({ parts, startedAt, said }: { parts: TurnPart[]; startedAt: 
   );
 }
 
-const TOOL_ICONS: Record<string, LucideIcon> = {
-  // A script's run (script/chat/turn.ts names them; their labels ride in the entry's text).
-  build_script: ScrollText,
-  plan_part: FileText,
-  read_timeline: FileText,
-  read_passages: ScrollText,
-  find_words: ScrollText,
-  remove_words: Trash2,
-  insert_words: Type,
-  arrange_word_clips: LayoutGrid,
-  arrange_time_clips: LayoutGrid,
-  insert_cut_in: Image,
-  set_reuse_link: FileText,
-  move_clips: LayoutGrid,
-  reorder_clip: LayoutGrid,
-  trim_clip: Scissors,
-  split_clip: Scissors,
-  delete_items: Trash2,
-  close_gaps: LayoutGrid,
-  set_label: Type,
-  correct_word: Type,
-  history: RotateCcw,
-  select_clips: MousePointerClick,
-  move_playhead: LayoutGrid,
-  start_export: Share,
-  inspect_frames: Eye,
-  read_assets: FileText,
-  curate_assets: Image,
-  read_doc_comments: FileText,
-  find_silences: AudioLines,
-  read_audio: AudioLines,
-  review_cuts: Eye,
-  polish_clips: Star,
-  remove_silences: AudioLines,
-  load_writing_skill: ScrollText,
-  read_script: ScrollText,
-  write_cut_ins: Type,
-  set_outline: ScrollText,
-  set_opening: Image,
-  add_section: SquarePlus,
-  finish_section: Check,
-  read_plan: ScrollText,
-  review_plan: Eye,
-  replace_items: Type,
-  remove_items: Trash2,
-  finish: Check,
-  // The idea page's run (ideas/run.ts).
-  save_titles: Type,
-  remove_titles: Trash2,
-  rename_title: Pencil,
-  set_main_title: Star,
-  save_thumbnail_guide: Image,
-  save_summary: FileText,
-  skip_case: CircleSlash,
-  Read: Eye,
-  make_picture: Image,
-  picture_prompt: FileText,
-  set_layers: LayoutGrid,
-  change_layers: SlidersHorizontal,
-  look: Eye,
-  undo: RotateCcw,
-  redo: RotateCcw,
-  rename: Pencil,
-  get_project: FileText,
-  list_projects: FolderOpen,
-  read_transcript: ScrollText,
-  add_text: Type,
-  add_clip: SquarePlus,
-  update_clip: SlidersHorizontal,
-  delete_clips: Trash2,
-  set_keyframes: Spline,
-  import_media: FileInput,
-  add_sound_effect: Music,
-  render_frame: Eye,
-  contact_sheet: LayoutGrid,
-  export: Share,
-  transcribe: AudioLines,
-};
+const TOOL_ICONS = byTool<LucideIcon>([
+  [ScrollText, "build_script", "read_passages", "find_words", "load_writing_skill", "read_script", "set_outline", "read_plan", "read_transcript"],
+  [FileText, "plan_part", "read_timeline", "set_reuse_link", "read_assets", "read_doc_comments", "save_summary", "picture_prompt", "get_project"],
+  [Trash2, "remove_words", "delete_items", "remove_items", "remove_titles", "delete_clips"],
+  [Type, "insert_words", "set_label", "correct_word", "write_cut_ins", "replace_items", "save_titles", "add_text"],
+  [LayoutGrid, "arrange_word_clips", "arrange_time_clips", "move_clips", "reorder_clip", "close_gaps", "move_playhead", "set_layers", "contact_sheet"],
+  [Image, "insert_cut_in", "curate_assets", "set_opening", "save_thumbnail_guide", "make_picture"],
+  [Scissors, "trim_clip", "split_clip"],
+  [RotateCcw, "history", "undo", "redo"],
+  [MousePointerClick, "select_clips"],
+  [Share, "start_export", "export"],
+  [Eye, "inspect_frames", "review_cuts", "review_plan", "Read", "look", "render_frame"],
+  [AudioLines, "find_silences", "read_audio", "remove_silences", "transcribe"],
+  [Star, "polish_clips", "set_main_title"],
+  [SquarePlus, "add_section", "add_clip"],
+  [Check, "finish_section", "finish"],
+  [Pencil, "rename_title", "rename"],
+  [CircleSlash, "skip_case"],
+  [SlidersHorizontal, "change_layers", "update_clip"],
+  [FolderOpen, "list_projects"],
+  [Spline, "set_keyframes"],
+  [FileInput, "import_media"],
+  [Music, "add_sound_effect"],
+]);
 
 /** A step's kind's icon (lib/steps.ts), for tools of no icon of their own. */
 const KIND_ICONS: Record<StepKind, LucideIcon> = {
@@ -832,13 +778,8 @@ const KIND_ICONS: Record<StepKind, LucideIcon> = {
   other: Wrench,
 };
 
-const toolIcon = (tool?: string) => TOOL_ICONS[tool ?? ""] ?? KIND_ICONS[stepKind(tool)];
-
-/** A call's icon: Read is a picture looked at to the thumbnail agent, a file read to the edit agent’s. */
-const callIcon = (call: AgentEntry) => {
-  const path = argsOf(call).file_path;
-  return call.tool === "Read" && typeof path === "string" && !/\.(png|jpe?g|webp|gif|avif)$/iu.test(path) ? FileText : toolIcon(call.tool);
-};
+const callIcon = (call: AgentEntry) =>
+  readsCode(call) ? FileText : TOOL_ICONS.get(call.tool ?? "") ?? KIND_ICONS[stepKind(call.tool)];
 
 /** A group's icon: what most of its steps are; a mix of the house's own, a list. */
 const groupIcon = (calls: AgentEntry[]) => {

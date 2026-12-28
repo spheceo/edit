@@ -5,7 +5,29 @@ import { expect, test } from "vitest";
 import { scriptEntries } from "../script/chat/editor-entries";
 import type { AgentEntry } from "./agent";
 import type { Project } from "./types";
+import { groupKind, stepKind } from "./steps";
 import { agentSpot, buildTurns, callTitle, conversationEntries, groupSummary, hqActivity, isWorking, shortSpan, shownText, thinkingWord } from "./agentTurns";
+
+test("unknown tool names cannot resolve to inherited methods in chat", () => {
+  for (const name of ["toString", "constructor", "__proto__"]) {
+    const call: AgentEntry = { id: name, kind: "tool", tool: name, text: "", status: "running" };
+    expect(stepKind(name)).toBe("other");
+    expect(groupKind([call])).toBe("other");
+    expect(hqActivity([call])).toBe("Working");
+    expect(groupSummary([call])).toBe("Ran a step");
+    expect(typeof callTitle(call)).toBe("string");
+  }
+});
+
+test("file reads and image reads from the same provider stay distinct", () => {
+  const read = (file_path: string): AgentEntry => ({
+    id: file_path, kind: "tool", tool: "Read", text: "", detail: JSON.stringify({ file_path }),
+  });
+  const calls = [read("code/main.rs"), read("code/main.rs"), read("frame.AVIF"), read("cut.png")];
+  expect(groupSummary(calls)).toBe("Read a file and looked at 2 pictures");
+  expect(callTitle(calls[0]!)).toBe("Read code/main.rs");
+  expect(callTitle(calls[2]!)).toBe("Looked at a picture");
+});
 
 test("a turn is working once it calls a tool or a few seconds in", () => {
   expect(isWorking(1200, false)).toBe(false);

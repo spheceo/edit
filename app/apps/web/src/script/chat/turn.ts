@@ -3,7 +3,7 @@ import { WEB_TOOLS } from "../../lib/steps";
 import type { ToolCall, ToolGroup } from "../types";
 
 /** What each tool is called while it runs, and once it has run. */
-const TOOLS: Record<string, [doing: string, did: string]> = {
+const TOOLS = new Map(Object.entries<[doing: string, did: string]>({
   build_script: [
     "Planning the clips and narration",
     "Built and cleaned up the script",
@@ -63,11 +63,11 @@ const TOOLS: Record<string, [doing: string, did: string]> = {
   // The chat's own tools (server/src/script/turn_tools.ts).
   pull_feedback: ["Pulling the review's feedback", "Pulled the review's feedback"],
   find_images: ["Finding pictures", "Found pictures"],
-};
+}));
 
 /** A tool's name for the producer: what it is doing, or what it did. */
 export function toolLabel(tool: string, settled: boolean) {
-  const label = TOOLS[tool] ?? WEB_TOOLS[tool];
+  const label = TOOLS.get(tool) ?? WEB_TOOLS.get(tool);
   return label?.[settled ? 1 : 0] ?? tool.replaceAll("_", " ");
 }
 

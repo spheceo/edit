@@ -6,7 +6,7 @@
 
 pub use crate::fields::json_number as js_value;
 use edit_formats::JoinText as _;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use regex::RegexBuilder;
@@ -279,13 +279,7 @@ pub struct Row {
     pub attrs: Option<Map<String, Value>>,
 }
 
-fn js<S: serde::Serializer>(value: &f64, to: S) -> Result<S::Ok, S::Error> {
-    js_value(*value).serialize(to)
-}
-
-fn js_opt<S: serde::Serializer>(value: &Option<f64>, to: S) -> Result<S::Ok, S::Error> {
-    value.map(js_value).serialize(to)
-}
+use crate::fields::{js_number as js, js_number_opt as js_opt};
 
 /// Siblings of one name past this many are folded into one row (a 700-chunk export reads in a screen).
 const FOLD_AFTER: usize = 3;
@@ -431,27 +425,28 @@ pub struct Went {
     pub share: f64,
 }
 
+/// Largest total first, retaining the first appearance of equal totals.
+fn totals<'a>(spans: impl Iterator<Item = (&'a str, f64)>) -> Vec<(&'a str, f64)> {
+    let mut by = HashMap::new();
+    for (order, (name, ms)) in spans.enumerate() {
+        let (_, total) = by.entry(name).or_insert((order, 0.0f64));
+        *total += ms;
+    }
+    let mut groups: Vec<_> = by.into_iter().collect();
+    groups.sort_unstable_by(|(_, (i, a)), (_, (j, b))| b.total_cmp(a).then(i.cmp(j)));
+    groups
+        .into_iter()
+        .map(|(name, (_, total))| (name, total))
+        .collect()
+}
+
 /// Where a job's time went, the shares adding up to its time: each moment of it counted once, for the deepest stage
 /// running then (the latest begun of two as deep), a moment nothing under it ran being the job's own. A stage counts
 /// only within the one it's under, so a stage is never more than its share of the job.
 pub fn where_went(line: &Timeline) -> Vec<Went> {
     let root = &line.job;
     let children = children_of(line);
-    struct Kept {
-        name: String,
-        from: f64,
-        to: f64,
-        depth: usize,
-        start: f64,
-    }
-    let mut kept: Vec<Kept> = Vec::new();
-    let name_of = |span: &SpanRecord| {
-        if span.wait == Some(true) {
-            format!("waiting for {}", span.name)
-        } else {
-            span.name.clone()
-        }
-    };
+    let mut kept = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
     // Each span as far as it lies within what it's under, and how deep (walked without recursion).
     let mut stack: Vec<(&SpanRecord, f64, f64, usize)> = vec![(root, root.start, root.end(), 0)];
@@ -459,13 +454,7 @@ pub fn where_went(line: &Timeline) -> Vec<Went> {
         if !seen.insert(span.id.as_str()) {
             continue;
         }
-        kept.push(Kept {
-            name: name_of(span),
-            from,
-            to,
-            depth,
-            start: span.start,
-        });
+        kept.push((depth, span, from, to));
         for child in children.get(span.id.as_str()).into_iter().flatten().rev() {
             let a = from.max(child.start);
             let b = to.min(child.end());
@@ -474,76 +463,34 @@ pub fn where_went(line: &Timeline) -> Vec<Went> {
             }
         }
     }
-    let mut edges: Vec<f64> = kept.iter().flat_map(|one| [one.from, one.to]).collect();
-    edges.sort_by(f64::total_cmp);
-    edges.dedup();
-    let pieces = edges.len().saturating_sub(1);
-    let mut owner: Vec<Option<usize>> = vec![None; pieces];
-    // A moment taken is skipped over after (`next`), so each is looked at about once.
-    let mut next: Vec<usize> = (0..=pieces).collect();
-    fn free(next: &mut [usize], at: usize) -> usize {
-        let mut found = at;
-        while let Some(&step) = next.get(found) {
-            if step == found {
-                break;
-            }
-            found = step;
-        }
-        let mut step = at;
-        while let Some(&after) = next.get(step) {
-            if after == found {
-                break;
-            }
-            if let Some(slot) = next.get_mut(step) {
-                *slot = found;
-            }
-            step = after;
-        }
-        found
+    // Rank once by the same rule as the waterfall. At a boundary only
+    // the active spans compete for the interval up to the next boundary.
+    kept.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.start.total_cmp(&a.1.start)));
+    let mut edges = Vec::with_capacity(kept.len() * 2);
+    for (rank, (_, span, from, to)) in kept.into_iter().enumerate() {
+        edges.push((from, rank, Some(span.shown_name())));
+        edges.push((to, rank, None));
     }
-    let index = |time: f64| edges.partition_point(|edge| *edge < time);
-    let mut order: Vec<usize> = (0..kept.len()).collect();
-    order.sort_by(|a, b| {
-        let (a, b) = (kept.get(*a), kept.get(*b));
-        match (a, b) {
-            (Some(a), Some(b)) => b.depth.cmp(&a.depth).then(b.start.total_cmp(&a.start)),
-            _ => std::cmp::Ordering::Equal,
-        }
-    });
-    for at in order {
-        let Some(one) = kept.get(at) else {
-            continue;
-        };
-        let last = index(one.to);
-        let mut piece = free(&mut next, index(one.from));
-        while piece < last {
-            if let Some(slot) = owner.get_mut(piece) {
-                *slot = Some(at);
-            }
-            if let Some(slot) = next.get_mut(piece) {
-                *slot = piece + 1;
-            }
-            piece = free(&mut next, piece + 1);
-        }
-    }
-    let mut by: Vec<(String, f64)> = Vec::new();
-    for (piece, at) in owner.iter().enumerate() {
-        let Some(one) = at.and_then(|at| kept.get(at)) else {
-            continue;
-        };
-        let span =
-            edges.get(piece + 1).copied().unwrap_or(0.0) - edges.get(piece).copied().unwrap_or(0.0);
-        match by.iter_mut().find(|(name, _)| *name == one.name) {
-            Some((_, total)) => *total += span,
-            None => by.push((one.name.clone(), span)),
-        }
-    }
+    edges.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut active = BTreeMap::new();
+    let by = totals(
+        edges
+            .array_windows()
+            .filter_map(|[(at, rank, name), (next, ..)]| {
+                if let Some(name) = name {
+                    active.insert(*rank, name.as_str());
+                } else {
+                    active.remove(rank);
+                }
+                let (_, name) = active.first_key_value()?;
+                (next > at).then_some((*name, next - at))
+            }),
+    );
     let total = root.ms.max(1.0);
-    by.retain(|(_, ms)| *ms >= 1.0);
-    by.sort_by(|a, b| b.1.total_cmp(&a.1));
     by.into_iter()
+        .filter(|(_, ms)| *ms >= 1.0)
         .map(|(name, ms)| Went {
-            name,
+            name: name.to_owned(),
             ms,
             share: ms / total,
         })
@@ -663,18 +610,12 @@ pub fn stats(spans: &[SpanRecord], filter: &Filter) -> Stats {
         each.sort_by(|a, b| a.0.total_cmp(&b.0));
         let total: f64 = list.iter().map(|span| span.ms).sum();
         let wait: f64 = list.iter().map(|span| span.wait_ms).sum();
-        let mut on: Vec<(String, f64)> = Vec::new();
-        for span in list {
-            for (what, ms) in span.waits.iter().flatten() {
-                let ms = ms.as_f64().unwrap_or(0.0);
-                match on.iter_mut().find(|(one, _)| one == what) {
-                    Some((_, total)) => *total += ms,
-                    None => on.push((what.clone(), ms)),
-                }
-            }
-        }
-        on.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let main = on.into_iter().next().map(|(what, _)| what);
+        let on = totals(
+            list.iter()
+                .flat_map(|span| span.waits.iter().flatten())
+                .map(|(what, ms)| (what.as_str(), ms.as_f64().unwrap_or_default())),
+        );
+        let main = on.first().map(|(what, _)| (*what).to_owned());
         Stat {
             kind: kind.clone(),
             name: name.clone(),
@@ -1087,6 +1028,40 @@ mod tests {
             .map(|s| s.parent.as_deref().unwrap())
             .collect();
         assert_eq!(parents, ["x", "x", "j", "j", "j", "k", "j", "k"]);
+    }
+
+    #[test]
+    fn concurrent_waits_keep_the_deepest_stage_and_count_each_moment_once() {
+        let root = span("j", "j", None, "export", 0., 100.);
+        let mut nested = span("c", "j", Some("a"), "disk", 40., 100.);
+        nested.wait = Some(true);
+        let line = Timeline {
+            job: root.clone(),
+            spans: vec![
+                root,
+                span("a", "j", Some("j"), "render", 10., 60.),
+                span("b", "j", Some("j"), "encode", 30., 60.),
+                span("d", "j", Some("j"), "same start", 30., 60.),
+                nested,
+            ],
+            others: Vec::new(),
+        };
+        let went = where_went(&line);
+        assert_eq!(
+            went.iter()
+                .map(|w| (w.name.as_str(), w.ms))
+                .collect::<Vec<_>>(),
+            [
+                ("encode", 30.),
+                ("waiting for disk", 30.),
+                ("export", 20.),
+                ("render", 20.)
+            ]
+        );
+        assert_eq!(
+            totals([("drive", 10.), ("media", 20.), ("drive", 10.)].into_iter()),
+            [("drive", 20.), ("media", 20.)]
+        );
     }
 
     #[test]

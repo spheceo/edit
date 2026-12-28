@@ -189,10 +189,7 @@ pub fn inline_pictures(text: &str, mut place: impl FnMut(&str) -> Option<String>
         .collect()
 }
 
-impl<S: crate::team_docs::Spec> crate::team_docs::TeamDocs<S>
-where
-    S::Doc: Conversation,
-{
+impl<S: Conversation> crate::team_docs::TeamDocs<S> {
     /// Resolve all the pictures against one copy of the conversation. A new
     /// picture stays with the document when the turn's scratch folder goes away.
     pub(crate) async fn place_pictures(
@@ -559,7 +556,7 @@ pub async fn attached(
         let (Some(media), true) = (one.media.clone(), one.kind == "image") else {
             continue;
         };
-        let Some(found) = project.media.iter().find(|item| item.id == media) else {
+        let Some(found) = project.media(&media) else {
             continue;
         };
         let (source, dir2, media2) = (PathBuf::from(&found.path), dir.clone(), media.clone());
@@ -583,9 +580,7 @@ pub async fn attached(
 }
 
 fn to_jpeg(source: &Path, dir: &Path, media: &str) -> Result<Vec<u8>, String> {
-    if !source.is_file() {
-        return Err("its file isn't here".to_owned());
-    }
+    crate::reject_if(!source.is_file(), "its file isn't here")?;
     std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     let out = dir.join(format!("{media}-{}.jpg", crate::files::now_ms()));
     let mut command = if cfg!(target_os = "macos") {

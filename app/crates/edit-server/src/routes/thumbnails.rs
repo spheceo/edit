@@ -36,7 +36,6 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use parking_lot::Mutex;
 use serde_json::{json, Value};
 
 use crate::http::body::{bounded, read_json};
@@ -94,16 +93,8 @@ pub(super) fn guard(app: &App) -> ApiResult<()> {
     }
 }
 
-/// A failure as the page says it: the cloud's refusals plainly, the relay's reason as it gave it.
 fn failed(error: Failure) -> ApiError {
-    match error {
-        Failure::Missing(message) => not_found(message),
-        Failure::Conflict(_) => ApiError::new(
-            StatusCode::CONFLICT,
-            "Someone else changed this thumbnail at the same moment: try again.",
-        ),
-        other => ApiError::new(StatusCode::BAD_GATEWAY, other.message()),
-    }
+    error.for_page::<Thumbnail>()
 }
 
 fn gateway(message: impl Into<String>) -> ApiError {
@@ -134,31 +125,11 @@ async fn change(
     id: &str,
     make: impl Fn(&mut Thumbnail) -> Result<bool, String> + Send + Sync + 'static,
 ) -> ApiResult<(Thumbnail, i64)> {
-    let refused: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let noted = Arc::clone(&refused);
-    let changed = app
-        .thumbnails
+    app.thumbnails
         .docs
-        .change(
-            id,
-            &by(app),
-            Arc::new(move |thumb: &mut Thumbnail| {
-                *noted.lock() = None;
-                make(thumb).map_err(|message| {
-                    *noted.lock() = Some(message.clone());
-                    Failure::Said(message)
-                })
-            }),
-            None,
-        )
-        .await;
-    match changed {
-        Ok(done) => Ok(done),
-        Err(error) => match refused.lock().take() {
-            Some(message) => Err(bad(message)),
-            None => Err(failed(error)),
-        },
-    }
+        .edit(id, &by(app), make)
+        .await
+        .map_err(failed)
 }
 
 fn picture(bytes: Vec<u8>, kind: &str, cache: &str) -> Response {

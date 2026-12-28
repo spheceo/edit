@@ -21,7 +21,8 @@
 use crate::fields::{Fields as _, ObjectField as _};
 use crate::http::uri::decode_segment as decode;
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
+mod cloud;
+pub(crate) use cloud::convex_for;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -72,6 +73,8 @@ pub enum Failure {
         message: String,
         status: Option<u16>,
     },
+    /// A local validation error in a user edit, including a replay after a conflict.
+    Invalid(String),
     /// Anything else, in words (a change's own refusal, the cloud's error).
     Said(String),
 }
@@ -79,9 +82,10 @@ pub enum Failure {
 impl Failure {
     pub fn message(&self) -> String {
         match self {
-            Self::Missing(message) | Self::Conflict(message) | Self::Said(message) => {
-                message.clone()
-            }
+            Self::Invalid(message)
+            | Self::Missing(message)
+            | Self::Conflict(message)
+            | Self::Said(message) => message.clone(),
             Self::Service { message, .. } => message.clone(),
         }
     }
@@ -89,7 +93,8 @@ impl Failure {
     /// A refusal asking again won't change (a permission, a bad request), as opposed to the cloud out of reach,
     /// busy or a sign-in being renewed.
     fn refused(&self) -> bool {
-        matches!(self, Self::Service { status: Some(status), .. }
+        matches!(self, Self::Invalid(_))
+            || matches!(self, Self::Service { status: Some(status), .. }
             if (400..500).contains(status) && ![401, 408, 425, 429].contains(status))
     }
 }
@@ -116,6 +121,18 @@ impl From<ServiceError> for Failure {
 /// A document: its id, and its time of change set as it's made.
 pub trait Doc: Clone + Serialize + DeserializeOwned + Send + Sync + 'static {
     const PROJECT_TYPE: &'static str;
+    const KIND: &'static str;
+    const ID_FIELD: &'static str;
+    const DEFAULT_WORKSPACE: Option<&'static str> = None;
+    fn workspace(&self) -> Option<&str>;
+    fn updated_at(&self) -> i64;
+    fn summary(&self) -> Value;
+    fn into_current(self) -> Self {
+        self
+    }
+    fn missing() -> Failure {
+        Failure::Missing(format!("This {} was deleted.", Self::PROJECT_TYPE))
+    }
     fn channel(&self) -> Option<&str>;
     fn id(&self) -> &str;
     fn set_updated_at(&mut self, at: i64);
@@ -140,38 +157,6 @@ impl<T> Fetched<T> {
                 .map(str::to_owned),
         }
     }
-}
-
-/// How one kind of document is read and written in the cloud, and listed. Rows are the cloud's list's (`id`, `rev`,
-/// `updatedAt` and the rest as they are).
-pub trait Spec: Send + Sync + 'static {
-    type Doc: Doc;
-    /// Its folder here and its area in the log.
-    const KIND: &'static str;
-    fn fetch(
-        &self,
-        app: &Arc<App>,
-        id: &str,
-    ) -> impl Future<Output = Result<Option<Fetched<Self::Doc>>, Failure>> + Send;
-    fn list(&self, app: &Arc<App>) -> impl Future<Output = Result<Vec<Value>, Failure>> + Send;
-    /// Commits `body` as the next rev after `base_rev`: the new rev, or `Failure::Conflict` when overtaken.
-    fn commit(
-        &self,
-        app: &Arc<App>,
-        body: &Self::Doc,
-        base_rev: i64,
-        by: &str,
-    ) -> impl Future<Output = Result<i64, Failure>> + Send;
-    fn remove(
-        &self,
-        app: &Arc<App>,
-        id: &str,
-        by: &str,
-    ) -> impl Future<Output = Result<(), Failure>> + Send;
-    /// What's said of a document that's gone.
-    fn missing(&self) -> Failure;
-    /// Its row in the list from the copy here, ahead of the cloud's list (`old`: the list's row, when it has one).
-    fn row_of(&self, body: &Self::Doc, rev: i64, by: &str, old: Option<&Value>) -> Value;
 }
 
 /// Waits (tests shorten the retries and settle every change).
@@ -269,17 +254,15 @@ pub fn now() -> i64 {
 }
 
 /// The team's documents of one kind, kept here first.
-pub struct TeamDocs<S: Spec> {
-    spec: S,
+pub struct TeamDocs<S: Doc> {
     app: Mutex<Weak<App>>,
-    state: Mutex<State<S::Doc>>,
+    state: Mutex<State<S>>,
     timing: Mutex<Timing>,
 }
 
-impl<S: Spec> TeamDocs<S> {
-    pub fn new(spec: S) -> Self {
+impl<S: Doc> Default for TeamDocs<S> {
+    fn default() -> Self {
         Self {
-            spec,
             app: Mutex::new(Weak::new()),
             state: Mutex::new(State {
                 docs: HashMap::new(),
@@ -297,11 +280,8 @@ impl<S: Spec> TeamDocs<S> {
             timing: Mutex::new(Timing::default()),
         }
     }
-
-    pub fn spec(&self) -> &S {
-        &self.spec
-    }
-
+}
+impl<S: Doc> TeamDocs<S> {
     /// Tests: shorter waits.
     pub fn set_timing(&self, timing: Timing) {
         *self.timing.lock() = timing;
@@ -450,7 +430,7 @@ impl<S: Spec> TeamDocs<S> {
                 Some(old) => held.waiting || held.rev > row_rev(old),
             };
             if newer {
-                let row = self.spec.row_of(&held.body, held.rev, &held.by, old);
+                let row = Self::row_of(&held.body, held.rev, &held.by, old);
                 match at.and_then(|at| out.get_mut(at)) {
                     Some(slot) => *slot = row,
                     None => out.push(row),
@@ -464,7 +444,7 @@ impl<S: Spec> TeamDocs<S> {
                 .or_else(|| state.docs.get(row_id(row)?)?.creator_sub.as_deref());
             who.channel_allows(
                 row.pointer("/summary/channel").and_then(Value::as_str),
-                S::Doc::PROJECT_TYPE,
+                S::PROJECT_TYPE,
                 sub,
             )
         });
@@ -473,7 +453,7 @@ impl<S: Spec> TeamDocs<S> {
     }
 
     /// One document and the cloud rev its copy here began from, or None when it's gone.
-    pub async fn get(self: &Arc<Self>, id: &str) -> Result<Option<(S::Doc, i64)>, Failure> {
+    pub async fn get(self: &Arc<Self>, id: &str) -> Result<Option<(S, i64)>, Failure> {
         let timing = self.timing();
         match self.load(id) {
             None => self.refresh(id).await?,
@@ -492,6 +472,21 @@ impl<S: Spec> TeamDocs<S> {
         self.out(id)
     }
 
+    pub(crate) async fn edit(
+        self: &Arc<Self>,
+        id: &str,
+        by: &str,
+        make: impl Fn(&mut S) -> Result<bool, String> + Send + Sync + 'static,
+    ) -> Result<(S, i64), Failure> {
+        self.change(
+            id,
+            by,
+            Arc::new(move |doc| make(doc).map_err(Failure::Invalid)),
+            None,
+        )
+        .await
+    }
+
     /// Changes a document here (`change` may answer false: nothing to change, and may refuse), then pushes it.
     /// Waits `settle_ms` for the cloud to take it (a refusal, or the change failing on a newer copy, returned);
     /// beyond that, or with the cloud out of reach, it goes up behind.
@@ -499,9 +494,9 @@ impl<S: Spec> TeamDocs<S> {
         self: &Arc<Self>,
         id: &str,
         by: &str,
-        change: ChangeFn<S::Doc>,
+        change: ChangeFn<S>,
         settle_ms: Option<u64>,
-    ) -> Result<(S::Doc, i64), Failure> {
+    ) -> Result<(S, i64), Failure> {
         if self.load(id).is_none() {
             self.refresh(id).await?;
         }
@@ -509,7 +504,7 @@ impl<S: Spec> TeamDocs<S> {
         let waiting = {
             let state = self.state.lock();
             match state.docs.get(id) {
-                None => return Err(self.spec.missing()),
+                None => return Err(S::missing()),
                 Some(held) => held.waiting,
             }
         };
@@ -518,32 +513,28 @@ impl<S: Spec> TeamDocs<S> {
         if settle_ms > 0 && !waiting {
             let _ = tokio::time::timeout(Duration::from_millis(settle_ms), self.refresh(id)).await;
             if !self.state.lock().docs.contains_key(id) {
-                return Err(self.spec.missing());
+                return Err(S::missing());
             }
         }
         let who = self.app()?.store.signed.snapshot();
         let (seq, settled) = {
             let mut state = self.state.lock();
             let Some(held) = state.docs.get(id) else {
-                return Err(self.spec.missing());
+                return Err(S::missing());
             };
             if !who.channel_allows(
                 held.body.channel(),
-                S::Doc::PROJECT_TYPE,
+                S::PROJECT_TYPE,
                 held.creator_sub.as_deref(),
             ) {
-                return Err(self.spec.missing());
+                return Err(S::missing());
             }
             let mut next = held.body.clone();
             if !change(&mut next)? {
                 return Ok((held.body.clone(), held.rev));
             }
-            if !who.channel_allows(
-                next.channel(),
-                S::Doc::PROJECT_TYPE,
-                held.creator_sub.as_deref(),
-            ) {
-                return Err(self.spec.missing());
+            if !who.channel_allows(next.channel(), S::PROJECT_TYPE, held.creator_sub.as_deref()) {
+                return Err(S::missing());
             }
             next.set_updated_at(now());
             let (sender, receiver) = if settle_ms > 0 {
@@ -571,16 +562,16 @@ impl<S: Spec> TeamDocs<S> {
                 }
             }
         }
-        self.out(id)?.ok_or_else(|| self.spec.missing())
+        self.out(id)?.ok_or_else(S::missing)
     }
 
     /// A new document, made here and pushed behind (waiting `settle_ms`, as a change does).
     pub async fn create(
         self: &Arc<Self>,
-        body: S::Doc,
+        body: S,
         by: &str,
         settle_ms: Option<u64>,
-    ) -> Result<(S::Doc, i64), Failure> {
+    ) -> Result<(S, i64), Failure> {
         let creator_sub = self.app()?.store.signed.creator().map(|by| by.sub);
         let mut made = body;
         made.set_updated_at(now());
@@ -612,7 +603,7 @@ impl<S: Spec> TeamDocs<S> {
             );
             // Made again whole on a copy the cloud already has under its id (never, with ids as made).
             let whole = made.clone();
-            let again: ChangeFn<S::Doc> = Arc::new(move |fresh: &mut S::Doc| {
+            let again: ChangeFn<S> = Arc::new(move |fresh: &mut S| {
                 *fresh = whole.clone();
                 Ok(true)
             });
@@ -641,18 +632,18 @@ impl<S: Spec> TeamDocs<S> {
                 }
             }
         }
-        self.out(&id)?.ok_or_else(|| self.spec.missing())
+        self.out(&id)?.ok_or_else(S::missing)
     }
 
     /// Commits exactly `body` at `base_rev` in the cloud (no copy here first), and keeps it here: the new rev.
     pub async fn commit(
         self: &Arc<Self>,
-        body: &S::Doc,
+        body: &S,
         base_rev: i64,
         by: &str,
     ) -> Result<i64, Failure> {
         let app = self.app()?;
-        let rev = self.spec.commit(&app, body, base_rev, by).await?;
+        let rev = Self::push_revision(&app, body, base_rev, by).await?;
         let id = body.id().to_owned();
         self.load(&id);
         let waiting = self
@@ -703,7 +694,7 @@ impl<S: Spec> TeamDocs<S> {
     /// Deletes a document in the cloud (it has to answer), then here.
     pub async fn remove(self: &Arc<Self>, id: &str, by: &str) -> Result<(), Failure> {
         let app = self.app()?;
-        match self.spec.remove(&app, id, by).await {
+        match Self::delete(&app, id, by).await {
             Ok(()) | Err(Failure::Missing(_)) => {}
             Err(error) => return Err(error),
         }
@@ -713,7 +704,7 @@ impl<S: Spec> TeamDocs<S> {
 
     // -----------------------------------------------------------------------------------------------------------
 
-    fn out(&self, id: &str) -> Result<Option<(S::Doc, i64)>, Failure> {
+    fn out(&self, id: &str) -> Result<Option<(S, i64)>, Failure> {
         let who = self.app()?.store.signed.snapshot();
         let state = self.state.lock();
         Ok(state
@@ -722,7 +713,7 @@ impl<S: Spec> TeamDocs<S> {
             .filter(|held| {
                 who.channel_allows(
                     held.body.channel(),
-                    S::Doc::PROJECT_TYPE,
+                    S::PROJECT_TYPE,
                     held.creator_sub.as_deref(),
                 )
             })
@@ -767,7 +758,7 @@ impl<S: Spec> TeamDocs<S> {
         if let Some(held) = state.docs.remove(id) {
             for change in held.changes {
                 if let Some(done) = change.done {
-                    let _ = done.send(Err(error.clone().unwrap_or_else(|| self.spec.missing())));
+                    let _ = done.send(Err(error.clone().unwrap_or_else(S::missing)));
                 }
             }
         }
@@ -804,7 +795,7 @@ impl<S: Spec> TeamDocs<S> {
 
     async fn fetched(self: &Arc<Self>, id: &str) -> Result<(), Failure> {
         let app = self.app()?;
-        let found = self.spec.fetch(&app, id).await?;
+        let found = Self::fetch(&app, id).await?;
         self.answered();
         self.load(id);
         let mut push = false;
@@ -903,7 +894,7 @@ impl<S: Spec> TeamDocs<S> {
     async fn listed(self: &Arc<Self>) -> Result<(), Failure> {
         let asked_at = now();
         let app = self.app()?;
-        let rows = self.spec.list(&app).await?;
+        let (mut rows, complete) = Self::listing(&app).await?;
         self.answered();
         let gone: Vec<String> = {
             let mut state = self.state.lock();
@@ -911,6 +902,16 @@ impl<S: Spec> TeamDocs<S> {
                 .iter()
                 .filter_map(|row| row_id(row).map(str::to_owned))
                 .collect();
+            // A page at the relay's limit says nothing about earlier rows
+            // that fell outside it. Recheck access for every row in list().
+            if !complete {
+                if let Some(old) = state.rows.take() {
+                    rows.extend(
+                        old.into_iter()
+                            .filter(|row| row_id(row).is_some_and(|id| !listed.contains(id))),
+                    );
+                }
+            }
             state.rows = Some(rows);
             state.listed_at = now();
             if let (Some(dir), Some(rows)) = (&state.dir, &state.rows) {
@@ -920,6 +921,9 @@ impl<S: Spec> TeamDocs<S> {
                 ) {
                     diag::warn!(S::KIND, "couldn't keep the list here: {error}");
                 }
+            }
+            if !complete {
+                return Ok(());
             }
             // Gone from the cloud: the copies here that were in step with it before this list was asked for.
             let gone: Vec<String> = state
@@ -1010,7 +1014,7 @@ impl<S: Spec> TeamDocs<S> {
                     held.edits,
                 )
             };
-            match self.spec.commit(&app, &sent, base_rev, &by).await {
+            match Self::push_revision(&app, &sent, base_rev, &by).await {
                 Ok(rev) => {
                     let done = {
                         let mut state = self.state.lock();
@@ -1042,7 +1046,7 @@ impl<S: Spec> TeamDocs<S> {
                         if let Some(rows) = &mut state.rows {
                             for row in rows.iter_mut() {
                                 if row_id(row) == Some(id) {
-                                    *row = self.spec.row_of(&sent, rev, &by, Some(row));
+                                    *row = Self::row_of(&sent, rev, &by, Some(row));
                                 }
                             }
                         }
@@ -1093,7 +1097,7 @@ impl<S: Spec> TeamDocs<S> {
     /// Overtaken: the cloud's newer copy, with what waits here made again on it (merged, after a restart). Whether
     /// to push again.
     async fn rebase(self: &Arc<Self>, app: &Arc<App>, id: &str, generation: u64) -> bool {
-        let theirs = match self.spec.fetch(app, id).await {
+        let theirs = match Self::fetch(app, id).await {
             Ok(theirs) => theirs,
             Err(error) => {
                 self.later(id, generation, &error);

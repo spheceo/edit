@@ -934,9 +934,9 @@ async fn call(
                 .join("\n"))
         }
         "model_options" => {
-            let Some(model) = args.string("model") else {
-                return Err("model is an OpenArt model id.".to_owned());
-            };
+            let model = args
+                .string("model")
+                .ok_or("model is an OpenArt model id.")?;
             let edits = args.boolean("edits") == Some(true);
             let (aspects, options, most) =
                 openart::form_of(app, model, edits, Some(&working.stop)).await?;
@@ -1004,9 +1004,9 @@ async fn call(
             Ok(format!("Started {name}: a copy of how it stands, now showing; the one before is kept as it was.\n{}\nRead the drawing: {path}", describe(&design)))
         }
         "switch_version" => {
-            let Some(wanted) = args.owned_string("version") else {
-                return Err("version is a version's name (V1, V2…).".to_owned());
-            };
+            let wanted = args
+                .owned_string("version")
+                .ok_or("version is a version's name (V1, V2…).")?;
             let made = slot::<(String, Design)>();
             let kept = Arc::clone(&made);
             change(app, &working.id, &working.by, move |thumb| {
@@ -1029,9 +1029,9 @@ async fn call(
             ))
         }
         "remove_version" => {
-            let Some(wanted) = args.owned_string("version") else {
-                return Err("version is a version's name (V1, V2…).".to_owned());
-            };
+            let wanted = args
+                .owned_string("version")
+                .ok_or("version is a version's name (V1, V2…).")?;
             let made = slot::<(super::design::Removed, Design)>();
             let kept = Arc::clone(&made);
             change(app, &working.id, &working.by, move |thumb| {
@@ -1069,9 +1069,9 @@ async fn call(
             ))
         }
         "take_final" => {
-            let Some(wanted) = args.owned_string("version") else {
-                return Err("version is a version's name (V1, V2…).".to_owned());
-            };
+            let wanted = args
+                .owned_string("version")
+                .ok_or("version is a version's name (V1, V2…).")?;
             let made = slot::<String>();
             let kept = Arc::clone(&made);
             change(app, &working.id, &working.by, move |thumb| {
@@ -1564,9 +1564,7 @@ async fn call(
                 .chars()
                 .take(120)
                 .collect();
-            if title.is_empty() {
-                return Err("title is words.".to_owned());
-            }
+            crate::reject_if(title.is_empty(), "title is words.")?;
             let named = title.clone();
             change(app, &working.id, &working.by, move |thumb| {
                 thumb.title = named.clone();
@@ -2301,7 +2299,7 @@ pub async fn chat(
         .await
 }
 
-impl crate::team_chat::Workspace for cloud::ThumbnailsSpec {
+impl crate::team_chat::Workspace for Thumbnail {
     const SERVER: Server = Server::Thumbnails;
     fn local(
         app: &App,

@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use crate::jobs::{Job, TURN_RESUME_MS};
 use crate::run_lease::{self, Running, Runs, Save};
-use crate::team_docs::{now, number, Doc, Failure, Spec, TeamDocs};
+use crate::team_docs::{now, number, Doc, Failure, TeamDocs};
 use crate::App;
 
 /// Who's asking, as a team document names them.
@@ -150,10 +150,7 @@ pub trait Conversation: Doc {
 
 type Notice<T> = Arc<Mutex<Option<<T as Conversation>::Name>>>;
 
-impl<S: Spec> TeamDocs<S>
-where
-    S::Doc: Conversation,
-{
+impl<S: Conversation> TeamDocs<S> {
     /// The document may be held by a teammate even when there is no local job.
     /// Starting a turn checks again against the freshest copy.
     pub(crate) async fn held_elsewhere(self: &Arc<Self>, id: &str, machine: &str) -> bool {
@@ -175,10 +172,7 @@ where
         id: &str,
         what: &'static str,
         extra: impl IntoIterator<Item = (&'static str, Value)>,
-        prepare: impl Fn(&mut S::Doc) -> Result<(String, Vec<<S::Doc as Conversation>::Picture>), Failure>
-            + Send
-            + Sync
-            + 'static,
+        prepare: impl Fn(&mut S) -> Result<(String, Vec<S::Picture>), Failure> + Send + Sync + 'static,
     ) -> Result<(), Failure>
     where
         S: Workspace,
@@ -387,7 +381,7 @@ where
         self: &Arc<Self>,
         app: &Arc<App>,
         id: &str,
-        named: Option<Notice<S::Doc>>,
+        named: Option<Notice<S>>,
     ) -> Save {
         let docs = Arc::clone(self);
         let weak = Arc::downgrade(app);
@@ -409,7 +403,7 @@ where
         app: &Arc<App>,
         id: &str,
         ending: Value,
-        named: Option<Notice<S::Doc>>,
+        named: Option<Notice<S>>,
     ) -> Result<bool, String> {
         let saved = Arc::new(AtomicBool::new(false));
         let noted = Arc::clone(&saved);
@@ -488,7 +482,7 @@ where
 
 /// Both fresh turns and restarts decode the job we save. A workspace supplies
 /// its own inputs, scoped tools, prompt and definition of a finished answer.
-pub(crate) trait Workspace: Spec<Doc: Conversation> + Sized {
+pub(crate) trait Workspace: Conversation {
     const SERVER: Server;
     type Input: Send + 'static;
     fn local(app: &App) -> (&Arc<TeamDocs<Self>>, &Runs, &Semaphore);
@@ -497,13 +491,7 @@ pub(crate) trait Workspace: Spec<Doc: Conversation> + Sized {
         cx: &Context<'_, Self>,
         input: Self::Input,
     ) -> impl Future<Output = Result<Ending, String>> + Send;
-    fn notify(
-        app: &App,
-        id: &str,
-        what: &str,
-        ending: &Ending,
-        named: Option<<Self::Doc as Conversation>::Name>,
-    );
+    fn notify(app: &App, id: &str, what: &str, ending: &Ending, named: Option<Self::Name>);
 }
 
 pub(crate) struct Context<'a, S: Workspace> {
@@ -520,7 +508,7 @@ pub(crate) struct Context<'a, S: Workspace> {
 impl<S: Workspace> Context<'_, S> {
     /// A late step must never replace a completed turn, or a newer turn on
     /// this same machine. Recheck against the copy returned by the cloud.
-    pub async fn step(&self, text: &str) -> Result<S::Doc, String> {
+    pub async fn step(&self, text: &str) -> Result<S, String> {
         if self.running.stop.stopped() {
             return Err("Stopped.".into());
         }

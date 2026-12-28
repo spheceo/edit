@@ -3,15 +3,13 @@
 //! and pushed behind (team_docs.rs). Pictures go to R2 under `edit/thumbnails/<id>/`, the team's overlays under
 //! `edit/thumbnails/assets/`.
 
-use crate::fields::{Fields as _, OptionalFields as _};
-use std::sync::Arc;
+use crate::fields::Fields as _;
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::types::{summarize, Thumbnail};
-use crate::ideas::cloud::convex_for;
-use crate::team_docs::{now, Failure, Spec};
+use super::types::Thumbnail;
+use crate::team_docs::{convex_for, Failure};
 use crate::team_pictures;
 use crate::App;
 
@@ -36,110 +34,6 @@ pub fn with_stops(mut thumb: Thumbnail) -> Thumbnail {
         }
     }
     thumb
-}
-
-pub struct ThumbnailsSpec;
-
-impl Spec for ThumbnailsSpec {
-    type Doc = Thumbnail;
-    const KIND: &'static str = "thumbnails";
-
-    async fn fetch(
-        &self,
-        app: &Arc<App>,
-        id: &str,
-    ) -> Result<Option<crate::team_docs::Fetched<Thumbnail>>, Failure> {
-        let found = call(app, "query", "thumbnails:get", json!({ "thumbId": id })).await?;
-        if found.is_null() {
-            return Ok(None);
-        }
-        let body = found.value_or_null("body");
-        let thumb: Thumbnail = serde_json::from_value(body)
-            .map_err(|error| Failure::Said(format!("the cloud's thumbnail {id}: {error}")))?;
-        Ok(Some(crate::team_docs::Fetched::new(
-            with_stops(thumb),
-            &found,
-        )))
-    }
-
-    async fn list(&self, app: &Arc<App>) -> Result<Vec<Value>, Failure> {
-        let rows = call(app, "query", "thumbnails:list", json!({})).await?;
-        Ok(rows
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|mut row| {
-                let object = row.as_object_mut()?;
-                let id = object.remove("thumbId")?;
-                object.insert("id".to_owned(), id);
-                Some(row)
-            })
-            .collect())
-    }
-
-    async fn commit(
-        &self,
-        app: &Arc<App>,
-        thumb: &Thumbnail,
-        base_rev: i64,
-        by: &str,
-    ) -> Result<i64, Failure> {
-        let mut body = thumb.clone();
-        body.updated_at = now();
-        let summary = summarize(&body);
-        let mut args = json!({ "thumbId": thumb.id, "baseRev": base_rev, "body": body, "summary": summary, "by": by });
-        // Its workspace when it has one (the cloud keeps what it had otherwise; none is Interrogation's).
-        if let (Some(workspace), Some(object)) = (&thumb.workspace, args.as_object_mut()) {
-            object.insert("workspace".to_owned(), json!(workspace));
-        }
-        let answer = call(app, "mutation", "thumbnails:commit", args).await?;
-        answer
-            .get("rev")
-            .and_then(crate::team_docs::number)
-            .ok_or_else(|| Failure::Said("thumbnails:commit said no rev".to_owned()))
-    }
-
-    async fn remove(&self, app: &Arc<App>, id: &str, by: &str) -> Result<(), Failure> {
-        call(
-            app,
-            "mutation",
-            "thumbnails:remove",
-            json!({ "thumbId": id, "by": by }),
-        )
-        .await
-        .map(|_| ())
-    }
-
-    fn missing(&self) -> Failure {
-        Failure::Missing("This thumbnail was deleted.".to_owned())
-    }
-
-    fn row_of(&self, thumb: &Thumbnail, rev: i64, by: &str, old: Option<&Value>) -> Value {
-        let mut row = json!({ "createdBy": null });
-        if let (Some(object), Some(old)) = (row.as_object_mut(), old.and_then(Value::as_object)) {
-            for (key, value) in old {
-                object.insert(key.clone(), value.clone());
-            }
-        }
-        let updated_by = if by.is_empty() {
-            old.and_then(|old| old.get("updatedBy"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned()
-        } else {
-            by.to_owned()
-        };
-        if let Some(object) = row.as_object_mut() {
-            object.insert("id".to_owned(), json!(thumb.id));
-            object.insert("rev".to_owned(), json!(rev));
-            object.insert("summary".to_owned(), summarize(thumb));
-            object.insert("updatedAt".to_owned(), json!(thumb.updated_at));
-            object.insert("updatedBy".to_owned(), json!(updated_by));
-            object.put_some("workspace", thumb.workspace.as_ref());
-        }
-        row
-    }
 }
 
 /// Where bytes go on R2 under `folder`: named by their hash.

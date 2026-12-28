@@ -289,6 +289,20 @@ pub struct Thumbnail {
 }
 
 impl Doc for Thumbnail {
+    const KIND: &'static str = "thumbnails";
+    const ID_FIELD: &'static str = "thumbId";
+    fn workspace(&self) -> Option<&str> {
+        self.workspace.as_deref()
+    }
+    fn into_current(self) -> Self {
+        super::cloud::with_stops(self)
+    }
+    fn updated_at(&self) -> i64 {
+        self.updated_at
+    }
+    fn summary(&self) -> Value {
+        summarize(self)
+    }
     const PROJECT_TYPE: &'static str = "thumbnail";
     fn channel(&self) -> Option<&str> {
         self.channel.as_deref()

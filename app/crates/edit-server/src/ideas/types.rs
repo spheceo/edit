@@ -277,6 +277,18 @@ pub struct Idea {
 }
 
 impl crate::team_docs::Doc for Idea {
+    const KIND: &'static str = "ideas";
+    const ID_FIELD: &'static str = "ideaId";
+    const DEFAULT_WORKSPACE: Option<&'static str> = Some("interrogation");
+    fn workspace(&self) -> Option<&str> {
+        Some(&self.workspace)
+    }
+    fn updated_at(&self) -> i64 {
+        self.updated_at
+    }
+    fn summary(&self) -> Value {
+        summarize(self)
+    }
     const PROJECT_TYPE: &'static str = "idea";
     fn channel(&self) -> Option<&str> {
         self.channel.as_deref()

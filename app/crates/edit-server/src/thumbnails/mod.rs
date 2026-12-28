@@ -50,7 +50,7 @@ pub struct Hooks {
 }
 
 pub struct Thumbnails {
-    pub docs: Arc<TeamDocs<cloud::ThumbnailsSpec>>,
+    pub docs: Arc<TeamDocs<types::Thumbnail>>,
     /// The turns on this Mac, by thumbnail.
     pub runs: crate::run_lease::Runs,
     /// Turns at once on this Mac.
@@ -67,7 +67,7 @@ pub struct Thumbnails {
 impl Default for Thumbnails {
     fn default() -> Self {
         Self {
-            docs: Arc::new(TeamDocs::new(cloud::ThumbnailsSpec)),
+            docs: Arc::default(),
             runs: crate::run_lease::Runs::new("thumbnail", "thumbnails"),
             slots: Arc::new(tokio::sync::Semaphore::new(run::AT_ONCE)),
             hooks: Mutex::new(Hooks::default()),
@@ -95,5 +95,7 @@ pub fn stop(app: &App) {
 
 /// A turn a restart cut short: carried on, its ending saved, or marked stopped.
 pub fn resumers(app: &Arc<App>) -> Resumers {
-    app.thumbnails.runs.resumers(app, crate::team_chat::resume::<cloud::ThumbnailsSpec>)
+    app.thumbnails
+        .runs
+        .resumers(app, crate::team_chat::resume::<types::Thumbnail>)
 }

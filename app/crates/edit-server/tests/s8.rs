@@ -53,6 +53,7 @@ struct World {
     base: String,
     /// Each request: its method and path.
     asked: Vec<String>,
+    complete: Option<bool>,
     /// The team's documents, by (table, id).
     docs: BTreeMap<(String, String), Row>,
     /// The team's overlays and pictures (`thumbnails:listAssets`), by id: their bodies.
@@ -166,6 +167,10 @@ async fn convex(State(world): State<Shared>, Json(body): Json<Value>) -> Respons
         _ => {
             return Json(json!({ "status": "error", "errorMessage": format!("no {path}") })).into_response();
         }
+    };
+    let value = match (verb, args["withCoverage"].as_bool(), world.complete) {
+        ("list", Some(true), Some(complete)) => json!({"rows":value,"complete":complete}),
+        _ => value,
     };
     Json(json!({ "status": "success", "value": value })).into_response()
 }
@@ -1062,6 +1067,47 @@ async fn cached_ideas_and_thumbnails_use_the_account_not_the_name_in_the_body() 
         .change("peer", "Test Person", Arc::new(|_| Ok(true)), None)
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn only_a_complete_list_can_forget_a_saved_document() {
+    use edit_server::{team_docs::Timing, thumbnails::types as thumbs};
+    let home = Home::new();
+    let (relay, world) = mock().await;
+    let edit = Edit::start(&home, &relay).await;
+    let docs = &edit.app.thumbnails.docs;
+    docs.set_timing(Timing {
+        fresh_ms: 0,
+        peek_ms: 5000,
+        ..Timing::default()
+    });
+    let id = "saved";
+    let thumb = thumbs::fresh(id, "Test Person", "Title", "Brief");
+    world.lock().unwrap().docs.insert(
+        ("thumbnails".into(), id.into()),
+        Row {
+            rev: 1,
+            body: json!(thumb),
+            summary: json!({}),
+            workspace: None,
+            by: "Test Person".into(),
+            created_by: json!({"sub":"person-test"}),
+        },
+    );
+    assert!(docs.get(id).await.unwrap().is_some());
+    assert_eq!(docs.list().await.unwrap().len(), 1);
+    let saved = home.path().join("team-docs/thumbnails/saved.json");
+    assert!(saved.is_file());
+    world.lock().unwrap().docs.clear();
+    for complete in [None, Some(false), Some(true)] {
+        world.lock().unwrap().complete = complete;
+        // Be past the previous refresh even on a millisecond clock.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let rows = docs.list().await.unwrap();
+        let expected = complete != Some(true);
+        assert_eq!(!rows.is_empty(), expected, "{complete:?}");
+        assert_eq!(saved.is_file(), expected, "{complete:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -47,7 +47,7 @@ pub struct Hooks {
 }
 
 pub struct Ideas {
-    pub docs: Arc<TeamDocs<cloud::IdeasSpec>>,
+    pub docs: Arc<TeamDocs<types::Idea>>,
     pub board: board::Kept,
     /// The runs on this Mac, by idea.
     pub runs: crate::run_lease::Runs,
@@ -66,7 +66,7 @@ pub struct Ideas {
 impl Default for Ideas {
     fn default() -> Self {
         Self {
-            docs: Arc::new(TeamDocs::new(cloud::IdeasSpec)),
+            docs: Arc::default(),
             board: board::Kept::default(),
             runs: crate::run_lease::Runs::new("idea", "ideas"),
             slots: Arc::new(tokio::sync::Semaphore::new(run::AT_ONCE)),
@@ -91,7 +91,9 @@ pub fn stop(app: &App) {
 
 /// A run a restart cut short: carried on, its ending saved, or marked stopped.
 pub fn resumers(app: &Arc<App>) -> Resumers {
-    app.ideas.runs.resumers(app, crate::team_chat::resume::<cloud::IdeasSpec>)
+    app.ideas
+        .runs
+        .resumers(app, crate::team_chat::resume::<types::Idea>)
 }
 
 /// Whether the signed-in person works on ideas: an `ideas.*` capability, or a channel given to them (an admin, or

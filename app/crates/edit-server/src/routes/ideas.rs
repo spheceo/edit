@@ -118,16 +118,8 @@ pub(super) async fn guard_id(app: &Arc<App>, id: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// A failure as the page says it: the cloud's refusals plainly, the relay's reason as it gave it.
 fn failed(error: Failure) -> ApiError {
-    match error {
-        Failure::Missing(message) => not_found(message),
-        Failure::Conflict(_) => ApiError::new(
-            StatusCode::CONFLICT,
-            "Someone else changed this idea at the same moment: try again.",
-        ),
-        other => ApiError::new(StatusCode::BAD_GATEWAY, other.message()),
-    }
+    error.for_page::<Idea>()
 }
 
 /// The workspace a request names: interrogation when it names none.
@@ -1102,30 +1094,7 @@ async fn change_checked(
     who: &str,
     change: impl Fn(&mut Idea) -> Result<bool, String> + Send + Sync + 'static,
 ) -> ApiResult<(Idea, i64)> {
-    let refused: Arc<parking_lot::Mutex<Option<String>>> = Arc::default();
-    let said = Arc::clone(&refused);
-    let done = app
-        .ideas
-        .docs
-        .change(
-            id,
-            who,
-            Arc::new(move |idea: &mut Idea| {
-                change(idea).map_err(|why| {
-                    *said.lock() = Some(why.clone());
-                    Failure::Said(why)
-                })
-            }),
-            None,
-        )
-        .await;
-    match done {
-        Ok(done) => Ok(done),
-        Err(error) => match refused.lock().take() {
-            Some(why) => Err(bad(why)),
-            None => Err(failed(error)),
-        },
-    }
+    app.ideas.docs.edit(id, who, change).await.map_err(failed)
 }
 
 async fn patch(Target(app, id): Target, request: Request) -> Reply {

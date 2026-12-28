@@ -244,7 +244,7 @@ fn title_list(value: Option<&Value>) -> Result<Vec<String>, String> {
     let list = value
         .and_then(Value::as_array)
         .filter(|list| !list.is_empty())
-        .ok_or_else(|| "titles must be a list of titles.".to_owned())?;
+        .ok_or("titles must be a list of titles.")?;
     list.iter()
         .map(|one| words(Some(one), "Each title").map(|text| clean_title(&text)))
         .collect()
@@ -366,9 +366,7 @@ async fn call(
             })
             .await?;
             let (from, clash) = found.lock().clone();
-            let Some(from) = from else {
-                return Err("That title isn't saved: name a saved one by its words.".to_owned());
-            };
+            let from = from.ok_or("That title isn't saved: name a saved one by its words.")?;
             if clash {
                 return Err(format!("“{to}” is already saved: remove one instead."));
             }
@@ -669,9 +667,9 @@ fn frames_of(working: &Working, given: Option<&Value>) -> Result<Vec<Taken>, Str
     let Some(given) = given.filter(|given| !given.is_null()) else {
         return Ok(Vec::new());
     };
-    let Some(list) = given.as_array() else {
-        return Err("frames is a list of the frames the guide takes.".to_owned());
-    };
+    let list = given
+        .as_array()
+        .ok_or("frames is a list of the frames the guide takes.")?;
     if list.len() > 4 {
         return Err("At most 4 frames: the base and the people the guide takes.".to_owned());
     }
@@ -710,11 +708,10 @@ fn frames_of(working: &Working, given: Option<&Value>) -> Result<Vec<Taken>, Str
             });
             continue;
         }
-        let Some(at) = one.get("at").and_then(frames::seconds_of) else {
-            return Err(
-                "Each frame's at is its time as grab_frames gave it (\"4:12\").".to_owned(),
-            );
-        };
+        let at = one
+            .get("at")
+            .and_then(frames::seconds_of)
+            .ok_or("Each frame's at is its time as grab_frames gave it (\"4:12\").")?;
         let shown = {
             let grabbed = working.grabbed.lock();
             grabbed
@@ -1016,7 +1013,7 @@ enum Prep {
     Skip(String),
 }
 
-type Ctx<'a> = crate::team_chat::Context<'a, cloud::IdeasSpec>;
+type Ctx<'a> = crate::team_chat::Context<'a, Idea>;
 
 /// What Claude reads of the case: its source, the transcript or article, the team's approved titles, the thumbnails.
 async fn prepare(cx: &Ctx<'_>, idea: &Idea) -> Result<Prep, String> {
@@ -1475,7 +1472,7 @@ pub async fn chat(app: &Arc<App>, id: &str, text: &str, images: Vec<Image>) -> R
         .await
 }
 
-impl crate::team_chat::Workspace for cloud::IdeasSpec {
+impl crate::team_chat::Workspace for Idea {
     const SERVER: Server = Server::Ideas;
     fn local(
         app: &App,

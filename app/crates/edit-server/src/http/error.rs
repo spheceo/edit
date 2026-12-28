@@ -33,6 +33,23 @@ impl ApiError {
     }
 }
 
+impl crate::team_docs::Failure {
+    pub(crate) fn for_page<D: crate::team_docs::Doc>(self) -> ApiError {
+        match self {
+            Self::Invalid(message) => bad(message),
+            Self::Missing(message) => not_found(message),
+            Self::Conflict(_) => ApiError::new(
+                StatusCode::CONFLICT,
+                format!(
+                    "Someone else changed this {} at the same moment: try again.",
+                    D::PROJECT_TYPE
+                ),
+            ),
+            other => ApiError::new(StatusCode::BAD_GATEWAY, other.message()),
+        }
+    }
+}
+
 /// 400 with the reason.
 pub fn bad(message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, message)

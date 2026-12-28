@@ -675,7 +675,7 @@ async fn supersede_stale(app: &App, project: &str, live: &Live) -> Result<(), St
     let Some(previous) = job.args.string("sourceTimeline") else {
         return Ok(());
     };
-    if previous == app.exports.timeline_now(project, &live.project) {
+    if same_cut(app, project, &job.args, previous, &live.project) {
         return Ok(());
     }
     let same = || {
@@ -1852,11 +1852,41 @@ fn still_current(app: &App, project: &str, args: &Map<String, Value>) -> Result<
     if let Some(expected) = args.string("sourceTimeline") {
         let live = app.store.get(project).ok_or("no such project")?;
         crate::reject_if(
-            app.exports.timeline_now(project, &live.project) != expected,
+            !same_cut(app, project, args, expected, &live.project),
             STALE,
         )?;
     }
     Ok(())
+}
+
+/// Whether the edit is still the one a share took (`expected`, its fingerprint). Footage that finished backing up
+/// while it exported changes the fingerprint and nothing anyone sees, so the kept snapshot settles a difference.
+fn same_cut(
+    app: &App,
+    project: &str,
+    args: &Map<String, Value>,
+    expected: &str,
+    live: &Arc<Project>,
+) -> bool {
+    app.exports.timeline_now(project, live) == expected
+        || kept_edit(app, project, args).is_some_and(|taken| same_but_for_backup(&taken, live))
+}
+
+/// The same edit, wherever its footage is kept: `cloud.source` names a file's bytes, and a backup only changes where
+/// they are stored and played from.
+fn same_but_for_backup(taken: &Project, live: &Project) -> bool {
+    let mut now = live.clone();
+    for media in &mut now.media {
+        let Some(before) = taken.media(&media.id) else {
+            return false;
+        };
+        let same_file = matches!((&before.cloud, &media.cloud), (Some(before), Some(now)) if before.source == now.source);
+        if same_file {
+            media.path.clone_from(&before.path);
+            media.cloud.clone_from(&before.cloud);
+        }
+    }
+    exports::timeline_hash(&now) == exports::timeline_hash(taken)
 }
 
 /// An opening has its own length as well as the edit fingerprint.
@@ -4712,6 +4742,37 @@ pub async fn review_target(app: &App, input: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn footage_backed_up_during_a_share_is_not_an_edit() {
+        let taken: Project = serde_json::from_value(json!({
+            "version":1,"next_id":2,"id":"p1","name":"Edit","settings":{"width":1920,"height":1080,"fps":30},
+            "media":[{"id":"m1","name":"a.mp4","path":"/here/a.mp4","kind":"video","duration":60.0,
+                "cloud":{"source":"sha256:aa","original":"edit/originals/a.mp4","size":0}}],
+            "tracks":[],"clips":[]
+        }))
+        .unwrap();
+        let mut backed_up = taken.clone();
+        backed_up.media[0].path = "/cache/proxies/a.mp4".into();
+        let cloud = backed_up.media[0].cloud.as_mut().unwrap();
+        cloud.proxy = Some("edit/proxies/a.mp4".into());
+        cloud.size = 9;
+        assert_ne!(
+            exports::timeline_hash(&taken),
+            exports::timeline_hash(&backed_up)
+        );
+        assert!(same_but_for_backup(&taken, &backed_up));
+
+        let mut other_file = backed_up.clone();
+        other_file.media[0].cloud.as_mut().unwrap().source = "sha256:bb".into();
+        assert!(!same_but_for_backup(&taken, &other_file));
+        let mut shorter = backed_up.clone();
+        shorter.media[0].duration = 30.0;
+        assert!(!same_but_for_backup(&taken, &shorter));
+        let mut one_less = backed_up;
+        one_less.media.clear();
+        assert!(!same_but_for_backup(&taken, &one_less));
+    }
 
     #[test]
     fn review_retries_reuse_the_same_versions_and_approval_only_on_the_same_link() {

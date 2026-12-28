@@ -443,21 +443,17 @@ fn read_params(dir: &Path) -> J {
 
 /// The effect looked at as the agent's tools look at it; its words, or why it fails.
 async fn look(client: &Client, project: &str, name: &str) -> Res<String> {
-    let body = obj! { "jsonrpc" => "2.0", "id" => 1, "method" => "tools/call", "params" => obj! { "name" => "look_at_effect", "arguments" => obj! { "project_id" => project, "name" => name, "times" => J::Arr(vec![J::Num(0.0)]) } } };
-    let answer = client
-        .post(&format!("/mcp?project={}", encode(project)), &body)
-        .await?;
-    let error = answer.get("error");
-    if !error.is_null() {
-        return Err(Fail::new(
-            error.string("message").unwrap_or("the effect check failed"),
-        ));
-    }
-    let result = answer.get("result");
-    let words = result
-        .items("content")
-        .iter()
-        .filter(|part| part.string("type") == Some("text"))
+    let args =
+        obj! { "project_id" => project, "name" => name, "times" => J::Arr(vec![J::Num(0.0)]) };
+    let result = super::tool::local(
+        client,
+        "look_at_effect",
+        args,
+        Some(project),
+        "the effect check failed",
+    )
+    .await?;
+    let words = super::tool::text_parts(&result)
         .map(|part| part.cell_at("text"))
         .join_text("\n");
     if result.flag("isError") {

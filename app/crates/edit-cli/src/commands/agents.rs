@@ -194,7 +194,7 @@ pub fn random_uuid() -> String {
     if let Some(byte) = bytes.get_mut(8) {
         *byte = (*byte & 0x3f) | 0x80;
     }
-    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let hex = edit_formats::hex(&bytes);
     format!(
         "{}-{}-{}-{}-{}",
         hex.get(..8).unwrap_or(""),

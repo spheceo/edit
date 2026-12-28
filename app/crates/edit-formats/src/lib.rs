@@ -3,6 +3,21 @@ pub mod dates;
 pub mod time;
 pub mod uri;
 
+/// Two lowercase digits per byte, including leading zeroes.
+pub fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// The prefix length is in bytes of the digest, before encoding.
+pub fn hex_prefix(bytes: &[u8], count: usize) -> String {
+    hex(bytes.get(..count).unwrap_or(bytes))
+}
+
 /// Write the parts directly, so a long transcript or list never needs a
 /// second allocation holding every word. Empty parts still count.
 pub trait JoinText: Iterator + Sized {

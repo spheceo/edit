@@ -50,6 +50,17 @@ impl J {
         }
     }
 
+    /// Like get, but move the value out of a consumed response, including large images.
+    pub fn into_field(self, key: &str) -> J {
+        match self {
+            J::Obj(pairs) => pairs
+                .into_iter()
+                .find(|(name, _)| name == key)
+                .map_or(J::Null, |(_, value)| value),
+            _ => J::Null,
+        }
+    }
+
     // Read command fields with one rule for missing, null or mistyped data.
     pub fn string(&self, key: &str) -> Option<&str> {
         self.get(key).str()

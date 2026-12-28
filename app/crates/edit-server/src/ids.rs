@@ -6,19 +6,7 @@ pub fn uuid() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-pub fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
-/// The prefix length is in bytes of the digest, before encoding.
-pub(crate) fn hex_prefix(bytes: &[u8], count: usize) -> String {
-    hex(bytes.get(..count).unwrap_or(bytes))
-}
+pub use edit_formats::{hex, hex_prefix};
 
 #[test]
 fn identifiers_keep_their_external_formats() {

@@ -21,6 +21,7 @@ license = "LicenseRef-MAMAGI-Proprietary"
 publish = false
 
 [workspace.dependencies]
+base64 = "0.22"
 edit-formats = { path = "crates/edit-formats" }
 edit-core = { path = "crates/edit-core" }
 edit-effect-spec = { path = "crates/edit-effect-spec" }

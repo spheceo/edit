@@ -13,13 +13,12 @@
 //! the note too, else given with --script.
 
 use crate::client::{is_review_link, Client};
-use crate::commands::tool::call_tool;
+use crate::commands::tool::{answer_text, call_tool};
 use crate::flags::Flags;
 use crate::json::J;
 use crate::short_id::encode;
 use crate::table::terminal_columns;
 use crate::{obj, out, Fail, Res};
-use edit_formats::JoinText as _;
 
 const USAGE: &str = "usage:
   edit feedback <project|script|review link> [--wait [--idle 30m] [--open] [--timeout 8h] [--notify] [--then '<cmd>'] [--detach]] [--json]
@@ -271,12 +270,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             body.set("replace", J::Bool(true));
         }
         let parts = call_tool(client, tool, body, Some(&project)).await?;
-        let said = parts
-            .iter()
-            .map(|part| part.cell_at("text"))
-            .join_text("\n")
-            .trim()
-            .to_owned();
+        let said = answer_text(&parts);
         if given.json {
             out(&obj! { "note" => id.as_str(), "project" => project.as_str(), "said" => said.as_str() }.pretty());
         } else {

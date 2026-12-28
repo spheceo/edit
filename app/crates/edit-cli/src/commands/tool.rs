@@ -305,52 +305,69 @@ async fn ask(client: &Client, name: &str, args: J, project: Option<&str>) -> Res
         let path = format!("/api/projects/{}/tools/{name}", encode(id));
         return client.post(&path, &args).await;
     }
+    local(client, name, args, project, "the tool call failed").await
+}
+
+/// Local-only commands keep the same envelope and RPC errors as the general tool command.
+pub(super) async fn local(
+    client: &Client,
+    name: &str,
+    args: J,
+    project: Option<&str>,
+    fallback: &str,
+) -> Res<J> {
     let answer = client.post(&mcp_path(project), &rpc(name, args)).await?;
+    local_result(answer, fallback)
+}
+
+fn local_result(answer: J, fallback: &str) -> Res<J> {
     let error = answer.get("error");
     if !error.is_null() {
-        return Err(Fail::new(
-            error.string("message").unwrap_or("the tool call failed"),
-        ));
+        return Err(Fail::new(error.string("message").unwrap_or(fallback)));
     }
-    Ok(answer.get("result").clone())
+    Ok(answer.into_field("result"))
+}
+
+pub(super) fn text_parts(result: &J) -> impl DoubleEndedIterator<Item = &J> {
+    result
+        .items("content")
+        .iter()
+        .filter(|part| part.string("type") == Some("text"))
 }
 
 /// Calls `name` and answers its parsed JSON text payload and the texts after it; a refusal exits 1.
 async fn call_json(client: &Client, name: &str, args: J) -> Res<(J, Vec<String>)> {
     let result = ask(client, name, args, None).await?;
-    let texts: Vec<String> = result
-        .items("content")
-        .iter()
-        .filter(|part| part.string("type") == Some("text"))
-        .map(|part| part.cell_at("text"))
-        .collect();
+    let mut texts = text_parts(&result).map(|part| part.cell_at("text"));
     if result.flag("isError") {
         err(&texts
-            .last()
-            .cloned()
+            .next_back()
             .unwrap_or_else(|| format!("{name} failed")));
         return Err(Fail::silent(1));
     }
     let first = texts
-        .first()
+        .next()
         .ok_or_else(|| format!("{name} returned no content"))?;
     let data =
-        J::parse(first).map_err(|error| format!("{name} answered what isn't JSON: {error}"))?;
-    Ok((data, texts.get(1..).unwrap_or(&[]).to_vec()))
+        J::parse(&first).map_err(|error| format!("{name} answered what isn't JSON: {error}"))?;
+    Ok((data, texts.collect()))
 }
 
 /// One of the agent's MCP tools on `project`, through the running Edit: its answer's parts, or its refusal
 /// as an error (cli_stills.ts `callTool`).
 pub async fn call_tool(client: &Client, name: &str, args: J, project: Option<&str>) -> Res<Vec<J>> {
     let result = ask(client, name, args, project).await?;
-    let parts = result.items("content").to_vec();
-    if result.flag("isError") {
-        let words = parts
-            .iter()
-            .map(|part| part.cell_at("text"))
-            .join_text("\n")
-            .trim()
-            .to_owned();
+    checked_parts(result, name)
+}
+
+fn checked_parts(result: J, name: &str) -> Res<Vec<J>> {
+    let refused = result.flag("isError");
+    let parts = match result.into_field("content") {
+        J::Arr(parts) => parts,
+        _ => Vec::new(),
+    };
+    if refused {
+        let words = answer_text(&parts);
         return Err(Fail::new(if words.is_empty() {
             format!("{name} failed")
         } else {
@@ -358,6 +375,16 @@ pub async fn call_tool(client: &Client, name: &str, args: J, project: Option<&st
         }));
     }
     Ok(parts)
+}
+
+/// Acknowledgements from the agent include the text of every part, in order.
+pub(super) fn answer_text(parts: &[J]) -> String {
+    parts
+        .iter()
+        .map(|part| part.cell_at("text"))
+        .join_text("\n")
+        .trim()
+        .to_owned()
 }
 
 /// `edit brief <project>`'s words, for a person or an agent.
@@ -642,14 +669,12 @@ async fn call(
     let refused = result.flag("isError");
     // A refusal's words as `error` too, so a script reads it without looking for it (#109).
     let refusal = refused.then(|| {
-        content
-            .iter()
-            .rev()
-            .find(|part| part.string("type") == Some("text"))
+        text_parts(&result)
+            .next_back()
             .map_or_else(|| format!("{name} failed"), |part| part.cell_at("text"))
     });
     if given.json {
-        let mut value = result.clone();
+        let mut value = result;
         value.set("content", J::Arr(parts));
         if let Some(refusal) = refusal {
             value.set("error", J::from(refusal));
@@ -691,35 +716,31 @@ async fn call(
 
 /// `text` as standard or URL-safe base64.
 pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
-    let value = |byte: u8| -> Option<u32> {
-        Some(u32::from(match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            _ => return None,
-        }))
+    use base64::{
+        alphabet,
+        engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
+        Engine,
     };
-    let clean: Vec<u8> = text
-        .bytes()
-        .filter(|byte| !byte.is_ascii_whitespace() && *byte != b'=')
-        .collect();
-    let mut bytes = Vec::with_capacity(clean.len() * 3 / 4);
-    for chunk in clean.chunks(4) {
-        let mut word = 0u32;
-        for (at, byte) in chunk.iter().enumerate() {
-            word |= value(*byte)? << (18 - 6 * at);
-        }
-        let [_, first, second, third] = word.to_be_bytes();
-        match chunk.len() {
-            4 => bytes.extend([first, second, third]),
-            3 => bytes.extend([first, second]),
-            2 => bytes.push(first),
-            _ => return None,
-        }
-    }
-    Some(bytes)
+    const DECODER: GeneralPurpose = GeneralPurpose::new(
+        &alphabet::STANDARD,
+        GeneralPurposeConfig::new()
+            .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+            .with_decode_allow_trailing_bits(true),
+    );
+    // Edit sends standard base64. Older answers also allow mixed alphabets,
+    // whitespace, or padding in the middle of an encoded frame.
+    DECODER.decode(text).ok().or_else(|| {
+        let normalized: Vec<_> = text
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace() && *b != b'=')
+            .map(|b| match b {
+                b'-' => b'+',
+                b'_' => b'/',
+                _ => b,
+            })
+            .collect();
+        DECODER.decode(normalized).ok()
+    })
 }
 
 /// The answer with each picture as a file in place of its bytes: `to` (a second picture beside it as `name-2.jpg`;
@@ -757,11 +778,7 @@ pub fn picture_files(content: &[J], to: Option<&str>, home: &Path) -> Res<Vec<J>
             Some("image/webp") => "webp",
             _ => "jpg",
         };
-        let hash: String = Sha256::digest(&bytes)
-            .iter()
-            .take(8)
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let hash = edit_formats::hex_prefix(&Sha256::digest(&bytes), 8);
         let named = format!("{hash}.{extension}");
         let file = if let Some(to) = to {
             let folder = to.ends_with('/') || Path::new(to).is_dir();
@@ -808,6 +825,48 @@ pub fn picture_files(content: &[J], to: Option<&str>, home: &Path) -> Res<Vec<J>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tools_keep_the_image_buffer_and_the_same_refusal_words() {
+        let image = "data".repeat(64 * 1024);
+        let start = image.as_ptr();
+        let reply = obj! {"result"=>obj!{"content"=>J::Arr(vec![
+           obj!{"type"=>"image","data"=>image}, obj!{"type"=>"text","text"=>"  first "}, obj!{"type"=>"text","text"=>"second\n"}
+        ])}};
+        let result = local_result(reply, "fallback").unwrap();
+        let parts = checked_parts(result, "render_frame").unwrap();
+        assert_eq!(
+            parts
+                .first()
+                .and_then(|p| p.string("data"))
+                .map(str::as_ptr),
+            Some(start)
+        );
+        assert_eq!(answer_text(&parts), "first \nsecond");
+        let denied = obj! {"content"=>J::Arr(parts),"isError"=>true};
+        assert_eq!(
+            checked_parts(denied, "test").unwrap_err(),
+            Fail::new("first \nsecond")
+        );
+        assert_eq!(
+            local_result(obj! {"error"=>obj!{"code"=>42.0}}, "fallback").unwrap_err(),
+            Fail::new("fallback")
+        );
+        assert_eq!(
+            local_result(obj! {"error"=>obj!{"message"=>"no"}}, "fallback").unwrap_err(),
+            Fail::new("no")
+        );
+    }
+
+    #[test]
+    fn picture_decoding_keeps_both_alphabets_padding_and_rejects_a_lone_digit() {
+        for text in ["+/8=", "-_8", " +_\n8= "] {
+            assert_eq!(base64_decode(text), Some(vec![251, 255]));
+        }
+        assert_eq!(base64_decode("YQ=="), Some(vec![b'a']));
+        assert_eq!(base64_decode("AAAAa"), None);
+        assert_eq!(base64_decode("Y?"), None);
+    }
 
     #[test]
     fn brief_includes_automatic_lessons_and_their_sound_defaults() {

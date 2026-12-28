@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use crate::client::Client;
 use crate::commands::host::open_page;
 use crate::commands::make::{parse_time, At};
-use crate::commands::tool::call_tool;
+use crate::commands::tool::{answer_text, call_tool};
 use crate::flags::Flags;
 use crate::json::J;
 use crate::short_id::encode;
@@ -1083,12 +1083,7 @@ async fn remember(client: &Client, given: &Flags) -> Res<()> {
         Some(&found.id),
     )
     .await?;
-    let said = parts
-        .iter()
-        .map(|part| part.cell_at("text"))
-        .join_text("\n")
-        .trim()
-        .to_owned();
+    let said = answer_text(&parts);
     print(
         given,
         &obj! { "project" => found.id.as_str(), "skill" => skill, "said" => said.as_str() },
@@ -1548,11 +1543,7 @@ async fn watermark_preview(
         }
         None => client.api_upload("GET", &path, None).await?,
     };
-    let hash: String = Sha256::digest(&bytes)
-        .iter()
-        .take(6)
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let hash = edit_formats::hex_prefix(&Sha256::digest(&bytes), 6);
     let named = format!("watermark-{key}-{hash}.png");
     let dest: PathBuf = match given.get("o").or_else(|| given.get("out")) {
         Some(to) => {

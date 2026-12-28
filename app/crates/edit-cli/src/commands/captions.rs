@@ -36,19 +36,9 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
 
 /// An MCP tool's text answer; its refusal said as it is (exit 1).
 async fn tool_text(client: &Client, name: &str, args: J, project: &str) -> Res<String> {
-    let path = format!("/mcp?project={}", encode(project));
-    let answer = client.post(&path, &obj! { "jsonrpc" => "2.0", "id" => 1, "method" => "tools/call", "params" => obj! { "name" => name, "arguments" => args } }).await?;
-    let error = answer.get("error");
-    if !error.is_null() {
-        return Err(Fail::new(
-            error.string("message").unwrap_or("the tool call failed"),
-        ));
-    }
-    let result = answer.get("result");
-    let text = result
-        .items("content")
-        .iter()
-        .filter(|part| part.string("type") == Some("text"))
+    let result =
+        super::tool::local(client, name, args, Some(project), "the tool call failed").await?;
+    let text = super::tool::text_parts(&result)
         .filter_map(|part| part.string("text"))
         .filter(|one| !one.is_empty())
         .join_text("\n");

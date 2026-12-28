@@ -106,11 +106,11 @@ async fn transcribe(client: &Client, given: &Flags) -> Res<()> {
         }));
     };
     let text = tool_text(client, "transcribe", obj! { "media_id" => media.get("id").clone(), "start" => start, "end" => end, "again" => true }, &found.id).await?;
-    if given.json {
-        out(&obj! { "project" => found.id.as_str(), "media" => media.get("id").clone(), "range" => J::Arr(vec![J::from(start), J::from(end)]), "result" => text }.pretty());
-    } else {
-        out(&text);
-    }
+    say!(
+        given.json,
+        obj! { "project" => found.id.as_str(), "media" => media.get("id").clone(), "range" => J::Arr(vec![J::from(start), J::from(end)]), "result" => text },
+        text
+    );
     Ok(())
 }
 
@@ -225,15 +225,15 @@ async fn words(client: &Client, given: &Flags) -> Res<()> {
     let list_path = format!("/api/host/channels/{}/words", encode(&key));
     if !adding {
         let list = client.get(&list_path).await?;
-        out(&if given.json {
-            list.pretty()
-        } else {
+        say!(
+            given.json,
+            list,
             table_fit(
                 &word_rows(&list),
                 &["word", "where", "starred", "muted"],
                 Fit::cut(&["word"]),
             )
-        });
+        );
         return Ok(());
     }
     let word = given
@@ -286,11 +286,11 @@ async fn words(client: &Client, given: &Flags) -> Res<()> {
     list.push(J::from(word));
     let args = obj! { "name" => "muted-words", "on" => true, "settings" => J::obj([(setting, J::Arr(list))]), "reason" => format!("edit words add {raw}") };
     let text = tool_text(client, "set_addon", args, &project).await?;
-    if given.json {
-        out(&obj! { "channel" => key.as_str(), "word" => raw.as_str(), "result" => text }.pretty());
-    } else {
-        out(&text);
-    }
+    say!(
+        given.json,
+        obj! { "channel" => key.as_str(), "word" => raw.as_str(), "result" => text },
+        text
+    );
     Ok(())
 }
 

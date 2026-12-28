@@ -14,7 +14,7 @@ use crate::flags::Flags;
 use crate::json::J;
 use crate::wait::{came_back, form, ndjson, still_there, Unread, VALUED};
 use crate::words::{duration, js_round, now_ms};
-use crate::{obj, out, Fail, Res};
+use crate::{obj, Fail, Res};
 
 const USAGE: &str =
     "usage: edit events [-f|--follow] [--project <id>] [--since 30m] [--changes] [--json]";
@@ -105,11 +105,7 @@ async fn run_given(client: &Client, args: &[String]) -> Res<()> {
     // What this command sees of the server itself, said as the server's own lines are.
     let say = |severity: &str, text: &str| {
         let event = obj! { "seq" => 0, "at" => now_ms().floor(), "severity" => severity, "kind" => "server", "project" => J::Null, "text" => text };
-        out(&if json {
-            event.compact()
-        } else {
-            events::line(&event)
-        });
+        say!(json, event, events::line(&event), compact);
     };
     let mut since = (now_ms() - back).floor();
     let mut pid: Option<f64> = None;
@@ -159,11 +155,7 @@ async fn run_given(client: &Client, args: &[String]) -> Res<()> {
                 );
             }
             if !changes || changed(event, &mut printed) {
-                out(&if json {
-                    event.compact()
-                } else {
-                    events::line(event)
-                });
+                say!(json, event, events::line(event), compact);
             }
             false
         };

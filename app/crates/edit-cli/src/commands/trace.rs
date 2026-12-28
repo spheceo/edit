@@ -183,11 +183,7 @@ async fn timeline(client: &Client, given: &Flags) -> Res<()> {
         let place = mac.map_or_else(|| " here".to_owned(), |mac| format!(" {mac} sent"));
         return Err(Fail::new(format!("no job {id} in the timings{place}: an export's or turn's id, a task id (edit tasks), a job key (edit jobs) or a project; edit timings lists what was timed")));
     }
-    if given.json {
-        out(&answer.pretty());
-    } else {
-        out(answer.text_at("text"));
-    }
+    say!(given.json, answer, answer.text_at("text"));
     Ok(())
 }
 
@@ -207,11 +203,7 @@ async fn timings(client: &Client, given: &Flags) -> Res<()> {
         ],
     )
     .await?;
-    if given.json {
-        out(&found.pretty());
-    } else {
-        out(&stats_text(&found, columns(), 40));
-    }
+    say!(given.json, found, stats_text(&found, columns(), 40));
     Ok(())
 }
 

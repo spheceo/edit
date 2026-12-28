@@ -27,15 +27,15 @@ async fn script_done(client: &Client, script: &J, undo: bool, json: bool) -> Res
         .post("/api/later", &mark(&format!("script:{id}"), undo))
         .await?;
     let title = script.text_at("title");
-    if json {
-        out(&obj! { "script" => id, "name" => title, "done" => !undo }.pretty());
-    } else {
-        out(&format!(
+    say!(
+        json,
+        obj! { "script" => id, "name" => title, "done" => !undo },
+        format!(
             "{title} ({}, script): {}",
             script.text_at("short"),
             if undo { "reopened" } else { "done" }
-        ));
-    }
+        )
+    );
     Ok(())
 }
 

@@ -140,7 +140,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
 }
 
 fn print(given: &Flags, value: &J, words: impl FnOnce() -> String) {
-    out(&if given.json { value.pretty() } else { words() });
+    say!(given.json, value, words());
 }
 
 /// `--since 7d` as the time it means (ms), 0 when not given.

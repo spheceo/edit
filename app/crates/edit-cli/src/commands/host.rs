@@ -18,7 +18,7 @@ use crate::words::{
     ago, ago_of, cancel_words, channel_words, js_round, lasting, machine_words, now_ms, size,
     this_machine, to_fixed,
 };
-use crate::{err_raw, obj, out, say, Fail, Res};
+use crate::{err_raw, obj, out, Fail, Res};
 
 fn usage(command: &str) -> String {
     match command {
@@ -66,7 +66,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
         "login" => login(client, &given).await,
         "logout" => {
             let after = client.api("POST", "/api/account/sign-out", None).await?;
-            say(given.json, &after, "Signed out");
+            say!(given.json, after, "Signed out");
             Ok(())
         }
         "whoami" => whoami(client, &given).await,
@@ -88,10 +88,10 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 } else {
                     open_page(client, &path).await?;
                 }
-                say(
+                say!(
                     given.json,
-                    &obj! { "opened" => found.id.as_str() },
-                    &format!("Opened {} ({})", found.name, found.short),
+                    obj! { "opened" => found.id.as_str() },
+                    format!("Opened {} ({})", found.name, found.short)
                 );
                 Ok(())
             }
@@ -464,18 +464,18 @@ async fn status(client: &Client, given: &Flags) -> Res<()> {
     let found = client.find(Duration::from_secs(10)).await;
     let busy = match found {
         Found::Stopped => {
-            say(
+            say!(
                 given.json,
-                &obj! { "serving" => false, "port" => port, "host" => host },
-                &format!("Edit isn't running on :{port} (edit start starts it) · host mode {mode}"),
+                obj! { "serving" => false, "port" => port, "host" => host },
+                format!("Edit isn't running on :{port} (edit start starts it) · host mode {mode}")
             );
             return Ok(());
         }
         Found::Other => {
-            say(
+            say!(
                 given.json,
-                &obj! { "serving" => false, "port" => port, "host" => host, "taken" => true },
-                &format!("Something that isn't Edit holds :{port} · host mode {mode}"),
+                obj! { "serving" => false, "port" => port, "host" => host, "taken" => true },
+                format!("Something that isn't Edit holds :{port} · host mode {mode}")
             );
             return Ok(());
         }
@@ -486,10 +486,10 @@ async fn status(client: &Client, given: &Flags) -> Res<()> {
             } else {
                 "hasn't answered for 10 s: busy (edit logs says with what)"
             };
-            say(
+            say!(
                 given.json,
-                &obj! { "serving" => true, "answering" => false, "starting" => starting, "port" => port, "pid" => i64::from(pid), "host" => host },
-                &format!("Edit runs on :{port} (pid {pid}) but {why} · host mode {mode}"),
+                obj! { "serving" => true, "answering" => false, "starting" => starting, "port" => port, "pid" => i64::from(pid), "host" => host },
+                format!("Edit runs on :{port} (pid {pid}) but {why} · host mode {mode}")
             );
             return Ok(());
         }
@@ -555,7 +555,7 @@ async fn status(client: &Client, given: &Flags) -> Res<()> {
     let value = obj! { "serving" => true, "answering" => true, "port" => port }
         .spread(&now)
         .spread(&obj! { "projects" => projects });
-    say(given.json, &value, &lines.join("\n"));
+    say!(given.json, value, lines.join("\n"));
     Ok(())
 }
 
@@ -588,10 +588,10 @@ async fn start(client: &Client, given: &Flags) -> Res<()> {
         SignIn::Out => (J::Bool(false), J::Null),
         SignIn::In { person, .. } => (J::Bool(true), J::from(person.clone())),
     };
-    say(
+    say!(
         given.json,
-        &obj! { "running" => true, "port" => client.port, "pid" => pid, "started" => started, "signed_in" => signed, "person" => person },
-        &words,
+        obj! { "running" => true, "port" => client.port, "pid" => pid, "started" => started, "signed_in" => signed, "person" => person },
+        words
     );
     Ok(())
 }
@@ -599,10 +599,10 @@ async fn start(client: &Client, given: &Flags) -> Res<()> {
 async fn stop(client: &Client, given: &Flags) -> Res<()> {
     let (stopped, pid, forced) = client.stop_server(Duration::from_secs(20)).await?;
     if !stopped {
-        say(
+        say!(
             given.json,
-            &obj! { "running" => false },
-            "Edit isn't running",
+            obj! { "running" => false },
+            "Edit isn't running"
         );
         return Ok(());
     }
@@ -620,10 +620,10 @@ async fn stop(client: &Client, given: &Flags) -> Res<()> {
     } else {
         format!("Edit stopped{how}")
     };
-    say(
+    say!(
         given.json,
-        &obj! { "running" => false, "host" => host, "pid" => pid.map(i64::from), "forced" => forced },
-        &words,
+        obj! { "running" => false, "host" => host, "pid" => pid.map(i64::from), "forced" => forced },
+        words
     );
     Ok(())
 }
@@ -642,10 +642,10 @@ async fn host_mode(client: &Client, given: &Flags, what: Option<&str>) -> Res<()
                 );
             }
             words.extend(note.clone());
-            say(
+            say!(
                 given.json,
-                &obj! { "host" => true, "note" => note },
-                &words.join("\n"),
+                obj! { "host" => true, "note" => note },
+                words.join("\n")
             );
             Ok(())
         }
@@ -662,10 +662,10 @@ async fn host_mode(client: &Client, given: &Flags, what: Option<&str>) -> Res<()
                         format!("Host mode is off; removed {stale}, which wasn't enabled")
                     }
                 };
-                say(
+                say!(
                     given.json,
-                    &obj! { "host" => false, "removed" => stale },
-                    &words,
+                    obj! { "host" => false, "removed" => stale },
+                    words
                 );
                 return Ok(());
             }
@@ -678,27 +678,27 @@ async fn host_mode(client: &Client, given: &Flags, what: Option<&str>) -> Res<()
                 }
             }
             disable_host(&home);
-            say(
+            say!(
                 given.json,
-                &obj! { "host" => false },
-                "Host mode is off: Edit runs only while its window is open (or edit start)",
+                obj! { "host" => false },
+                "Host mode is off: Edit runs only while its window is open (or edit start)"
             );
             Ok(())
         }
         Some(_) => Err(Fail::new("usage: edit host on|off")),
         None => {
             let on = host_on(&home);
-            say(
+            say!(
                 given.json,
-                &obj! { "host" => on },
-                &format!(
+                obj! { "host" => on },
+                format!(
                     "Host mode is {}",
                     if on {
                         "on (edit host off ends it)"
                     } else {
                         "off (edit host on: Edit serves from login, with its window closed too)"
                     }
-                ),
+                )
             );
             Ok(())
         }
@@ -717,7 +717,7 @@ async fn show_in(client: &Client, given: &Flags, place: &str) -> Res<()> {
         ("dock", false) => "Edit isn't in the system tray",
         (_, false) => "Edit shows in the system tray",
     };
-    say(given.json, &now, words);
+    say!(given.json, now, words);
     Ok(())
 }
 
@@ -744,7 +744,7 @@ fn signed_in(client: &Client, given: &Flags, mut account: J, already: bool) -> R
         words.push_str("\nHost mode is on. This computer will appear in edit devices.");
         account.set("host", J::Bool(true));
     }
-    say(given.json, &account, &words);
+    say!(given.json, account, words);
     Ok(())
 }
 
@@ -814,21 +814,21 @@ async fn login(client: &Client, given: &Flags) -> Res<()> {
 async fn whoami(client: &Client, given: &Flags) -> Res<()> {
     let account = client.get("/api/account").await?;
     if account.flag("restoring") {
-        say(given.json, &account, "Checking sign-in…");
+        say!(given.json, account, "Checking sign-in…");
         return Ok(());
     }
     if !account.flag("signed_in") {
-        say(given.json, &account, "Not signed in (edit login)");
+        say!(given.json, account, "Not signed in (edit login)");
         return Err(Fail::silent(1));
     }
-    say(
+    say!(
         given.json,
-        &account,
-        &whoami_line(
+        account,
+        whoami_line(
             account.get("person").string("email").unwrap_or("?"),
             account.flag("admin"),
             account.get("renewal").string("words"),
-        ),
+        )
     );
     Ok(())
 }
@@ -964,11 +964,11 @@ async fn projects(client: &Client, given: &Flags) -> Res<()> {
             one.spread(&obj! { "done" => is_done })
         })
         .collect();
-    if given.json {
-        out(&J::Arr(shown.iter().map(|one| named(one, &names)).collect()).pretty());
-    } else {
-        out(&projects_table(&shown, &names, width()));
-    }
+    say!(
+        given.json,
+        J::Arr(shown.iter().map(|one| named(one, &names)).collect()),
+        projects_table(&shown, &names, width())
+    );
     Ok(())
 }
 
@@ -1357,15 +1357,15 @@ async fn jobs(client: &Client, given: &Flags, what: Option<&str>, key: Option<&s
                 cancel_words(&done)
             )
         };
-        say(given.json, &done, &words);
+        say!(given.json, done, words);
         return Ok(());
     }
     edit_formats::reject_if(what.is_some(), "usage: edit jobs [--all] [cancel <key>]")?;
     let (shown, hidden) = shown_jobs(jobs, given.has("all"), now_ms());
-    say(
+    say!(
         given.json,
-        &J::Arr(shown.clone()),
-        &jobs_table(&shown, width(), hidden),
+        J::Arr(shown),
+        jobs_table(&shown, width(), hidden)
     );
     Ok(())
 }

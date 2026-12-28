@@ -14,7 +14,7 @@ use crate::flags::Flags;
 use crate::json::J;
 use crate::short_id::encode;
 use crate::wait::{self, timeout_of, wait_and_say, Notify, Say};
-use crate::{err, obj, out, say, Fail, Res};
+use crate::{err, obj, out, Fail, Res};
 
 /// What `edit do --image` takes.
 const PICTURES: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "heic"];
@@ -52,7 +52,7 @@ pub async fn report(client: &Client, args: &[String]) -> Res<()> {
     } else {
         format!("Reported: {}", res.text_at("issue"))
     };
-    say(given.json, &res, &words);
+    say!(given.json, res, words);
     Ok(())
 }
 
@@ -80,7 +80,7 @@ pub async fn export(client: &Client, args: &[String]) -> Res<()> {
             || format!("Sharing {} ({}) for review.", found.name, found.short),
             str::to_owned,
         );
-        say(given.json, &res, &words);
+        say!(given.json, res, words);
         if given.has("wait") {
             let mode = if given.get("wait").as_deref() == Some("full") {
                 "full"
@@ -98,7 +98,7 @@ pub async fn export(client: &Client, args: &[String]) -> Res<()> {
         || format!("Exporting {} ({}).", found.name, found.short),
         str::to_owned,
     );
-    say(given.json, &res, &words);
+    say!(given.json, res, words);
     if given.has("wait") {
         return follow(client, "export", &found.id, given.json).await;
     }
@@ -211,10 +211,10 @@ pub async fn do_turn(client: &Client, args: &[String]) -> Res<()> {
     let res = client
         .post(&format!("/api/projects/{path}/agent"), &turn)
         .await?;
-    say(
+    say!(
         given.json,
-        &res,
-        &started_words(&found.name, &found.short, &res),
+        res,
+        started_words(&found.name, &found.short, &res)
     );
     if given.has("wait") {
         let code = wait_and_say(
@@ -343,10 +343,10 @@ pub async fn render(client: &Client, args: &[String]) -> Res<()> {
                 words.push_str(extra);
             }
         }
-        say(
+        say!(
             given.json,
-            &obj! { "project" => found.id.as_str() }.spread(&done),
-            &words,
+            obj! { "project" => found.id.as_str() }.spread(&done),
+            words
         );
         return Ok(());
     }

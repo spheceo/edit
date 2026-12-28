@@ -7,7 +7,7 @@ use crate::commands::new::{default_channel, read_trello_card};
 use crate::flags::Flags;
 use crate::json::J;
 use crate::words::ago_of;
-use crate::{obj, out, Res};
+use crate::{obj, Res};
 
 pub const CARD_USAGE: &str =
     "usage: edit card <trello or kanban card url> [--move <list name>] [--json]";
@@ -154,15 +154,15 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             .filter(|board| !board.is_empty())
             .map(|board| format!(" on {board}"))
             .unwrap_or_default();
-        out(&if given.json {
-            moved.pretty()
-        } else {
+        say!(
+            given.json,
+            moved,
             format!(
                 "{}: moved to {}{board}",
                 moved.text_at("name"),
                 moved.text_at("listName")
             )
-        });
+        );
         return Ok(());
     }
     let (card, scripts, projects, channels) = tokio::join!(
@@ -194,11 +194,11 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         .map(|one| obj! { "id" => one.get("id").clone(), "channel" => one.get("channel").clone() })
         .collect();
     let picked = own.or_else(|| default_channel(channels, &rows).map(|(channel, _)| channel));
-    if given.json {
-        out(&obj! { "card" => card.clone(), "script" => script.cloned().unwrap_or(J::Null), "project" => project, "channel" => picked.unwrap_or(J::Null) }.pretty());
-    } else {
-        out(&text(&card, script, &project, picked.as_ref()));
-    }
+    say!(
+        given.json,
+        obj! { "card" => card, "script" => script.cloned().unwrap_or(J::Null), "project" => project, "channel" => picked.unwrap_or(J::Null) },
+        text(&card, script, &project, picked.as_ref())
+    );
     Ok(())
 }
 

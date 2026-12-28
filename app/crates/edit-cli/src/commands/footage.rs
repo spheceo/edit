@@ -21,7 +21,7 @@ use crate::json::J;
 use crate::short_id::{encode, short_id};
 use crate::table::{table_fit, width, Fit};
 use crate::words::{iso_utc, js_round, now_ms, this_machine, to_fixed};
-use crate::{err, obj, out, say, Fail, Res};
+use crate::{err, obj, out, Fail, Res};
 
 pub const USAGE: &str = "use edit footage where|pull|evict <project> [--json] (pull: --wait, --force), or edit footage idle [--fresh] [--json]";
 const HOLD_USAGE: &str = "usage: edit hold [--json] | edit release <project> [--json] | edit take <project> [--wait] [--lock] [--json]";
@@ -166,7 +166,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
                 "/api/footage/idle"
             })
             .await?;
-        say(given.json, &report, &idle_text(&report));
+        say!(given.json, report, idle_text(&report));
         return Ok(());
     }
     let (Some(what), Some(query)) = (what, given.rest.get(1)) else {
@@ -189,14 +189,14 @@ async fn pull_or(client: &Client, given: &Flags, what: &str, project: &Project) 
     let path = format!("/api/projects/{}/footage", encode(&project.id));
     if what == "where" {
         let footage = client.get(&format!("{path}/where")).await?;
-        say(
+        say!(
             given.json,
-            &footage,
-            &format!(
+            footage,
+            format!(
                 "{}\n{}",
                 project.name,
                 where_text(&footage, width(), now_ms(), &this_machine())
-            ),
+            )
         );
         return Ok(());
     }
@@ -217,12 +217,12 @@ async fn pull_or(client: &Client, given: &Flags, what: &str, project: &Project) 
             Some(kept) if held.is_empty() => format!("; {kept}."),
             _ => ".".to_owned(),
         };
-        say(
+        say!(
             given.json,
-            &done,
-            &[vec![format!("{}: {let_go}{kept}", project.name)], held]
+            done,
+            [vec![format!("{}: {let_go}{kept}", project.name)], held]
                 .concat()
-                .join("\n"),
+                .join("\n")
         );
         return Ok(());
     }
@@ -241,10 +241,10 @@ async fn pull_or(client: &Client, given: &Flags, what: &str, project: &Project) 
             .string("warning")
             .map(|warning| format!(" {warning}"))
             .unwrap_or_default();
-        say(
+        say!(
             given.json,
-            &state,
-            &format!("{}: {}.{warning}", project.name, pull_words(&state)),
+            state,
+            format!("{}: {}.{warning}", project.name, pull_words(&state))
         );
         return Ok(());
     }
@@ -262,10 +262,10 @@ async fn pull_or(client: &Client, given: &Flags, what: &str, project: &Project) 
             pulling.clone()
         };
     }
-    say(
+    say!(
         given.json,
-        &state,
-        &format!("{}: {}.", project.name, pull_words(&state)),
+        state,
+        format!("{}: {}.", project.name, pull_words(&state))
     );
     if state.get("error").is_null() {
         Ok(())
@@ -385,7 +385,7 @@ pub async fn hold(client: &Client, command: &str, args: &[String]) -> Res<()> {
         } else {
             format!("{} ({}) isn't held here", project.name, project.short)
         };
-        say(given.json, &done, &words);
+        say!(given.json, done, words);
         return Ok(());
     }
     if !given.rest.is_empty() {
@@ -410,7 +410,7 @@ pub async fn hold(client: &Client, command: &str, args: &[String]) -> Res<()> {
             Fit::cut(&["kept", "name"]),
         )
     };
-    say(given.json, held, &words);
+    say!(given.json, held, words);
     Ok(())
 }
 

@@ -793,7 +793,7 @@ async fn run_given(client: &Client, command: &str, given: &Flags) -> Res<()> {
             ""
         };
         let id = watch.cell_at("id");
-        crate::say(given.json, &watch, &format!("Watching {} (watch {id}){told}. edit watches lists it; edit watches rm {id} ends it", watch.text_at("title")));
+        say!(given.json, watch, format!("Watching {} (watch {id}){told}. edit watches lists it; edit watches rm {id} ends it", watch.text_at("title")));
         return Ok(());
     }
     let code = wait_and_say(
@@ -826,11 +826,12 @@ async fn watches(client: &Client, given: &Flags) -> Res<()> {
                 None,
             )
             .await?;
-        out(&if given.json {
-            done.compact()
-        } else {
-            format!("Removed watch {}", done.cell_at("removed"))
-        });
+        say!(
+            given.json,
+            done,
+            format!("Removed watch {}", done.cell_at("removed")),
+            compact
+        );
         return Ok(());
     }
     edit_formats::reject_if(what.is_some(), WATCHES_USAGE)?;

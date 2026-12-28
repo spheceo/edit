@@ -26,26 +26,26 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         let done = client
             .post(&format!("/api/projects/{id}/exports/fetch"), &obj! {})
             .await?;
-        out(&if given.json {
-            done.pretty()
-        } else {
+        say!(
+            given.json,
+            done,
             format!("Brought the export back: {}", done.text_at("path"))
-        });
+        );
         return Ok(());
     }
     if what == "pull" {
         let done = client
             .post(&format!("/api/projects/{id}/review/pull"), &obj! {})
             .await?;
-        out(&if given.json {
-            done.pretty()
-        } else {
+        say!(
+            given.json,
+            done,
             format!(
                 "Pulled the review's v{} file: {}",
                 done.cell_at("version"),
                 done.text_at("path")
             )
-        });
+        );
         return Ok(());
     }
     let exports = client
@@ -74,15 +74,17 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             &obj! { "path" => path },
         )
         .await?;
-    out(&if given.json {
-        done.pretty()
-    } else if let Some(url) = done.string("url") {
-        format!(
-            "Uploaded as v{} on the review link: {url}",
-            done.cell_at("version")
-        )
-    } else {
-        format!("Uploading {path} to the review link (edit jobs follows it)")
-    });
+    say!(
+        given.json,
+        done,
+        if let Some(url) = done.string("url") {
+            format!(
+                "Uploaded as v{} on the review link: {url}",
+                done.cell_at("version")
+            )
+        } else {
+            format!("Uploading {path} to the review link (edit jobs follows it)")
+        }
+    );
     Ok(())
 }

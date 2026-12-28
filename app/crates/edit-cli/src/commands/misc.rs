@@ -77,11 +77,11 @@ pub async fn answer(client: &Client, args: &[String]) -> Res<()> {
             &obj! { "question" => question.as_str(), "value" => value.join(" ") },
         )
         .await?;
-    out(&if given.json {
-        done.pretty()
-    } else {
+    say!(
+        given.json,
+        done,
         format!("{} ({}): {}", found.name, found.short, done.text_at("done"))
-    });
+    );
     Ok(())
 }
 

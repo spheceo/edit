@@ -16,7 +16,7 @@ use crate::json::J;
 use crate::short_id::short_id;
 use crate::table::{table, table_fit, width, Fit};
 use crate::words::{ago_at, now_ms, size};
-use crate::{obj, say, Fail, Res};
+use crate::{obj, Fail, Res};
 
 pub const USAGE: &str =
     "use edit cache, or edit cache clean [--project <id> | --script <id>] [--older-than 7d] [--need 20GB]";
@@ -364,8 +364,8 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             .to_string_lossy()
             .into_owned();
         match client.get("/api/host/cache").await {
-            Ok(view) => say(given.json, &view, &view_text(&view, now_ms(), width())),
-            Err(error) if error.message.contains("isn't running") => say(given.json, &obj! { "dir" => dir.as_str(), "running" => false }, &format!("Edit isn't running here: edit start, then edit cache shows what the cache ({dir}) holds and why")),
+            Ok(view) => say!(given.json, view, view_text(&view, now_ms(), width())),
+            Err(error) if error.message.contains("isn't running") => say!(given.json, obj! { "dir" => dir.as_str(), "running" => false }, format!("Edit isn't running here: edit start, then edit cache shows what the cache ({dir}) holds and why")),
             Err(error) => return Err(error),
         }
         return Ok(());
@@ -423,7 +423,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         body.set("need_bytes", J::Num(bytes));
     }
     let done = client.post("/api/host/cache/clean", &body).await?;
-    say(given.json, &done, &clean_text(&done, name.as_deref()));
+    say!(given.json, done, clean_text(&done, name.as_deref()));
     Ok(())
 }
 

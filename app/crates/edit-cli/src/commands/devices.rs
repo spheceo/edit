@@ -6,7 +6,7 @@ use crate::client::Client;
 use crate::flags::Flags;
 use crate::json::J;
 use crate::table::table;
-use crate::{obj, say, Fail, Res};
+use crate::{obj, Fail, Res};
 
 pub fn take_machine(args: &[String]) -> Res<(Option<&str>, Vec<String>)> {
     let mut rest = Vec::new();
@@ -200,10 +200,10 @@ pub async fn list(client: &Client, args: &[String]) -> Res<()> {
         }};
         obj! { "computer" => one.cell_at("name"), "status" => status, "id" => one.cell_at("machine"), "host" => if one.flag("persistent") { "on" } else { "off" }, "build" => one.cell_at("build") }
     }).collect::<Vec<_>>();
-    say(
+    say!(
         given.json,
-        &directory,
-        &table(&rows, &["computer", "status", "id", "host", "build"]),
+        directory,
+        table(&rows, &["computer", "status", "id", "host", "build"])
     );
     Ok(())
 }

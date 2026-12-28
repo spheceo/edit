@@ -16,7 +16,7 @@ use crate::client::{Client, Found};
 use crate::flags::Flags;
 use crate::host::{self, no_server, server_binary, DEFAULT_PORT};
 use crate::json::J;
-use crate::{err_raw, obj, out, say, Fail, Res};
+use crate::{err_raw, obj, out, Fail, Res};
 
 /// The server program's `sub` in this process's place, with `args`.
 pub(crate) fn hand_over(sub: &str, args: &[String]) -> Res<()> {
@@ -365,16 +365,16 @@ pub async fn update(client: &Client, args: &[String]) -> Res<()> {
         } else {
             format!("Edit is up to date ({current}, {channel} channel)")
         };
-        say(
+        say!(
             given.json,
-            &obj! { "current" => current.as_str(), "newest" => answer.string("newest"), "channel" => channel.as_str(), "update" => due },
-            &words,
+            obj! { "current" => current.as_str(), "newest" => answer.string("newest"), "channel" => channel.as_str(), "update" => due },
+            words
         );
         return Ok(());
     }
     let source = answer.string("says");
     if let Some(says) = source.filter(|_| !restart) {
-        say(given.json, &answer, says);
+        say!(given.json, answer, says);
         return Ok(());
     }
     let mut value = answer.clone();
@@ -456,7 +456,7 @@ pub async fn update(client: &Client, args: &[String]) -> Res<()> {
     } else if updated && running {
         words.push(format!("The Edit running on :{port} is still on its old build until it starts again: edit update --restart, or edit stop then edit start"));
     }
-    say(given.json, &value, &words.join("\n"));
+    say!(given.json, value, words.join("\n"));
     Ok(())
 }
 

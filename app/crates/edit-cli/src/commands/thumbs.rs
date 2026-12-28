@@ -341,11 +341,12 @@ async fn card(client: &Client, given: &Flags, ideas: bool) -> Res<()> {
                 )));
             }
             let file = save_to(client, given, &thumb).await?;
-            out(&if given.json {
-                obj! { "id" => id.as_str(), "path" => file.as_str() }.compact()
-            } else {
-                file
-            });
+            say!(
+                given.json,
+                obj! { "id" => id.as_str(), "path" => file.as_str() },
+                file,
+                compact
+            );
             Ok(())
         }
         [stop] if stop == "stop" => {
@@ -354,13 +355,16 @@ async fn card(client: &Client, given: &Flags, ideas: bool) -> Res<()> {
                 .await?
                 .flag("stopped");
             let title = row.get("summary").text_at("title");
-            out(&if given.json {
-                obj! { "id" => id.as_str(), "stopped" => stopped }.compact()
-            } else if stopped {
-                format!("Stopped Claude on {title}")
-            } else {
-                format!("Claude wasn't working on {title}")
-            });
+            say!(
+                given.json,
+                obj! { "id" => id.as_str(), "stopped" => stopped },
+                if stopped {
+                    format!("Stopped Claude on {title}")
+                } else {
+                    format!("Claude wasn't working on {title}")
+                },
+                compact
+            );
             Ok(())
         }
         _ if ideas => {
@@ -490,11 +494,12 @@ async fn overlay(client: &Client, given: &Flags) -> Res<()> {
             "{id} was added, but reading it back gave another picture"
         )));
     }
-    out(&if given.json {
-        asset.compact()
-    } else {
-        format!("{id} · {name}: every thumbnail can use it")
-    });
+    say!(
+        given.json,
+        asset,
+        format!("{id} · {name}: every thumbnail can use it"),
+        compact
+    );
     Ok(())
 }
 

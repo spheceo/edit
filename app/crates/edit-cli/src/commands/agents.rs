@@ -258,16 +258,18 @@ async fn pause_or_resume(client: &Client, command: &str, given: &Flags) -> Res<(
             &obj! {},
         )
         .await?;
-    out(&if given.json {
-        done.pretty()
-    } else if command == "pause" {
-        format!(
-            "Paused {}: queued work waits; resume carries on in the same conversation",
-            found.id
-        )
-    } else {
-        format!("Resumed {}", found.id)
-    });
+    say!(
+        given.json,
+        done,
+        if command == "pause" {
+            format!(
+                "Paused {}: queued work waits; resume carries on in the same conversation",
+                found.id
+            )
+        } else {
+            format!("Resumed {}", found.id)
+        }
+    );
     Ok(())
 }
 
@@ -287,14 +289,14 @@ async fn steer(client: &Client, given: &Flags) -> Res<()> {
     let queued = sent.get("queued");
     if queued.is_null() {
         let value = obj! { "project" => found.id.as_str(), "steered" => false, "sent" => true };
-        out(&if given.json {
-            value.pretty()
-        } else {
+        say!(
+            given.json,
+            value,
             format!(
                 "{} ({}): no turn was running, so it was sent as a new turn",
                 found.name, found.short
             )
-        });
+        );
         return Ok(());
     }
     client
@@ -304,11 +306,7 @@ async fn steer(client: &Client, given: &Flags) -> Res<()> {
         )
         .await?;
     let value = obj! { "project" => found.id.as_str(), "steered" => true, "queued" => queued.get("id").clone() };
-    out(&if given.json {
-        value.pretty()
-    } else {
-        format!("{} ({}): steering; the running turn stops after its current tool call and your message goes next", found.name, found.short)
-    });
+    say!(given.json, value, format!("{} ({}): steering; the running turn stops after its current tool call and your message goes next", found.name, found.short));
     Ok(())
 }
 
@@ -321,11 +319,7 @@ async fn queue(client: &Client, given: &Flags) -> Res<()> {
     let queued = before.items("queue");
     let Some(drop) = given.get("drop") else {
         let value = obj! { "project" => found.id.as_str(), "running" => before.flag("running"), "queue" => J::Arr(queued.to_vec()) };
-        out(&if given.json {
-            value.pretty()
-        } else {
-            queue_lines(queued)
-        });
+        say!(given.json, value, queue_lines(queued));
         return Ok(());
     };
     let dropping: Vec<&J> = if drop == "all" {
@@ -361,15 +355,15 @@ async fn queue(client: &Client, given: &Flags) -> Res<()> {
     let after = client.get(&at).await?;
     let left = after.items("queue");
     let value = obj! { "project" => found.id.as_str(), "dropped" => dropped, "queue" => J::Arr(left.to_vec()) };
-    out(&if given.json {
-        value.pretty()
-    } else {
+    say!(
+        given.json,
+        value,
         format!(
             "Dropped {dropped} queued {}; {} left",
             if dropped == 1 { "message" } else { "messages" },
             left.len()
         )
-    });
+    );
     Ok(())
 }
 

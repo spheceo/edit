@@ -192,11 +192,7 @@ async fn mark_script_note(
             &body,
         )
         .await?;
-    if given.json {
-        out(&answer.pretty());
-    } else {
-        out(&said_line(&answer.pretty()));
-    }
+    say!(given.json, answer, said_line(&answer.pretty()));
     Ok(())
 }
 

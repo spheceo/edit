@@ -694,11 +694,11 @@ async fn clip(client: &Client, given: &Flags) -> Res<()> {
         .or_else(|| asked.string("path"))
         .unwrap_or("")
         .to_owned();
-    if given.json {
-        out(&obj! { "project" => edit.project.id.as_str(), "start" => start, "end" => end, "path" => file }.pretty());
-    } else {
-        out(&file);
-    }
+    say!(
+        given.json,
+        obj! { "project" => edit.project.id.as_str(), "start" => start, "end" => end, "path" => file },
+        file
+    );
     Ok(())
 }
 

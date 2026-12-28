@@ -17,6 +17,21 @@
 //! which links the engine). The render farm is retired: `tasks`/`task`, and `--on`/`--anywhere` on frames, clip and
 //! thumb, are gone (`clean`'s are the server's to take or refuse).
 
+/// Evaluate only the selected output. Some commands build large tables or
+/// fetch display names for text, while JSON can use the server response as is.
+macro_rules! say {
+    ($json:expr, $value:expr, $text:expr $(,)?) => {
+        say!($json, $value, $text, pretty)
+    };
+    ($json:expr, $value:expr, $text:expr, $format:ident $(,)?) => {
+        if $json {
+            $crate::out(&$value.$format());
+        } else {
+            $crate::out(&$text);
+        }
+    };
+}
+
 pub mod client;
 pub mod commands;
 use edit_formats::dates;
@@ -32,8 +47,6 @@ pub mod wait;
 pub mod words;
 
 use std::io::Write;
-
-use json::J;
 
 /// A command that couldn't do what it was asked: its words for stderr (after `edit: `) and its exit code.
 #[derive(Debug, Clone, PartialEq)]
@@ -123,13 +136,4 @@ pub fn err_raw(text: &str) {
     let mut lock = stderr.lock();
     let _ = lock.write_all(text.as_bytes());
     let _ = lock.flush();
-}
-
-/// `value` as JSON with `--json`, else the words (cli.ts `say`).
-pub fn say(json: bool, value: &J, words: &str) {
-    if json {
-        out(&value.pretty());
-    } else {
-        out(words);
-    }
 }

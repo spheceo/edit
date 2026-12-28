@@ -243,11 +243,7 @@ async fn tool(client: &Client, given: &Flags) -> Res<()> {
                 "no tool {name} (edit tool --list lists them)"
             )));
         };
-        out(&if given.json {
-            one.pretty()
-        } else {
-            help_of(one)
-        });
+        say!(given.json, one, help_of(one));
         return Ok(());
     }
     given.check(&["project", "o", "out"], TOOL_USAGE)?;
@@ -517,11 +513,7 @@ async fn brief(client: &Client, given: &Flags) -> Res<()> {
         args.set("include_skills", J::Bool(true));
     }
     let (data, _) = call_json(client, "get_project_brief", args).await?;
-    out(&if given.json {
-        data.pretty()
-    } else {
-        format_brief(&data)
-    });
+    say!(given.json, data, format_brief(&data));
     Ok(())
 }
 
@@ -592,11 +584,11 @@ async fn finish(client: &Client, given: &Flags) -> Res<()> {
     let id = client.resolve_project(query).await?.id;
     let (data, extra) =
         call_json(client, "finish_edit", obj! { "project_id" => id.as_str() }).await?;
-    out(&if given.json {
-        data.pretty()
-    } else {
+    say!(
+        given.json,
+        data,
         [vec![format_finish(&id, &data)], extra].concat().join("\n")
-    });
+    );
     Ok(())
 }
 

@@ -463,15 +463,11 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 one.clone().spread(&obj! { "done" => done })
             })
             .collect();
-        if given.json {
-            out(&J::Arr(rows).pretty());
-        } else {
-            out(&scripts_table(
-                &rows,
-                width(),
-                &client.channel_names().await,
-            ));
-        }
+        say!(
+            given.json,
+            J::Arr(rows),
+            scripts_table(&rows, width(), &client.channel_names().await,)
+        );
         return Ok(());
     }
     if given.want_help() {
@@ -492,16 +488,16 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             let pulled = client
                 .post("/api/host/scripts/pull", &obj! { "ref" => reference })
                 .await?;
-            out(&if given.json {
-                pulled.pretty()
-            } else {
+            say!(
+                given.json,
+                pulled,
                 format!(
                     "{} ({}): pulled to this machine ({}).",
                     pulled.text_at("title"),
                     pulled.text_at("short"),
                     pulled.text_at("id")
                 )
-            });
+            );
             Ok(())
         }
         "new" => {
@@ -549,15 +545,15 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                     .or(card_url)
                     .unwrap_or(J::Null);
                 let value = obj! { "script" => id.as_str(), "short" => short.as_str(), "title" => script.get("title").clone(), "channel" => channel.get("key").clone(), "trello" => trello };
-                out(&if given.json {
-                    value.pretty()
-                } else {
+                say!(
+                    given.json,
+                    value,
                     format!(
                         "{} ({short}): script started on {}. Follow with: edit wait script {short}",
                         script.text_at("title"),
                         channel.text_at("title")
                     )
-                });
+                );
                 return Ok(());
             }
             follow(client, &given, &id, script.text_at("title")).await
@@ -579,11 +575,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             let started = client.post(&format!("{}/build", script_path(id)), &obj! { "note" => given.get("note").unwrap_or_default(), "review" => !given.has("no-review") }).await?;
             if !given.has("wait") {
                 let value = obj! { "script" => id, "short" => short, "status" => started.clone() };
-                out(&if given.json {
-                    value.pretty()
-                } else {
-                    format!("{title} ({short}): build started ({}). Follow with: edit wait script {short}", started.string("stage").unwrap_or("running"))
-                });
+                say!(given.json, value, format!("{title} ({short}): build started ({}). Follow with: edit wait script {short}", started.string("stage").unwrap_or("running")));
                 return Ok(());
             }
             follow(client, &given, id, title).await
@@ -614,11 +606,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 .await?;
             if !given.has("wait") {
                 let value = obj! { "script" => id, "short" => short, "status" => started.clone() };
-                out(&if given.json {
-                    value.pretty()
-                } else {
-                    format!("{title} ({short}): revision started ({}). Follow with: edit wait script {short}", started.string("stage").unwrap_or("running"))
-                });
+                say!(given.json, value, format!("{title} ({short}): revision started ({}). Follow with: edit wait script {short}", started.string("stage").unwrap_or("running")));
                 return Ok(());
             }
             follow(client, &given, id, title).await?;
@@ -648,11 +636,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             let pending = detail.items("proposals");
             let Some((action, pids)) = rest.split_first() else {
                 let value = obj! { "script" => id, "revision" => detail.get("revision").clone(), "proposals" => J::Arr(pending.to_vec()) };
-                out(&if given.json {
-                    value.pretty()
-                } else {
-                    proposals_text(&detail, short)
-                });
+                say!(given.json, value, proposals_text(&detail, short));
                 return Ok(());
             };
             if action != "accept" && action != "reject" {
@@ -662,11 +646,11 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             }
             if pending.is_empty() {
                 let value = obj! { "script" => id, "revision" => detail.get("revision").clone(), "resolved" => 0 };
-                out(&if given.json {
-                    value.pretty()
-                } else {
+                say!(
+                    given.json,
+                    value,
                     format!("{title} ({short}): no pending proposals")
-                });
+                );
                 return Ok(());
             }
             let chosen: Vec<String> = if pids.is_empty() {
@@ -680,9 +664,9 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 .await?;
             let left = updated.items("proposals").len();
             let value = obj! { "script" => id, "action" => action.as_str(), "count" => chosen.len(), "revision" => updated.get("revision").clone(), "remaining" => left };
-            out(&if given.json {
-                value.pretty()
-            } else {
+            say!(
+                given.json,
+                value,
                 format!(
                     "{title} ({short}): {} {} proposal{} (rev {}; {left} left)",
                     if action == "accept" {
@@ -694,7 +678,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                     if chosen.len() == 1 { "" } else { "s" },
                     updated.cell_at("revision")
                 )
-            });
+            );
             Ok(())
         }
         "detach" => {
@@ -710,13 +694,11 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                     None,
                 )
                 .await?;
-            out(&if given.json {
-                obj! { "project" => found.id.as_str() }
-                    .spread(&answer)
-                    .pretty()
-            } else {
+            say!(
+                given.json,
+                obj! { "project" => found.id.as_str() }.spread(&answer),
                 detach_words(&found.name, &found.short, &answer)
-            });
+            );
             Ok(())
         }
         "versions" => {
@@ -731,14 +713,14 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 found.text_at("title"),
             );
             let versions = client.get(&format!("{}/versions", script_path(id))).await?;
-            out(&if given.json {
-                obj! { "script" => id, "versions" => versions }.pretty()
-            } else {
+            say!(
+                given.json,
+                obj! { "script" => id, "versions" => versions },
                 format!(
                     "{title} ({short})\n{}",
                     versions_text(versions.arr(), short, width())
                 )
-            });
+            );
             Ok(())
         }
         "restore" => {
@@ -772,15 +754,15 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 .await?;
             let clips = restored.items("clips").len();
             let value = obj! { "script" => id, "restored" => version.as_str(), "revision" => restored.get("revision").clone(), "clips" => clips };
-            out(&if given.json {
-                value.pretty()
-            } else {
+            say!(
+                given.json,
+                value,
                 format!(
                     "{title} ({short}): restored the version saved {} ago ({clips} clips, rev {})",
                     ago_of(chosen.get("at")),
                     restored.cell_at("revision")
                 )
-            });
+            );
             Ok(())
         }
         what @ ("stop" | "retry" | "delete") => {
@@ -876,16 +858,16 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                     format!("{title} ({short}): share started")
                 };
                 let value = obj! { "script" => id, "short" => short, "review" => review.clone(), "sharing" => sharing.clone() };
-                out(&if given.json { value.pretty() } else { words });
+                say!(given.json, value, words);
                 return Ok(());
             }
             if !sharing_now && !review.is_null() {
                 let value = obj! { "script" => id, "url" => review.get("url").clone(), "version" => review.get("version").clone() };
-                out(&if given.json {
-                    value.pretty()
-                } else {
+                say!(
+                    given.json,
+                    value,
                     format!("{} v{}", review.text_at("url"), review.cell_at("version"))
-                });
+                );
                 return Ok(());
             }
             follow(client, &given, id, title).await
@@ -899,11 +881,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 let outline = client
                     .get(&format!("/api/host/scripts/{}/outline", encode(id)))
                     .await?;
-                out(&if given.json {
-                    outline.pretty()
-                } else {
-                    outline_text(&outline, width())
-                });
+                say!(given.json, outline, outline_text(&outline, width()));
                 return Ok(());
             }
             let (path, building) = (script_path(id), format!("{}/build", script_path(id)));
@@ -913,16 +891,13 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             );
             let detail = detail?;
             let build = build.unwrap_or(J::Null);
-            if given.json {
-                out(&detail.spread(&obj! { "build" => build, "editProject" => found.get("editProject").clone() }).pretty());
-            } else {
-                out(&script_detail_text(
-                    &detail,
-                    &build,
-                    &found,
-                    &client.channel_names().await,
-                ));
-            }
+            say!(
+                given.json,
+                detail.spread(
+                    &obj! { "build" => build, "editProject" => found.get("editProject").clone() }
+                ),
+                script_detail_text(&detail, &build, &found, &client.channel_names().await,)
+            );
             Ok(())
         }
     }

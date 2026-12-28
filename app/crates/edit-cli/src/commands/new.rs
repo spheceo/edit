@@ -710,10 +710,10 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             started: false,
             script: None,
         };
-        crate::say(
+        say!(
             given.json,
-            &obj! { "made" => J::Arr(vec![made.json(client)]), "failed" => J::Arr(vec![]) },
-            &made.line(client),
+            obj! { "made" => J::Arr(vec![made.json(client)]), "failed" => J::Arr(vec![]) },
+            made.line(client)
         );
         return Ok(());
     }

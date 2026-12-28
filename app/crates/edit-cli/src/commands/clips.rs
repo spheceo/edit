@@ -231,11 +231,11 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
         let query = given.rest.first().ok_or(MEDIA_USAGE)?;
         let project = project_of(client, query).await?;
         let rows = media_rows(&project);
-        out(&if given.json {
-            obj! { "project" => project.get("id").clone(), "media" => J::Arr(rows) }.pretty()
-        } else {
+        say!(
+            given.json,
+            obj! { "project" => project.get("id").clone(), "media" => J::Arr(rows) },
             media_table(&rows, width())
-        });
+        );
         return Ok(());
     }
     given.check(&["at", "range", "type", "effect"], CLIPS_USAGE)?;
@@ -289,12 +289,11 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             .total_cmp(&num(b.get("start_frame")))
             .then_with(|| a.cell_at("track").cmp(&b.cell_at("track")))
     });
-    out(&if given.json {
-        obj! { "project" => project.get("id").clone(), "fps" => fps, "clips" => J::Arr(rows) }
-            .pretty()
-    } else {
+    say!(
+        given.json,
+        obj! { "project" => project.get("id").clone(), "fps" => fps, "clips" => J::Arr(rows) },
         clips_table(&rows, width())
-    });
+    );
     Ok(())
 }
 
@@ -594,7 +593,7 @@ async fn change(
         }
     );
     let value = obj! { "project" => project, "name" => name, "changed" => J::Arr(changed.iter().map(J::from).collect()), "render" => queued, "check" => checked };
-    out(&if json { value.pretty() } else { words });
+    say!(json, value, words);
     Ok(())
 }
 

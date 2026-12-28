@@ -119,23 +119,23 @@ impl Section {
 
     /// The clips changed between two looks at the edit that aren't this section's. A transition reaches a little over
     /// its cut.
-    fn outside(
-        self,
-        before: &HashMap<String, (i64, i64, String)>,
-        after: &HashMap<String, (i64, i64, String)>,
-        fps: f64,
-    ) -> Vec<String> {
+    fn outside(self, changes: &[ClipChange<'_>], fps: f64) -> Vec<String> {
         #[allow(clippy::cast_possible_truncation)]
         let over = fps.round() as i64;
-        let within = |one: Option<&(i64, i64, String)>| {
-            one.is_none_or(|(from, to, _)| *from >= self.start - over && *to <= self.end + over)
-        };
-        let mut out: Vec<(i64, String)> = before
+        let mut out: Vec<_> = changes
             .iter()
-            .chain(after)
-            .filter(|(id, _)| before.get(*id) != after.get(*id))
-            .filter(|(id, _)| !within(before.get(*id)) || !within(after.get(*id)))
-            .map(|(id, (from, to, _))| (*from, format!("{id} (frames {from} to {to})")))
+            .filter(|change| {
+                change
+                    .versions()
+                    .any(|clip| clip.start < self.start - over || clip.end() > self.end + over)
+            })
+            .flat_map(ClipChange::versions)
+            .map(|clip| {
+                (
+                    clip.start,
+                    format!("{} (frames {} to {})", clip.id, clip.start, clip.end()),
+                )
+            })
             .collect();
         out.sort();
         out.dedup_by(|a, b| a.1.split(' ').next() == b.1.split(' ').next());
@@ -144,15 +144,10 @@ impl Section {
 
     /// Whether anything of this section changed between two looks at the edit.
     pub fn changed(self, before: &Project, after: &Project) -> bool {
-        let (before, after) = (clip_spans(before), clip_spans(after));
-        let here = |one: Option<&(i64, i64, String)>| {
-            one.is_some_and(|(from, to, _)| *from < self.end && *to > self.start)
-        };
-        before
-            .keys()
-            .chain(after.keys())
-            .filter(|id| before.get(*id) != after.get(*id))
-            .any(|id| here(before.get(id)) || here(after.get(id)))
+        clip_changes(before, after)
+            .iter()
+            .flat_map(ClipChange::versions)
+            .any(|clip| clip.start < self.end && clip.end() > self.start)
     }
 }
 
@@ -922,49 +917,47 @@ fn apply_measured(
     })
 }
 
-/// Each clip's place and contents, to see what a plan changed.
-pub(crate) fn clip_spans(project: &Project) -> HashMap<String, (i64, i64, String)> {
-    project
-        .clips
-        .iter()
-        .map(|clip| {
-            (
-                clip.id.clone(),
-                (
-                    clip.start,
-                    clip.end(),
-                    serde_json::to_string(clip).unwrap_or_default(),
-                ),
-            )
-        })
-        .collect()
+/// A move touches both its old and new frames. A removal or addition only has one side.
+pub(crate) struct ClipChange<'a> {
+    before: Option<&'a Clip>,
+    pub(crate) after: Option<&'a Clip>,
 }
 
-/// The frames a plan touched: every clip added, removed or changed, where it was and where it is.
-pub(crate) fn changed_span(
-    before: &HashMap<String, (i64, i64, String)>,
-    after: &HashMap<String, (i64, i64, String)>,
-) -> Option<(i64, i64)> {
-    let mut span: Option<(i64, i64)> = None;
-    let mut take = |one: Option<&(i64, i64, String)>| {
-        if let Some((start, end, _)) = one {
-            span = Some(span.map_or((*start, *end), |(from, to)| {
-                (from.min(*start), to.max(*end))
-            }));
-        }
-    };
-    for (id, was) in before {
-        if after.get(id).map(|now| &now.2) != Some(&was.2) {
-            take(Some(was));
-            take(after.get(id));
+impl<'a> ClipChange<'a> {
+    fn versions(&self) -> impl Iterator<Item = &'a Clip> {
+        self.before.into_iter().chain(self.after)
+    }
+}
+
+fn clips_by_id(project: &Project) -> HashMap<&str, &Clip> {
+    project.clips.iter().map(|c| (c.id.as_str(), c)).collect()
+}
+
+pub(crate) fn clip_changes<'a>(before: &'a Project, after: &'a Project) -> Vec<ClipChange<'a>> {
+    let mut old = clips_by_id(before);
+    let mut changes = Vec::new();
+    for clip in &after.clips {
+        let before = old.remove(clip.id.as_str());
+        if before != Some(clip) {
+            changes.push(ClipChange {
+                before,
+                after: Some(clip),
+            });
         }
     }
-    for (id, now) in after {
-        if !before.contains_key(id) {
-            take(Some(now));
-        }
-    }
-    span
+    changes.extend(old.into_values().map(|clip| ClipChange {
+        before: Some(clip),
+        after: None,
+    }));
+    changes
+}
+
+pub(crate) fn changed_span(changes: &[ClipChange<'_>]) -> Option<(i64, i64)> {
+    changes
+        .iter()
+        .flat_map(ClipChange::versions)
+        .map(|c| (c.start, c.end()))
+        .reduce(|(from, to), (start, end)| (from.min(start), to.max(end)))
 }
 
 /// Whether only media (and Drive) changed between two versions (edit_tools.ts `onlyMediaChanged`).
@@ -1059,7 +1052,6 @@ async fn apply(
     }
     let before = current.project.clone();
     let mut project = (*current.project).clone();
-    let spans = clip_spans(&project);
     crate::reject_if(operations.len() > 2000, "give 1 to 2000 operations")?;
     for args in operations.iter_mut().filter_map(Value::as_object_mut) {
         if args.string("op") == Some("cover_cut_in") {
@@ -1115,9 +1107,9 @@ async fn apply(
         return Err(format!("{reserved} Nothing saved.").into());
     }
     let fps = project.fps();
-    let now = clip_spans(&project);
+    let changes = clip_changes(&before, &project);
     if let Some(section) = section {
-        let outside = section.outside(&spans, &now, fps);
+        let outside = section.outside(&changes, fps);
         if !outside.is_empty() {
             return Err(format!(
                 "this section is frames {} to {}, and the plan changes {}{}: leave what's in another section to it; nothing saved",
@@ -1132,7 +1124,7 @@ async fn apply(
     let audit = crate::checks::of_copy(&call.app, project.clone()).await?;
     let scoped = match section {
         Some(section) => section_audit(&audit, section, fps),
-        None => scoped_audit(&audit, changed_span(&spans, &now), fps),
+        None => scoped_audit(&audit, changed_span(&changes), fps),
     };
     let dry_run = call.flag("dry_run").unwrap_or(false);
     let saved = if dry_run {
@@ -1267,6 +1259,44 @@ fn review_frames_of(call: &ToolCall) -> Result<Vec<i64>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_audit_and_section_guard_share_both_sides_of_each_change() {
+        let clip = |id: &str, start: i64| {
+            clip_from(
+                json!({"type":"solid","id":id,"track":"v1","start":start,"duration":10}),
+                "clip",
+            )
+            .unwrap()
+        };
+        let mut before = Project::new("p".into(), "one".into(), Default::default());
+        before.clips = vec![clip("left", 0), clip("move", 100), clip("right", 400)];
+        let mut after = before.clone();
+        after.clips.reverse();
+        let section = Section {
+            start: 90,
+            end: 120,
+        };
+        assert_eq!(changed_span(&clip_changes(&before, &after)), None);
+        assert!(!section.changed(&before, &after));
+        after.clip_mut("move").unwrap().start = 300;
+        let changes = clip_changes(&before, &after);
+        assert_eq!(changed_span(&changes), Some((100, 310)));
+        assert_eq!(
+            section.outside(&changes, 30.0),
+            ["move (frames 100 to 110)"]
+        );
+        assert!(section.changed(&before, &after));
+        assert!(section.changed(&after, &before));
+        after.clips.retain(|c| c.id != "move");
+        after.clips.push(clip("new", 120));
+        assert_eq!(
+            changed_span(&clip_changes(&before, &after)),
+            Some((100, 130))
+        );
+        after.clip_mut("left").unwrap().name = Some("changed".into());
+        assert_eq!(changed_span(&clip_changes(&before, &after)), Some((0, 130)));
+    }
 
     #[test]
     fn a_refusal_says_everything_wrong_once() {

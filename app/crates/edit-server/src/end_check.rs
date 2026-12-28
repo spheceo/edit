@@ -5,7 +5,7 @@ use crate::{
     agent, checks, jobs,
     local::{Kind, Line},
     mcp::tools::{
-        plan::{changed_span, clip_spans},
+        plan::{changed_span, clip_changes},
         review::scoped_audit,
     },
     store::Live,
@@ -341,14 +341,10 @@ async fn check(
     let old = before.project.clone();
     let new = live.project.clone();
     let (span, touched) = crate::mcp::tools::common::blocking(move || {
-        let was = clip_spans(&old);
-        let now = clip_spans(&new);
-        let span = changed_span(&was, &now);
+        let changes = clip_changes(&old, &new);
+        let span = changed_span(&changes);
         let mut touched = HashSet::new();
-        for c in &new.clips {
-            if was.get(&c.id) == now.get(&c.id) {
-                continue;
-            }
+        for c in changes.iter().filter_map(|change| change.after) {
             if let Some(m) = c.media_id().and_then(|id| new.media(id)) {
                 touched.insert(m.name.clone());
                 touched.insert(m.id.clone());

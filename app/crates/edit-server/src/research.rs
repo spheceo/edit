@@ -438,91 +438,7 @@ pub async fn image_search(query: &str, per_query: usize) -> Result<Vec<Hit>, Str
         .collect())
 }
 
-fn u16_at(bytes: &[u8], at: usize, big: bool) -> Option<u32> {
-    let pair: [u8; 2] = bytes.get(at..at + 2)?.try_into().ok()?;
-    Some(u32::from(if big {
-        u16::from_be_bytes(pair)
-    } else {
-        u16::from_le_bytes(pair)
-    }))
-}
-
-fn u32_at(bytes: &[u8], at: usize, big: bool) -> Option<u32> {
-    let four: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;
-    Some(if big {
-        u32::from_be_bytes(four)
-    } else {
-        u32::from_le_bytes(four)
-    })
-}
-
-fn byte(bytes: &[u8], at: usize) -> u32 {
-    bytes.get(at).copied().map_or(0, u32::from)
-}
-
-/// PNG, JPEG or WebP dimensions read from the bytes.
-pub fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    let sized = |w: u32, h: u32| (w > 0 && h > 0).then_some((w, h));
-    if bytes.starts_with(&[0x89, 0x50, 0x4e, 0x47]) && bytes.len() >= 24 {
-        return sized(u32_at(bytes, 16, true)?, u32_at(bytes, 20, true)?);
-    }
-    if bytes.len() >= 30 && bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        match bytes.get(12..16)? {
-            b"VP8X" => {
-                let w = 1 + (byte(bytes, 24) | (byte(bytes, 25) << 8) | (byte(bytes, 26) << 16));
-                let h = 1 + (byte(bytes, 27) | (byte(bytes, 28) << 8) | (byte(bytes, 29) << 16));
-                return sized(w, h);
-            }
-            b"VP8 " if bytes.get(23..26) == Some(&[0x9d, 0x01, 0x2a]) => {
-                return sized(
-                    u16_at(bytes, 26, false)? & 0x3fff,
-                    u16_at(bytes, 28, false)? & 0x3fff,
-                );
-            }
-            b"VP8L" if bytes.get(20) == Some(&0x2f) => {
-                let bits = u32_at(bytes, 21, false)?;
-                return sized((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1);
-            }
-            _ => {}
-        }
-    }
-    if bytes.starts_with(&[0xff, 0xd8]) {
-        let mut at = 2;
-        while at + 3 < bytes.len() {
-            if bytes.get(at) != Some(&0xff) {
-                break;
-            }
-            while bytes.get(at) == Some(&0xff) {
-                at += 1;
-            }
-            let Some(&marker) = bytes.get(at) else {
-                break;
-            };
-            at += 1;
-            if marker == 0xd9 || marker == 0xda {
-                break;
-            }
-            if marker == 0x01 || (0xd0..=0xd8).contains(&marker) {
-                continue;
-            }
-            let Some(length) = u16_at(bytes, at, true) else {
-                break;
-            };
-            let length = usize::try_from(length).unwrap_or(0);
-            if length < 2 || at + length > bytes.len() {
-                break;
-            }
-            if (0xc0..=0xcf).contains(&marker)
-                && ![0xc4, 0xc8, 0xcc].contains(&marker)
-                && at + 6 < bytes.len()
-            {
-                return sized(u16_at(bytes, at + 5, true)?, u16_at(bytes, at + 3, true)?);
-            }
-            at += length;
-        }
-    }
-    None
-}
+pub use crate::thumbnails::size::image_dimensions;
 
 /// Deduplicate legacy research images and remove old, unreferenced pool entries.
 /// Never follow a project or pool symlink, or replace a file based on its name alone.
@@ -641,18 +557,7 @@ pub async fn download(folder: &Path, (image, page, title): &Hit, query: &str) ->
     let bytes = crate::service::read_at_most(answer, MAX_BYTES, "image too large")
         .await
         .ok()?;
-    if bytes.len() < 12 {
-        return None;
-    }
-    let extension = if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        "jpg"
-    } else if bytes.starts_with(&[0x89, 0x50, 0x4e, 0x47]) {
-        "png"
-    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        "webp"
-    } else {
-        return None;
-    };
+    let extension = crate::channel_marks::picture_type(&bytes)?;
     let (width, height) = image_dimensions(&bytes)?;
     if width.min(height) < MIN_SIDE {
         return None;

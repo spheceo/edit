@@ -65,21 +65,7 @@ pub fn source(given: &str) -> Option<String> {
     Some(format!("https://{host}{sized}"))
 }
 
-/// The image's type from its first bytes; None when it isn't one shown.
-pub fn type_of(bytes: &[u8]) -> Option<&'static str> {
-    let starts = |prefix: &[u8]| bytes.starts_with(prefix);
-    if starts(&[0xff, 0xd8]) {
-        Some("image/jpeg")
-    } else if starts(&[0x89, b'P', b'N', b'G']) {
-        Some("image/png")
-    } else if starts(b"RIFF") && bytes.get(8..12) == Some(b"WEBP".as_slice()) {
-        Some("image/webp")
-    } else if starts(b"GIF8") {
-        Some("image/gif")
-    } else {
-        None
-    }
-}
+pub use crate::thumbnails::size::type_of;
 
 #[derive(Default)]
 struct Asked {

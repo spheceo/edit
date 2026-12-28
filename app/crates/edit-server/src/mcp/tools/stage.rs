@@ -312,7 +312,7 @@ pub async fn build_edit_stage(mut call: ToolCall) -> Answer {
     let sounds = list(call.args.get("sounds"), "sounds")?;
     let mut ids = Vec::new();
     for sound in &sounds {
-        match sound.string("id").filter(|id| !id.is_empty()) {
+        match sound.nonempty("id") {
             Some(id) => ids.push(id.to_owned()),
             None => return Err("Every sound needs its library id".into()),
         }

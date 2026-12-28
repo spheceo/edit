@@ -384,7 +384,7 @@ pub fn turn_now(app: &App, project: &str, since: Option<u64>, send: Option<&str>
         let line = crate::agent::slots::working_line(
             status.unsigned("since"),
             status.string("last"),
-            status.boolean("waiting") == Some(true),
+            status.is_true("waiting"),
             now_ms(),
         );
         return Outcome::pending(format!("the agent is {line}"));
@@ -1409,12 +1409,7 @@ pub fn spec_of(given: &Map<String, Value>) -> Result<Spec, String> {
     if !WHATS.contains(&what) {
         return Err(format!("wait for one of: {}", WHATS.join(", ")));
     }
-    let text = |name: &str| {
-        given
-            .string(name)
-            .filter(|text| !text.is_empty())
-            .map(str::to_owned)
-    };
+    let text = |name: &str| given.nonempty(name).map(str::to_owned);
     let (project, script, task, job) = (text("project"), text("script"), text("task"), text("job"));
     if what == "task" && task.is_none() {
         return Err("Name the task.".to_owned());

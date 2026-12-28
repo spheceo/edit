@@ -217,24 +217,13 @@ pub fn unstack(script: &mut Value) {
 
 use crate::files::read_json;
 
-fn strings(value: Option<&Value>) -> Vec<String> {
-    value
-        .and_then(Value::as_array)
-        .map(|list| {
-            list.iter()
-                .filter_map(|one| one.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 /// The links of a joined script's recordings, in play order; `None` when they no longer line up with its parts.
 pub fn part_links(dir: &Path, script: &Value) -> Option<Vec<String>> {
     let links: Vec<String> = match script.text("sourceKind") {
         "compilation" => {
             let videos = read_json(&dir.join("compilation").join("videos.json"))?;
-            let skipped = strings(videos.get("skipped"));
-            let missing = strings(videos.get("missing"));
+            let skipped = videos.strings("skipped");
+            let missing = videos.strings("missing");
             videos
                 .array("videos")?
                 .iter()
@@ -250,9 +239,9 @@ pub fn part_links(dir: &Path, script: &Value) -> Option<Vec<String>> {
             let chosen = manifest
                 .get("chosen")
                 .filter(|one| !one.is_null())
-                .map(|one| strings(Some(one)));
-            let skipped = strings(manifest.get("skipped"));
-            let missing = strings(manifest.get("missing"));
+                .map(|_| manifest.strings("chosen"));
+            let skipped = manifest.strings("skipped");
+            let missing = manifest.strings("missing");
             manifest
                 .array("recordings")?
                 .iter()
@@ -389,7 +378,7 @@ pub fn run_failed(dir: &Path) -> Option<Value> {
         .iter()
         .rev()
         .find(|turn| turn.text("role") == "editor")?;
-    (last.boolean("failed") == Some(true))
+    (last.is_true("failed"))
         .then(|| json!({"at": last.value_or_null("at"), "error": last.value_or_null("text")}))
 }
 
@@ -516,8 +505,8 @@ pub fn read_test(dir: &Path) -> (bool, bool) {
     let Some(kept) = read_json(&dir.join(TEST_FILE)) else {
         return (false, false);
     };
-    let test = kept.boolean("test") == Some(true);
-    (test, test && kept.boolean("shown") == Some(true))
+    let test = kept.is_true("test");
+    (test, test && kept.is_true("shown"))
 }
 
 /// Marks it (or, `test` false, clears the mark: kept as a file saying so, so the clearing syncs too).

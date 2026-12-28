@@ -46,10 +46,7 @@ async fn asked(request: Request) -> (Option<String>, bool) {
     let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
         return (None, false);
     };
-    let name = body
-        .string("name")
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned);
+    let name = body.nonempty("name").map(str::to_owned);
     (name, body.get("force") == Some(&Value::Bool(true)))
 }
 

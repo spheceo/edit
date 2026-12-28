@@ -141,7 +141,7 @@ pub fn change_lesson(
     let mut out = text.to_owned();
     let mut added = Vec::new();
     for (at, one) in changes.iter().enumerate() {
-        let old = one.string("old").filter(|old| !old.is_empty());
+        let old = one.nonempty("old");
         let next = one.string("new");
         let (Some(old), Some(next)) = (old, next) else {
             return Err(format!(

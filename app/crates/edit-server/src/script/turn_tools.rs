@@ -175,17 +175,6 @@ impl scoped::Session for Tools {
     }
 }
 
-/// An argument's words, None for none.
-fn filled<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
-    args.string(name)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-}
-
-fn needed<'a>(args: &'a Value, name: &str) -> Result<&'a str, String> {
-    filled(args, name).ok_or_else(|| format!("{name} is required"))
-}
-
 async fn call(
     app: &Arc<App>,
     session: &Session,
@@ -246,7 +235,7 @@ async fn use_style(
     lanes::refresh(app).await;
     let channel = place.channel.as_str();
     let all = styles::styles_in(&lanes::lessons_of(app, channel, "script"));
-    let asked = needed(args, "style")?;
+    let asked = args.required_text("style")?;
     let dir = session.dir()?;
     let save = |style: Option<&str>| {
         let style = style.map(str::to_owned);
@@ -295,7 +284,9 @@ async fn use_style(
     if args.get("default") == Some(&json!(true)) {
         // Kept where it takes: a channel's own style, or a channel with its own default, is that channel's.
         let given = lanes::default_scope(app, channel, &found.name).map(|scope| json!(scope));
-        let reason = filled(args, "reason").unwrap_or("said in the script's chat");
+        let reason = args
+            .trimmed("reason")
+            .unwrap_or("said in the script's chat");
         lanes::keep_default_style(app, channel, &found.name, reason, given.as_ref()).await?;
         session.touched.store(true, Ordering::Relaxed);
         lanes::refresh(app).await;
@@ -400,7 +391,7 @@ async fn find_images(app: &App, session: &Session, args: &Value) -> Result<Vec<V
         .iter()
         .enumerate()
         .map(|(index, item)| {
-            let title = filled(item, "title").unwrap_or("(untitled)");
+            let title = item.trimmed("title").unwrap_or("(untitled)");
             format!(
                 "{}. {title} · {}×{} · searched \"{}\"\n   image: {}\n   page: {}",
                 index + 1,

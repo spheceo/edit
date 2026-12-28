@@ -159,7 +159,7 @@ async fn list(State(app): State<Arc<App>>) -> Reply {
 async fn create(State(app): State<Arc<App>>, request: Request) -> Reply {
     guard(&app)?;
     let body = read_json(request).await.unwrap_or_else(|_| json!({}));
-    let channel = match body.string("channel").filter(|key| !key.is_empty()) {
+    let channel = match body.nonempty("channel") {
         Some(key) => Some(channels::active_channel(&app, key).await?),
         None => None,
     };

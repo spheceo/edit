@@ -81,11 +81,7 @@ fn own(
         }
         .into();
         if !exact.is_empty() {
-            out.keyterms = script
-                .items("exactKeyterms")
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
+            out.keyterms = script.strings("exactKeyterms");
         }
         out.rough = Some(first.into());
         out.heard = Some(exact);

@@ -63,17 +63,15 @@ pub struct Call {
     pub args: Value,
 }
 
-impl Call {
-    fn string(&self, name: &str) -> Option<&str> {
-        self.args.string(name)
+impl crate::fields::Fields for Call {
+    fn field(&self, key: &str) -> Option<&Value> {
+        self.args.get(key)
     }
+}
 
+impl Call {
     fn number(&self, name: &str) -> Option<f64> {
         self.args.number(name).filter(|value| value.is_finite())
-    }
-
-    fn flag(&self, name: &str) -> bool {
-        self.args.get(name) == Some(&Value::Bool(true))
     }
 
     fn given(&self, name: &str) -> bool {
@@ -281,11 +279,11 @@ async fn house_line(call: &Call, name: &str) -> Result<String, String> {
 async fn look_at_effect(call: Call) -> Answer {
     let name = call.named()?;
     settings::check_preview(&call, &name).await?;
-    if call.given("beside") || call.given("zoom") || call.flag("grid") {
+    if call.given("beside") || call.given("zoom") || call.is_true("grid") {
         return compare::compare(&call, &name).await;
     }
     let fps = call.fps()?;
-    if call.flag("every_frame") {
+    if call.is_true("every_frame") {
         return look_at_stretch(&call, &name, fps).await;
     }
     let times: Option<Vec<f64>> = match call.args.get("times") {
@@ -476,7 +474,7 @@ async fn look_at_stretch(call: &Call, name: &str, fps: f64) -> Answer {
     .await?;
     let (sheets, looked, dir) = sheets;
     let mut out = Vec::new();
-    let reading = if call.flag("opus_review")
+    let reading = if call.is_true("opus_review")
         && looked.stills.len() >= 24
         && call.string("detail") != Some("full")
     {
@@ -592,9 +590,7 @@ fn tile(dir: &Path, count: usize, out: &Path, first: u64) -> Result<(), String> 
 
 async fn fetch_font(call: Call) -> Answer {
     let family = call
-        .string("family")
-        .map(str::trim)
-        .filter(|family| !family.is_empty())
+        .trimmed("family")
         .ok_or("family is required: its name on Google Fonts (\"Reenie Beanie\", \"Caveat\")")?;
     let weights: Vec<u32> = call
         .args
@@ -782,10 +778,7 @@ async fn effect_picture(call: Call) -> Answer {
         .ok_or("media_id is required")?
         .to_owned();
     let time = call.number("time");
-    let as_name = call
-        .string("as")
-        .filter(|given| !given.is_empty())
-        .map(str::to_owned);
+    let as_name = call.nonempty("as").map(str::to_owned);
     let (app, project) = (Arc::clone(&call.app), call.project.clone());
     let effect = name.clone();
     let (file, width, height) = blocking(move || {

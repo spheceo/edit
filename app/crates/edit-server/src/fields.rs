@@ -11,6 +11,21 @@ pub(crate) trait Fields {
         self.field(key)?.as_str()
     }
 
+    /// Keep whitespace when the caller needs to preserve exactly what someone typed.
+    fn nonempty(&self, key: &str) -> Option<&str> {
+        self.string(key).filter(|s| !s.is_empty())
+    }
+
+    /// Trim both ends, treating whitespace alone as absent.
+    fn trimmed(&self, key: &str) -> Option<&str> {
+        self.string(key).map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    fn required_text(&self, key: &str) -> Result<&str, String> {
+        self.trimmed(key)
+            .ok_or_else(|| format!("{key} is required"))
+    }
+
     fn owned_string(&self, key: &str) -> Option<String> {
         self.string(key).map(str::to_owned)
     }
@@ -44,12 +59,25 @@ pub(crate) trait Fields {
         self.field(key)?.as_bool()
     }
 
+    fn is_true(&self, key: &str) -> bool {
+        self.boolean(key) == Some(true)
+    }
+
     fn object(&self, key: &str) -> Option<&Map<String, Value>> {
         self.field(key)?.as_object()
     }
 
     fn array(&self, key: &str) -> Option<&Vec<Value>> {
         self.field(key)?.as_array()
+    }
+
+    /// A tolerant list of strings. Do not use for positional data or validated inputs.
+    fn strings(&self, key: &str) -> Vec<String> {
+        self.items(key)
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
     }
 
     fn items(&self, key: &str) -> &[Value] {
@@ -101,6 +129,31 @@ impl ObjectField for Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn argument_readers_preserve_whitespace_only_where_requested() {
+        let args = serde_json::json!({
+            "empty":"","space":"  ","label":" a ","number":3,"true":true,"text":"true",
+            "list":[" first ","",42,true,null,"second"]
+        });
+        for fields in [&args as &dyn Fields, args.as_object().unwrap()] {
+            assert_eq!(fields.nonempty("empty"), None);
+            assert_eq!(fields.nonempty("space"), Some("  "));
+            assert_eq!(fields.nonempty("label"), Some(" a "));
+            assert_eq!(fields.trimmed("space"), None);
+            assert_eq!(fields.trimmed("number"), None);
+            assert_eq!(fields.required_text("label").unwrap(), "a");
+            assert_eq!(
+                fields.required_text("space").unwrap_err(),
+                "space is required"
+            );
+            assert!(fields.is_true("true"));
+            assert!(!fields.is_true("text"));
+            assert!(!fields.is_true("absent"));
+            assert_eq!(fields.strings("list"), [" first ", "", "second"]);
+            assert!(fields.strings("text").is_empty());
+        }
+    }
 
     #[test]
     fn omitted_fields_leave_existing_values_alone() {

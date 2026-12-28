@@ -1522,9 +1522,7 @@ fn line(args: &Value, field: &str, most: usize) -> Result<String, String> {
 }
 
 fn reason_of(args: &Value) -> Option<String> {
-    args.string("reason")
-        .filter(|reason| !reason.is_empty())
-        .map(str::to_owned)
+    args.nonempty("reason").map(str::to_owned)
 }
 
 /// A group save also affects the channels inheriting it. Two unrelated

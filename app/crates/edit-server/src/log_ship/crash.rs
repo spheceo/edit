@@ -165,7 +165,7 @@ pub fn for_team(text: &str) -> Option<String> {
 
 /// Code loaded in the program: its name, never where it is. Edit's own with its build's id, which finds its symbols.
 fn image(from: &Value) -> Value {
-    let text = |name: &str| from.string(name).filter(|text| !text.is_empty());
+    let text = |name: &str| from.nonempty(name);
     let name = text("name")
         .or_else(|| text("path"))
         .and_then(|name| name.rsplit('/').next())

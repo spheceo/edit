@@ -1110,16 +1110,16 @@ pub fn fix_message(
                 ));
             }
             let pin = asks.value_or_null("pin");
-            if let Some(words) = pin.string("words").filter(|words| !words.is_empty()) {
+            if let Some(words) = pin.nonempty("words") {
                 said.push(format!("said there: \"{words}\""));
             }
-            if let Some(source) = pin.string("source").filter(|source| !source.is_empty()) {
+            if let Some(source) = pin.nonempty("source") {
                 said.push(format!(
                     "footage: {source}{}",
                     pin.number("sourceMs")
                         .map_or_else(String::new, |ms| format!(" @{}s", fixed(ms / 1000.0, 2)))
                 ));
-            } else if let Some(clip_id) = pin.string("clipId").filter(|id| !id.is_empty()) {
+            } else if let Some(clip_id) = pin.nonempty("clipId") {
                 let clip = project.clip(clip_id);
                 said.push(match clip {
                     None => format!("on clip {clip_id} (gone from the edit since)"),
@@ -2485,13 +2485,7 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
                 FIX_TURN_MS / 3_600_000
             )));
         }
-        let ids: Vec<String> = job
-            .args
-            .items("noteIds")
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect();
+        let ids: Vec<String> = job.args.strings("noteIds");
         with_fixes(&app, |fixes| fixes.readying.insert(job.project.clone()));
         diag::info!(
             "review",

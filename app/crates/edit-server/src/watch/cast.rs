@@ -313,11 +313,7 @@ pub fn checked(value: &Value, seen: &[Seen]) -> Option<Vec<CastPerson>> {
         }
         mine.sort_unstable();
         mine.dedup();
-        let name = raw
-            .string("name")
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned);
+        let name = raw.trimmed("name").map(str::to_owned);
         out.push(CastPerson {
             name,
             title: if title.trim().is_empty() {

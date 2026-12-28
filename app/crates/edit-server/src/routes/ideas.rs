@@ -316,7 +316,7 @@ async fn home(State(app): State<Arc<App>>) -> Reply {
 async fn create(State(app): State<Arc<App>>, request: Request) -> Reply {
     guard(&app)?;
     let body = read_json(request).await?;
-    let channel = match body.string("channel").filter(|key| !key.is_empty()) {
+    let channel = match body.nonempty("channel") {
         Some(key) => Some(channels::active_channel(&app, key).await?),
         None => None,
     };
@@ -378,7 +378,7 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> Reply {
             }
         }
     }
-    let wants_summary = body.boolean("summary") == Some(true);
+    let wants_summary = body.is_true("summary");
     let one_link = links.len() == 1;
     // One idea a link.
     let made_or_refused = futures_util::future::join_all(links.iter().map(|link| {
@@ -461,11 +461,7 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> Reply {
 async fn from_card(State(app): State<Arc<App>>, request: Request) -> Reply {
     guard(&app)?;
     let body = read_json(request).await?;
-    let Some(card) = body
-        .string("card")
-        .map(str::trim)
-        .filter(|card| !card.is_empty())
-    else {
+    let Some(card) = body.trimmed("card") else {
         return Err(bad("Name the card (its link or id)."));
     };
     let workspace = workspace_in(body.get("workspace"))?;
@@ -519,7 +515,7 @@ async fn idea_from_card(app: &Arc<App>, given: &str, workspace: &str) -> Result<
         .items("attachments")
         .to_vec()
         .into_iter()
-        .filter(|one| one.boolean("image") == Some(true))
+        .filter(|one| one.is_true("image"))
         .collect();
     if let Some(cover) = &cover {
         pictures.sort_by_key(|one| one.string("url") != Some(cover.as_str()));
@@ -589,7 +585,7 @@ async fn idea_from_card(app: &Arc<App>, given: &str, workspace: &str) -> Result<
         updated_at: None,
         channel: None,
     });
-    idea.changes = (card.boolean("changes") == Some(true)).then(|| Changes {
+    idea.changes = (card.is_true("changes")).then(|| Changes {
         comments: board::comments_of(&card),
         at: now(),
     });
@@ -869,15 +865,13 @@ fn read_patch(body: &Value) -> ApiResult<Patch> {
                 )));
             };
             let title = one
-                .string("title")
-                .map(str::trim)
-                .filter(|title| !title.is_empty())
+                .trimmed("title")
                 .map(|title| title.chars().take(300).collect());
             footage.push((
                 one.owned_string("id"),
                 url,
                 kind,
-                one.boolean("reuse") == Some(true),
+                one.is_true("reuse"),
                 title,
             ));
         }
@@ -1119,7 +1113,7 @@ async fn repackage(Target(app, id): Target, request: Request) -> Reply {
             .await
             .map_err(failed)?;
     }
-    let changes = body.boolean("changes") == Some(true);
+    let changes = body.is_true("changes");
     if changes {
         // The reviewers' comments, read fresh from the card: they're the brief.
         let found = app.ideas.docs.get(&id).await.map_err(failed)?;
@@ -1155,7 +1149,7 @@ async fn repackage(Target(app, id): Target, request: Request) -> Reply {
         }
     }
     let options = Options {
-        improve: body.boolean("improve") == Some(true),
+        improve: body.is_true("improve"),
         changes,
     };
     run::repackage(&app, &id, options).await.map_err(failed)?;
@@ -1227,7 +1221,7 @@ async fn comments(Target(app, id): Target) -> Reply {
     let read = board::card(&app, &card.card_id, &board::where_of(&app, &idea))
         .await
         .map_err(failed)?;
-    let waiting = read.boolean("changes") == Some(true);
+    let waiting = read.is_true("changes");
     let comments = board::comments_of(&read);
     let list = read.text("list").to_owned();
     let (idea, _) = app

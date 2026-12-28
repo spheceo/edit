@@ -1395,10 +1395,7 @@ fn publish(app: &App, id: &str, state: &'static str, progress: f64, extra: Map<S
     let Some(running) = reg.jobs.get(id) else {
         return;
     };
-    let phase = extra
-        .string("phase")
-        .filter(|phase| !phase.is_empty())
-        .map(str::to_owned);
+    let phase = extra.nonempty("phase").map(str::to_owned);
     let error = extra.owned_string("error");
     let by_agent = running.by_agent;
     let (name, output, note, seconds, started_ms, share, made) = (
@@ -1581,11 +1578,7 @@ pub fn graphics_wait(job: &Job) -> bool {
 /// Both the pending request (extra nested, including nightly-137) and the render (flat).
 pub fn request(job: &Job) -> Result<(ExportOptions, PathBuf, Extra), String> {
     let options = options_of(job.args.get("options"))?;
-    let output = job
-        .args
-        .string("output")
-        .filter(|s| !s.is_empty())
-        .ok_or("missing export path")?;
+    let output = job.args.nonempty("output").ok_or("missing export path")?;
     let mut extra: Extra = serde_json::from_value(
         job.args
             .get("extra")

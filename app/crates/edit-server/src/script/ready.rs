@@ -591,11 +591,7 @@ mod tests {
         let readiness = shown(&row, now_ms());
         (
             readiness.text("state").to_owned(),
-            readiness
-                .items("reasons")
-                .iter()
-                .filter_map(|one| one.as_str().map(str::to_owned))
-                .collect(),
+            readiness.strings("reasons"),
         )
     }
 

@@ -269,7 +269,7 @@ pub fn mark_for(channel: &Value) -> Option<String> {
         };
         return Some(mark_of(&picture, look.as_ref()));
     }
-    let id = channel.string("watermark").filter(|id| !id.is_empty())?;
+    let id = channel.nonempty("watermark")?;
     Some(mark_of(
         &Picture::Drive { id: id.to_owned() },
         look.as_ref(),

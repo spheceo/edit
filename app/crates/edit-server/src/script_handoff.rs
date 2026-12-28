@@ -675,9 +675,8 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
         .to_owned());
     }
     let channel_key = asked
-        .string("channel")
-        .filter(|key| !key.is_empty())
-        .or_else(|| given.string("channel").filter(|key| !key.is_empty()))
+        .nonempty("channel")
+        .or_else(|| given.nonempty("channel"))
         .map(str::to_owned);
     let channel = match &channel_key {
         Some(key) => Some(
@@ -726,11 +725,7 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
     let compilation = asked.boolean("compilation");
     let hold = asked.get("hold") == Some(&Value::Bool(true));
     // Kept with the project before its import starts, so an edit is never made without the message that starts it.
-    let prompt = asked
-        .string("prompt")
-        .map(str::trim)
-        .filter(|prompt| !prompt.is_empty())
-        .map(str::to_owned);
+    let prompt = asked.trimmed("prompt").map(str::to_owned);
     let (maker, name, script) = (Arc::clone(app), title.clone(), id.to_owned());
     let project = crate::routes::blocking(move || -> Result<String, String> {
         let live = maker.store.create_as(&name, style, frame, false)?;

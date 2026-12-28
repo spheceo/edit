@@ -937,7 +937,7 @@ async fn call(
             let model = args
                 .string("model")
                 .ok_or("model is an OpenArt model id.")?;
-            let edits = args.boolean("edits") == Some(true);
+            let edits = args.is_true("edits");
             let (aspects, options, most) =
                 openart::form_of(app, model, edits, Some(&working.stop)).await?;
             let mut lines = vec![
@@ -1170,8 +1170,8 @@ async fn call(
         }
         "look" => {
             let thumb = get(app, &working.id).await?;
-            let grid = args.boolean("grid") == Some(true);
-            let pins = args.boolean("comments") == Some(true);
+            let grid = args.is_true("grid");
+            let pins = args.is_true("comments");
             if let Some(wanted) = args.string("version").filter(|one| !one.trim().is_empty()) {
                 let Some(version) = thumb.version_named(wanted) else {
                     return Err(format!(
@@ -1480,7 +1480,7 @@ async fn call(
                     .map(str::to_owned)
                     .collect()
             });
-            let include_all = args.boolean("include_all") == Some(true);
+            let include_all = args.is_true("include_all");
             let layers: Vec<Value> = thumb
                 .design
                 .layers
@@ -1527,14 +1527,10 @@ async fn call(
             let key = cloud::put(app, &working.id, bytes, "image/png", "png").await?;
             let image = ThumbImage {
                 id: short_id(),
-                name: args
-                    .string("name")
-                    .map(str::trim)
-                    .filter(|one| !one.is_empty())
-                    .map_or_else(
-                        || "the layout flattened".to_owned(),
-                        |one| one.chars().take(80).collect(),
-                    ),
+                name: args.trimmed("name").map_or_else(
+                    || "the layout flattened".to_owned(),
+                    |one| one.chars().take(80).collect(),
+                ),
                 key,
                 from: "render".to_owned(),
                 width: WIDTH,
@@ -1622,11 +1618,7 @@ async fn make_picture(app: &Arc<App>, working: &Working, args: &Value) -> Result
             name: image.name.clone(),
         });
     }
-    let model = match args
-        .string("model")
-        .map(str::trim)
-        .filter(|one| !one.is_empty())
-    {
+    let model = match args.trimmed("model") {
         Some(model) => {
             // A model Claude named: refused plainly when OpenArt lists it as more than the account can afford.
             let listed = openart::image_models(app, Some(&working.stop))
@@ -1647,12 +1639,7 @@ async fn make_picture(app: &Arc<App>, working: &Working, args: &Value) -> Result
         )?
         .ok_or("OpenArt has no image model the team's account can use now.")?,
     };
-    let aspect = args
-        .string("aspect_ratio")
-        .map(str::trim)
-        .filter(|one| !one.is_empty())
-        .unwrap_or("16:9")
-        .to_owned();
+    let aspect = args.trimmed("aspect_ratio").unwrap_or("16:9").to_owned();
     let options = args.object("options").cloned().unwrap_or_default();
     let request = openart::Request {
         prompt: prompt.clone(),
@@ -1685,14 +1672,10 @@ async fn make_picture(app: &Arc<App>, working: &Working, args: &Value) -> Result
         size::size_of(&made.bytes).map_or((WIDTH, HEIGHT), |(w, h)| (f64::from(w), f64::from(h)));
     let image = ThumbImage {
         id: short_id(),
-        name: args
-            .string("name")
-            .map(str::trim)
-            .filter(|one| !one.is_empty())
-            .map_or_else(
-                || prompt.chars().take(60).collect(),
-                |one| one.chars().take(80).collect(),
-            ),
+        name: args.trimmed("name").map_or_else(
+            || prompt.chars().take(60).collect(),
+            |one| one.chars().take(80).collect(),
+        ),
         key,
         from: "openart".to_owned(),
         width,
@@ -1890,19 +1873,15 @@ async fn cut_out(app: &Arc<App>, working: &Working, args: &Value) -> Result<Stri
     let key = cloud::put(app, &working.id, bytes, "image/png", "png").await?;
     let image = ThumbImage {
         id: short_id(),
-        name: args
-            .string("name")
-            .map(str::trim)
-            .filter(|one| !one.is_empty())
-            .map_or_else(
-                || {
-                    format!(
-                        "{}, subject cut out",
-                        source.name.chars().take(50).collect::<String>()
-                    )
-                },
-                |one| one.chars().take(80).collect(),
-            ),
+        name: args.trimmed("name").map_or_else(
+            || {
+                format!(
+                    "{}, subject cut out",
+                    source.name.chars().take(50).collect::<String>()
+                )
+            },
+            |one| one.chars().take(80).collect(),
+        ),
         key,
         from: "cutout".to_owned(),
         cut_from: Some(source.id.clone()),

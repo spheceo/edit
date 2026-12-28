@@ -610,7 +610,7 @@ impl Sync {
                             slot,
                             Sending {
                                 file: kept_of(&entry),
-                                done: entry.boolean("done") == Some(true),
+                                done: entry.is_true("done"),
                             },
                         ));
                     }
@@ -890,10 +890,7 @@ pub async fn remove_under(app: &App, prefix: &str, keys: &[String]) -> Result<us
                 found.push(key.to_owned());
             }
         }
-        cursor = answer
-            .string("cursor")
-            .filter(|cursor| !cursor.is_empty())
-            .map(str::to_owned);
+        cursor = answer.nonempty("cursor").map(str::to_owned);
         if cursor.is_none() {
             break;
         }
@@ -1058,7 +1055,7 @@ pub async fn get_bytes(app: &App, key: &str) -> Result<Option<Vec<u8>>, Problem>
 /// The size of what's at a key, or `None` when nothing is there.
 pub async fn head(app: &App, key: &str) -> Result<Option<u64>, Problem> {
     let answer = call(app, "r2/head", &json!({"key": key})).await?;
-    Ok((answer.boolean("exists") == Some(true)).then(|| answer.unsigned("size").unwrap_or(0)))
+    Ok((answer.is_true("exists")).then(|| answer.unsigned("size").unwrap_or(0)))
 }
 
 /// Downloads a file beside its place, then moves it in whole: 60 s without a chunk aborts it.
@@ -2259,7 +2256,7 @@ pub(crate) async fn cloud_scripts(app: &App, data: &Path) -> Result<Vec<Value>, 
                 (*who == whose && now.saturating_sub(*full_at) < FULL_EVERY_MS).then_some(*cursor)
             });
         if let Some(answer) = script_changes(app, since).await? {
-            let full = answer.boolean("full") == Some(true);
+            let full = answer.is_true("full");
             let cursor = answer.number_or_zero("cursor");
             let mut listing = sync.listing.lock();
             if since.is_none() || full || listing.kept.is_none() {

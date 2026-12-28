@@ -185,7 +185,7 @@ pub(super) async fn compare(call: &Call, name: &str) -> Answer {
         EFFECT_FRAMES_MOST
     };
     let mut rest = String::new();
-    let times = if call.flag("every_frame") {
+    let times = if call.is_true("every_frame") {
         let start = call.number("start").unwrap_or(0.0).max(0.);
         let end = call
             .number("end")
@@ -214,7 +214,7 @@ pub(super) async fn compare(call: &Call, name: &str) -> Answer {
     };
     let (w, h) = (p.settings.width, p.settings.height);
     let small = times.len() <= 2;
-    let grid = call.flag("grid");
+    let grid = call.is_true("grid");
     let filter = filters(
         grid,
         call.args.get("zoom"),

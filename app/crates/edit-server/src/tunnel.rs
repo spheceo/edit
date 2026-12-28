@@ -1136,21 +1136,12 @@ pub fn verify(
     if seconds(payload.get("nbf")).is_some_and(|nbf| nbf.saturating_mul(1000) > now + SLACK_MS) {
         return Err(bad("not good yet"));
     }
-    let text = |name: &str| {
-        payload
-            .string(name)
-            .filter(|text| !text.is_empty())
-            .map(str::to_owned)
-    };
+    let text = |name: &str| payload.nonempty(name).map(str::to_owned);
     let sub = text("sub").ok_or_else(|| bad("names nobody"))?;
     let bot = match payload.get("bot") {
         None | Some(Value::Null) => None,
         Some(bot) => {
-            let said = |name: &str| {
-                bot.string(name)
-                    .filter(|text| !text.is_empty())
-                    .map(str::to_owned)
-            };
+            let said = |name: &str| bot.nonempty(name).map(str::to_owned);
             Some(crate::bots::Bot {
                 name: said("name").unwrap_or_else(|| "A bot".to_owned()),
                 connection: said("connection").ok_or_else(|| bad("a bot with no connection"))?,

@@ -91,7 +91,7 @@ pub async fn answer(
         return kanban::answer(app, None, kanban::READ, &args).await;
     }
     let done = match name {
-        "read_youtube" | "read_page" => match target(needed(args, "url")?) {
+        "read_youtube" | "read_page" => match target(args.required_text("url")?) {
             Target::Video(id) => read_video(app, &id, args).await,
             Target::Channel(url) => channel_videos(app, own, &json!({ "channel": url })).await,
             Target::Page(url) => {
@@ -145,17 +145,6 @@ fn target(raw: &str) -> Target {
 
 // -------------------------------------------------------------------------------------------------------- its arguments
 
-/// An argument's words, None for none.
-fn filled<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
-    args.string(name)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-}
-
-fn needed<'a>(args: &'a Value, name: &str) -> Result<&'a str, String> {
-    filled(args, name).ok_or_else(|| format!("{name} is required"))
-}
-
 /// A whole-number argument held to its limits.
 pub(crate) fn count(args: &Value, name: &str, fallback: usize, least: usize, most: usize) -> usize {
     let given = args.number(name);
@@ -180,7 +169,7 @@ fn listed(lines: impl Iterator<Item = String>) -> String {
 // ------------------------------------------------------------------------------------------------------------ searching
 
 async fn search_web(app: &App, args: &Value) -> Result<String, String> {
-    let found = research_web::search_web(app, needed(args, "query")?).await?;
+    let found = research_web::search_web(app, args.required_text("query")?).await?;
     Ok(listed(found.iter().enumerate().map(|(index, hit)| {
         format!(
             "{}. {}\n   {}\n   {}",
@@ -194,7 +183,7 @@ async fn search_web(app: &App, args: &Value) -> Result<String, String> {
 
 async fn search_youtube(app: &App, args: &Value) -> Result<String, String> {
     let most = count(args, "count", 8, 1, 15) as u64;
-    let found = broll::search(app, needed(args, "query")?, most).await?;
+    let found = broll::search(app, args.required_text("query")?, most).await?;
     Ok(listed(found.iter().enumerate().map(|(index, video)| {
         let length = video
             .number("duration")
@@ -326,7 +315,7 @@ async fn read_video(app: &App, id: &str, args: &Value) -> Result<Vec<Content>, S
     };
     let (picture, read) = tokio::join!(thumbnail(app, id), read);
     let mut text = match read {
-        Some(Ok(source)) => video_text(&source, filled(args, "phrase").unwrap_or_default()),
+        Some(Ok(source)) => video_text(&source, args.trimmed("phrase").unwrap_or_default()),
         unread => {
             let card = card(app, id).await;
             let why = match unread {
@@ -626,7 +615,7 @@ async fn channel_videos(
         "top"
     };
     let most = count(args, "count", SHEET_MOST, 1, 50);
-    let link = channel_named(app, own, filled(args, "channel"))?;
+    let link = channel_named(app, own, args.trimmed("channel"))?;
     let found = match channels::videos_of(app, &link, order, most).await {
         Ok(found) => found,
         Err(refused) => match listed_by_page(app, &link, order, most).await {

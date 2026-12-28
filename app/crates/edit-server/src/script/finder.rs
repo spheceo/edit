@@ -359,11 +359,7 @@ pub fn data_api_hits(answer: &Value) -> Vec<Hit> {
         .iter()
         .filter_map(|one| {
             let seconds = one.number("durationSeconds")?;
-            let text = |field: &str| {
-                one.string(field)
-                    .filter(|text| !text.is_empty())
-                    .map(str::to_owned)
-            };
+            let text = |field: &str| one.nonempty(field).map(str::to_owned);
             Some(Hit {
                 id: text("id")?,
                 title: text("title").unwrap_or_default(),

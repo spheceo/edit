@@ -144,25 +144,6 @@ fn obj(value: Value) -> Map<String, Value> {
     }
 }
 
-fn strings(map: &Map<String, Value>, key: &str) -> Vec<String> {
-    map.items(key)
-        .iter()
-        .filter_map(|one| one.as_str().map(str::to_owned))
-        .collect()
-}
-
-fn arg_str(args: &Args, key: &str) -> Option<String> {
-    args.owned_string(key)
-}
-
-fn arg_f64(args: &Args, key: &str) -> Option<f64> {
-    args.number(key)
-}
-
-fn arg_true(args: &Args, key: &str) -> bool {
-    args.boolean(key) == Some(true)
-}
-
 // ---------------------------------------------------------------------------
 // Detections and selectors
 
@@ -309,13 +290,13 @@ fn regions(options: &Options) -> Vec<(Region, Value)> {
 /// Why `options`' selectors don't hold against `detections` (`None`: they do), before a clean starts. `boxes` is valid
 /// only in `only` and names every manual region; detection selectors are matched exactly as the engine matches them.
 pub fn selector_refusal(options: &Options, detections: &[Det]) -> Option<String> {
-    if arg_true(options, "reselect") {
+    if options.is_true("reselect") {
         return selector_shape_refusal(options);
     }
     let choices = selector_choices(detections);
     let valid = format!(" (valid selectors: {})", choices.join(", "));
     let matches = |selector: &str| detections.iter().any(|one| selector_matches(one, selector));
-    for selector in strings(options, "only") {
+    for selector in options.strings("only") {
         if selector.trim().to_lowercase() == BOXES_SELECTOR {
             if !has_requests(options)
                 && options.get("remove_timestamp") != Some(&Value::Bool(false))
@@ -328,7 +309,7 @@ pub fn selector_refusal(options: &Options, detections: &[Det]) -> Option<String>
             return Some(format!("nothing matches '{selector}'{valid}"));
         }
     }
-    for selector in strings(options, "keep") {
+    for selector in options.strings("keep") {
         if selector.trim().to_lowercase() == BOXES_SELECTOR {
             return Some(
                 "'boxes' is only for --only; manual regions are already the ones you asked for"
@@ -362,7 +343,7 @@ pub fn selector_refusal(options: &Options, detections: &[Det]) -> Option<String>
 
 /// A selector that can't name anything whatever is found ("none", a typo), or `None` (#168).
 pub fn selector_shape_refusal(options: &Options) -> Option<String> {
-    if arg_true(options, "reselect") {
+    if options.is_true("reselect") {
         return Some("A saved overlay ID changed. Run clean detect again, then use reset with the new selections. Your existing edit hasn't changed.".to_owned());
     }
     let own: HashSet<String> = regions(options)
@@ -370,8 +351,8 @@ pub fn selector_shape_refusal(options: &Options) -> Option<String> {
         .filter_map(|(region, _)| region.id.map(|id| id.trim().to_lowercase()))
         .filter(|id| !id.is_empty())
         .collect();
-    let mut named = strings(options, "only");
-    named.extend(strings(options, "keep"));
+    let mut named = options.strings("only");
+    named.extend(options.strings("keep"));
     named.extend(overrides(options).into_iter().map(|(selector, _)| selector));
     named.extend(
         range_overrides(options)
@@ -390,8 +371,8 @@ pub fn selector_shape_refusal(options: &Options) -> Option<String> {
 
 /// The detections `options` selects, exactly as the engine's only/keep filtering (`boxes` selects no detection).
 pub fn selected_detections<'a>(options: &Options, detections: &'a [Det]) -> Vec<&'a Det> {
-    let only = strings(options, "only");
-    let keep = strings(options, "keep");
+    let only = options.strings("only");
+    let keep = options.strings("keep");
     detections
         .iter()
         .filter(|one| {
@@ -429,8 +410,8 @@ fn joined(a: &[Value], b: &[Value]) -> Value {
 /// The options a clean runs with: `next` over what was saved (`prev`), or `next` alone when asked to `reset`.
 pub fn merge_options(prev: Option<&Options>, next: &Args) -> Options {
     let mut out = Map::new();
-    let reset = arg_true(next, "reset");
-    if !reset && prev.is_some_and(|p| arg_true(p, "reselect")) {
+    let reset = next.is_true("reset");
+    if !reset && prev.is_some_and(|p| p.is_true("reselect")) {
         out.insert("reselect".into(), json!(true));
     }
     match prev {
@@ -556,7 +537,7 @@ fn validate_guidance(args: &Args, targets: &[Media]) -> Result<(), String> {
     let [media] = targets else {
         return Err("Name one media item for guides or a camera clock change".into());
     };
-    if arg_str(args, "media").is_none_or(|s| s.trim().is_empty()) {
+    if args.trimmed("media").is_none() {
         return Err("Name one media item for guides or a camera clock change".into());
     }
     settings.validate_source(if media.duration > 0. {
@@ -598,8 +579,8 @@ fn normalize_methods(options: &mut Options) {
 /// replacing the detector. Retain the old settings for inspection and require
 /// a new selection before changing footage. Kinds and hand boxes still work.
 fn migrate_selectors(options: &mut Options) {
-    let mut names = strings(options, "only");
-    names.extend(strings(options, "keep"));
+    let mut names = options.strings("only");
+    names.extend(options.strings("keep"));
     names.extend(overrides(options).into_iter().map(|(s, _)| s));
     names.extend(
         range_overrides(options)
@@ -1428,7 +1409,7 @@ pub fn preview_project_clean(
     span: [f64; 2],
 ) -> Result<Value, String> {
     let live = app.store.get(id).ok_or("no such project")?;
-    let targets = target_project_media(&live.project, arg_str(args, "media").as_deref())?;
+    let targets = target_project_media(&live.project, args.string("media"))?;
     let [original] = targets.as_slice() else {
         return Err("--preview cleans one footage item: name it with --media".to_owned());
     };
@@ -1466,8 +1447,8 @@ pub fn preview_project_clean(
         &options,
         CleanExtra {
             used: Some(vec![span]),
-            chunk_seconds: arg_f64(args, "chunkSeconds"),
-            encoder: arg_str(args, "encoder"),
+            chunk_seconds: args.number("chunkSeconds"),
+            encoder: args.owned_string("encoder"),
             preview: true,
             ..CleanExtra::default()
         },
@@ -1675,7 +1656,7 @@ pub fn looked_for(app: &App, project: &str, media: &Media) -> Vec<Looked> {
     let Some(settings) = state.settings(project) else {
         return Vec::new();
     };
-    let (only, keep) = (strings(settings, "only"), strings(settings, "keep"));
+    let (only, keep) = (settings.strings("only"), settings.strings("keep"));
     let named = |one: &Det, list: &[String]| list.iter().any(|name| selector_matches(one, name));
     let mut out = Vec::new();
     for one in dets(&state.detections) {
@@ -1934,7 +1915,7 @@ pub fn unshown(
         Unseen::Cropped => "cropped by zoom",
         Unseen::NotShown => "not on screen where it plays",
     };
-    let keep = strings(options, "keep");
+    let keep = options.strings("keep");
     let mut left: Vec<String> = Vec::new();
     for one in detections {
         if keep.contains(&one.id) {
@@ -2009,7 +1990,7 @@ pub fn unshown(
     if left.is_empty()
         && kept_regions.len() == count
         && options.items("guides").is_empty()
-        && !arg_true(options, "remove_timestamp")
+        && !options.is_true("remove_timestamp")
     {
         return options.clone();
     }
@@ -2038,7 +2019,7 @@ pub fn unshown(
             true
         });
     }
-    if arg_true(&out, "remove_timestamp")
+    if out.is_true("remove_timestamp")
         && unseen(views, [0.5, 0., 1., 1. / 6.], 0., f64::INFINITY).is_some()
     {
         out.remove("remove_timestamp");
@@ -2054,7 +2035,7 @@ fn require_visible_requests(given: &Args, visible: &Options) -> Result<(), Strin
         .items("guides")
         .iter()
         .any(|g| !visible.items("guides").contains(g))
-        || arg_true(given, "removeTimestamp") && !arg_true(visible, "remove_timestamp")
+        || given.is_true("removeTimestamp") && !visible.is_true("remove_timestamp")
     {
         return Err("The requested overlay is outside the visible edit. Choose a visible region and source time.".into());
     }
@@ -2064,7 +2045,7 @@ fn require_visible_requests(given: &Args, visible: &Options) -> Result<(), Strin
 fn has_requests(options: &Options) -> bool {
     !options.items("custom_regions").is_empty()
         || !options.items("guides").is_empty()
-        || arg_true(options, "remove_timestamp")
+        || options.is_true("remove_timestamp")
 }
 
 /// Whether the selected detections and additional requests leave anything to remove.
@@ -2072,8 +2053,8 @@ pub fn nothing_left(options: &Options, detections: &[Det]) -> bool {
     if has_requests(options) {
         return false;
     }
-    let only = strings(options, "only");
-    let keep = strings(options, "keep");
+    let only = options.strings("only");
+    let keep = options.strings("keep");
     detections.iter().all(|one| {
         keep.iter().any(|selector| detection_matches(one, selector))
             || (!only.is_empty() && !only.iter().any(|selector| detection_matches(one, selector)))
@@ -2282,8 +2263,8 @@ fn removed_detections<'a>(options: &Options, detections: &'a [Det]) -> Vec<&'a D
     if options.string("method") == Some("keep") {
         return Vec::new();
     }
-    let only = strings(options, "only");
-    let keep = strings(options, "keep");
+    let only = options.strings("only");
+    let keep = options.strings("keep");
     detections
         .iter()
         .filter(|one| {
@@ -3042,7 +3023,7 @@ fn options_of(plan: &Map<String, Value>, id: &str) -> Options {
 /// A queued job carries unverified guides across restarts. Only successful
 /// repairs can make those guides or an opt-in clock request persistent.
 fn remember_selection(app: &App, src: &str, id: &str, merged: &Options, given: &Args) {
-    if !given.items("guides").is_empty() || arg_true(given, "removeTimestamp") {
+    if !given.items("guides").is_empty() || given.is_true("removeTimestamp") {
         return;
     }
     let scan = app.cleans.scan(state_path(app, src));
@@ -3243,7 +3224,7 @@ pub fn clean_project_media(
     ask: RunAsk,
 ) -> Result<Vec<Item>, String> {
     let live = app.store.get(project_id).ok_or("no such project")?;
-    let targets = target_project_media(&live.project, arg_str(args, "media").as_deref())?;
+    let targets = target_project_media(&live.project, args.string("media"))?;
     validate_guidance(args, &targets)?;
     if targets.is_empty() {
         return Ok(Vec::new());
@@ -3275,7 +3256,7 @@ pub fn clean_project_media(
         let initial = if followup { &follow_args } else { args };
         let state = read_state(app, &state_path_of(app, original));
         let saved = state.as_ref().and_then(|s| s.settings(project_id));
-        if carried.is_some() && saved.is_none() && !arg_true(args, "reset") {
+        if carried.is_some() && saved.is_none() && !args.is_true("reset") {
             return Err(format!("can't carry on the clean: {} has no saved settings from before the restart. Ask for the clean again with the settings to use.", original.name));
         }
         plan.insert(
@@ -3529,7 +3510,7 @@ pub fn clean_project_media(
             // from the original even if no automatic mark remains in this cut.
             let restore = (!given.items("keep").is_empty()
                 || merged.get("remove_timestamp") == Some(&Value::Bool(false))
-                || arg_true(&given, "reset"))
+                || given.is_true("reset"))
                 && now
                     .clips
                     .iter()
@@ -3646,8 +3627,8 @@ pub fn clean_project_media(
                     prepared: prepared.as_ref(),
                     work_dir: Some(work_dir),
                     source_id,
-                    chunk_seconds: arg_f64(&given, "chunkSeconds"),
-                    encoder: arg_str(&given, "encoder"),
+                    chunk_seconds: given.number("chunkSeconds"),
+                    encoder: given.owned_string("encoder"),
                     cancel: Some(&flag),
                     used: (!used.is_empty()).then(|| used.clone()),
                     preview: false,
@@ -3984,9 +3965,9 @@ pub fn drain_clean_queue(app: &Arc<App>, project_id: &str) {
         }
         None => Vec::new(),
     };
-    let older = job.as_ref().is_some_and(|job| {
-        !job.args.contains_key("ended") && job.args.boolean("skipped") == Some(true)
-    });
+    let older = job
+        .as_ref()
+        .is_some_and(|job| !job.args.contains_key("ended") && job.args.is_true("skipped"));
     let previous = if older {
         ended_list(own.into_iter().chain(ended_of(job.as_ref())).collect())
     } else {
@@ -4050,7 +4031,7 @@ pub fn start(app: &Arc<App>, id: &str, mut args: Args) -> Result<Value, String> 
     let key = key_of("clean", id, "");
     let ticket = uuid();
     let live = app.store.get(id).ok_or("no such project")?;
-    let targets = target_project_media(&live.project, arg_str(&args, "media").as_deref())?;
+    let targets = target_project_media(&live.project, args.string("media"))?;
     validate_guidance(&args, &targets)?;
     if queue_clean(app, id, &args, &ticket) {
         return Ok(json!({"key": key, "ticket": ticket, "queued": true}));
@@ -4103,7 +4084,7 @@ pub fn resume_here(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
     let (Some(ticket), Some(request)) = (ticket, request) else {
         return Err(Resume::Gone("its caller (`/clean/remove`'s request, or an Edit before Dec 5) ended with the restart; asked again, it reuses every chunk it made".to_owned()));
     };
-    let targets = target_project_media(&live.project, arg_str(&request, "media").as_deref())
+    let targets = target_project_media(&live.project, request.string("media"))
         .map_err(|error| Resume::Gone(format!("its footage is gone ({error})")))?;
     if targets.is_empty() {
         return Err(Resume::Gone(
@@ -4118,7 +4099,7 @@ pub fn resume_here(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
             .iter()
             .filter_map(|one| Item::deserialize(one).ok())
             .collect(),
-        done: strings(&job.args, "done"),
+        done: job.args.strings("done"),
         passes: job
             .args
             .object("passes")
@@ -4128,7 +4109,7 @@ pub fn resume_here(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
                     .collect()
             })
             .unwrap_or_default(),
-        again: strings(&job.args, "again"),
+        again: job.args.strings("again"),
     };
     let queued = job.args.items("queue").to_vec();
     let ended = ended_of(Some(job));
@@ -4457,14 +4438,14 @@ mod tests {
         let restored: CleanState = serde_json::from_value(json!(state)).unwrap();
         let again = merge_options(restored.settings("a"), &next);
         assert_eq!(again.items("guides").len(), 1);
-        assert!(arg_true(&again, "remove_timestamp"));
+        assert!(again.is_true("remove_timestamp"));
         let other = merge_options(restored.settings("b"), &Args::new());
         assert!(!has_requests(&other));
         assert_eq!(other["keep"], json!(["logo"]));
         let reset = merge_options(Some(&again), &obj(json!({"reset":true})));
         assert!(!has_requests(&reset));
         let kept = merge_options(Some(&again), &obj(json!({"removeTimestamp":false})));
-        assert!(!arg_true(&kept, "remove_timestamp"));
+        assert!(!kept.is_true("remove_timestamp"));
         assert_eq!(kept.items("guides").len(), 1);
     }
 

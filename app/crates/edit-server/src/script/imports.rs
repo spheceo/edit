@@ -402,10 +402,7 @@ struct Made {
 
 async fn made_of(app: &App, body: &Value) -> ApiResult<Made> {
     let test = body.get("person") != Some(&json!(true));
-    let trello = body
-        .string("trello")
-        .filter(|card| !card.is_empty())
-        .map(str::to_owned);
+    let trello = body.nonempty("trello").map(str::to_owned);
     let channel = match body.get("channel") {
         None | Some(Value::Null) => None,
         Some(Value::String(key)) if key.is_empty() => None,
@@ -532,11 +529,7 @@ async fn start(app: &Arc<App>, mut script: Value, body: &Value, made: Made) -> A
     let data = super::data_of(app);
     let dir = store::script_dir(&data, &id)?;
     std::fs::create_dir_all(&dir).map_err(|error| bad(error.to_string()))?;
-    if let Some(link) = body
-        .string("article")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(link) = body.trimmed("article") {
         let article = super::research::provided(link).await.map_err(bad)?;
         write_atomic(
             &dir.join("research.json"),

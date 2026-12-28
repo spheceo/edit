@@ -242,15 +242,9 @@ impl Transcript {
                         .collect()
                 })
                 .unwrap_or_default(),
-            voices: value
-                .string("voices")
-                .filter(|one| !one.is_empty())
-                .map(str::to_owned),
+            voices: value.nonempty("voices").map(str::to_owned),
             heard,
-            rough: value
-                .string("rough")
-                .filter(|one| !one.is_empty())
-                .map(str::to_owned),
+            rough: value.nonempty("rough").map(str::to_owned),
         })
     }
 

@@ -865,10 +865,7 @@ pub struct Meta {
 pub fn creator_of(value: &Value) -> Option<Creator> {
     let sub = value.get("sub")?.as_str().filter(|sub| !sub.is_empty())?;
     let name = value.string("name")?;
-    let picture = value
-        .string("picture")
-        .filter(|picture| !picture.is_empty())
-        .map(str::to_owned);
+    let picture = value.nonempty("picture").map(str::to_owned);
     Some(Creator {
         sub: sub.to_owned(),
         name: name.to_owned(),

@@ -647,12 +647,6 @@ fn name_arg(args: &Value, what: &str) -> Result<String, String> {
     crate::library_tools::library_name(Some(args.get(what).unwrap_or(&Value::Null)), what)
 }
 
-fn filled<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
-    args.string(name)
-        .map(str::trim)
-        .filter(|said| !said.is_empty())
-}
-
 /// One of the lane tools, answered in words; an error is what the agent should be told.
 pub async fn call(
     app: &Arc<App>,
@@ -726,7 +720,7 @@ pub(crate) async fn remember_in(
     }
     let change = args.get("change").filter(|v| !v.is_null());
     let intro = edit && args.get("intro_sounds").is_some_and(|v| !v.is_null());
-    let given = filled(args, "text");
+    let given = args.trimmed("text");
     if change.is_none() && !intro && given.is_none() {
         let what = if edit { "skill" } else { "lesson" };
         return Err(format!(
@@ -741,13 +735,15 @@ pub(crate) async fn remember_in(
     if is_style && change.is_none() {
         return Err(format!("{skill} is a script style, learned whole from its references: change its lines with change, or learn it again from a reference (the producer pastes links and asks to learn the style)."));
     }
-    let reason_said = filled(args, "reason").ok_or("reason is required: what the person said")?;
-    let note = filled(args, "note");
+    let reason_said = args
+        .trimmed("reason")
+        .ok_or("reason is required: what the person said")?;
+    let note = args.trimmed("note");
     if note.is_some_and(|note| teaching::js_len(note) > 160) {
         return Err("note is at most 160 characters: when to read it".to_owned());
     }
 
-    let dry = args.boolean("dry_run") == Some(true);
+    let dry = args.is_true("dry_run");
     let queued = args.string("queued_source");
     if edit {
         if !skills::known(app) && queued.is_none() {
@@ -832,7 +828,7 @@ pub(crate) async fn remember_in(
         return Err(refused.clone());
     }
     // What it contradicts or reaches past is said first, and kept only once the person says so.
-    let settled = filled(args, "settled");
+    let settled = args.trimmed("settled");
     let rewriting = before
         .as_ref()
         .is_some_and(|one| text.trim() != one.text.trim());
@@ -983,7 +979,9 @@ async fn forget(app: &Arc<App>, place: &Place, args: &Value) -> Result<String, S
         &format!("Putting away a lesson of this channel's {}", many_of(lane)),
     )?;
     let skill = name_arg(args, "skill")?;
-    let reason = filled(args, "reason").ok_or("reason is required: what the person said")?;
+    let reason = args
+        .trimmed("reason")
+        .ok_or("reason is required: what the person said")?;
     if let Some(reserved) = skills::reserved_name(&skill) {
         return Err(reserved);
     }
@@ -1174,10 +1172,7 @@ pub async fn other_channels(
         .into_iter()
         .filter(|one| one.text("key") != mine)
         .collect();
-    let asked = args
-        .string("channel")
-        .map(str::trim)
-        .filter(|one| !one.is_empty());
+    let asked = args.trimmed("channel");
     let Some(asked) = asked else {
         if others.is_empty() {
             return Ok(Bring::just("There are no other channels."));

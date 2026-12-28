@@ -114,9 +114,7 @@ impl Change<'_> {
 
     fn label(&self, key: &str) -> Option<String> {
         self.given
-            .string(key)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .trimmed(key)
             .map(|s| s.chars().take(60).collect())
             .or_else(|| self.before.and_then(|was| was.owned_string(key)))
     }
@@ -467,11 +465,11 @@ fn words_key(layer: &Value) -> String {
 /// the same box, the same words in the same place) is never a change, it's a duplicate the next edit trips over.
 pub fn check_stacked(layers: &[Value]) -> Result<(), String> {
     for (at, one) in layers.iter().enumerate() {
-        if one.boolean("hidden") == Some(true) {
+        if one.is_true("hidden") {
             continue;
         }
         for other in layers.iter().skip(at + 1) {
-            if other.boolean("hidden") == Some(true) || kind_of(other) != kind_of(one) {
+            if other.is_true("hidden") || kind_of(other) != kind_of(one) {
                 continue;
             }
             let id = one.string("id").unwrap_or("");
@@ -648,7 +646,7 @@ pub fn describe(design: &Design) -> String {
                 index + 1,
                 layer.string("id").unwrap_or(""),
                 layer.string("name").unwrap_or(""),
-                if layer.boolean("hidden") == Some(true) { " (hidden)" } else { "" },
+                if layer.is_true("hidden") { " (hidden)" } else { "" },
                 if opacity < 100.0 { format!(" at {}%", js_text(&num(opacity))) } else { String::new() }
             );
             let f = |key: &str| layer.number_or_zero(key);
@@ -695,7 +693,7 @@ pub fn describe(design: &Design) -> String {
             }
             let casing = match layer.string("casing") {
                 Some("upper") => ", capitals",
-                None if layer.boolean("uppercase") == Some(true) => ", capitals",
+                None if layer.is_true("uppercase") => ", capitals",
                 Some("keep") => ", as written",
                 _ => "",
             };

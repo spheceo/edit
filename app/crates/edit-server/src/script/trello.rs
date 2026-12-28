@@ -24,21 +24,6 @@ use crate::App;
 /// A card labelled this is passed over, as Repack's Raw Channels skips it.
 const SKIP_LABEL: &str = "missing footage";
 
-fn strings(value: Option<&Value>) -> Vec<String> {
-    value
-        .and_then(Value::as_array)
-        .map(|all| {
-            all.iter()
-                .filter_map(|one| one.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn text(value: Option<&Value>) -> String {
-    value.and_then(Value::as_str).unwrap_or("").to_owned()
-}
-
 fn or_null(value: String) -> Value {
     if value.is_empty() {
         Value::Null
@@ -222,7 +207,7 @@ impl Trello {
                 *key == format!("{board}|{list}")
                     || (!list.is_empty() && key.ends_with(&format!("|{list}")))
             })
-            .map(|(_, row)| text(row.get("channel")))
+            .map(|(_, row)| row.text("channel").to_owned())
             .collect();
         if let Some(first) = only(exact) {
             return Some(first);
@@ -239,7 +224,7 @@ impl Trello {
                         || board_named
                         || (board.is_empty() && norm(place.get("boardName")).is_empty()))
             })
-            .map(|(_, row)| text(row.get("channel")))
+            .map(|(_, row)| row.text("channel").to_owned())
             .collect();
         only(named)
     }
@@ -256,7 +241,7 @@ impl Trello {
             .iter()
             .filter(|one| one.get("archived") != Some(&json!(true)))
             .collect();
-        let key = |one: &Value| text(one.get("key"));
+        let key = |one: &Value| one.text("key").to_owned();
         let only = |found: Vec<&Value>| match found.as_slice() {
             [one] => Some(key(one)),
             _ => None,
@@ -966,7 +951,7 @@ fn base_card(
     kind: &str,
     (fallback_url, fallback_id): (&str, &str),
 ) -> Map<String, Value> {
-    let labels = strings(given.get("labels"));
+    let labels = given.strings("labels");
     let channel =
         app.script
             .trello
@@ -1003,7 +988,7 @@ fn base_card(
     );
     card.insert("channel".to_owned(), json!(channel));
     for field in ["board", "boardName", "list", "listName"] {
-        card.insert(field.to_owned(), or_null(text(given.get(field))));
+        card.insert(field.to_owned(), or_null(given.text(field).to_owned()));
     }
     card
 }
@@ -1017,7 +1002,7 @@ pub fn parse(
     titles: &[String],
 ) -> Option<Value> {
     let name = clip(given.string("name")?.trim(), 180);
-    let labels = strings(given.get("labels"));
+    let labels = given.strings("labels");
     if !compilation
         && labels
             .iter()
@@ -1025,10 +1010,10 @@ pub fn parse(
     {
         return None;
     }
-    let desc = text(given.get("desc"));
+    let desc = given.text("desc").to_owned();
     let attachments: Vec<String> = ["attachmentLabels", "attachments"]
         .iter()
-        .flat_map(|field| strings(given.get(*field)))
+        .flat_map(|field| given.strings(field))
         .collect();
     let mut card = base_card(
         app,
@@ -1086,9 +1071,9 @@ pub fn pasted_card(
     let name = clip(value.string("name").unwrap_or("Trello card").trim(), 180);
     let more: Vec<String> = ["attachmentLabels", "attachments", "checklists", "comments"]
         .iter()
-        .flat_map(|field| strings(value.get(*field)))
+        .flat_map(|field| value.strings(field))
         .collect();
-    let links = card_links(&text(value.get("desc")), &more);
+    let links = card_links(value.text("desc"), &more);
     let videos = links.iter().filter(|one| !one.reuse).count();
     let mut card = base_card(
         app,
@@ -1109,7 +1094,7 @@ pub fn pasted_card(
     );
     card.insert(
         "unlinked".to_owned(),
-        json!(unlinked_cases(&text(value.get("desc")), &more)),
+        json!(unlinked_cases(value.text("desc"), &more)),
     );
     card.insert("videos".to_owned(), json!(videos));
     card.insert("reuses".to_owned(), json!(links.len() - videos));
@@ -1181,7 +1166,7 @@ pub async fn move_card(app: &App, link: &str, list: &str) -> Result<Value, Strin
     )
     .await
     .map_err(|(status, value)| {
-        let lists = strings(value.get("lists"));
+        let lists = value.strings("lists");
         let choices = if lists.is_empty() {
             String::new()
         } else {
@@ -1255,7 +1240,7 @@ pub(crate) async fn follow(app: &App, project: &str, done: bool) -> Option<Value
     .await;
     let result = match answer {
         Err((404, report)) if report.get("lists").is_some() => {
-            let lists = strings(report.get("lists"));
+            let lists = report.strings("lists");
             let list = stage_list(&lists, wanted)?;
             move_card(app, &format!("https://trello.com/c/{card}"), list).await
         }

@@ -493,11 +493,7 @@ pub async fn report(app: &App, why: &str) -> String {
         ));
     }
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    let perms: Vec<String> = status
-        .items("perms")
-        .iter()
-        .filter_map(|perm| perm.as_str().map(str::to_owned))
-        .collect();
+    let perms: Vec<String> = status.strings("perms");
     let email = app.accounts.email().unwrap_or_else(|| "nobody".to_owned());
     let admin = if status.get("admin") == Some(&Value::Bool(true)) {
         " (admin)"
@@ -702,10 +698,7 @@ pub async fn resume(app: &Arc<App>, id: &str) -> Result<String, String> {
         done.push(format!("{} tried again now", woke.join(", ")));
     }
     let status = app.cloud_projects.status(id);
-    if let Some(message) = status
-        .string("message")
-        .filter(|message| !message.is_empty())
-    {
+    if let Some(message) = status.nonempty("message") {
         done.push(format!("cloud: {message}"));
     }
     if done.is_empty() {

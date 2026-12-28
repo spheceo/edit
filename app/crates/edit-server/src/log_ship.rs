@@ -89,11 +89,7 @@ fn read_state(home: &Path) -> Shipped {
     Shipped {
         log: mark_of(value.get("log")),
         timings: mark_of(value.get("timings")),
-        crashes: value
-            .items("crashes")
-            .iter()
-            .filter_map(|name| name.as_str().map(str::to_owned))
-            .collect(),
+        crashes: value.strings("crashes"),
         crashes_at: value.unsigned("crashesAt"),
     }
 }

@@ -16,6 +16,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 
 use crate::agent_library as library;
+use crate::fields::Fields as _;
 use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::{addons, skills, App};
 
@@ -106,9 +107,7 @@ pub async fn set_addon(call: ToolCall) -> Answer {
         .flag("on")
         .ok_or("on is true (switch it on here) or false (off here)")?;
     let reason = call
-        .string("reason")
-        .map(str::trim)
-        .filter(|reason| !reason.is_empty())
+        .trimmed("reason")
         .ok_or("reason is required: what the person said")?
         .to_owned();
     let given_settings = call.args.get("settings").filter(|value| !value.is_null());

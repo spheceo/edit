@@ -211,8 +211,7 @@ pub fn questions_of(app: &App, project: &Project) -> Vec<Value> {
                 .owned_string("name")
                 .unwrap_or_else(|| footage_label(project, id));
             let error = file
-                .string("error")
-                .filter(|error| !error.is_empty())
+                .nonempty("error")
                 .map(|error| {
                     format!(
                         " ({})",
@@ -545,7 +544,7 @@ pub fn state_of(app: &App, id: &str, holders: &Holders, share: Option<String>) -
         crate::agent::slots::working_line(
             status.unsigned("since"),
             status.string("last"),
-            status.boolean("waiting") == Some(true),
+            status.is_true("waiting"),
             now_ms(),
         )
     });
@@ -588,9 +587,7 @@ pub fn state_of(app: &App, id: &str, holders: &Holders, share: Option<String>) -
 /// A project's share in a line, while one goes (reviews.rs `view`'s `sharing`).
 async fn share_of(app: &Arc<App>, id: &str) -> Option<String> {
     let view = crate::reviews::view(app, id).await;
-    view.string("sharing")
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
+    view.nonempty("sharing").map(str::to_owned)
 }
 
 /// `id`'s state, the cloud's locks and its share read first.
@@ -1145,8 +1142,7 @@ fn cloud_row(raw: &Value) -> Option<Value> {
         .filter(|holder| !holder.trim().is_empty())
         .or_else(|| raw.string("updatedBy").filter(|by| !by.trim().is_empty()));
     let title = raw
-        .string("title")
-        .filter(|title| !title.is_empty())
+        .nonempty("title")
         .map(str::to_owned)
         .or_else(|| summary.owned_string("title"))
         .unwrap_or_else(|| id.clone());

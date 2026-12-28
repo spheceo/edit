@@ -470,12 +470,7 @@ async fn cancel_job(State(app): State<Arc<App>>, request: Request) -> Reply {
         }
         // A turn is stopped as the chat's Stop stops it, its queued messages with it.
         "turn" => {
-            let chat = job
-                .args
-                .string("chat")
-                .filter(|chat| !chat.is_empty())
-                .unwrap_or(&job.project)
-                .to_owned();
+            let chat = job.args.nonempty("chat").unwrap_or(&job.project).to_owned();
             let dropped = crate::agent::stop(&app, &chat, true, false).await;
             app.jobs.cancelled(&job.key);
             app.jobs.end(&job.key);

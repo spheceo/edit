@@ -121,7 +121,7 @@ pub(crate) struct Listing {
 
 impl Listing {
     fn parse(mut result: Value) -> Result<Self, String> {
-        let complete = result.is_array() || result.boolean("complete") == Some(true);
+        let complete = result.is_array() || result.is_true("complete");
         let rows = if let Some(row) = result.get_mut("rows") {
             row.take()
         } else {
@@ -133,8 +133,7 @@ impl Listing {
         let alive = rows
             .iter()
             .map(|row| {
-                row.string("reviewId")
-                    .filter(|id| !id.is_empty())
+                row.nonempty("reviewId")
                     .map(str::to_owned)
                     .ok_or("Invalid review in the open reviews list")
             })

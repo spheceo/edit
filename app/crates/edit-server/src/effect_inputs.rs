@@ -300,8 +300,7 @@ async fn ffmpeg(args: Vec<String>) -> Result<Vec<u8>, String> {
 pub async fn effect_footage(call: Call) -> Answer {
     let name = call
         .args
-        .string("name")
-        .filter(|name| !name.is_empty())
+        .nonempty("name")
         .ok_or("name is required: the effect's folder under effects/")?
         .to_owned();
     let media_id = call
@@ -311,7 +310,7 @@ pub async fn effect_footage(call: Call) -> Answer {
         .to_owned();
     let seconds = |key: &str| call.args.number(key).filter(|value| value.is_finite());
     let (from, to) = (seconds("start"), seconds("end"));
-    let as_given = call.args.string("as").filter(|one| !one.is_empty());
+    let as_given = call.args.nonempty("as");
     let app: &Arc<App> = &call.app;
     let project = app
         .store
@@ -536,8 +535,7 @@ fn footage_at(project: &Project, frame: i64) -> Option<(Clip, Media)> {
 pub async fn effect_track(call: Call) -> Answer {
     let name = call
         .args
-        .string("name")
-        .filter(|name| !name.is_empty())
+        .nonempty("name")
         .ok_or("name is required: the effect's folder under effects/")?
         .to_owned();
     let time = call

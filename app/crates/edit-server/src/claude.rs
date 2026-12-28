@@ -262,7 +262,7 @@ pub fn result_error(result: &Value) -> Option<String> {
     if !errors.is_empty() {
         return Some(errors.join("; "));
     }
-    if let Some(said) = result.string("result").filter(|said| !said.is_empty()) {
+    if let Some(said) = result.nonempty("result") {
         return Some(said.to_owned());
     }
     if subtype == Some("error_max_turns") {
@@ -326,8 +326,7 @@ pub fn catalog(models: &[Value]) -> Vec<Value> {
 /// A model's name as Claude Code says it, or its alias.
 pub fn display_name(model: &Value) -> String {
     model
-        .string("displayName")
-        .filter(|name| !name.is_empty())
+        .nonempty("displayName")
         .or_else(|| model.string("value"))
         .unwrap_or("")
         .to_owned()

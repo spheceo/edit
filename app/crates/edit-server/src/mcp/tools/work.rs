@@ -39,11 +39,7 @@ pub async fn export(call: ToolCall) -> Answer {
         .parent()
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| home.join("exports"));
-    let path = match call
-        .string("path")
-        .map(str::trim)
-        .filter(|given| !given.is_empty())
-    {
+    let path = match call.trimmed("path") {
         None => fallback,
         Some(given) if given.contains('/') => crate::files::expand_home(given),
         Some(given) => folder.join(given),

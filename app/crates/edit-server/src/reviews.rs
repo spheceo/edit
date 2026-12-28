@@ -192,15 +192,13 @@ impl Reviews {
         match event.string("state") {
             Some("queued") => {
                 *current = event
-                    .string("waiting")
-                    .filter(|s| !s.is_empty())
+                    .nonempty("waiting")
                     .unwrap_or("queued for export")
                     .to_owned()
             }
             Some("running") => {
                 *current = event
-                    .string("phase")
-                    .filter(|s| !s.is_empty())
+                    .nonempty("phase")
                     .map(str::to_owned)
                     .unwrap_or_else(|| {
                         let percent = event.number_or_zero("progress") * 100.;
@@ -1098,11 +1096,7 @@ fn one(name: &str, value: Value) -> Map<String, Value> {
 
 /// The languages a share goes up in, the version's own first.
 fn languages_in(args: &Map<String, Value>) -> Vec<String> {
-    let mut asked: Vec<String> = args
-        .items("languages")
-        .iter()
-        .filter_map(|code| code.as_str().map(str::to_owned))
-        .collect();
+    let mut asked: Vec<String> = args.strings("languages");
     if asked.is_empty() {
         asked.push(ORIGINAL.to_owned());
     }
@@ -3925,7 +3919,7 @@ pub fn heard(
         if one.get("general") == Some(&Value::Bool(true)) {
             asks.insert("general".to_owned(), json!(true));
         }
-        if let Some(language) = one.string("language").filter(|code| !code.is_empty()) {
+        if let Some(language) = one.nonempty("language") {
             asks.insert("language".to_owned(), json!(language));
         }
         note.extend([

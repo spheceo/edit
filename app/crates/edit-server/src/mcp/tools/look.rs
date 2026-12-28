@@ -651,11 +651,7 @@ fn media_sheet(
 pub async fn look_at_media(call: ToolCall) -> Answer {
     let deadline = Instant::now() + LOOK_WAIT;
     let found = live(&call.app, &call.project)?;
-    let (mut media, label) = match call
-        .string("path")
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-    {
+    let (mut media, label) = match call.trimmed("path") {
         Some(path) => {
             // Edit's own agents only look at what path_guard lets them read, at its real place.
             let file = if call.caller.in_app {

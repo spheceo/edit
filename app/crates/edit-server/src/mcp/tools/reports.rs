@@ -25,11 +25,7 @@ use crate::mcp::tools::common::{blocking, fixed, live, save};
 
 /// `read_render_log`.
 pub async fn read_render_log(call: ToolCall) -> Answer {
-    let effect = call
-        .string("effect")
-        .map(str::trim)
-        .filter(|one| !one.is_empty())
-        .map(str::to_owned);
+    let effect = call.trimmed("effect").map(str::to_owned);
     let since_said = call.owned_string("since");
     let since = match &since_said {
         Some(said) => Some(
@@ -346,11 +342,7 @@ pub async fn list_addons(call: ToolCall) -> Answer {
         return Err("This project isn't a channel's, so it has no add-ons: they're set on a channel. Say so to the person: an edit made for a channel (New edit, Channel) has them.".into());
     };
     let grouped = addons::index().read().groups.contains_key(&channel);
-    let only = match call
-        .string("name")
-        .map(str::trim)
-        .filter(|one| !one.is_empty())
-    {
+    let only = match call.trimmed("name") {
         None => None,
         Some(name) => {
             if addons::built_in(name).is_none() {

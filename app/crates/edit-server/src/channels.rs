@@ -194,20 +194,16 @@ impl Channels {
                 if key.is_empty() {
                     continue;
                 }
-                let group = channel
-                    .string("group")
-                    .filter(|group| !group.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        groups
-                            .iter()
-                            .find(|group| {
-                                group.array("channels").is_some_and(|list| {
-                                    list.iter().any(|one| one.as_str() == Some(key))
-                                })
+                let group = channel.nonempty("group").map(str::to_owned).or_else(|| {
+                    groups
+                        .iter()
+                        .find(|group| {
+                            group.array("channels").is_some_and(|list| {
+                                list.iter().any(|one| one.as_str() == Some(key))
                             })
-                            .map(|group| key_of(group).to_owned())
-                    });
+                        })
+                        .map(|group| key_of(group).to_owned())
+                });
                 match group {
                     Some(group) => index.groups.insert(key.to_owned(), group),
                     None => index.groups.remove(key),
@@ -837,10 +833,7 @@ pub fn narration_of(given: &Value) -> ApiResult<Value> {
     match given.string("kind") {
         Some("recorded") => Ok(json!({ "kind": "recorded" })),
         Some("voice") => {
-            let id = given
-                .string("id")
-                .map(str::trim)
-                .filter(|id| !id.is_empty());
+            let id = given.trimmed("id");
             match id {
                 Some(id) => Ok(json!({
                     "kind": "voice",

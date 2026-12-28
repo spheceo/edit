@@ -264,10 +264,7 @@ fn kept_in(app: &App, channel: &str, given: Option<&Value>) -> Result<(String, S
         ));
     }
     let key = group.text("key");
-    let name = group
-        .string("name")
-        .filter(|name| !name.is_empty())
-        .unwrap_or(key);
+    let name = group.nonempty("name").unwrap_or(key);
     Ok((
         crate::addons::lane_key(key, "thumbnails"),
         format!("for the group ({name})"),
@@ -308,11 +305,7 @@ pub async fn call(
             if code.encode_utf16().count() > 200_000 {
                 return Err("A graphic's code is at most 200,000 characters: draw it, don't embed pictures in it.".to_owned());
             }
-            let label = args
-                .string("name")
-                .map(str::trim)
-                .filter(|one| !one.is_empty())
-                .unwrap_or("graphic");
+            let label = args.trimmed("name").unwrap_or("graphic");
             let replaces = match args.get("replaces") {
                 None => None,
                 Some(given) => Some(image(Some(given))?),
@@ -495,12 +488,7 @@ pub async fn call(
                 Some(channel) => kept_in(app, channel, args.get("for"))?,
             };
             let key = agent_library::own_key("template", &place, wanted);
-            let text = |field: &str| {
-                args.string(field)
-                    .map(str::trim)
-                    .filter(|one| !one.is_empty())
-                    .map(str::to_owned)
-            };
+            let text = |field: &str| args.trimmed(field).map(str::to_owned);
             let saving = Saving {
                 latest: None,
                 reason: text("reason"),

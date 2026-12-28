@@ -376,7 +376,7 @@ pub(crate) async fn ensure(call: &Call, name: &str, dir: &Path) -> Result<(), St
 
 pub(crate) async fn with_preview(call: &Call, name: &str, summary: String) -> Answer {
     let mut out = text(summary);
-    if call.flag("preview") || call.given("times") {
+    if call.is_true("preview") || call.given("times") {
         let preview = Call {
             app: Arc::clone(&call.app),
             project: call.project.clone(),

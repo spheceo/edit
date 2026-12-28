@@ -450,10 +450,7 @@ impl<S: Conversation> TeamDocs<S> {
                         by: ending.text("by").to_owned(),
                         started_at,
                         ended_at: Some(ended_at),
-                        error: ending
-                            .string("error")
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned),
+                        error: ending.nonempty("error").map(str::to_owned),
                         tools: tools.clone(),
                         ..Run::default()
                     });

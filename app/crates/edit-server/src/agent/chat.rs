@@ -62,14 +62,8 @@ pub fn read_attached(given: Option<&str>) -> Result<Vec<Attached>, String> {
             Ok(Attached {
                 name: name.chars().take(200).collect(),
                 kind: kind.to_owned(),
-                media: fields
-                    .string("media")
-                    .filter(|one| !one.is_empty())
-                    .map(str::to_owned),
-                file: fields
-                    .string("file")
-                    .filter(|one| !one.is_empty())
-                    .map(str::to_owned),
+                media: fields.nonempty("media").map(str::to_owned),
+                file: fields.nonempty("file").map(str::to_owned),
             })
         })
         .collect()
@@ -834,7 +828,7 @@ pub fn edit_tool_missing(message: &Value, succeeded: usize) -> bool {
         .is_some_and(|blocks| {
             blocks.iter().any(|block| {
                 block.string("type") == Some("tool_result")
-                    && block.boolean("is_error") == Some(true)
+                    && block.is_true("is_error")
                     && crate::claude::result_text(block.get("content").unwrap_or(&Value::Null))
                         .to_lowercase()
                         .contains("no such tool available")

@@ -649,9 +649,7 @@ struct Taken {
 }
 
 fn who_of(one: &Value) -> Option<String> {
-    one.string("who")
-        .map(str::trim)
-        .filter(|who| !who.is_empty())
+    one.trimmed("who")
         .map(|who| who.to_lowercase().chars().take(40).collect())
 }
 
@@ -860,11 +858,7 @@ async fn save_guide(app: &Arc<App>, working: &Working, args: &Value) -> Result<S
                 .is_some_and(|frame| frame.use_ != "subject")
         })
         .cloned();
-    let base_link = args
-        .string("base_card")
-        .map(str::trim)
-        .filter(|link| !link.is_empty())
-        .map(str::to_owned);
+    let base_link = args.trimmed("base_card").map(str::to_owned);
     let base = match &base_link {
         None => None,
         Some(link) => match working.bases.get(link) {
@@ -1392,8 +1386,8 @@ impl Options {
 
     fn of(value: &Value) -> Self {
         Self {
-            improve: value.boolean("improve") == Some(true),
-            changes: value.boolean("changes") == Some(true),
+            improve: value.is_true("improve"),
+            changes: value.is_true("changes"),
         }
     }
 }

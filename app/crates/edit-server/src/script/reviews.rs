@@ -970,12 +970,7 @@ pub async fn claim(app: &App, notes: &[String]) -> Result<Vec<String>, String> {
         json!({"noteIds": notes, "by": by(app), "machine": crate::accounts::machine_id(), "manual": true}),
     )
     .await?;
-    Ok(value
-        .items("claimed")
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect())
+    Ok(value.strings("claimed"))
 }
 
 /// Lets go of notes a turn couldn't get to, so a later one may take them.

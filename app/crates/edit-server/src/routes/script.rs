@@ -736,8 +736,7 @@ async fn claude(State(_app): State<Arc<App>>) -> Reply {
             return json!({"installed": true, "loggedIn": true, "subscription": null, "message": format!("Claude Code didn't answer: {}", said.trim())});
         };
         let logged_in = value.get("loggedIn") != Some(&json!(false));
-        let subscription = value.string("subscriptionType")
-            .filter(|kind| !kind.is_empty())
+        let subscription = value.nonempty("subscriptionType")
             .map(str::to_owned);
         let message = match (logged_in, &subscription) {
             (true, Some(kind)) => format!("Claude · {kind}"),

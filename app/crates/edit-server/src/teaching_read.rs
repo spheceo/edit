@@ -734,16 +734,12 @@ pub async fn taught_to(app: &Arc<App>, channel_key: &str) -> ApiResult<Value> {
     let _ = crate::channels::list(app, true).await;
     let key = channel.string("key").unwrap_or(channel_key).to_owned();
     let group_value = app.channels.group_of(&key);
-    let group_key = channel
-        .string("group")
-        .filter(|group| !group.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            group_value
-                .as_ref()
-                .and_then(|group| group.string("key"))
-                .map(str::to_owned)
-        });
+    let group_key = channel.nonempty("group").map(str::to_owned).or_else(|| {
+        group_value
+            .as_ref()
+            .and_then(|group| group.string("key"))
+            .map(str::to_owned)
+    });
     let lists = tokio::join!(
         library::list(app, "skill", true),
         library::list(app, "template", true),
@@ -1338,8 +1334,7 @@ pub fn check_prompt(
         .iter()
         .map(|one| {
             let note = one
-                .string("note")
-                .filter(|note| !note.is_empty())
+                .nonempty("note")
                 .map(|note| format!(", read when: {note}"))
                 .unwrap_or_default();
             let group = if one.string("scope") == Some("group") {
@@ -1727,11 +1722,7 @@ async fn project_check_route(Target(app, id): Target, request: Request) -> Reply
     let (project, from, _, entries) = read_chat(&app, &id, true).await?;
     let project_id = project.string("id").unwrap_or(&id).to_owned();
     let name = project.string("name").unwrap_or(&id).to_owned();
-    let Some(channel) = project
-        .string("channel")
-        .filter(|channel| !channel.is_empty())
-        .map(str::to_owned)
-    else {
+    let Some(channel) = project.nonempty("channel").map(str::to_owned) else {
         return Err(bad(format!(
             "{name} isn't a channel's project, so nothing it was told is kept as teaching"
         )));
@@ -1805,10 +1796,7 @@ async fn add_lesson_route(Target(app, channel): Target, request: Request) -> Rep
     if lesson.is_empty() {
         return Err(bad("text is required: the lesson"));
     }
-    let explicit = given
-        .string("name")
-        .map(str::trim)
-        .filter(|name| !name.is_empty());
+    let explicit = given.trimmed("name");
     let name = match explicit {
         Some(name) => name.to_owned(),
         None => lesson_name_of(&lesson).map_err(bad)?,
@@ -1825,21 +1813,10 @@ async fn add_lesson_route(Target(app, channel): Target, request: Request) -> Rep
             )));
         }
     }
-    let reason = given
-        .string("reason")
-        .map(str::trim)
-        .filter(|reason| !reason.is_empty())
-        .unwrap_or(&lesson)
-        .to_owned();
+    let reason = given.trimmed("reason").unwrap_or(&lesson).to_owned();
     let mut args = json!({ "skill": name, "text": lesson, "reason": reason });
     if let Some(fields) = args.as_object_mut() {
-        fields.put_some(
-            "note",
-            given
-                .string("note")
-                .map(str::trim)
-                .filter(|note| !note.is_empty()),
-        );
+        fields.put_some("note", given.trimmed("note"));
         fields.put_value("for", given.get("for").cloned());
     }
     let said = crate::library_tools::remember_edit_lesson(&app, "", args, Some(&channel))

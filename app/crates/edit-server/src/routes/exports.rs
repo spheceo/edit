@@ -686,8 +686,7 @@ fn stored_exports(app: &App) -> Vec<Stored> {
                 continue;
             }
             let name = record
-                .string("name")
-                .filter(|name| !name.is_empty())
+                .nonempty("name")
                 .map(str::to_owned)
                 .or_else(|| {
                     FilePath::new(path)

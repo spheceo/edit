@@ -530,7 +530,7 @@ pub async fn channel_uses(call: Call) -> Answer {
             String::new()
         }
     );
-    if let Some(wanted) = args.string("bring").filter(|one| !one.is_empty()) {
+    if let Some(wanted) = args.nonempty("bring") {
         if effect {
             let (edit, name) = effect_named(app, &edits, wanted).ok_or_else(|| {
                 format!("no effect \"{wanted}\" with its files on this computer in {read}: channel_uses with kind effect and words lists them by name")

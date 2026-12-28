@@ -851,7 +851,19 @@ pub fn parse(value: &Value) -> Option<Transcript> {
 /// The best English track in `folder` (yt-dlp's `captions.<language>.json3`): the original word-timed one, then any
 /// word-timed, then manual cues and other line-timed tracks; an automatic translation never. `(timed, words)`.
 pub fn select(folder: &Path, info: Option<&Value>) -> Option<(bool, Transcript)> {
-    let mut candidates: Vec<((u8, bool, String), bool, Transcript)> = Vec::new();
+    select_track(folder, info, |value| {
+        parse(value).filter(|words| !words.words.is_empty())
+    })
+}
+
+/// Share the choice of English track. Ideas needs individual words while
+/// a B-roll source needs the original whole lines and their start times.
+pub(crate) fn select_track<T>(
+    folder: &Path,
+    info: Option<&Value>,
+    read: impl Fn(&Value) -> Option<T>,
+) -> Option<(bool, T)> {
+    let mut candidates = Vec::new();
     for entry in std::fs::read_dir(folder).ok()?.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(language) = name
@@ -878,7 +890,7 @@ pub fn select(folder: &Path, info: Option<&Value>) -> Option<(bool, Transcript)>
         let Some(value) = crate::files::optional_json::<Value>(entry.path()) else {
             continue;
         };
-        let Some(words) = parse(&value).filter(|words| !words.words.is_empty()) else {
+        let Some(words) = read(&value) else {
             continue;
         };
         let timed = word_timed(&value);
@@ -893,10 +905,9 @@ pub fn select(folder: &Path, info: Option<&Value>) -> Option<(bool, Transcript)>
         };
         candidates.push(((rank, language != "en", language.to_owned()), timed, words));
     }
-    candidates.sort_by(|a, b| a.0.cmp(&b.0));
     candidates
         .into_iter()
-        .next()
+        .min_by(|a, b| a.0.cmp(&b.0))
         .map(|(_, timed, words)| (timed, words))
 }
 

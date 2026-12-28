@@ -180,23 +180,35 @@ fn caption_lines(track: &Value) -> Vec<Value> {
         .collect()
 }
 
+fn usable_source(value: &Value, url: &str) -> bool {
+    value.string("url") == Some(url)
+        && !value.items("lines").is_empty()
+        && value.array("comments").is_some()
+}
+
 /// A video's details, English captions and top comments, read once into `dir` (source.json) and from there after;
 /// whether it was read now.
 pub async fn source(app: &App, id: &str, dir: &Path) -> Result<(Value, bool), String> {
-    tokio::fs::create_dir_all(dir).await.or_message()?;
+    let url = format!("https://www.youtube.com/watch?v={id}");
     let cached = dir.join("source.json");
     if let Some(kept) = tokio::fs::read(&cached)
         .await
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .filter(|kept| usable_source(kept, &url))
     {
-        // None kept: read again. A copy from before comments were read is read once more.
-        let lines = !kept.items("lines").is_empty();
-        if lines && kept.get("comments").is_some_and(Value::is_array) {
-            return Ok((kept, false));
-        }
+        return Ok((kept, false));
     }
-    let template = dir.join("captions.%(ext)s").to_string_lossy().into_owned();
+    // Old retries and simultaneous lookups can leave other .json3 files
+    // in the cache. Read only this request's tracks.
+    let root = dir.to_owned();
+    let work =
+        blocking(move || crate::files::Scratch::new(&root, "captions-").or_message()).await?;
+    let template = work
+        .path()
+        .join("captions.%(ext)s")
+        .to_string_lossy()
+        .into_owned();
     // --no-simulate: --dump-single-json alone simulates, and writes no captions.
     let info = run_json(
         app,
@@ -216,22 +228,18 @@ pub async fn source(app: &App, id: &str, dir: &Path) -> Result<(Value, bool), St
             "-o",
             &template,
         ],
-        &format!("https://www.youtube.com/watch?v={id}"),
+        &url,
     )
     .await?;
-    let mut track = Value::Null;
-    if let Ok(mut entries) = tokio::fs::read_dir(dir).await {
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            if entry.file_name().to_string_lossy().ends_with(".json3") {
-                track = tokio::fs::read(entry.path())
-                    .await
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                    .unwrap_or(Value::Null);
-                break;
-            }
-        }
-    }
+    let lines = crate::blocking(move || {
+        crate::ideas::youtube::select_track(work.path(), None, |track| {
+            let lines = caption_lines(track);
+            (!lines.is_empty()).then_some(lines)
+        })
+        .map(|(_, lines)| lines)
+        .unwrap_or_default()
+    })
+    .await?;
     let comments: Vec<Value> = info
         .items("comments")
         .iter()
@@ -246,20 +254,21 @@ pub async fn source(app: &App, id: &str, dir: &Path) -> Result<(Value, bool), St
         })
         .collect();
     let out = json!({
-        "url": format!("https://www.youtube.com/watch?v={id}"),
+        "url": url,
         "title": info.child("title"),
         "channel": channel(&info),
         "date": info.child("upload_date"),
         "duration": info.child("duration"),
         "views": info.child("view_count"),
         "description": info.child("description"),
-        "lines": caption_lines(&track),
+        "lines": lines,
         "comments": comments,
     });
-    let body = serde_json::to_vec(&out).or_message()?;
-    let (path, write) = (cached.clone(), body);
-    blocking(move || crate::files::write_atomic(&path, &write).or_message()).await?;
-    Ok((out, true))
+    blocking(move || {
+        crate::files::write_compact_json(&cached, &out).or_message()?;
+        Ok((out, true))
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -727,6 +736,19 @@ mod tests {
         assert_eq!(excerpt_for(&excerpts, 10.0), Some(1));
         assert_eq!(excerpt_for(&excerpts, 110.0), Some(2));
         assert_eq!(excerpt_for(&excerpts, 80.0), None);
+    }
+
+    #[test]
+    fn source_cache_requires_the_exact_video_and_complete_metadata() {
+        let url = "https://www.youtube.com/watch?v=abcDe123456";
+        let value = json!({"url":url,"lines":[{"at":1,"text":"yes"}],"comments":[]});
+        assert!(usable_source(&value, url));
+        assert!(!usable_source(&value, &url.to_lowercase()));
+        assert!(!usable_source(
+            &json!({"url":url,"lines":[],"comments":[]}),
+            url
+        ));
+        assert!(!usable_source(&json!({"url":url,"lines":[{}]}), url));
     }
 
     #[test]

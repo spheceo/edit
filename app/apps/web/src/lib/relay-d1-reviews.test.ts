@@ -284,6 +284,12 @@ describe("reviews on D1, through the relay", () => {
     await set({ fullUpload: { folder: prefix, sent: 456 } });
     await set({ languages: langs(prefix, ["es"]) });
     expect(await read()).toEqual(replacement);
+    const failed = { folder, at: 42, failed: "offline" };
+    await set({ fullUpload: failed });
+    await set({ fullUpload: { folder, at: 41, sent: 12 } });
+    expect(await read()).toMatchObject({ fullUpload: failed });
+    await set({ fullUpload: { folder, at: 43, sent: 30 } });
+    expect(await read()).toMatchObject({ fullUpload: { sent: 30 } });
     await set({ fullKey: `${folder}/full.mp4`, fullUpload: null });
     await set({ fullUpload: { folder, sent: 789 } });
     expect(await read()).toMatchObject({ fullKey: `${folder}/full.mp4`, fullUpload: null });

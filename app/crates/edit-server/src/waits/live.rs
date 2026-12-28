@@ -73,6 +73,14 @@ impl Waits {
             .map(|meter| meter.progress(now))
     }
 
+    /// A remote waiter uses the time bytes moved, not the time it polled.
+    pub(crate) fn uploaded(&self, job: &str) -> Option<(u64, u64)> {
+        self.uploads
+            .lock()
+            .get(job)
+            .map(|meter| (meter.done, meter.latest_ms))
+    }
+
     pub(crate) fn clear_upload(&self, job: &str) {
         self.uploads.lock().remove(job);
     }

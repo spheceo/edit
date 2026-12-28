@@ -4083,6 +4083,57 @@ async fn archive_restarts_verify_the_file_and_never_replace_a_newer_export() {
 }
 
 #[tokio::test]
+async fn a_resumed_full_upload_reports_real_progress_to_other_machines_until_ready() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let app = &client.app;
+    app.reviews.set_timing(|timing| {
+        timing.full_tries = 1;
+        timing.full_report_ms = 10;
+    });
+    mock.world.lock().unwrap().line = 16 << 20;
+    let path = home.path().join("full.mp4");
+    let bytes = 11 << 20;
+    std::fs::write(&path, vec![127u8; bytes]).unwrap();
+    let file = reviews::Full {
+        language: None,
+        name: "Video".into(),
+        path: path.to_string_lossy().into_owned(),
+        key: "edit/reviews/video/test/full.mp4".into(),
+    };
+    let args = json!({"name":file.name,"key":file.key,"path":path,"version":1,"bytes":bytes});
+    let job = app.jobs.begin(
+        "full",
+        "video",
+        args.as_object().unwrap().clone(),
+        &file.key,
+        Some("uploading"),
+    );
+    let since = app.jobs.get(&job).unwrap().started_ms;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    reviews::full_behind(app, "video", &file, Some(1), "video").await;
+    let calls = called(&mock, "reviews:setMeta");
+    let mut last = 0;
+    for progress in calls
+        .iter()
+        .map(|args| &args["meta"]["fullUpload"])
+        .filter(|p| p.is_object())
+    {
+        assert_eq!(progress["since"], since);
+        assert_eq!(progress["total"], bytes);
+        let sent = progress["sent"].as_u64().unwrap();
+        assert!(sent >= last && sent <= bytes as u64);
+        last = sent;
+    }
+    assert!(last > 0, "a second computer saw no progress");
+    assert_eq!(calls.last().unwrap()["meta"]["fullKey"], file.key);
+    assert!(calls.last().unwrap()["meta"]["fullUpload"].is_null());
+    assert!(app.jobs.get(&job).is_none());
+}
+
+#[tokio::test]
 async fn a_refused_cloud_copy_never_promises_a_missing_review_download() {
     let _turn = SERIAL.lock().await;
     let (base, mock) = mock().await;

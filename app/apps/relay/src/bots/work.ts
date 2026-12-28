@@ -278,6 +278,8 @@ function qualityOf(ctx: Ctx, review: Row): Row | null {
   const why = text(upload, "failed");
   const put = Math.max(Number(newest.createdAt) || 0, Number(meta.replacedAt) || 0);
   const state = text(meta, "fullKey") !== null ? "ready" : why !== null ? "failed" : upload !== null || ctx.now() - put < HANDOFF_MS ? "uploading" : "none";
+  const sending = state === "uploading" && typeof upload?.total === "number" && upload.total > 0 ? upload : null;
+  const sent = Number(sending?.sent) || 0;
   // Its other languages' files go up on their own.
   const languages = rows(meta.languages).filter((one) => one.original !== true && text(one, "code") !== null);
   return {
@@ -289,7 +291,12 @@ function qualityOf(ctx: Ctx, review: Row): Row | null {
     // A share over a version nobody had a note on keeps its number: when tells the new video from the one before.
     shared_at: when(put),
     ...(Number(meta.replacedAt) > 0 ? { replaced_the_one_before: true } : {}),
-    ...(state === "uploading" && typeof upload?.total === "number" && upload.total > 0 ? { megabytes: Math.round(upload.total / 1e6), since: when(upload.since) } : {}),
+    ...(sending ? { megabytes: Math.round(Number(sending.total) / 1e6), since: when(sending.since) } : {}),
+    ...(sending && sent > 0 ? {
+      sent_megabytes: Math.round(sent / 1e6),
+      percent_sent: Math.min(100, Math.floor(100 * sent / Number(sending.total))),
+      last_progress_at: when(sending.at),
+    } : {}),
     ...(state === "failed" ? { why } : {}),
     ...(state === "none" ? { why: "Only the small copy is there. share_for_review again puts the full-quality one up." } : {}),
     ...(languages.length === 0 ? {} : { languages: Object.fromEntries(languages.map((one) => [one.code, text(one, "fullKey") !== null])) }),

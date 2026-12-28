@@ -185,6 +185,18 @@ pub struct Job {
 }
 
 impl Job {
+    /// A saved transfer has both the source to reopen and the destination to resume.
+    pub(crate) fn transfer_file(&self) -> Option<&str> {
+        let (file, name, key) = match self.kind.as_str() {
+            "full" => ("path", "name", "key"),
+            "upload" if self.args.string("pieces").is_none() => ("file", "source", "originalKey"),
+            _ => return None,
+        };
+        self.args.nonempty(name)?;
+        self.args.nonempty(key)?;
+        self.args.nonempty(file)
+    }
+
     /// Jobs that need an edit can only resume while that edit still exists.
     pub(crate) fn project_in(&self, app: &crate::App) -> Result<crate::store::Live, Resume> {
         app.store

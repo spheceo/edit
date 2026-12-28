@@ -748,6 +748,16 @@ pub fn busy_with(app: &App) -> Vec<String> {
             .into_iter()
             .map(|id| format!("effects for {id}")),
     );
+    with_turns(app, out)
+}
+
+/// Background transfers keep their journals. Graphics keep rendered parts
+/// and update_paused records unfinished projects before the process closes.
+pub(crate) fn restart_blockers(app: &App) -> Vec<String> {
+    with_turns(app, crate::waits::running(app, false))
+}
+
+fn with_turns(app: &App, mut out: Vec<String>) -> Vec<String> {
     // An agent turn someone may be watching as it's written (a queued message or a retry about to go counts), and a
     // script Claude works on (#195).
     for turn in crate::update::turns_running(app) {

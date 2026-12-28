@@ -388,7 +388,12 @@ describe("its tools", () => {
       const set = (meta: Json) => write("reviews:setMeta", { version: 1, meta });
       await set({ fullUpload: { folder, sent: 0, total: 2_400_000_000, at: clock, since: clock } });
       expect(await quality()).toEqual({ ready: false, state: "uploading", version: 1, shared_at: expect.any(String), megabytes: 2_400, since: new Date(clock).toISOString(), languages: { es: false } });
-      await set({ fullUpload: { folder, sent: 0, total: 9, at: clock, failed: "the drive went away" } });
+      await set({ fullUpload: { folder, sent: 550_000_000, total: 2_400_000_000, at: clock + 60_000, since: clock } });
+      expect(await quality()).toMatchObject({
+        state: "uploading", ready: false, since: new Date(clock).toISOString(), last_progress_at: new Date(clock + 60_000).toISOString(),
+        sent_megabytes: 550, percent_sent: 22,
+      });
+      await set({ fullUpload: { folder, sent: 0, total: 9, at: clock + 60_001, failed: "the drive went away" } });
       expect(await quality()).toMatchObject({ ready: false, state: "failed", why: "the drive went away" });
       await set({ fullKey: `${folder}/full.mp4`, fullUpload: null });
       expect(await quality()).toMatchObject({ ready: true, state: "ready", version: 1 });

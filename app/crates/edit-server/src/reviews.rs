@@ -93,6 +93,7 @@ const EXPORT_FAILED: &str = "the export failed: ";
 pub struct Timing {
     pub full_tries: u32,
     pub full_wait_ms: u64,
+    pub full_report_ms: u64,
     /// How often a share looks that its export is still running.
     pub export_look_ms: u64,
 }
@@ -102,6 +103,7 @@ impl Default for Timing {
         Self {
             full_tries: 20,
             full_wait_ms: 60_000,
+            full_report_ms: 15_000,
             export_look_ms: 30_000,
         }
     }
@@ -3488,11 +3490,15 @@ pub async fn full_behind(
     let file = PathBuf::from(path);
     let _pin = crate::file_pins::pin([&file]);
     let mut args = full_args(full, version, source, project);
+    let mut since = now_ms();
     if let Some(prior) = app
         .jobs
         .get(&jobs::key_of("full", project, key))
         .filter(|job| job.live() && job.args.string("path") == Some(path.as_str()))
     {
+        if prior.started_ms > 0 {
+            since = prior.started_ms;
+        }
         for field in ["bytes", "modifiedNs", "up"] {
             if let Some(value) = prior.args.get(field) {
                 args.insert(field.into(), value.clone());
@@ -3563,11 +3569,20 @@ pub async fn full_behind(
         .or(local)
         .or_else(|| archived.as_ref().and_then(|record| record.bytes))
         .unwrap_or(0);
-    let _ = tell(json!({ "fullUpload": { "folder": key.rsplit_once('/').map(|(folder, _)| folder), "sent": 0, "total": total, "at": now_ms(), "since": now_ms(), "from": 0 } })).await;
-    let (tries, wait_ms) = {
-        let timing = app.reviews.timing.read();
-        (timing.full_tries.max(1), timing.full_wait_ms)
+    let folder = key.rsplit_once('/').map(|(folder, _)| folder);
+    let progress = |sent: u64, at: u64| {
+        tell(json!({"fullUpload":{
+           "folder":folder,"sent":sent,"total":total,"at":at,"since":since,"from":0
+        }}))
     };
+    let _ = progress(0, now_ms()).await;
+    let Timing {
+        full_tries,
+        full_wait_ms: wait_ms,
+        full_report_ms,
+        ..
+    } = app.reviews.timing.read().clone();
+    let tries = full_tries.max(1);
     for attempt in 1..=tries {
         app.waits.clear_upload(&job);
         let sent: Result<(), String> = async {
@@ -3621,17 +3636,39 @@ pub async fn full_behind(
                 return Err("nowhere".to_owned());
             }
             {
-                let (weak, job) = (Arc::downgrade(app), job.clone());
+                let (weak, meter) = (Arc::downgrade(app), job.clone());
                 let report: crate::cloud::Report = Arc::new(move |done, total| {
                     if let Some(app) = weak.upgrade() {
-                        app.waits.note_upload(&job, done, total);
-                        app.jobs.beat(&job);
+                        app.waits.note_upload(&meter, done, total);
+                        app.jobs.beat(&meter);
                     }
                 });
-                app.cloud
-                    .upload_behind(&file, key, Some(report), Some(&app.cloud_media.stopping))
-                    .await
-                    .or_message()?;
+                // Keep the remote review in step with local waits. Stop reporting
+                // with the transfer. A slow status write must never hold it up.
+                let updates = async {
+                    let mut last = 0;
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(full_report_ms.max(1))).await;
+                        if let Some((sent, at)) =
+                            app.waits.uploaded(&job).filter(|(sent, _)| *sent > last)
+                        {
+                            if progress(sent, at).await.is_ok() {
+                                last = sent;
+                            }
+                        }
+                    }
+                };
+                let upload = app.cloud.upload_behind(
+                    &file,
+                    key,
+                    Some(report),
+                    Some(&app.cloud_media.stopping),
+                );
+                tokio::select! {
+                    biased;
+                    result = upload => result.or_message()?,
+                    () = updates, if language.is_none() && version.is_some() => {}
+                }
             }
             if !app
                 .cloud
@@ -3698,12 +3735,14 @@ pub async fn full_behind(
                 app.jobs.end(&job);
                 return;
             }
+            // Keep the live job and multipart journal for the next launch.
+            Err(_) if app.cloud_media.stopping.load(Ordering::Acquire) => return,
             Err(why) if why == "nowhere" => {
                 crate::diag::warn!(
                     "review",
                     "{name}: the full-quality file isn't on this computer or in the cloud any more, so the review has no Download; export and share again for one"
                 );
-                let _ = tell(json!({ "fullUpload": { "folder": key.rsplit_once('/').map(|(folder, _)| folder), "sent": 0, "total": total, "at": now_ms(), "failed": "The export isn't on this computer any more. Share again for a download." } })).await;
+                let _ = tell(json!({ "fullUpload": { "folder":folder, "sent": 0, "total": total, "at": now_ms(), "failed": "The export isn't on this computer any more. Share again for a download." } })).await;
                 app.jobs.end(&job);
                 return;
             }
@@ -3720,7 +3759,7 @@ pub async fn full_behind(
                     None,
                 );
                 let failed: String = why.chars().take(300).collect();
-                let _ = tell(json!({ "fullUpload": { "folder": key.rsplit_once('/').map(|(folder, _)| folder), "sent": 0, "total": total, "at": now_ms(), "failed": failed } })).await;
+                let _ = tell(json!({ "fullUpload": { "folder":folder, "sent": 0, "total": total, "at": now_ms(), "failed": failed } })).await;
                 app.jobs.put_off(
                     &job,
                     &format!("the full-quality file didn't go up after {attempt} tries: {why}"),

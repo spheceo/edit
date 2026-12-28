@@ -473,8 +473,11 @@ function languageFile(entry: unknown): entry is { code: string; key: string; ful
 // Match against the current row inside the transaction, including on retries.
 function editDownloadPatch(before: Args, patch: Args): Args {
   if ("share" in patch) return patch;
-  const progress = patch.fullUpload as { folder?: string } | undefined;
-  if (progress && typeof before.fullKey === "string") return {};
+  const progress = patch.fullUpload as { folder?: string; at?: number } | undefined;
+  const previous = before.fullUpload as typeof progress;
+  // An in-flight progress report can arrive after completion or a failed final attempt.
+  if (progress && (typeof before.fullKey === "string" ||
+    (typeof progress.at === "number" && typeof previous?.at === "number" && progress.at < previous.at))) return {};
   if (typeof before.downloadFolder === "string") {
     if (progress && progress.folder !== before.downloadFolder) return {};
     if (typeof patch.fullKey === "string" && folderOf(patch.fullKey) !== before.downloadFolder) return {};

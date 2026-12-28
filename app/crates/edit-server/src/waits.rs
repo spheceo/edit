@@ -796,6 +796,12 @@ fn renders_everywhere(app: &App, now: u64) -> Outcome {
 
 /// What runs on this computer now, in a word each (busy.ts `runningNow`).
 pub fn running_now(app: &App) -> Vec<String> {
+    running(app, true)
+}
+
+/// An idle computer has no transfers. An explicit restart can interrupt
+/// uploads with a saved source and destination. The jobs table replays them.
+pub(crate) fn running(app: &App, wait_for_uploads: bool) -> Vec<String> {
     let mut said: Vec<String> = Vec::new();
     if app
         .cloud_media
@@ -822,6 +828,9 @@ pub fn running_now(app: &App) -> Vec<String> {
     // What the table holds as running, written by this run (one from before a restart is its resumer's to start).
     for job in &table {
         if job.state != State::Running || job.updated_ms < app.waits.started_ms {
+            continue;
+        }
+        if !wait_for_uploads && job.transfer_file().is_some() {
             continue;
         }
         if let Some(word) = busy_word(&job.kind) {

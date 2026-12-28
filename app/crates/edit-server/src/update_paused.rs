@@ -2,8 +2,8 @@
 //!
 //! Without `pause`, it goes in once nobody uses this computer and nothing runs (remote_actions.rs `watch_idle`). With
 //! it, the update is brought down first; then the agents working here are paused after what they're doing, what can't be
-//! paused (an export, a script's build, a share) finishes, and Edit starts again on the new build, where the same
-//! agents carry on. They're kept in `update-paused.json` before they're paused, so they carry on however Edit went.
+//! paused (an export, a script's build, a share) finishes, and Edit starts again on the new build. Saved
+//! uploads and agents carry on. They're kept in `update-paused.json` before they're paused, so they carry on however Edit went.
 //!
 //! What ends the wait: everything else is done, or `MOST` has passed; then the agents carry on at once and the update
 //! waits for idle instead. Each chat is paused once: a person who resumes one meanwhile is waited for.
@@ -16,7 +16,7 @@
 //! Graphics being drawn when Edit starts again (an update's restart too) are noted in `renders-paused.json`
 //! (`keep_renders`) and started again after: nothing else did, and they stood "not rendered" until somebody asked.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -26,7 +26,9 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::config::current_build;
-use crate::remote_actions::{busy_with, forget_update_when_idle, idle_now, update_when_idle};
+use crate::remote_actions::{
+    busy_with, forget_update_when_idle, idle_now, restart_blockers, update_when_idle,
+};
 use crate::{diag, update, App};
 
 /// The longest agents are held paused for what can't be paused.
@@ -49,13 +51,29 @@ pub fn standing(app: &App) -> Value {
     let status = update::snapshot(app);
     let latest = status.text("latest");
     let enabled = status.get("enabled") == Some(&Value::Bool(true));
-    json!({
+    let mut state = json!({
         "enabled": enabled,
         "available": (enabled && !latest.is_empty() && latest != current_build()).then_some(latest),
         "phase": status.get("phase"),
         "error": status.get("error"),
         "waits_for_idle": crate::remote_actions::update_waits_for_idle(app),
-    })
+    });
+    if status.text("phase") == "restarting" && !update::restarting() {
+        state.put_if_object("waiting_for", json!(waiting_for(app)));
+    }
+    state
+}
+
+fn waiting_for(app: &App) -> Vec<String> {
+    if app.updater.pausing.load(Ordering::Acquire) {
+        return restart_blockers(app);
+    }
+    let (idle, why) = idle_now(app);
+    if idle {
+        vec![]
+    } else {
+        vec![why]
+    }
 }
 
 /// Asks for the update: `{updating, now}`, `now` said to the person.
@@ -80,7 +98,7 @@ pub async fn ask(app: &Arc<App>, pause: bool) -> Result<Value, String> {
         if running.is_empty() {
             format!("Updating to {latest} now: Edit starts again by itself in a few minutes.")
         } else {
-            format!("Updating to {latest}: it's brought down first, then the agents are paused, anything else finishes, and Edit starts again and the agents carry on. Running now: {}.", running.join(", "))
+            format!("Downloading {latest}. Edit pauses the agents, waits for work like exports and shares to finish, then restarts. The agents and background uploads resume automatically. Running now: {}.", running.join(", "))
         }
     } else {
         match idle_now(app) {
@@ -101,11 +119,7 @@ fn may_restart(app: &Arc<App>) -> update::CanRestart {
         let Some(app) = weak.upgrade() else {
             return false;
         };
-        let may = if app.updater.pausing.load(Ordering::Acquire) {
-            busy_with(&app).is_empty()
-        } else {
-            idle_now(&app).0
-        };
+        let may = waiting_for(&app).is_empty();
         if may {
             forget_update_when_idle(&app);
         }
@@ -152,14 +166,6 @@ fn hold(app: &Arc<App>) {
     });
 }
 
-/// What a restart waits for: everything running but graphics, which keep each part they've drawn, and may be what hangs.
-fn worth_waiting_for(running: Vec<String>) -> Vec<String> {
-    running
-        .into_iter()
-        .filter(|one| !one.starts_with("effects for "))
-        .collect()
-}
-
 /// Quits Edit and opens it again: `{restarting, running, now}`, `now` said to the person.
 pub fn restart(app: &Arc<App>, now: bool) -> Result<Value, String> {
     let exe = update::restart_program()
@@ -170,13 +176,20 @@ pub fn restart(app: &Arc<App>, now: bool) -> Result<Value, String> {
     let running = busy_with(app);
     // An update holding the agents ends in a restart too, but one that hangs is what this is for.
     let held = app.updater.pausing.swap(true, Ordering::AcqRel);
+    let waiting = if now { vec![] } else { restart_blockers(app) };
     if held && !now {
-        return Ok(
-            json!({ "restarting": true, "running": running, "now": "It's already getting ready to start again." }),
-        );
+        let reason = if waiting.is_empty() {
+            "Edit is preparing to restart. Saved transfers resume afterwards.".to_owned()
+        } else {
+            format!(
+                "Edit will restart once this work finishes: {}.",
+                waiting.join(", ")
+            )
+        };
+        return Ok(json!({"restarting":true,"running":running,"waiting_for":waiting,"now":reason}));
     }
     diag::warn!("remote", "a bot asked for a restart (now: {now})");
-    let said = if now || worth_waiting_for(running.clone()).is_empty() {
+    let said = if waiting.is_empty() {
         let within = if crate::paid::count() > 0 {
             "within 3 minutes (a paid request gets its answer first)"
         } else {
@@ -200,7 +213,7 @@ pub fn restart(app: &Arc<App>, now: bool) -> Result<Value, String> {
                 return;
             }
             pause_agents(&app, &mut asked).await;
-            if worth_waiting_for(busy_with(&app)).is_empty() {
+            if restart_blockers(&app).is_empty() {
                 break;
             }
             drop(app);
@@ -216,7 +229,7 @@ pub fn restart(app: &Arc<App>, now: bool) -> Result<Value, String> {
             update::restart_into(&app, exe, why);
         }
     });
-    Ok(json!({ "restarting": true, "running": running, "now": said }))
+    Ok(json!({ "restarting": true, "running": running,"waiting_for":waiting, "now": said }))
 }
 
 /// Pauses each running chat not asked before, noted on disk first.
@@ -371,10 +384,68 @@ mod tests {
         assert!(!kept_renders(&app).exists());
     }
 
-    #[test]
-    fn a_restart_never_waits_for_graphics() {
-        let running = vec!["an export".to_owned(), "effects for p1".to_owned()];
-        assert_eq!(worth_waiting_for(running), ["an export"]);
+    #[tokio::test]
+    async fn an_explicit_update_can_resume_uploads_but_waits_for_the_share_and_export() {
+        let home = tempfile::tempdir().unwrap();
+        let config = crate::Config::new(home.path());
+        let app = App::open(&config).unwrap();
+        let begin = |kind, fields: Value| {
+            app.jobs.begin(
+                kind,
+                "p",
+                fields.as_object().unwrap().clone(),
+                "part",
+                Some("uploading"),
+            )
+        };
+        let full = begin(
+            "full",
+            json!({"name":"review","key":"edit/reviews/p/full.mp4","path":"clip.mp4","bytes":56000000,"version":1}),
+        );
+        let original = begin(
+            "upload",
+            json!({"file":"clip.mp4","source":"sha256:a","originalKey":"edit/originals/a.mp4","uploadOriginal":true}),
+        );
+        let active = busy_with(&app);
+        assert!(active
+            .iter()
+            .any(|one| one == "a share's full-quality file"));
+        assert!(active.iter().any(|one| one == "an upload"));
+        let may = may_restart(&app);
+        assert!(!may(), "an idle update still waits for uploads");
+        app.updater.pausing.store(true, Ordering::Release);
+        let share = begin("share", json!({}));
+        let render = begin("export", json!({}));
+        assert!(!may());
+        app.jobs.end(&share);
+        assert!(!may());
+        app.jobs.end(&render);
+        assert!(may(), "only saved transfers remain");
+        let again = App::open(&config).unwrap();
+        for key in [full, original] {
+            let saved = again.jobs.get(&key).unwrap();
+            assert!(saved.live());
+            assert_eq!(saved.args, app.jobs.get(&key).unwrap().args);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restart_never_waits_for_graphics_or_skips_an_unrecoverable_transfer() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        let _work = app.effects.renders.begin_preparation("p1").unwrap();
+        app.jobs
+            .begin("export", "p1", Default::default(), "a", None);
+        let upload = app.jobs.begin(
+            "upload",
+            "-",
+            Default::default(),
+            "partial",
+            Some("preparing"),
+        );
+        assert!(restart_blockers(&app).contains(&"an upload".to_owned()));
+        app.jobs.end(&upload);
+        assert_eq!(restart_blockers(&app), ["an export"]);
     }
 
     #[tokio::test]

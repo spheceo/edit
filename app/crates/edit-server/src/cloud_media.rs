@@ -978,6 +978,8 @@ fn launch_upload(app: &Arc<App>, upload: Upload, resumed: Option<&Map<String, Va
                     let _ = std::fs::remove_file(&upload.file);
                 }
             }
+            // Leave the row live. The next launch resumes the saved file immediately.
+            Err(_) if !gone && !other && app.cloud_media.stopping.load(Ordering::Acquire) => {}
             Err(why) => {
                 let why = diag::scrub(&why);
                 diag::error!(

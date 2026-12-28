@@ -462,7 +462,7 @@ pub struct InCloud {
 pub async fn own_copy(app: &App, id: &str) -> Option<String> {
     let scripts = store::scripts_root(&super::data_of(app));
     let folder = format!("youtube-{id}");
-    let here = crate::blocking_option(move || {
+    let here = crate::blocking_default(move || {
         std::fs::read_dir(&scripts)
             .ok()?
             .flatten()

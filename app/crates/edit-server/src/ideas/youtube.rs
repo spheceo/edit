@@ -648,7 +648,7 @@ async fn signed_in(
     last: String,
 ) -> Result<Asked, Unanswered> {
     let folder = home.to_path_buf();
-    let cookies = crate::blocking_option(move || crate::youtube_auth::cookies(&folder)).await;
+    let cookies = crate::blocking_default(move || crate::youtube_auth::cookies(&folder)).await;
     let Some(cookies) = cookies else {
         return Err(Unanswered {
             message: with_way_in(home, last).await,

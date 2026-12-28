@@ -137,7 +137,7 @@ fn none() -> Response {
 async fn photo(app: &App, url: &str) -> Option<Vec<u8>> {
     let out = file_of(&app.store.cache_dir(), url);
     let reading = out.clone();
-    let kept = crate::blocking_option(move || std::fs::read(&reading).ok()).await;
+    let kept = crate::blocking_default(move || std::fs::read(&reading).ok()).await;
     if kept.is_some() {
         return kept;
     }
@@ -173,7 +173,7 @@ async fn photo(app: &App, url: &str) -> Option<Vec<u8>> {
     if !came {
         return None;
     }
-    crate::blocking_option(move || std::fs::read(&out).ok()).await
+    crate::blocking_default(move || std::fs::read(&out).ok()).await
 }
 
 async fn avatar(State(app): State<Arc<App>>, RawQuery(raw): RawQuery) -> Response {

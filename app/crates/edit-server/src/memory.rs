@@ -535,7 +535,7 @@ impl Memory {
     pub(crate) async fn claude_turn(&self, label: &str) -> QuestionSlot<'_> {
         self.questions
             .acquire(label, || async {
-                crate::blocking_option(read_memory)
+                crate::blocking_default(read_memory)
                     .await
                     .map_or(Pressure::Normal, |r| r.pressure)
             })
@@ -564,7 +564,7 @@ impl Memory {
             due
         };
         if due {
-            let pressure = crate::blocking_option(read_memory)
+            let pressure = crate::blocking_default(read_memory)
                 .await
                 .map_or(Pressure::Normal, |reading| reading.pressure);
             let wants_app = {
@@ -582,7 +582,7 @@ impl Memory {
                 }
             };
             if wants_app {
-                let app = crate::blocking_option(read_biggest_app).await;
+                let app = crate::blocking_default(read_biggest_app).await;
                 self.guard.lock().app = app;
             }
         }

@@ -227,11 +227,10 @@ pub fn schedule(app: &App, id: &str, script: &Value) {
 pub async fn build_if_waiting(app: &Arc<App>, id: &str) -> bool {
     crate::skills::refresh(app).await;
     let (app, id) = (Arc::clone(app), id.to_owned());
-    crate::spawn_blocking(move || {
+    crate::blocking_default(move || {
         super::imports::start_first_build(&app, &id) == super::imports::FirstBuild::Started
     })
     .await
-    .unwrap_or(false)
 }
 
 /// Tries script `id`'s recordings that are due (the row's wait is over, or a restart). Each that comes has the
@@ -341,7 +340,7 @@ async fn try_again(app: &Arc<App>, id: &str) -> Result<(), Resume> {
         );
     }
     let (doing, which) = (Arc::clone(app), id.to_owned());
-    let after = crate::blocking_option(move || {
+    let after = crate::blocking_default(move || {
         let saved = doing.script.update(
             &dir,
             |script| {

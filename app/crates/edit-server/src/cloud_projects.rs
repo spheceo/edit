@@ -2686,7 +2686,7 @@ pub async fn open(app: &Arc<App>, id: &str, client: &str) -> Result<Value, Refus
         projects.emit(id);
     }
     let (worker, project) = (Arc::clone(app), id.to_owned());
-    let missing_footage = crate::spawn_blocking(move || {
+    let missing_footage = crate::blocking_default(move || {
         worker.store.cached(&project).is_some_and(|live| {
             live.project.media.iter().any(|media| {
                 media.cloud.is_some()
@@ -2695,8 +2695,7 @@ pub async fn open(app: &Arc<App>, id: &str, client: &str) -> Result<Value, Refus
             })
         })
     })
-    .await
-    .unwrap_or(false);
+    .await;
     if missing_footage {
         projects.with(id, |entry| entry.want_media = true);
     }
@@ -2868,15 +2867,14 @@ pub async fn move_to_cloud(app: &Arc<App>, id: &str, footage: bool) -> Result<Va
         ));
     }
     let (worker, owned) = (Arc::clone(app), id.to_owned());
-    let here = crate::spawn_blocking(move || {
+    let here = crate::blocking_default(move || {
         let here = worker.store.get(&owned).is_some();
         if here && !footage {
             crate::cloud_media::set_no_footage(worker.store.home(), &owned, true);
         }
         here
     })
-    .await
-    .unwrap_or(false);
+    .await;
     if !here {
         return Err(Refused::new(400, "no such project"));
     }

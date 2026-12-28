@@ -131,9 +131,7 @@ pub(super) async fn ranges(
         }
         index
     };
-    let samples = crate::spawn_blocking(move || sample_ranges(&index, from, to))
-        .await
-        .unwrap_or_default();
+    let samples = crate::blocking_default(move || sample_ranges(&index, from, to)).await;
     out.extend(samples);
     out
 }

@@ -639,7 +639,7 @@ pub async fn beneath(
 pub async fn keep(app: &Arc<App>, project: &str, only: Option<&str>, redraw: bool) {
     let names = {
         let (app, project, only) = (Arc::clone(app), project.to_owned(), only.map(str::to_owned));
-        crate::spawn_blocking(move || -> Vec<String> {
+        crate::blocking_default(move || -> Vec<String> {
             let Some(live) = app.store.get(&project) else {
                 return Vec::new();
             };
@@ -662,7 +662,6 @@ pub async fn keep(app: &Arc<App>, project: &str, only: Option<&str>, redraw: boo
             names.into_iter().map(|(_, name)| name).collect()
         })
         .await
-        .unwrap_or_default()
     };
     for name in names {
         if app.effects.renders.stopped() {

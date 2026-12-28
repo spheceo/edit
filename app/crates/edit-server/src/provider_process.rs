@@ -135,7 +135,7 @@ impl Installation {
             return Some((path.clone(), None));
         }
         let given = self.given.clone();
-        let (path, version) = crate::blocking_option(move || cli.locate(given.as_deref())).await?;
+        let (path, version) = crate::blocking_default(move || cli.locate(given.as_deref())).await?;
         *cache = Some((Instant::now(), path.clone()));
         Some((path, Some(version)))
     }

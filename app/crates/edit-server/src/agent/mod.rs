@@ -855,9 +855,7 @@ pub async fn ensure_loaded(app: &Arc<App>, key: &str) {
         return;
     }
     let (app2, key2) = (Arc::clone(app), key.to_owned());
-    let loaded = crate::spawn_blocking(move || load_chat(&app2, &key2))
-        .await
-        .unwrap_or_default();
+    let loaded = crate::blocking_default(move || load_chat(&app2, &key2)).await;
     app.agent
         .state
         .lock()

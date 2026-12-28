@@ -673,7 +673,7 @@ pub async fn forward_tiles(
         };
     };
     let (reading, from, asking) = (dir.clone(), path.to_owned(), query.to_owned());
-    let kept = crate::blocking_option(move || read(&reading, &from, &asking, now_ms())).await;
+    let kept = crate::blocking_default(move || read(&reading, &from, &asking, now_ms())).await;
     if let Some(kept) = kept {
         let mut response = Response::new(Body::from(kept.body));
         if let Ok(kind) = HeaderValue::from_str(&kept.kind) {

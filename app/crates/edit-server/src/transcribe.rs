@@ -1239,9 +1239,7 @@ pub fn seconds_of(path: &Path) -> f64 {
 /// `seconds_of` off the async workers.
 pub async fn seconds(path: &Path) -> f64 {
     let path = path.to_path_buf();
-    crate::spawn_blocking(move || seconds_of(&path))
-        .await
-        .unwrap_or(0.0)
+    crate::blocking_default(move || seconds_of(&path)).await
 }
 
 pub use crate::ids::uuid;

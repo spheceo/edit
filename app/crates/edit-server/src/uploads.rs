@@ -548,9 +548,7 @@ where
                 Err(std::sync::mpsc::TrySendError::Full(piece)) => {
                     // The writer's queue full (a slow disk): waited for on the blocking pool, never on this worker.
                     let sender = send.clone();
-                    crate::spawn_blocking(move || sender.send(piece).is_ok())
-                        .await
-                        .unwrap_or(false)
+                    crate::blocking_default(move || sender.send(piece).is_ok()).await
                 }
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
             };

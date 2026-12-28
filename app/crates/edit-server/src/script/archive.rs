@@ -407,7 +407,7 @@ pub async fn on_open(app: Arc<App>, id: String) {
                     && may_try(read(&local_path(&data)).get(&id), now_ms())
         }
     };
-    if !crate::spawn_blocking(due.clone()).await.unwrap_or(false)
+    if !crate::blocking_default(due.clone()).await
         || !locks::may_push(&app, &id, &cloud::lock_holder(&app)).await
     {
         return;

@@ -1081,12 +1081,11 @@ async fn run(app: &Arc<App>, render: &Arc<Running>) -> Result<(), Ended> {
     let software = {
         let app = Arc::clone(app);
         let render = Arc::clone(render);
-        crate::spawn_blocking(move || {
+        crate::blocking_default(move || {
             folder(&app.store, &render.project, &render.name)
                 .is_ok_and(|dir| chunks::software(&dir))
         })
         .await
-        .unwrap_or(false)
     };
     let register = || {
         Arc::new(

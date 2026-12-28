@@ -353,9 +353,7 @@ impl Session {
             .await;
         if let (Some(files), Ok(_)) = (&self.options.files, &profiles) {
             let (pid, binary) = (self.process.pid, self.options.binary.clone());
-            let programs = crate::spawn_blocking(move || confine::programs(pid, &binary))
-                .await
-                .unwrap_or_default();
+            let programs = crate::blocking_default(move || confine::programs(pid, &binary)).await;
             let profile = confine::Profile::new(config, files, &programs);
             match self
                 .open(profile.config(), None, &self.options.instructions)

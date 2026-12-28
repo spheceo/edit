@@ -2865,14 +2865,13 @@ pub async fn ensure_local(app: &Arc<App>, id: &str) -> Result<(), String> {
     }
     let left = {
         let (app, id) = (Arc::clone(app), id.to_owned());
-        crate::spawn_blocking(move || {
+        crate::blocking_default(move || {
             app.store
                 .get(&id)
                 .map(|live| stranded(&live.project))
                 .unwrap_or_default()
         })
         .await
-        .unwrap_or_default()
     };
     let missing = stranded_line(&left.iter().map(String::as_str).collect::<Vec<_>>());
     app.cloud_projects.set_missing(id, missing.clone());

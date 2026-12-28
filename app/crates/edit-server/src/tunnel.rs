@@ -460,9 +460,7 @@ async fn look_once(app: &Arc<App>) -> Result<u64, String> {
 
 async fn host_on(home: &Path) -> bool {
     let home = home.to_path_buf();
-    crate::spawn_blocking(move || crate::platform::host_on(&home))
-        .await
-        .unwrap_or(false)
+    crate::blocking_default(move || crate::platform::host_on(&home)).await
 }
 
 /// The relay's tunnel for this person and computer, pointed at the door: its hostname and token.
@@ -872,9 +870,7 @@ pub async fn hardware() -> (Option<&'static str>, Option<String>) {
     if let Some(read) = READ.get() {
         return read.clone();
     }
-    let read = crate::spawn_blocking(read_hardware)
-        .await
-        .unwrap_or((None, None));
+    let read = crate::blocking_default(read_hardware).await;
     READ.get_or_init(|| read).clone()
 }
 

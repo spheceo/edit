@@ -218,11 +218,10 @@ pub fn start(app: &Arc<App>) {
         return;
     }
     app.repeat(FIRST, async |app| {
-        let swept = crate::spawn_blocking(move || {
+        let swept = crate::blocking_default(move || {
             sweep(&app, &sessions_root(), crate::files::now_ms(), false)
         })
-        .await
-        .unwrap_or_default();
+        .await;
         if swept.sessions > 0 {
             diag::info!(
                 "agent",

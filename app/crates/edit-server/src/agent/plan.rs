@@ -138,7 +138,7 @@ pub fn zone_offset(zone: &str) -> Option<i64> {
 pub async fn offset_for(said: &str) -> i64 {
     let now = now_ms();
     match zone_named(said) {
-        Some(zone) => crate::blocking_option(move || zone_offset(&zone))
+        Some(zone) => crate::blocking_default(move || zone_offset(&zone))
             .await
             .unwrap_or_else(|| diag::zone_minutes(now)),
         None => diag::zone_minutes(now),

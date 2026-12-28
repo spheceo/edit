@@ -125,7 +125,7 @@ pub(super) async fn restore(
 
 async fn local_source(app: &Arc<App>, key: &str, hash: Option<&str>) -> Option<PathBuf> {
     let (app, key, hash) = (Arc::clone(app), key.to_owned(), hash.map(str::to_owned));
-    crate::blocking_option(move || {
+    crate::blocking_default(move || {
         let cache = app.store.cache_dir();
         let file = cloud_media::local_original(&cache, &key, false)
             .or_else(|| Some(cloud_media::local_path(&cache, &key)).filter(|file| is_file(file)))?;

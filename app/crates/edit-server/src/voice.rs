@@ -519,7 +519,7 @@ impl Voices {
         );
         let duration = {
             let path = path.clone();
-            crate::blocking_option(move || edit_engine::media::probe(&path).ok())
+            crate::blocking_default(move || edit_engine::media::probe(&path).ok())
                 .await
                 .map(|probe| probe.duration)
         };

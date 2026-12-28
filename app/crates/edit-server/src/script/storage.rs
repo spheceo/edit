@@ -489,9 +489,8 @@ async fn from_drive(
     }
     let hashed = {
         let dir = dir.to_path_buf();
-        crate::spawn_blocking(move || shared(&dir))
+        crate::blocking_default(move || shared(&dir))
             .await
-            .unwrap_or_default()
             .get(name)
             .and_then(|key| crate::cloud_media::hash_folder_of_key(key))
     };

@@ -458,7 +458,7 @@ pub async fn before_route(
     }
     if pattern.contains("export") || pattern.contains("share") {
         let home = app.store.home().to_path_buf();
-        let folder = crate::blocking_option(move || saved_export_folder(&home)).await;
+        let folder = crate::blocking_default(move || saved_export_folder(&home)).await;
         if let Some(root) = folder.and_then(|folder| access.root_of(&folder)) {
             if !access.answered(&root) && !roots.contains(&root) {
                 roots.push(root);

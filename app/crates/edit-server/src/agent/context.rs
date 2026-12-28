@@ -220,7 +220,7 @@ pub async fn message_context(
     };
     let project = Arc::clone(&live.project);
     let reader = Arc::clone(app);
-    let mut context = crate::spawn_blocking(move || {
+    let mut context = crate::blocking_default(move || {
         let app = &reader;
         let id = &project.id;
         let home = app.store.home();
@@ -258,8 +258,7 @@ pub async fn message_context(
         }
         context
     })
-    .await
-    .unwrap_or_default();
+    .await;
     if notes {
         context.push_str(&apart(
             crate::feedback::queued_context(app, &live.project).await,

@@ -40,7 +40,7 @@ pub fn ended(app: &Arc<App>, project: &str) {
 
 async fn drop_checks(app: &Arc<App>, project: &str) {
     let (worker, id) = (Arc::clone(app), project.to_owned());
-    let freed = crate::spawn_blocking(move || {
+    let freed = crate::blocking_default(move || {
         let Some(live) = worker.store.get(&id) else {
             return 0;
         };
@@ -50,8 +50,7 @@ async fn drop_checks(app: &Arc<App>, project: &str) {
                 live.project.media.iter().any(|media| media.path == path)
             })
     })
-    .await
-    .unwrap_or(0);
+    .await;
     if freed > 0 {
         diag::info!(
             "export",

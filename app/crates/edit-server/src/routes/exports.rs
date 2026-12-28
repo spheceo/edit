@@ -182,9 +182,7 @@ async fn export_now(Target(app, id): Target) -> Reply {
 async fn cancel_export(Target(app, id): Target) -> Response {
     let cancelled = app.exports.cancel(&id) || {
         let app = Arc::clone(&app);
-        crate::spawn_blocking(move || exports::cancel_waiting(&app, &id))
-            .await
-            .unwrap_or(false)
+        crate::blocking_default(move || exports::cancel_waiting(&app, &id)).await
     };
     Json(json!({ "cancelled": cancelled })).into_response()
 }

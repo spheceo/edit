@@ -1350,9 +1350,7 @@ impl Inner {
             return;
         }
         let looked = Arc::clone(&me);
-        let taken = crate::spawn_blocking(move || looked.take_over_of(None, Some(&left)))
-            .await
-            .unwrap_or_default();
+        let taken = crate::blocking_default(move || looked.take_over_of(None, Some(&left))).await;
         start_all(&me, taken, &resumers, "restart").await;
     }
 
@@ -1764,9 +1762,7 @@ impl Inner {
             let taken = {
                 let me = Arc::clone(&me);
                 let kinds = kinds.clone();
-                crate::spawn_blocking(move || me.take_over(Some(&kinds)))
-                    .await
-                    .unwrap_or_default()
+                crate::blocking_default(move || me.take_over(Some(&kinds))).await
             };
             start_all(&me, taken, &resumers, "restart").await;
         }
@@ -1808,7 +1804,7 @@ impl Inner {
         }
         self.keep_waking();
         let looked = Arc::clone(&me);
-        let (taken, soon) = crate::spawn_blocking(move || {
+        let (taken, soon) = crate::blocking_default(move || {
             let me = looked;
             let taken = me.take_over(None);
             // A wait already there as this run starts gets its timer too when it's due before the next look.
@@ -1820,8 +1816,7 @@ impl Inner {
                 .min();
             (taken, soon)
         })
-        .await
-        .unwrap_or_default();
+        .await;
         if let Some(soon) = soon {
             self.wake_at(soon);
         }
@@ -1872,9 +1867,7 @@ impl Inner {
             return;
         };
         let looked = Arc::clone(&me);
-        let due = crate::spawn_blocking(move || looked.due_now(kinds.as_deref()))
-            .await
-            .unwrap_or_default();
+        let due = crate::blocking_default(move || looked.due_now(kinds.as_deref())).await;
         if !due.is_empty() {
             start_all(&me, due, &resumers, "waited").await;
         }

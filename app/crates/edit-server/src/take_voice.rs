@@ -157,9 +157,7 @@ pub async fn fill(app: &Arc<App>, id: &str) {
         return;
     }
     let (worker, project) = (Arc::clone(app), id.to_owned());
-    let done = crate::spawn_blocking(move || look_for(&worker, &project))
-        .await
-        .unwrap_or(false);
+    let done = crate::blocking_default(move || look_for(&worker, &project)).await;
     if done {
         FILLED.lock().insert(id.to_owned());
     }

@@ -1294,7 +1294,7 @@ async fn opened(media: &Media, budget: &Arc<AtomicI64>) -> Result<File, String> 
         ..State::default()
     };
     let wanted = media.clone();
-    let state = crate::blocking_option(move || load(&wanted))
+    let state = crate::blocking_default(move || load(&wanted))
         .await
         .unwrap_or(fresh);
     let input = edit_engine::media::analysis_input(Path::new(&media.path));

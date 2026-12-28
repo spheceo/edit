@@ -95,9 +95,7 @@ pub async fn send_ready(app: &Arc<App>) {
     }
     let _sending = Sending(Arc::clone(app));
     let home = app.store.home().to_path_buf();
-    let waiting = crate::spawn_blocking(move || read(&home))
-        .await
-        .unwrap_or_default();
+    let waiting = crate::blocking_default(move || read(&home)).await;
     let mut order: Vec<(String, String, u64)> = waiting
         .into_iter()
         .filter_map(|(project, given)| {

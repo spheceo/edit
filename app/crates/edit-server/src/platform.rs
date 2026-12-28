@@ -376,9 +376,7 @@ async fn reach_data_folder(app: Weak<App>) {
     let home = strong.store.home().to_path_buf();
     drop(strong);
     let asked = Arc::clone(&access);
-    let roots = crate::spawn_blocking(move || asked.use_data_folder(&home))
-        .await
-        .unwrap_or_default();
+    let roots = crate::blocking_default(move || asked.use_data_folder(&home)).await;
     if !roots.is_empty() {
         access.reach_roots(&roots).await;
     }

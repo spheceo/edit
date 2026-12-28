@@ -147,7 +147,7 @@ pub(super) async fn fallback(
     }
     let cache = app.store.cache_dir();
     let copy = original.clone();
-    let local = crate::blocking_option(move || {
+    let local = crate::blocking_default(move || {
         local_original(&cache, &copy, false).or_else(|| {
             let whole = local_path(&cache, &copy);
             is_file(&whole).then_some(whole)

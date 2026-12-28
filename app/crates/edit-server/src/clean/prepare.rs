@@ -48,7 +48,7 @@ pub(crate) fn voicing(app: &Arc<App>, project: &Arc<Project>) {
             return;
         }
         let worker = Arc::clone(&app);
-        let paths = crate::spawn_blocking(move || {
+        let paths = crate::blocking_default(move || {
             let view = crate::checks::view::View::new(&project);
             crate::checks::framing::pending(&view, |path| worker.media.media_dir(path));
             target_project_media(&project, None)
@@ -70,8 +70,7 @@ pub(crate) fn voicing(app: &Arc<App>, project: &Arc<Project>) {
                 })
                 .collect()
         })
-        .await
-        .unwrap_or_default();
+        .await;
         originals(&app, &id, paths, || !voicing_now(&app, &id)).await;
     });
 }
@@ -97,9 +96,7 @@ pub(crate) fn script(app: &Arc<App>, dir: &Path, script: &Value, stop: Arc<Atomi
             return;
         }
         let cache = app.store.cache_dir();
-        let paths = crate::spawn_blocking(move || script_paths(&dir, &cache, &parts))
-            .await
-            .unwrap_or_default();
+        let paths = crate::blocking_default(move || script_paths(&dir, &cache, &parts)).await;
         originals(&app, &id, paths, done).await;
     });
 }

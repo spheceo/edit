@@ -307,11 +307,23 @@ pub(crate) async fn blocking<T: Send + 'static>(
     spawn_blocking(work).await.or_message()
 }
 
-/// Optional background reads can fall back when the worker or the read failed.
-pub(crate) async fn blocking_option<T: Send + 'static>(
-    work: impl FnOnce() -> Option<T> + Send + 'static,
-) -> Option<T> {
-    spawn_blocking(work).await.ok().flatten()
+/// Best-effort tasks return their default if the worker fails. Callers
+/// that must distinguish failure from absence use `blocking` instead.
+pub(crate) async fn blocking_default<T: Default + Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    spawn_blocking(work).await.unwrap_or_default()
+}
+
+#[tokio::test]
+async fn only_best_effort_workers_default_on_failure() {
+    assert_eq!(blocking_default(|| Some(2)).await, Some(2));
+    assert!(!blocking_default(|| false).await);
+    assert_eq!(
+        blocking_default(|| -> Option<u8> { panic!("read failed") }).await,
+        None
+    );
+    assert!(blocking(|| -> u8 { panic!("read failed") }).await.is_err());
 }
 
 pub(crate) async fn checked_work<T: Send + 'static>(

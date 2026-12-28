@@ -181,7 +181,7 @@ pub(crate) async fn here(app: &Arc<App>, project: &str) -> Vec<Named> {
             .collect()
     };
     let app = Arc::clone(app);
-    crate::spawn_blocking(move || {
+    crate::blocking_default(move || {
         let sub = app.accounts.person().map(|person| person.sub);
         app.agent.typed.counts(
             &key,
@@ -191,7 +191,6 @@ pub(crate) async fn here(app: &Arc<App>, project: &str) -> Vec<Named> {
         )
     })
     .await
-    .unwrap_or_default()
 }
 
 /// The other projects `words` name (their id, or their whole name), of those the person may work on.

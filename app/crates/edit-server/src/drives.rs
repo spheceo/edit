@@ -581,12 +581,11 @@ pub fn remove_blocking(path: impl AsRef<Path>) -> io::Result<()> {
 
 pub async fn remove(path: impl AsRef<Path>) -> bool {
     let path = path.as_ref().to_owned();
-    crate::spawn_blocking(move || match remove_blocking(path) {
+    crate::blocking_default(move || match remove_blocking(path) {
         Ok(()) => true,
         Err(e) => e.kind() == io::ErrorKind::NotFound,
     })
     .await
-    .unwrap_or(false)
 }
 
 /// Scan mount parents concurrently. A hung listing cannot hold startup or

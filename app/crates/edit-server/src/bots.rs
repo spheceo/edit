@@ -413,7 +413,7 @@ async fn specs() -> Specs {
     if let Some(read) = READ.get() {
         return read.clone();
     }
-    let read = crate::spawn_blocking(read_specs).await.unwrap_or_default();
+    let read = crate::blocking_default(read_specs).await;
     READ.get_or_init(|| read).clone()
 }
 

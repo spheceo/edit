@@ -844,13 +844,12 @@ async fn may_come_back(app: &Arc<App>, media: &Media) -> bool {
     let here = {
         let (cache, media, original) =
             (app.store.cache_dir(), media.clone(), cloud.original.clone());
-        crate::spawn_blocking(move || {
+        crate::blocking_default(move || {
             origin_of(&media, None).is_some_and(|origin| matches!(origin.place, Place::Drive(_)))
                 || cloud_media::local_original(&cache, &original, false).is_some()
                 || is_file(&cloud_media::local_path(&cache, &original))
         })
         .await
-        .unwrap_or(false)
     };
     here || head_at(app, &cloud.original, cloud.size)
         .await
@@ -934,7 +933,7 @@ pub fn heal(app: &Arc<App>, id: &str, media_id: &str, source: &str) {
 async fn run_heal(app: &Arc<App>, id: &str, media_id: &str, key: &str) {
     let media = {
         let (app, id, media_id) = (Arc::clone(app), id.to_owned(), media_id.to_owned());
-        crate::blocking_option(move || {
+        crate::blocking_default(move || {
             app.store
                 .get(&id)
                 .and_then(|live| live.project.media(&media_id).cloned())
@@ -1072,7 +1071,7 @@ pub fn lost(app: &Arc<App>, key: &str) {
     tokio::spawn(async move {
         let users = {
             let (app, key) = (Arc::clone(&app), key.clone());
-            crate::spawn_blocking(move || {
+            crate::blocking_default(move || {
                 let mut out = Vec::new();
                 for summary in app.store.list() {
                     if !may_heal_here(&app, &summary.id) {
@@ -1093,7 +1092,6 @@ pub fn lost(app: &Arc<App>, key: &str) {
                 out
             })
             .await
-            .unwrap_or_default()
         };
         for (id, media) in users {
             let Some(cloud) = media.cloud.clone() else {

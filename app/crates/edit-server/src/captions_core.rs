@@ -184,7 +184,7 @@ pub async fn transcript_of(
             Stage::Ready => {
                 let target = app.media.paths(&path).transcript;
                 let read = target.clone();
-                let transcript = crate::blocking_option(move || Transcript::read(&read))
+                let transcript = crate::blocking_default(move || Transcript::read(&read))
                     .await
                     .ok_or_else(|| format!("{}'s transcript couldn't be read", media.name))?;
                 // Only the foreground timeline can request paid refinement. A background

@@ -212,7 +212,7 @@ pub async fn reconcile(app: &App, seen: &[Seen], dir: &Path) -> Option<Reconcile
         digest.get(..32).unwrap_or(&digest)
     ));
     let kept_file = file.clone();
-    let kept = crate::blocking_option(move || {
+    let kept = crate::blocking_default(move || {
         serde_json::from_slice::<Value>(&std::fs::read(kept_file).ok()?).ok()
     })
     .await;

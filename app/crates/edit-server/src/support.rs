@@ -143,9 +143,7 @@ async fn ask(app: &Arc<App>, guest: &Guest, what: &str) -> Result<(), Refused> {
         .token_when_ready()
         .await
         .ok_or(Refused::Unknown)?;
-    let machine = crate::spawn_blocking(crate::accounts::machine_id)
-        .await
-        .unwrap_or_default();
+    let machine = crate::blocking_default(crate::accounts::machine_id).await;
     let question = json!({
         "caller": guest.sub,
         "issued": guest.issued.to_string(),

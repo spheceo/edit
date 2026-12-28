@@ -229,7 +229,7 @@ pub async fn settle(
     let key = digest.get(..24).unwrap_or(&digest).to_owned();
     let file = dir.join(format!("{VERSION}-{key}.json"));
     let read = file.clone();
-    let kept = crate::blocking_option(move || {
+    let kept = crate::blocking_default(move || {
         serde_json::from_slice::<Value>(&std::fs::read(read).ok()?).ok()
     })
     .await;

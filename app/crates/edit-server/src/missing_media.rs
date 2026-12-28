@@ -343,9 +343,7 @@ pub(crate) async fn before_export(app: &Arc<App>, edit: &mut Project) -> Vec<Str
     };
     let noted = {
         let (app, id) = (Arc::clone(app), id.clone());
-        crate::spawn_blocking(move || lost_sources(app.store.home(), &id))
-            .await
-            .unwrap_or_default()
+        crate::blocking_default(move || lost_sources(app.store.home(), &id)).await
     };
     // Only what the live edit still has is Edit's to fetch, and a note already there says more.
     let news: Vec<(Media, Option<String>)> = gone
@@ -650,14 +648,13 @@ fn lost_rows(app: &App, id: &str, project: &Project) -> Vec<Value> {
 async fn fetch_lost(app: &Arc<App>, id: &str, project: &Arc<Project>, asked: bool) {
     let lost: Vec<Media> = {
         let (app, project) = (Arc::clone(app), Arc::clone(project));
-        crate::spawn_blocking(move || {
+        crate::blocking_default(move || {
             lost_media(app.store.home(), &project)
                 .into_iter()
                 .map(|(media, _)| media.clone())
                 .collect()
         })
         .await
-        .unwrap_or_default()
     };
     let here = app.cloud_projects.holds_here(id);
     let cleared = here && crate::archive::cleared_of(app, id).is_some();
@@ -712,7 +709,7 @@ pub async fn try_again(app: &Arc<App>, id: &str, asked: bool) -> Option<Value> {
         }
     }
     let (app, id) = (app.clone(), id.to_owned());
-    crate::blocking_option(move || after_retry(&app, &id)).await
+    crate::blocking_default(move || after_retry(&app, &id)).await
 }
 
 fn after_retry(app: &App, id: &str) -> Option<Value> {

@@ -762,7 +762,7 @@ pub async fn watch_window(
                     dir.join(format!("{}.json", cache_key(&other, window, lines, GEMINI)))
                 }),
         );
-        let found = crate::blocking_option(move || {
+        let found = crate::blocking_default(move || {
             files.into_iter().find_map(|file| {
                 let value: Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
                 read_answer(value.get("answer")?).ok()
@@ -1700,7 +1700,7 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
     if !options.force {
         let key = completed_key(&project, &transcripts, set_segments);
         let file = receipt.clone();
-        let kept = crate::blocking_option(move || {
+        let kept = crate::blocking_default(move || {
             serde_json::from_slice::<Value>(&std::fs::read(file).ok()?).ok()
         })
         .await
@@ -2360,7 +2360,7 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
                 continue;
             };
             let (owner, source) = (Arc::clone(app), media.path.clone());
-            let transcript = crate::blocking_option(move || {
+            let transcript = crate::blocking_default(move || {
                 read_transcript_now(owner.media.paths(&source).transcript)
             })
             .await
@@ -2497,7 +2497,7 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
                         continue;
                     };
                     let (owner, source) = (Arc::clone(app), media.path.clone());
-                    if let Some(read) = crate::blocking_option(move || {
+                    if let Some(read) = crate::blocking_default(move || {
                         read_transcript_now(owner.media.paths(&source).transcript)
                     })
                     .await

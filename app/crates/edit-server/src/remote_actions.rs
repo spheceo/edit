@@ -463,7 +463,7 @@ pub async fn report(app: &App, why: &str) -> String {
     let home = app.store.home().to_path_buf();
     let (log, errors) = {
         let home = home.clone();
-        crate::spawn_blocking(move || {
+        crate::blocking_default(move || {
             let log = log_tail(&home, 3000);
             let all = log_tail(&home, 200_000);
             let up = u64::try_from(crate::diag::uptime() as i64).unwrap_or(0);
@@ -471,7 +471,6 @@ pub async fn report(app: &App, why: &str) -> String {
             (log, problems(&all, now, now.saturating_sub(up)))
         })
         .await
-        .unwrap_or_default()
     };
     let slow: Vec<String> = diag::timings()
         .into_iter()
@@ -569,9 +568,7 @@ pub async fn report(app: &App, why: &str) -> String {
             (p.id, p.name, path)
         })
         .collect();
-    let times = crate::spawn_blocking(move || edit_time::report_lines(chats, now_ms()))
-        .await
-        .unwrap_or_default();
+    let times = crate::blocking_default(move || edit_time::report_lines(chats, now_ms())).await;
     out.extend([
         String::new(),
         "Agent time (the last week's edits, every turn added up):".to_owned(),
@@ -591,9 +588,7 @@ pub async fn report(app: &App, why: &str) -> String {
 /// `report` as it may leave this computer (diag/for_team.rs), `why` with it. What every report sent or answered is.
 pub async fn report_for_team(app: &App, why: &str) -> String {
     let text = report(app, why).await;
-    crate::spawn_blocking(move || diag::for_team(&text))
-        .await
-        .unwrap_or_default()
+    crate::blocking_default(move || diag::for_team(&text)).await
 }
 
 /// Sends this computer's report to the team's reports; where it went.
@@ -724,12 +719,11 @@ pub async fn unstick(app: &Arc<App>) -> String {
     }
     if let Some(free) = free_disk(app).filter(|free| *free < LOW_DISK) {
         let app = Arc::clone(app);
-        let said = crate::spawn_blocking(move || {
+        let said = crate::blocking_default(move || {
             let context = crate::platform::cache_context(&app);
             app.platform.cleaner.clean(&context)
         })
-        .await
-        .unwrap_or_default();
+        .await;
         done.push(format!(
             "the disk had {} free: the cache cleaned ({said})",
             gb(free as f64)

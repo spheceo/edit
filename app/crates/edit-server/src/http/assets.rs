@@ -130,7 +130,7 @@ pub async fn fallback(State(app): State<Arc<App>>, request: Request) -> Response
     let brotli = method == Method::GET && accepts == Some("br");
     let found = match app.web.clone() {
         None => read(None, path, brotli),
-        Some(root) => crate::blocking_option(move || read(Some(&root), path, brotli)).await,
+        Some(root) => crate::blocking_default(move || read(Some(&root), path, brotli)).await,
     };
     let Some((served, body, precompressed)) = found else {
         return text(
@@ -154,7 +154,7 @@ pub async fn fallback(State(app): State<Arc<App>>, request: Request) -> Response
     } else if let (true, Some(codec)) = (keep && method == Method::GET, accepts) {
         let plain = body.clone();
         let compressed =
-            crate::blocking_option(move || super::immutable::compressed(&plain, codec)).await;
+            crate::blocking_default(move || super::immutable::compressed(&plain, codec)).await;
         compressed.map_or((body, None), |bytes| (bytes, Some(codec)))
     } else {
         (body, None)

@@ -558,9 +558,8 @@ pub fn start(app: &Arc<App>) {
         tokio::time::sleep(Duration::from_secs(4 * 60)).await;
         loop {
             let home = home.clone();
-            let swept = crate::spawn_blocking(move || sweep_renders(&home, now_ms(), false))
-                .await
-                .unwrap_or((0, 0));
+            let swept =
+                crate::blocking_default(move || sweep_renders(&home, now_ms(), false)).await;
             if swept.0 > 0 {
                 diag::info!(
                     "effects",

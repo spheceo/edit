@@ -337,16 +337,12 @@ impl Store {
 
     pub(crate) async fn list_async(self: &Arc<Self>) -> Vec<ProjectSummary> {
         let store = Arc::clone(self);
-        crate::spawn_blocking(move || store.list())
-            .await
-            .unwrap_or_default()
+        crate::blocking_default(move || store.list()).await
     }
 
     pub(crate) async fn visible_async(self: &Arc<Self>) -> Vec<ProjectSummary> {
         let store = Arc::clone(self);
-        crate::spawn_blocking(move || store.visible())
-            .await
-            .unwrap_or_default()
+        crate::blocking_default(move || store.visible()).await
     }
 
     pub(crate) async fn resolve_async(

@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -29,7 +29,7 @@ use edit_clean::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::util::TempFileGuard;
+use crate::util::{TempFileGuard, Watched};
 use crate::{export::EncoderProfile, master_encode::MasterEncoder as ChunkEncoder};
 pub const DEFAULT_CHUNK_SECONDS: f64 = 10.;
 const STATIC_SAMPLES: usize = 48;
@@ -1330,18 +1330,126 @@ fn hw_decodes(input: &Path) -> bool {
 /// Read a child's stderr as it writes it, keeping the end for the error message. Left unread until
 /// the child exits, a full pipe stops it mid-write while we wait for its frames, for good (Dec 2,
 /// the M1: removal on a 60 s AV1 file hung with three decoders at 0% CPU).
-fn stderr_tail(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<String> {
-    std::thread::spawn(move || {
-        let mut tail: Vec<u8> = Vec::new();
-        let mut buf = [0u8; 4096];
-        if let Some(mut pipe) = pipe {
-            while let Ok(n @ 1..) = pipe.read(&mut buf) {
-                tail.extend(buf.iter().take(n));
-                tail.drain(..tail.len().saturating_sub(1024));
+fn stderr_tail(pipe: Option<impl Read>) -> String {
+    let mut tail: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 4096];
+    if let Some(mut pipe) = pipe {
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    tail.extend(buf.iter().take(n));
+                    tail.drain(..tail.len().saturating_sub(1024));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
             }
         }
-        String::from_utf8_lossy(&tail).trim().to_owned()
-    })
+    }
+    String::from_utf8_lossy(&tail).trim().to_owned()
+}
+
+/// The command writes straight to disk. With no picture pipe to feed or
+/// read, this worker can drain stderr itself until FFmpeg exits or is stopped.
+fn write_file(mut cmd: Command, name: &str, cancel: Option<&AtomicBool>) -> Result<(), String> {
+    crate::util::check_cancel_flag(cancel)?;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = Watched::new(
+        cmd.spawn()
+            .map_err(|e| format!("{name} spawn failed: {e}"))?,
+    );
+    let errors = stderr_tail(child.child.stderr.take());
+    let status = child.wait().map_err(|e| format!("{name} failed: {e}"))?;
+    crate::util::check_cancel_flag(cancel)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{name} failed: {errors}"))
+    }
+}
+
+/// Repaired chunks and watermark previews both pass raw NV12 frames
+/// through Rust. Close both picture pipes before waiting for either child.
+fn through_frames<T>(
+    mut dec: Command,
+    mut enc: Command,
+    what: &str,
+    cancel: Option<&AtomicBool>,
+    process: impl FnOnce(std::process::ChildStdout, std::process::ChildStdin) -> Result<T, String>,
+) -> Result<T, String> {
+    fn open(
+        cmd: &mut Command,
+        role: &str,
+    ) -> Result<(Watched, std::thread::JoinHandle<String>), String> {
+        let child = cmd
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to spawn ffmpeg {role}: {e}"))?;
+        let mut child = Watched::new(child);
+        let pipe = child.child.stderr.take();
+        let errors = crate::util::spawn_named(format!("clean-{role}"), move || stderr_tail(pipe))
+            .map_err(|e| e.to_string())?;
+        Ok((child, errors))
+    }
+    crate::util::check_cancel_flag(cancel)?;
+    let (mut decoder, dec_err) = open(dec.stdin(Stdio::null()).stdout(Stdio::piped()), "decoder")?;
+    let frames = decoder
+        .child
+        .stdout
+        .take()
+        .ok_or("ffmpeg decoder had no stdout")?;
+    let (mut encoder, enc_err) = open(enc.stdin(Stdio::piped()).stdout(Stdio::null()), "encoder")?;
+    let pipe = encoder
+        .child
+        .stdin
+        .take()
+        .ok_or("ffmpeg encoder had no stdin")?;
+    let output = match process(frames, pipe) {
+        Ok(output) => output,
+        Err(error) => {
+            crate::util::check_cancel_flag(cancel)?;
+            decoder.stop();
+            let _ = encoder.wait();
+            let details = enc_err.join().unwrap_or_default();
+            return Err(match crate::util::ffmpeg_said(&details) {
+                Some(said) => format!("ffmpeg encode failed for {what}: {said} ({error})"),
+                None => error,
+            });
+        }
+    };
+    let decoded = decoder.wait().map_err(|e| format!("decoder wait: {e}"))?;
+    let encoded = encoder.wait().map_err(|e| format!("encoder wait: {e}"))?;
+    crate::util::check_cancel_flag(cancel)?;
+    if !decoded.success() {
+        return Err(format!(
+            "ffmpeg decode failed for {what}: {}",
+            dec_err.join().unwrap_or_default()
+        ));
+    }
+    if !encoded.success() {
+        return Err(format!(
+            "ffmpeg encode failed for {what}: {}",
+            enc_err.join().unwrap_or_default()
+        ));
+    }
+    Ok(output)
+}
+
+fn chunk_filter(fps: f64, size: (u32, u32), exact: bool) -> String {
+    let (w, h) = size;
+    if exact {
+        format!("fps={fps:.6}")
+    } else {
+        format!("fps={fps:.6},scale={w}:{h}")
+    }
+}
+
+fn output_command() -> Command {
+    let mut cmd = crate::util::ffmpeg_command();
+    cmd.arg("-y").args(crate::util::QUIET);
+    cmd
 }
 
 struct ChunkRepair<'a> {
@@ -1423,12 +1531,7 @@ fn clean_chunk_once(
     let dec_end = (f_end + CHUNK_PAD_FRAMES).min(total_frames);
     let dec_frames = dec_end - dec_start_frame;
     let dec_start_s = dec_start_frame as f64 / fps;
-    let vf = if exact_src_size {
-        format!("fps={fps:.6}")
-    } else {
-        format!("fps={fps:.6},scale={w}:{h}")
-    };
-
+    let vf = chunk_filter(fps, (w as u32, h as u32), exact_src_size);
     let mut dec = crate::util::quiet_ffmpeg();
     dec.args(hw_decode_args(use_hw_decode))
         .args(["-ss", &format!("{dec_start_s:.6}"), "-i"])
@@ -1445,23 +1548,9 @@ fn clean_chunk_once(
             "-pix_fmt",
             "nv12",
             "pipe:1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut dec_child = crate::util::Watched::new(
-        dec.spawn()
-            .map_err(|e| format!("failed to spawn ffmpeg decoder: {e}"))?,
-    );
-    let Some(mut dec_out) = dec_child.child.stdout.take() else {
-        dec_child.stop();
-        return Err("ffmpeg decoder had no stdout".into());
-    };
-    let dec_errors = stderr_tail(dec_child.child.stderr.take());
-
+        ]);
     let mut tmp_guard = TempFileGuard::new(unique_tmp_path(chunk_path, "tmp.mp4"));
-    let mut enc = build_chunk_encoder_cmd(
+    let enc = build_chunk_encoder_cmd(
         tmp_guard.path(),
         w as u32,
         h as u32,
@@ -1469,91 +1558,59 @@ fn clean_chunk_once(
         enc_profile,
         frame_tags,
     );
-    let mut enc_child = crate::util::Watched::new(
-        enc.spawn()
-            .map_err(|e| format!("failed to spawn ffmpeg encoder: {e}"))?,
-    );
-    let Some(mut enc_in) = enc_child.child.stdin.take() else {
-        dec_child.stop();
-        enc_child.stop();
-        return Err("ffmpeg encoder had no stdin".into());
-    };
-    let enc_errors = stderr_tail(enc_child.child.stderr.take());
-
-    let mut at = f_start;
-    let mut written = 0;
-    let mut stats = PipelineStats::default();
-    while at < f_end {
-        crate::util::check_cancel_flag(cancel)?;
-        let section = repair.prepared.section(at);
-        let last = section.last.min(f_end);
-        let searches = Searches::new(repair.options, repair.selected, section.offset, section.end);
-        let plan = if !searches.options.remove_timestamp
-            && searches.options.guides.is_empty()
-            && repair.selected.iter().all(|d| d.manual)
-        {
-            Arc::new(overlays::Plan::empty((w, h)))
-        } else {
-            repair.prepared.fit(section, &searches.options, cancel)?
-        };
-        let policy = Repair::new(
-            section.offset,
-            section.end,
-            &plan.regions,
-            &searches,
-            repair.selected,
-            repair.methods,
-            repair.tracked,
-            repair.options.smooth,
-        );
-        let range = (if at == f_start { dec_start_frame } else { at })..(if last == f_end {
-            dec_end
-        } else {
-            last
-        });
-        match overlays::process(
-            &mut dec_out,
-            &mut enc_in,
-            &plan,
-            fps,
-            Some(policy),
-            repair.threads,
-            range,
-            at..last,
-        ) {
-            Ok((count, part)) => {
-                written += count;
-                stats.add(&part);
-            }
-            Err(_) if is_cancelled(cancel) => return Err("cancelled".into()),
-            Err(err) => {
-                dec_child.stop();
-                drop(enc_in);
-                let _ = enc_child.wait();
-                let said = enc_errors.join().unwrap_or_default();
-                if let Some(details) = crate::util::ffmpeg_said(&said) {
-                    return Err(format!("ffmpeg encode failed for chunk frames {f_start}..{f_end}: {details} ({err})"));
-                }
-                return Err(err);
-            }
+    let what = format!("chunk frames {f_start}..{f_end}");
+    let (written, stats) = through_frames(dec, enc, &what, cancel, |mut dec_out, mut enc_in| {
+        let mut at = f_start;
+        let mut written = 0;
+        let mut stats = PipelineStats::default();
+        while at < f_end {
+            crate::util::check_cancel_flag(cancel)?;
+            let section = repair.prepared.section(at);
+            let last = section.last.min(f_end);
+            let searches =
+                Searches::new(repair.options, repair.selected, section.offset, section.end);
+            let plan = if !searches.options.remove_timestamp
+                && searches.options.guides.is_empty()
+                && repair.selected.iter().all(|d| d.manual)
+            {
+                Arc::new(overlays::Plan::empty((w, h)))
+            } else {
+                repair.prepared.fit(section, &searches.options, cancel)?
+            };
+            let policy = Repair::new(
+                section.offset,
+                section.end,
+                &plan.regions,
+                &searches,
+                repair.selected,
+                repair.methods,
+                repair.tracked,
+                repair.options.smooth,
+            );
+            let range = (if at == f_start { dec_start_frame } else { at })..(if last == f_end {
+                dec_end
+            } else {
+                last
+            });
+            let (count, part) = overlays::process(
+                &mut dec_out,
+                &mut enc_in,
+                &plan,
+                fps,
+                Some(policy),
+                repair.threads,
+                range,
+                at..last,
+            )?;
+            written += count;
+            stats.add(&part);
+            at = last;
         }
-        at = last;
-    }
-    drop(enc_in);
-    drop(dec_out);
-    let dec_status = dec_child.wait().map_err(|e| format!("decoder wait: {e}"))?;
-    let enc_status = enc_child.wait().map_err(|e| format!("encoder wait: {e}"))?;
-    crate::util::check_cancel_flag(cancel)?;
-    if !dec_status.success() || written != target_frames {
+        Ok((written, stats))
+    })?;
+    if written != target_frames {
         return Err(format!(
-            "ffmpeg decode failed for chunk frames {f_start}..{f_end} (written {written}): {}",
-            dec_errors.join().unwrap_or_default()
-        ));
-    }
-    if !enc_status.success() {
-        return Err(format!(
-            "ffmpeg encode failed for chunk frames {f_start}..{f_end}: {}",
-            enc_errors.join().unwrap_or_default()
+            "ffmpeg decode failed for {what} (written {written})"
         ));
     }
     if !valid_chunk(tmp_guard.path(), target_frames) {
@@ -1699,59 +1756,31 @@ fn concat_chunks_with_audio(
     std::fs::write(list_guard.path(), &list).map_err(|e| format!("write concat list: {e}"))?;
 
     let mut tmp_out = TempFileGuard::new(unique_tmp_path(output, "clean.tmp.mp4"));
-    let mut cmd = crate::util::ffmpeg_command();
-    cmd.args([
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        "concat",
-        "-safe",
-        "0",
-        "-i",
-    ])
-    .arg(list_guard.path())
-    .args([
-        "-t",
-        &format!("{:.9}", clock.total_frames as f64 / clock.fps + 0.100),
-    ])
-    .arg("-i")
-    .arg(original)
-    .args([
-        "-map",
-        "0:v:0",
-        "-map",
-        "1:a?",
-        "-c:v",
-        "copy",
-        "-tag:v",
-        "hvc1",
-        "-c:a",
-        "copy",
-        "-movflags",
-        "+faststart",
-    ])
-    .arg(tmp_out.path())
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped());
-
-    let mut child = crate::util::Watched::new(
-        cmd.spawn()
-            .map_err(|e| format!("concat chunks spawn failed: {e}"))?,
-    );
-    let errors = stderr_tail(child.child.stderr.take());
-    let status = child
-        .wait()
-        .map_err(|e| format!("concat chunks failed: {e}"))?;
-    crate::util::check_cancel_flag(cancel)?;
-    if !status.success() {
-        return Err(format!(
-            "concat chunks failed: {}",
-            errors.join().unwrap_or_default()
-        ));
-    }
+    let mut cmd = output_command();
+    cmd.args(["-f", "concat", "-safe", "0", "-i"])
+        .arg(list_guard.path())
+        .args([
+            "-t",
+            &format!("{:.9}", clock.total_frames as f64 / clock.fps + 0.100),
+        ])
+        .arg("-i")
+        .arg(original)
+        .args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a?",
+            "-c:v",
+            "copy",
+            "-tag:v",
+            "hvc1",
+            "-c:a",
+            "copy",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(tmp_out.path());
+    write_file(cmd, "concat chunks", cancel)?;
     let total_frames = clock.total_frames;
     if !valid_chunk(tmp_out.path(), total_frames) {
         return Err(format!(
@@ -1837,12 +1866,8 @@ fn build_chunk_encoder_cmd(
     enc: ChunkEncoder,
     frame_tags: &str,
 ) -> std::process::Command {
-    let mut cmd = crate::util::ffmpeg_command();
+    let mut cmd = output_command();
     cmd.args([
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
         "-f",
         "rawvideo",
         "-pix_fmt",
@@ -1869,10 +1894,7 @@ fn build_chunk_encoder_cmd(
             "-f",
             "mp4",
         ])
-        .arg(out_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .arg(out_path);
     cmd
 }
 
@@ -2207,6 +2229,26 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn a_file_encode_checks_stop_before_launch_and_keeps_the_last_error() {
+        let flag = AtomicBool::new(true);
+        let run = || {
+            let mut cmd = crate::util::quiet_ffmpeg();
+            cmd.arg("-invalid_option_for_edit");
+            write_file(cmd, "test encode", Some(&flag)).unwrap_err()
+        };
+        assert_eq!(run(), "cancelled");
+        flag.store(false, Ordering::Release);
+        let message = run();
+        assert!(message.starts_with("test encode failed: "), "{message}");
+        assert!(message.contains("invalid_option_for_edit"), "{message}");
+        let mut bytes = vec![b'a'; 256 * 1024];
+        bytes.extend(b"last");
+        let end = stderr_tail(Some(bytes.as_slice()));
+        assert_eq!(end.len(), 1024);
+        assert!(end.ends_with("last"));
+    }
+
     #[test]
     fn cpu_device_picks_sw_x265_by_default() {
         let enc = pick_encoder(None, ComputeDevice::Cpu).unwrap();

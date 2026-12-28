@@ -6,11 +6,10 @@
 //! segmenter or imprecise boundary falls back to independent encodes.
 
 use super::{
-    hw_decode_args, is_cancelled, is_cuda_oom, stderr_tail, unique_tmp_path, valid_chunk,
-    ChunkEncoder, PlannedChunk, TempFileGuard, TRACK_TIMESCALE,
+    hw_decode_args, is_cancelled, is_cuda_oom, unique_tmp_path, valid_chunk, ChunkEncoder,
+    PlannedChunk, TempFileGuard, TRACK_TIMESCALE,
 };
 use std::path::Path;
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) struct Encoder<'a> {
@@ -91,15 +90,9 @@ impl Encoder<'_> {
         let multiple = chunks.len() > 1;
         let fps = self.fps;
         let c_start = first.f_start as f64 / fps;
-        let (w, h) = self.size;
-        let vf = if self.exact_src_size {
-            format!("fps={fps:.6}")
-        } else {
-            format!("fps={fps:.6},scale={w}:{h}")
-        };
+        let vf = super::chunk_filter(fps, self.size, self.exact_src_size);
         let cuda_direct = hw_dec && self.can_pass_cuda;
-        let mut cmd = crate::util::ffmpeg_command();
-        cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
+        let mut cmd = super::output_command();
         if cuda_direct {
             cmd.args(["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]);
         } else {
@@ -163,24 +156,7 @@ impl Encoder<'_> {
                 .arg(&tmp);
             files.push(TempFileGuard::new(tmp));
         }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        let mut child = crate::util::Watched::new(
-            cmd.spawn()
-                .map_err(|e| format!("untouched chunk encode spawn failed: {e}"))?,
-        );
-        let errors = stderr_tail(child.child.stderr.take());
-        let status = child
-            .wait()
-            .map_err(|e| format!("untouched chunk encode failed: {e}"))?;
-        crate::util::check_cancel_flag(self.cancel)?;
-        if !status.success() {
-            return Err(format!(
-                "untouched chunk encode failed: {}",
-                errors.join().unwrap_or_default()
-            ));
-        }
+        super::write_file(cmd, "untouched chunk encode", self.cancel)?;
         for (part, c) in files.iter().zip(chunks) {
             let ok = if multiple {
                 valid_segment(part.path(), frames, fps)

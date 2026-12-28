@@ -4,8 +4,8 @@
 //! The optional smaller video is for Astra's overview. Frame checks and the
 //! output always come from the full-size excerpt.
 
-use super::{run_with_cancel, stderr_tail, stream_nv12_sampled, Detection, EncoderProfile};
-use crate::util::{check_cancel, ffmpeg_said, quiet_ffmpeg, watched_output, Watched};
+use super::{run_with_cancel, stream_nv12_sampled, Detection, EncoderProfile};
+use crate::util::{check_cancel, ffmpeg_said, quiet_ffmpeg, watched_output};
 use edit_clean::fixed::Brush;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -280,24 +280,19 @@ pub(super) fn render_pipe(
     };
     encode(cancel, |profile| {
         let mut dec = quiet_ffmpeg();
-        dec.args(["-nostdin", "-i"])
-            .arg(input)
-            .args([
-                "-map",
-                "0:v:0",
-                "-vf",
-                &format!("crop={w}:{h}:{x}:{y}"),
-                "-fps_mode",
-                "passthrough",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "nv12",
-                "pipe:1",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        dec.args(["-nostdin", "-i"]).arg(input).args([
+            "-map",
+            "0:v:0",
+            "-vf",
+            &format!("crop={w}:{h}:{x}:{y}"),
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "nv12",
+            "pipe:1",
+        ]);
         let mut enc = quiet_ffmpeg();
         enc.args(["-nostdin", "-y", "-i"]).arg(input).args([
             "-f",
@@ -320,37 +315,10 @@ pub(super) fn render_pipe(
             "copy",
         ]);
         codec(&mut enc, profile);
-        enc.arg(output)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        let mut decoder = Watched::new(dec.spawn().map_err(|e| e.to_string())?);
-        let mut encoder = Watched::new(enc.spawn().map_err(|e| e.to_string())?);
-        let frames = decoder
-            .child
-            .stdout
-            .take()
-            .ok_or("Missing preview decoder")?;
-        let pipe = encoder
-            .child
-            .stdin
-            .take()
-            .ok_or("Missing preview encoder")?;
-        let dec_err = stderr_tail(decoder.child.stderr.take());
-        let enc_err = stderr_tail(encoder.child.stderr.take());
-        let written = process(frames, pipe)?;
-        let decoded = decoder.wait().map_err(|e| e.to_string())?;
-        let encoded = encoder.wait().map_err(|e| e.to_string())?;
+        enc.arg(output);
+        let written =
+            super::through_frames(dec, enc, "watermark preview", Some(cancel), &mut process)?;
         check_cancel()?;
-        if !decoded.success() || !encoded.success() {
-            let error = format!(
-                "{}\n{}",
-                dec_err.join().unwrap_or_default(),
-                enc_err.join().unwrap_or_default()
-            );
-            return Err(ffmpeg_said(&error)
-                .unwrap_or_else(|| "The watermark preview could not be encoded".into()));
-        }
         if written == 0
             || info.nb_frames.is_some_and(|n| n != written)
             || picture(output)?.nb_frames != Some(written)

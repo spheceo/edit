@@ -3,23 +3,19 @@
 // link we'll add it, if not then we just go on without it and dont want it to block us"): the script is worked on
 // meanwhile, and the top bar's cloud says what's gone and takes a link to the same video.
 import { act } from "react";
-import { createRoot, type Root } from "react-dom/client";
+import { mountEditor, quietApi } from "./editor-fixture";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Archive } from "@edit/types/script";
 import { missingFootage } from "../clips";
 import type { Script } from "../types";
 
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-delete (Element.prototype as { animate?: unknown }).animate;
-
 const bring = vi.fn<(id: string, links?: Record<string, string>) => Promise<unknown>>(async () => ({}));
 let fresh: Script;
 
 vi.mock("../api", async (original) => {
   const real = await original<typeof import("../api")>();
-  const quiet = Object.fromEntries(Object.entries(real).map(([name, value]) => [name, typeof value === "function" ? () => new Promise(() => {}) : value]));
-  return { ...quiet, message: real.message, previewSrc: real.previewSrc, onReviews: () => () => {}, getScript: async () => fresh, bringScriptFootage: (id: string, links?: Record<string, string>) => bring(id, links) };
+  return { ...quietApi(real), getScript: async () => fresh, bringScriptFootage: (id: string, links?: Record<string, string>) => bring(id, links) };
 });
 
 const { Editor } = await import("../editor");
@@ -51,19 +47,9 @@ const script = (over: Archive): Script =>
     archive: over,
   }) as unknown as Script;
 
-let root: Root | null = null;
-const show = (over: Archive, onChange: (next: Script) => void = () => {}) => {
-  const container = document.createElement("div");
-  document.body.append(container);
-  root = createRoot(container);
-  act(() => root!.render(<Editor script={script(over)} onChange={onChange} onBack={() => {}} />));
-};
-afterEach(() => {
-  act(() => root?.unmount());
-  root = null;
-  document.body.innerHTML = "";
-  vi.clearAllMocks();
-});
+const show = (over: Archive, onChange: (next: Script) => void = () => {}) =>
+  mountEditor(<Editor script={script(over)} onChange={onChange} onBack={() => {}} />);
+afterEach(() => vi.clearAllMocks());
 const button = (name: string) => [...document.querySelectorAll("button")].find((one) => one.textContent?.trim() === name);
 
 describe("a script's archived footage", () => {

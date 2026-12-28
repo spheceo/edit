@@ -1,21 +1,17 @@
 // @vitest-environment happy-dom
 // script mode's chat keeps what was typed when the message can't go (the server restarting or out of reach).
 import { act } from "react";
-import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mountEditor, quietApi } from "./editor-fixture";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Script } from "../types";
-
-// happy-dom's Web Animations reject when cancelled; motion animates by itself without them.
-delete (Element.prototype as { animate?: unknown }).animate;
 
 const startBuild = vi.fn<(id: string, note: string) => Promise<{ startedAt: number }>>();
 
 // Every read the page makes answers nothing; starting a build is what each case decides.
 vi.mock("../api", async (original) => {
   const real = await original<typeof import("../api")>();
-  const quiet = Object.fromEntries(Object.entries(real).map(([name, value]) => [name, typeof value === "function" ? () => new Promise(() => {}) : value]));
-  return { ...quiet, message: real.message, previewSrc: real.previewSrc, onReviews: () => () => {}, startBuild: (id: string, note: string) => startBuild(id, note) };
+  return { ...quietApi(real), startBuild: (id: string, note: string) => startBuild(id, note) };
 });
 
 const { Editor } = await import("../editor");
@@ -39,15 +35,7 @@ const script = {
   createdAt: 1,
 } as unknown as Script;
 
-let root: Root;
-
-function mount() {
-  const container = document.createElement("div");
-  document.body.append(container);
-  root = createRoot(container);
-  act(() => root.render(<Editor script={script} onChange={() => {}} onBack={() => {}} />));
-  return container;
-}
+const mount = () => mountEditor(<Editor script={script} onChange={() => {}} onBack={() => {}} />);
 
 const box = (container: HTMLElement) => container.querySelector<HTMLElement>('[role="textbox"]')!;
 
@@ -69,16 +57,7 @@ async function send(field: HTMLElement) {
 
 describe("script mode's chat", () => {
   beforeEach(() => {
-    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-    localStorage.clear();
-    // Nothing else the page asks Edit's server answers.
-    vi.stubGlobal("fetch", () => new Promise(() => {}));
     startBuild.mockReset();
-  });
-  afterEach(() => {
-    act(() => root.unmount());
-    document.body.replaceChildren();
-    vi.unstubAllGlobals();
   });
 
   it("puts the words back in the box when the build couldn't start", async () => {

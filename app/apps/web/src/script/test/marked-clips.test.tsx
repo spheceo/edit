@@ -3,14 +3,11 @@
 // inside of a script and say, 'Cut this down,' or 'Remove this'… It's pretty frustrating that you have to describe where
 // you want a clip changed").
 import { act } from "react";
-import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mountEditor, quietApi } from "./editor-fixture";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Focus } from "@edit/types/script";
 import type { Script } from "../types";
-
-// happy-dom's Web Animations reject when cancelled; motion animates by itself without them.
-delete (Element.prototype as { animate?: unknown }).animate;
 
 const startRevision = vi.fn<(id: string, request: string, focus: Focus) => Promise<{ startedAt: number }>>();
 const saveClips = vi.fn<(id: string, revision: number, clips: Script["clips"]) => Promise<Script>>();
@@ -18,12 +15,8 @@ const saveClips = vi.fn<(id: string, revision: number, clips: Script["clips"]) =
 // Every read the page makes answers nothing; a revision and a save are what each case looks at.
 vi.mock("../api", async (original) => {
   const real = await original<typeof import("../api")>();
-  const quiet = Object.fromEntries(Object.entries(real).map(([name, value]) => [name, typeof value === "function" ? () => new Promise(() => {}) : value]));
   return {
-    ...quiet,
-    message: real.message,
-    previewSrc: real.previewSrc,
-    onReviews: () => () => {},
+    ...quietApi(real),
     startRevision: (id: string, request: string, focus: Focus) => startRevision(id, request, focus),
     saveClips: (id: string, revision: number, clips: Script["clips"]) => saveClips(id, revision, clips),
   };
@@ -57,22 +50,12 @@ const script = {
   createdAt: 1,
 } as unknown as Script;
 
-let root: Root;
-
-function mount() {
-  const container = document.createElement("div");
-  document.body.append(container);
-  root = createRoot(container);
-  act(() =>
-    root.render(
-      <>
-        <Editor script={script} onChange={() => {}} onBack={() => {}} />
-        <ContextMenuHost />
-      </>,
-    ),
-  );
-  return container;
-}
+const mount = () => mountEditor(
+  <>
+    <Editor script={script} onChange={() => {}} onBack={() => {}} />
+    <ContextMenuHost />
+  </>,
+);
 
 const box = (container: HTMLElement) => container.querySelector<HTMLElement>('[role="textbox"][aria-label="Message the agent"]')!;
 const timestamp = (container: HTMLElement, id: string) => container.querySelector<HTMLElement>(`[data-range="${id}"] button`)!;
@@ -115,19 +98,11 @@ function menu(node: HTMLElement, item: string) {
 
 describe("Marked clips", () => {
   beforeEach(() => {
-    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-    localStorage.clear();
     localStorage.setItem("script.view.footage", "script");
-    vi.stubGlobal("fetch", () => new Promise(() => {}));
     startRevision.mockReset();
     startRevision.mockResolvedValue({ startedAt: Date.now() });
     saveClips.mockReset();
     saveClips.mockImplementation(async (_id, revision, clips) => ({ ...script, clips, revision: revision + 1 }));
-  });
-  afterEach(() => {
-    act(() => root.unmount());
-    document.body.replaceChildren();
-    vi.unstubAllGlobals();
   });
 
   it("a click marks a clip, ⇧ or ⌘ marks more, and the message is about exactly those", async () => {

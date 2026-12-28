@@ -3,13 +3,10 @@
 // that I'm like, 'Okay, I just want to quickly add that'"): + (or a paste, or a drop) holds it here, and sending puts
 // it up to the script and names it in the message, so the server adds it to the footage before revising or building.
 import { act } from "react";
-import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mountEditor, quietApi } from "./editor-fixture";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Script } from "../types";
-
-// happy-dom's Web Animations reject when cancelled; motion animates by itself without them.
-delete (Element.prototype as { animate?: unknown }).animate;
 
 const startBuild = vi.fn<(id: string, note: string, kind?: string, files?: string[]) => Promise<{ startedAt: number }>>();
 const startRevision = vi.fn<(id: string, request: string, focus: unknown, files?: string[]) => Promise<{ startedAt: number }>>();
@@ -18,12 +15,8 @@ const uploaded: string[] = [];
 // Every read the page makes answers nothing; an upload lands as the server answers one.
 vi.mock("../api", async (original) => {
   const real = await original<typeof import("../api")>();
-  const quiet = Object.fromEntries(Object.entries(real).map(([name, value]) => [name, typeof value === "function" ? () => new Promise(() => {}) : value]));
   return {
-    ...quiet,
-    message: real.message,
-    previewSrc: real.previewSrc,
-    onReviews: () => () => {},
+    ...quietApi(real),
     footageOnly: real.footageOnly,
     uploadsOf: real.uploadsOf,
     footageUploader: (id: string) => async (file: File, progress: (loaded: number) => void) => {
@@ -58,15 +51,7 @@ const base = {
 } as unknown as Script;
 const built = { ...base, clips: [{ id: "c0", kind: "cut-in", startMs: 0, endMs: 0, narration: "It began." }, { id: "c1", startMs: 0, endMs: 500 }] } as unknown as Script;
 
-let root: Root;
-
-function mount(script: Script) {
-  const container = document.createElement("div");
-  document.body.append(container);
-  root = createRoot(container);
-  act(() => root.render(<Editor script={script} onChange={() => {}} onBack={() => {}} />));
-  return container;
-}
+const mount = (script: Script) => mountEditor(<Editor script={script} onChange={() => {}} onBack={() => {}} />);
 
 const box = (container: HTMLElement) => container.querySelector<HTMLElement>('[role="textbox"]')!;
 
@@ -97,17 +82,9 @@ async function send(field: HTMLElement) {
 
 describe("Script mode's composer", () => {
   beforeEach(() => {
-    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-    localStorage.clear();
-    vi.stubGlobal("fetch", () => new Promise(() => {}));
     startBuild.mockReset().mockResolvedValue({ startedAt: Date.now() });
     startRevision.mockReset().mockResolvedValue({ startedAt: Date.now() });
     uploaded.length = 0;
-  });
-  afterEach(() => {
-    act(() => root.unmount());
-    document.body.replaceChildren();
-    vi.unstubAllGlobals();
   });
 
   it("offers + for files, puts a clip up to the script as it's sent, and the revision carries it", async () => {

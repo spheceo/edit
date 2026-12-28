@@ -17,22 +17,6 @@ use crate::team_docs::now;
 
 type Obj = Map<String, Value>;
 
-fn number(
-    value: Option<&Value>,
-    fallback: f64,
-    low: f64,
-    high: f64,
-    what: &str,
-) -> Result<f64, String> {
-    match value {
-        None | Some(Value::Null) => Ok(fallback),
-        Some(value) => match value.as_f64() {
-            Some(found) if found.is_finite() => Ok(found.clamp(low, high)),
-            _ => Err(format!("{what} must be a number.")),
-        },
-    }
-}
-
 fn color(value: Option<&Value>, fallback: &str, what: &str) -> Result<String, String> {
     match value {
         None | Some(Value::Null) => Ok(fallback.to_owned()),
@@ -54,266 +38,213 @@ fn put(out: &mut Obj, key: &str, value: Value) {
     out.insert(key.to_owned(), value);
 }
 
-/// An object given for a part, else what it was: None takes it off (null, or false where that means none).
-enum Given<'a> {
-    Kept,
-    Off,
-    On,
-    Set(&'a Obj),
+/// Apply edits over the saved values. A missing field keeps its value. A
+/// numeric null uses the fallback, and a null on a whole part removes it.
+struct Change<'a> {
+    given: &'a Obj,
+    before: Option<&'a Obj>,
 }
 
-fn given_of<'a>(value: Option<&'a Value>, falsy_off: bool) -> Result<Given<'a>, ()> {
-    match value {
-        None => Ok(Given::Kept),
-        Some(Value::Null) => Ok(Given::Off),
-        Some(Value::Bool(false)) if falsy_off => Ok(Given::Off),
-        Some(Value::Bool(true)) => Ok(Given::On),
-        Some(Value::Object(object)) => Ok(Given::Set(object)),
-        Some(_) => Err(()),
-    }
+#[derive(Clone, Copy)]
+enum Part {
+    Adjust,
+    Shadow,
+    Box,
+    Stroke,
+    Mask,
 }
 
-fn adjust_of(given: Option<&Value>, before: Option<&Obj>) -> Result<Option<Obj>, String> {
-    const SAID: &str = "adjust is an object: exposure in stops (-5…+5), contrast, saturation, vibrance, warmth, shadows, highlights (-100…100), vignette, sharpen (0…100).";
-    let given = match given {
-        None => return Ok(before.cloned()),
-        Some(Value::Null) => return Ok(None),
-        Some(Value::Object(given)) => given,
-        Some(_) => return Err(SAID.to_owned()),
-    };
-    let mut out = Obj::new();
-    for key in ADJUST_KEYS {
-        // Exposure is in stops, as Camera Raw's (-5…+5); the rest are -100…100 (vignette and sharpen 0…100).
-        let (low, high) = match key {
-            "exposure" => (-5.0, 5.0),
-            "vignette" | "sharpen" => (0.0, 100.0),
-            _ => (-100.0, 100.0),
-        };
-        let base = before
-            .and_then(|one| one.get(key))
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        put(
-            &mut out,
-            key,
-            num(number(
-                given.get(key),
-                base,
-                low,
-                high,
-                &format!("adjust.{key}"),
-            )?),
-        );
-    }
-    Ok(Some(out))
-}
-
-fn shadow_of(given: Option<&Value>, before: Option<&Obj>) -> Result<Option<Obj>, String> {
-    const SAID: &str = "shadow is an object: color, opacity (0…100), angle (degrees), distance (px), spread (0…100), size (px); or null for none.";
-    let base = before.cloned().unwrap_or_else(house_shadow);
-    let given = match given_of(given, true).map_err(|()| SAID.to_owned())? {
-        Given::Kept => return Ok(before.cloned()),
-        Given::Off => return Ok(None),
-        Given::On => return Ok(Some(base)),
-        Given::Set(given) => given,
-    };
-    let base_value = Value::Object(base);
-    let mut out = Obj::new();
-    put(
-        &mut out,
-        "color",
-        json!(color(
-            given.get("color"),
-            base_value.string("color").unwrap_or("#000000"),
-            "shadow.color"
-        )?),
-    );
-    for (key, low, high) in [
-        ("opacity", 0.0, 100.0),
-        ("angle", -360.0, 360.0),
-        ("distance", 0.0, 200.0),
-        ("spread", 0.0, 100.0),
-        ("size", 0.0, 250.0),
-    ] {
-        let fallback = base_value.number_or_zero(key);
-        put(
-            &mut out,
-            key,
-            num(number(
-                given.get(key),
-                fallback,
-                low,
-                high,
-                &format!("shadow.{key}"),
-            )?),
-        );
-    }
-    Ok(Some(out))
-}
-
-fn box_of(given: Option<&Value>, before: Option<&Obj>) -> Result<Option<Obj>, String> {
-    const SAID: &str =
-        "box is an object: color, opacity (0…100), padX, padY, radius (px); or null for none.";
-    let base = before.cloned().unwrap_or_else(|| {
-        let mut base = Obj::new();
-        put(&mut base, "color", json!("#000000"));
-        put(&mut base, "opacity", json!(100));
-        put(&mut base, "padX", json!(22));
-        put(&mut base, "padY", json!(10));
-        put(&mut base, "radius", json!(0));
-        base
-    });
-    let given = match given_of(given, true).map_err(|()| SAID.to_owned())? {
-        Given::Kept => return Ok(before.cloned()),
-        Given::Off => return Ok(None),
-        Given::On => return Ok(Some(base)),
-        Given::Set(given) => given,
-    };
-    let base_value = Value::Object(base);
-    let mut out = Obj::new();
-    put(
-        &mut out,
-        "color",
-        json!(color(
-            given.get("color"),
-            base_value.string("color").unwrap_or("#000000"),
-            "box.color"
-        )?),
-    );
-    for (key, high) in [
-        ("opacity", 100.0),
-        ("padX", 200.0),
-        ("padY", 200.0),
-        ("radius", 200.0),
-    ] {
-        let fallback = base_value.number_or_zero(key);
-        put(
-            &mut out,
-            key,
-            num(number(
-                given.get(key),
-                fallback,
-                0.0,
-                high,
-                &format!("box.{key}"),
-            )?),
-        );
-    }
-    Ok(Some(out))
-}
-
-fn stroke_of(given: Option<&Value>, before: Option<&Obj>) -> Result<Option<Obj>, String> {
-    const SAID: &str = "stroke is an object: color, width (px); or null for none.";
-    let given = match given {
-        None => return Ok(before.cloned()),
-        Some(Value::Null | Value::Bool(false)) => return Ok(None),
-        Some(Value::Object(given)) => given,
-        Some(_) => return Err(SAID.to_owned()),
-    };
-    let base_color = before
-        .and_then(|one| one.get("color"))
-        .and_then(Value::as_str)
-        .unwrap_or("#000000");
-    let base_width = before
-        .and_then(|one| one.get("width"))
-        .and_then(Value::as_f64)
-        .unwrap_or(4.0);
-    let mut out = Obj::new();
-    put(
-        &mut out,
-        "color",
-        json!(color(given.get("color"), base_color, "stroke.color")?),
-    );
-    put(
-        &mut out,
-        "width",
-        num(number(
-            given.get("width"),
-            base_width,
-            0.0,
-            60.0,
-            "stroke.width",
-        )?),
-    );
-    Ok(Some(out))
-}
-
-/// An oval mask as given (null takes it off), else as it was.
-fn mask_of(given: Option<&Value>, was: Option<&Obj>) -> Result<Option<Obj>, String> {
-    let raw = match given {
-        Some(Value::Null) => return Ok(None),
-        None => return Ok(was.cloned()),
-        Some(Value::Object(raw)) => raw,
-        Some(_) => {
-            return Err("mask is {x, y, width, height, feather} in canvas px, or null.".to_owned())
+impl Change<'_> {
+    fn value(&self, key: &str, default: f64, low: f64, high: f64) -> Result<f64, String> {
+        match self.given.get(key) {
+            None | Some(Value::Null) => Ok(self
+                .before
+                .and_then(|was| was.number(key))
+                .unwrap_or(default)),
+            Some(value) => value
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .map(|n| n.clamp(low, high))
+                .ok_or_else(|| format!("{key} must be a number.")),
         }
-    };
-    let before = |key: &str, fallback: f64| {
-        was.and_then(|one| one.get(key))
-            .and_then(Value::as_f64)
-            .unwrap_or(fallback)
-    };
-    let mut out = Obj::new();
-    put(
-        &mut out,
-        "x",
-        num(number(
-            raw.get("x"),
-            before("x", 0.0),
-            -WIDTH,
-            WIDTH * 2.0,
-            "mask x",
-        )?),
-    );
-    put(
-        &mut out,
-        "y",
-        num(number(
-            raw.get("y"),
-            before("y", 0.0),
-            -HEIGHT,
-            HEIGHT * 2.0,
-            "mask y",
-        )?),
-    );
-    put(
-        &mut out,
-        "width",
-        num(number(
-            raw.get("width"),
-            before("width", WIDTH),
-            8.0,
-            WIDTH * 3.0,
-            "mask width",
-        )?),
-    );
-    put(
-        &mut out,
-        "height",
-        num(number(
-            raw.get("height"),
-            before("height", HEIGHT),
-            8.0,
-            HEIGHT * 3.0,
-            "mask height",
-        )?),
-    );
-    put(
-        &mut out,
-        "feather",
-        num(number(
-            raw.get("feather"),
-            before("feather", 40.0),
-            0.0,
-            400.0,
-            "mask feather",
-        )?),
-    );
-    Ok(Some(out))
+    }
+
+    /// Each property is (name, default, minimum, maximum). Only newly supplied
+    /// numbers are clamped, leaving existing projects untouched.
+    fn numbers(
+        &self,
+        out: &mut Obj,
+        prefix: &str,
+        properties: &[(&str, f64, f64, f64)],
+    ) -> Result<(), String> {
+        for &(key, default, low, high) in properties {
+            let value = self
+                .value(key, default, low, high)
+                .map_err(|e| format!("{prefix}{e}"))?;
+            put(out, key, num(value));
+        }
+        Ok(())
+    }
+
+    fn optional(
+        &self,
+        out: &mut Obj,
+        key: &str,
+        default: f64,
+        low: f64,
+        high: f64,
+    ) -> Result<(), String> {
+        let value = self.value(key, default, low, high)?;
+        if value != default {
+            put(out, key, num(value));
+        }
+        Ok(())
+    }
+
+    fn flag(&self, out: &mut Obj, key: &str) {
+        if self
+            .given
+            .boolean(key)
+            .or_else(|| self.before.and_then(|was| was.boolean(key)))
+            == Some(true)
+        {
+            put(out, key, json!(true));
+        }
+    }
+
+    fn label(&self, key: &str) -> Option<String> {
+        self.given
+            .string(key)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(60).collect())
+            .or_else(|| self.before.and_then(|was| was.owned_string(key)))
+    }
+
+    fn choice(
+        &self,
+        key: &str,
+        choices: &[&str],
+        fallback: &str,
+        error: &str,
+    ) -> Result<String, String> {
+        let value = match self.given.get(key) {
+            None | Some(Value::Null) => self
+                .before
+                .and_then(|was| was.string(key))
+                .unwrap_or(fallback),
+            Some(Value::String(s)) => s,
+            _ => return Err(error.to_owned()),
+        };
+        if !choices.contains(&value) {
+            return Err(error.to_owned());
+        }
+        Ok(value.to_owned())
+    }
+
+    fn part(&self, part: Part) -> Result<Option<Obj>, String> {
+        use Part::*;
+        let (key, message) = match part {
+            Adjust => ("adjust", "adjust is an object: exposure in stops (-5…+5), contrast, saturation, vibrance, warmth, shadows, highlights (-100…100), vignette, sharpen (0…100)."),
+            Shadow => ("shadow", "shadow is an object: color, opacity (0…100), angle (degrees), distance (px), spread (0…100), size (px); or null for none."),
+            Box => ("box", "box is an object: color, opacity (0…100), padX, padY, radius (px); or null for none."),
+            Stroke => ("stroke", "stroke is an object: color, width (px); or null for none."),
+            Mask => ("mask", "mask is {x, y, width, height, feather} in canvas px, or null."),
+        };
+        let was = self.before.and_then(|layer| layer.object(key));
+        let initial = || match part {
+            Shadow => house_shadow(),
+            Box => Obj::from_iter([
+                ("color".into(), json!("#000000")),
+                ("opacity".into(), json!(100)),
+                ("padX".into(), json!(22)),
+                ("padY".into(), json!(10)),
+                ("radius".into(), json!(0)),
+            ]),
+            _ => Obj::new(),
+        };
+        let given = match self.given.get(key) {
+            None => return Ok(was.cloned()),
+            Some(Value::Null) => return Ok(None),
+            Some(Value::Bool(false)) if matches!(part, Shadow | Box | Stroke) => return Ok(None),
+            Some(Value::Bool(true)) if matches!(part, Shadow | Box) => {
+                return Ok(Some(was.cloned().unwrap_or_else(initial)))
+            }
+            Some(Value::Object(fields)) => fields,
+            _ => return Err(message.to_owned()),
+        };
+        let defaults;
+        let base = match was {
+            Some(was) => was,
+            None => {
+                defaults = initial();
+                &defaults
+            }
+        };
+        let patch = Change {
+            given,
+            before: Some(base),
+        };
+        let mut out = Obj::new();
+        if matches!(part, Shadow | Box | Stroke) {
+            let ink = color(
+                given.get("color"),
+                base.string("color").unwrap_or("#000000"),
+                &format!("{key}.color"),
+            )?;
+            put(&mut out, "color", Value::String(ink));
+        }
+        match part {
+            Shadow => patch.numbers(
+                &mut out,
+                "shadow.",
+                &[
+                    ("opacity", 0.0, 0.0, 100.0),
+                    ("angle", 0.0, -360.0, 360.0),
+                    ("distance", 0.0, 0.0, 200.0),
+                    ("spread", 0.0, 0.0, 100.0),
+                    ("size", 0.0, 0.0, 250.0),
+                ],
+            )?,
+            Box => patch.numbers(
+                &mut out,
+                "box.",
+                &[
+                    ("opacity", 0.0, 0.0, 100.0),
+                    ("padX", 0.0, 0.0, 200.0),
+                    ("padY", 0.0, 0.0, 200.0),
+                    ("radius", 0.0, 0.0, 200.0),
+                ],
+            )?,
+            Stroke => patch.numbers(&mut out, "stroke.", &[("width", 4.0, 0.0, 60.0)])?,
+            Mask => patch.numbers(
+                &mut out,
+                "mask ",
+                &[
+                    ("x", 0.0, -WIDTH, WIDTH * 2.0),
+                    ("y", 0.0, -HEIGHT, HEIGHT * 2.0),
+                    ("width", WIDTH, 8.0, WIDTH * 3.0),
+                    ("height", HEIGHT, 8.0, HEIGHT * 3.0),
+                    ("feather", 40.0, 0.0, 400.0),
+                ],
+            )?,
+            Adjust => {
+                for key in ADJUST_KEYS {
+                    let (low, high) = match key {
+                        "exposure" => (-5.0, 5.0),
+                        "vignette" | "sharpen" => (0.0, 100.0),
+                        _ => (-100.0, 100.0),
+                    };
+                    patch.numbers(&mut out, "adjust.", &[(key, 0.0, low, high)])?;
+                }
+            }
+        }
+        Ok(Some(out))
+    }
 }
 
 fn kind_of(layer: &Value) -> &str {
-    layer.string("kind").unwrap_or("")
+    layer.text("kind")
 }
 
 /// One layer as given, over what it was (`before`, for a change): checked, its leftovers the defaults. `sources`
@@ -323,410 +254,196 @@ pub fn layer_of(
     before: Option<&Value>,
     sources: &HashSet<String>,
 ) -> Result<Value, String> {
-    crate::reject_if(!given.is_object(), "A layer is an object.")?;
+    let input = given.as_object().ok_or("A layer is an object.")?;
+    let change = Change {
+        given: input,
+        before: before.and_then(Value::as_object),
+    };
     let kind = given
         .string("kind")
         .or_else(|| before.map(kind_of))
-        .unwrap_or("")
-        .to_owned();
-    if kind != "image" && kind != "text" {
-        return Err("A layer's kind is \"image\" (a picture or overlay) or \"text\".".to_owned());
-    }
-    if let Some(before) = before {
-        if kind_of(before) != kind {
-            return Err(format!(
-                "Layer {} is {}: remove it and add another instead.",
-                before.string("id").unwrap_or(""),
-                if kind_of(before) == "image" {
-                    "a picture"
-                } else {
-                    "text"
-                }
-            ));
-        }
+        .unwrap_or_default();
+    crate::reject_if(
+        !matches!(kind, "image" | "text"),
+        "A layer's kind is \"image\" (a picture or overlay) or \"text\".",
+    )?;
+    if let Some(was) = before.filter(|was| kind_of(was) != kind) {
+        let what = if kind_of(was) == "image" {
+            "a picture"
+        } else {
+            "text"
+        };
+        return Err(format!(
+            "Layer {} is {what}: remove it and add another instead.",
+            was.text("id")
+        ));
     }
     let id = given
         .string("id")
         .filter(|id| crate::patterns::matches(crate::re!(r"^[\w-]{1,40}$"), id))
-        .map(str::to_owned)
-        .or_else(|| before.and_then(|one| one.string("id")).map(str::to_owned))
-        .unwrap_or_else(short_id);
-    let name = given
-        .string("name")
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(|name| name.chars().take(60).collect::<String>())
-        .or_else(|| before.and_then(|one| one.string("name")).map(str::to_owned));
-    let opacity = number(
-        given.get("opacity"),
-        before
-            .and_then(|one| one.number("opacity"))
-            .unwrap_or(100.0),
-        0.0,
-        100.0,
-        "opacity",
-    )?;
-    let hidden = given
-        .boolean("hidden")
-        .or_else(|| before.and_then(|one| one.boolean("hidden")));
-    let was = |key: &str| before.and_then(|one| one.get(key));
-    let was_f =
-        |key: &str, fallback: f64| before.and_then(|one| one.number(key)).unwrap_or(fallback);
+        .or_else(|| before.and_then(|one| one.string("id")))
+        .map_or_else(short_id, str::to_owned);
+    let name = change.label("name");
     let mut layer = Obj::new();
-    put(&mut layer, "id", json!(id));
+    put(&mut layer, "id", Value::String(id));
     put(&mut layer, "kind", json!(kind));
+    put(
+        &mut layer,
+        "opacity",
+        num(change.value("opacity", 100.0, 0.0, 100.0)?),
+    );
+    change.flag(&mut layer, "hidden");
     if kind == "image" {
         let source = given
             .string("source")
-            .map(|one| one.trim().to_owned())
-            .or_else(|| {
-                before
-                    .and_then(|one| one.string("source"))
-                    .map(str::to_owned)
-            })
+            .map(str::trim)
+            .or_else(|| before.and_then(|was| was.string("source")))
             .unwrap_or_default();
         if source.is_empty() {
             return Err("A picture layer needs its source: one of the thumbnail's images (its id) or a library overlay (asset:<id>).".to_owned());
         }
-        if !sources.contains(&source) {
+        if !sources.contains(source) {
             return Err(format!("There's no picture {source}: use one of the thumbnail's images (by id) or a library overlay (asset:<id>)."));
         }
-        let asset = asset_of(&source).map(str::to_owned);
-        let fit = given
-            .owned_string("fit")
-            .or_else(|| {
-                given
-                    .get("fit")
-                    .filter(|one| !one.is_null())
-                    .map(|one| one.to_string())
-            })
-            .or_else(|| was("fit").and_then(Value::as_str).map(str::to_owned))
-            .unwrap_or_else(|| {
-                if asset.is_some() {
-                    "stretch".to_owned()
-                } else {
-                    "cover".to_owned()
-                }
-            });
-        if !["cover", "contain", "stretch"].contains(&fit.as_str()) {
-            return Err("fit is \"cover\", \"contain\" or \"stretch\".".to_owned());
-        }
+        let asset = asset_of(source);
+        let fit = change.choice(
+            "fit",
+            &["cover", "contain", "stretch"],
+            if asset.is_some() { "stretch" } else { "cover" },
+            r#"fit is "cover", "contain" or "stretch"."#,
+        )?;
         put(
             &mut layer,
             "name",
-            json!(name.unwrap_or_else(|| asset.clone().unwrap_or_else(|| "picture".to_owned()))),
+            json!(name.as_deref().or(asset).unwrap_or("picture")),
         );
-        put(&mut layer, "opacity", num(opacity));
-        if hidden == Some(true) {
-            put(&mut layer, "hidden", json!(true));
-        }
         put(&mut layer, "source", json!(source));
-        put(
+        change.numbers(
             &mut layer,
-            "x",
-            num(number(
-                given.get("x"),
-                was_f("x", 0.0),
-                -WIDTH * 2.0,
-                WIDTH * 3.0,
-                "x",
-            )?),
-        );
-        put(
-            &mut layer,
-            "y",
-            num(number(
-                given.get("y"),
-                was_f("y", 0.0),
-                -HEIGHT * 2.0,
-                HEIGHT * 3.0,
-                "y",
-            )?),
-        );
-        put(
-            &mut layer,
-            "width",
-            num(number(
-                given.get("width"),
-                was_f("width", WIDTH),
-                1.0,
-                WIDTH * 4.0,
-                "width",
-            )?),
-        );
-        put(
-            &mut layer,
-            "height",
-            num(number(
-                given.get("height"),
-                was_f("height", HEIGHT),
-                1.0,
-                HEIGHT * 4.0,
-                "height",
-            )?),
-        );
-        put(&mut layer, "fit", json!(fit));
-        let zoom = number(given.get("zoom"), was_f("zoom", 1.0), 1.0, 8.0, "zoom")?;
-        if zoom != 1.0 {
-            put(&mut layer, "zoom", num(zoom));
-        }
-        let focus_x = number(
-            given.get("focusX"),
-            was_f("focusX", 0.5),
-            0.0,
-            1.0,
-            "focusX",
+            "",
+            &[
+                ("x", 0.0, -WIDTH * 2.0, WIDTH * 3.0),
+                ("y", 0.0, -HEIGHT * 2.0, HEIGHT * 3.0),
+                ("width", WIDTH, 1.0, WIDTH * 4.0),
+                ("height", HEIGHT, 1.0, HEIGHT * 4.0),
+            ],
         )?;
-        let focus_y = number(
-            given.get("focusY"),
-            was_f("focusY", 0.5),
-            0.0,
-            1.0,
-            "focusY",
-        )?;
-        if focus_x != 0.5 {
-            put(&mut layer, "focusX", num(focus_x));
-        }
-        if focus_y != 0.5 {
-            put(&mut layer, "focusY", num(focus_y));
-        }
-        if given
-            .boolean("flip")
-            .or_else(|| before.and_then(|one| one.boolean("flip")))
-            == Some(true)
-        {
-            put(&mut layer, "flip", json!(true));
-        }
-        let rotation = number(
-            given.get("rotation"),
-            was_f("rotation", 0.0),
-            -360.0,
-            360.0,
-            "rotation",
-        )?;
-        if rotation != 0.0 {
-            put(&mut layer, "rotation", num(rotation));
-        }
-        let adjust = adjust_of(
-            given.get("adjust"),
-            before.and_then(|one| one.object("adjust")),
-        )?;
-        if let Some(adjust) =
-            adjust.filter(|adjust| adjust.values().any(|one| one.as_f64() != Some(0.0)))
+        put(&mut layer, "fit", Value::String(fit));
+        change.optional(&mut layer, "zoom", 1.0, 1.0, 8.0)?;
+        change.optional(&mut layer, "focusX", 0.5, 0.0, 1.0)?;
+        change.optional(&mut layer, "focusY", 0.5, 0.0, 1.0)?;
+        change.flag(&mut layer, "flip");
+        change.optional(&mut layer, "rotation", 0.0, -360.0, 360.0)?;
+        if let Some(adjust) = change
+            .part(Part::Adjust)?
+            .filter(|row| row.values().any(|v| v.as_f64() != Some(0.0)))
         {
             put(&mut layer, "adjust", Value::Object(adjust));
         }
-        put_quality(
-            &mut layer,
-            number(
-                given.get("quality"),
-                was_f("quality", 10.0),
-                0.0,
-                10.0,
-                "quality",
-            )?,
-        );
-        if let Some(shadow) = shadow_of(
-            given.get("shadow"),
-            before.and_then(|one| one.object("shadow")),
-        )? {
+        put_quality(&mut layer, change.value("quality", 10.0, 0.0, 10.0)?);
+        if let Some(shadow) = change.part(Part::Shadow)? {
             put(&mut layer, "shadow", Value::Object(shadow));
         }
-        if let Some(mask) = mask_of(given.get("mask"), before.and_then(|one| one.object("mask")))? {
+        if let Some(mask) = change.part(Part::Mask)? {
             put(&mut layer, "mask", Value::Object(mask));
         }
         return Ok(Value::Object(layer));
     }
     let words = given
-        .owned_string("text")
-        .or_else(|| before.and_then(|one| one.string("text")).map(str::to_owned))
+        .string("text")
+        .or_else(|| before.and_then(|was| was.string("text")))
         .unwrap_or_default();
     crate::reject_if(words.trim().is_empty(), "A text layer needs its text.")?;
-    if words.encode_utf16().count() > 300 {
-        return Err("A thumbnail's text is at most 300 characters.".to_owned());
-    }
-    let align = given
-        .owned_string("align")
-        .or_else(|| {
-            given
-                .get("align")
-                .filter(|one| !one.is_null())
-                .map(|one| one.to_string())
-        })
-        .or_else(|| was("align").and_then(Value::as_str).map(str::to_owned))
-        .unwrap_or_else(|| "center".to_owned());
-    if !["left", "center", "right"].contains(&align.as_str()) {
-        return Err("align is \"left\", \"center\" or \"right\".".to_owned());
-    }
-    let boxed = box_of(given.get("box"), before.and_then(|one| one.object("box")))?;
-    // A box is the black-box caption (Avant Garde). No box is white and red (Arabic-font-2013).
-    let font = given
-        .string("font")
-        .map(str::trim)
-        .filter(|font| !font.is_empty())
-        .map(|font| font.chars().take(60).collect::<String>())
-        .or_else(|| before.and_then(|one| one.string("font")).map(str::to_owned))
-        .unwrap_or_else(|| {
-            if boxed.is_some() {
-                BLACK_BOX_FONT
-            } else {
-                WHITE_RED_FONT
-            }
-            .to_owned()
-        });
-    if font.contains(['"', '\\', ';', '{', '}']) {
-        return Err(
-            "font is a font's name (Arabic-font-2013, ITC Avant Garde Gothic, Montserrat)."
-                .to_owned(),
-        );
-    }
+    crate::reject_if(
+        words.encode_utf16().count() > 300,
+        "A thumbnail's text is at most 300 characters.",
+    )?;
+    let align = change.choice(
+        "align",
+        &["left", "center", "right"],
+        "center",
+        r#"align is "left", "center" or "right"."#,
+    )?;
+    let boxed = change.part(Part::Box)?;
+    let default_font = if boxed.is_some() {
+        BLACK_BOX_FONT
+    } else {
+        WHITE_RED_FONT
+    };
+    let font = change
+        .label("font")
+        .unwrap_or_else(|| default_font.to_owned());
+    crate::reject_if(
+        font.contains(['"', '\\', ';', '{', '}']),
+        "font is a font's name (Arabic-font-2013, ITC Avant Garde Gothic, Montserrat).",
+    )?;
     put(
         &mut layer,
         "name",
-        json!(name.unwrap_or_else(|| words.chars().take(30).collect())),
+        Value::String(name.unwrap_or_else(|| words.chars().take(30).collect())),
     );
-    put(&mut layer, "opacity", num(opacity));
-    if hidden == Some(true) {
-        put(&mut layer, "hidden", json!(true));
-    }
     put(&mut layer, "text", json!(words));
-    put(
+    change.numbers(
         &mut layer,
-        "x",
-        num(number(
-            given.get("x"),
-            was_f("x", WIDTH / 2.0),
-            -WIDTH,
-            WIDTH * 2.0,
-            "x",
-        )?),
-    );
-    put(
-        &mut layer,
-        "y",
-        num(number(
-            given.get("y"),
-            was_f("y", HEIGHT / 2.0),
-            -HEIGHT,
-            HEIGHT * 2.0,
-            "y",
-        )?),
-    );
-    put(
-        &mut layer,
-        "width",
-        num(number(
-            given.get("width"),
-            was_f("width", 900.0),
-            40.0,
-            WIDTH * 2.0,
-            "width",
-        )?),
-    );
-    put(&mut layer, "font", json!(font));
-    let weight = number(
-        given.get("weight"),
-        was_f("weight", 700.0),
-        100.0,
-        900.0,
-        "weight",
+        "",
+        &[
+            ("x", WIDTH / 2.0, -WIDTH, WIDTH * 2.0),
+            ("y", HEIGHT / 2.0, -HEIGHT, HEIGHT * 2.0),
+            ("width", 900.0, 40.0, WIDTH * 2.0),
+        ],
     )?;
+    put(&mut layer, "font", Value::String(font));
+    let weight = change.value("weight", 700.0, 100.0, 900.0)?;
     put(&mut layer, "weight", num((weight / 100.0).round() * 100.0));
     put(
         &mut layer,
         "size",
-        num(number(
-            given.get("size"),
-            was_f("size", 72.0),
-            8.0,
-            400.0,
-            "size",
-        )?),
+        num(change.value("size", 72.0, 8.0, 400.0)?),
     );
-    let before_color = before
-        .and_then(|one| one.string("color"))
-        .unwrap_or("#ffffff")
-        .to_owned();
+    let ink = before
+        .and_then(|was| was.string("color"))
+        .unwrap_or("#ffffff");
     put(
         &mut layer,
         "color",
-        json!(color(given.get("color"), &before_color, "color")?),
+        Value::String(color(given.get("color"), ink, "color")?),
     );
-    put(&mut layer, "align", json!(align));
+    put(&mut layer, "align", Value::String(align));
     put(
         &mut layer,
         "lineHeight",
-        num(number(
-            given.get("lineHeight"),
-            was_f("lineHeight", 1.05),
-            0.6,
-            3.0,
-            "lineHeight",
-        )?),
+        num(change.value("lineHeight", 1.05, 0.6, 3.0)?),
     );
-    // Lower case unless asked otherwise. An older layer's `uppercase` still means capitals.
-    let casing = match given.string("casing") {
-        Some(casing @ ("lower" | "upper" | "keep")) => casing.to_owned(),
-        _ => match given.boolean("uppercase") {
-            Some(upper) => if upper { "upper" } else { "lower" }.to_owned(),
-            None => before
-                .and_then(|one| one.string("casing"))
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    if before.and_then(|one| one.boolean("uppercase")) == Some(true) {
-                        "upper".to_owned()
-                    } else {
-                        "lower".to_owned()
-                    }
-                }),
-        },
-    };
-    if casing == "upper" || casing == "keep" {
-        put(&mut layer, "casing", json!(casing));
+    // An older layer's uppercase still means capitals.
+    let legacy = |upper: bool| if upper { "upper" } else { "lower" };
+    let casing = given
+        .string("casing")
+        .filter(|s| matches!(*s, "lower" | "upper" | "keep"))
+        .or_else(|| given.boolean("uppercase").map(legacy))
+        .or_else(|| {
+            before.and_then(|was| {
+                was.string("casing")
+                    .or_else(|| was.boolean("uppercase").map(legacy))
+            })
+        });
+    if let Some(mode @ ("upper" | "keep")) = casing {
+        put(&mut layer, "casing", json!(mode));
     }
-    if given
-        .boolean("italic")
-        .or_else(|| before.and_then(|one| one.boolean("italic")))
-        == Some(true)
-    {
-        put(&mut layer, "italic", json!(true));
-    }
-    let rotation = number(
-        given.get("rotation"),
-        was_f("rotation", 0.0),
-        -360.0,
-        360.0,
-        "rotation",
-    )?;
-    if rotation != 0.0 {
-        put(&mut layer, "rotation", num(rotation));
-    }
+    change.flag(&mut layer, "italic");
+    change.optional(&mut layer, "rotation", 0.0, -360.0, 360.0)?;
     let has_box = boxed.is_some();
     if let Some(boxed) = boxed {
         put(&mut layer, "box", Value::Object(boxed));
-    }
-    // White and red (no box) never has a stroke: the black edge is the drop shadow.
-    if has_box {
-        if let Some(stroke) = stroke_of(
-            given.get("stroke"),
-            before.and_then(|one| one.object("stroke")),
-        )? {
+        // White and red captions have a shadow in place of a stroke.
+        if let Some(stroke) = change.part(Part::Stroke)? {
             put(&mut layer, "stroke", Value::Object(stroke));
         }
     }
-    let mut shadow = shadow_of(
-        given.get("shadow"),
-        before.and_then(|one| one.object("shadow")),
-    )?;
-    let turned_off = matches!(given.get("shadow"), Some(Value::Null | Value::Bool(false)));
-    if shadow.is_none() && before.is_none() && !has_box && !turned_off {
+    let mut shadow = change.part(Part::Shadow)?;
+    if before.is_none() && !has_box && given.get("shadow").is_none() {
         shadow = Some(house_shadow());
     }
-    // A box-less caption still carrying an older house shadow takes the current one.
-    if !has_box {
-        shadow = caption_shadow(false, shadow);
-    }
-    if let Some(shadow) = shadow {
+    if let Some(shadow) = caption_shadow(has_box, shadow) {
         put(&mut layer, "shadow", Value::Object(shadow));
     }
     Ok(Value::Object(layer))
@@ -1603,6 +1320,42 @@ mod tests {
             .iter()
             .map(|one| (*one).to_owned())
             .collect()
+    }
+
+    #[test]
+    fn changed_parts_keep_saved_defaults_and_validate_resets() {
+        let pics = sources();
+        let saved = json!({"kind":"image","source":"pic","mask":{"x":12,"feather":33},"shadow":{"opacity":44},"flip":true});
+        let next = layer_of(
+            &json!({"mask":{"x":null,"height":1},"shadow":true,"flip":false}),
+            Some(&saved),
+            &pics,
+        )
+        .unwrap();
+        assert_eq!(
+            next["mask"],
+            json!({"x":12,"y":0,"width":1280,"height":8,"feather":33})
+        );
+        assert_eq!(next["shadow"], saved["shadow"]);
+        assert!(next.get("flip").is_none());
+        let cleared = layer_of(&json!({"mask":null,"shadow":false}), Some(&next), &pics).unwrap();
+        assert!(cleared.get("mask").is_none() && cleared.get("shadow").is_none());
+        for (input, error) in [
+            (
+                json!({"mask":{"width":false}}),
+                "mask width must be a number.",
+            ),
+            (
+                json!({"adjust":{"exposure":"5"}}),
+                "adjust.exposure must be a number.",
+            ),
+            (
+                json!({"shadow":{"angle":"a"}}),
+                "shadow.angle must be a number.",
+            ),
+        ] {
+            assert_eq!(layer_of(&input, Some(&next), &pics).unwrap_err(), error);
+        }
     }
 
     #[test]

@@ -334,9 +334,7 @@ pub(crate) async fn bring(app: &Arc<App>, project: &str) {
     });
     if fonts_due {
         let synced = super::fonts::project::sync_project(app, project).await;
-        if let Err(why) = &synced {
-            crate::diag::warn!("effects", "{project}: synchronizing fonts: {why}");
-        }
+        crate::diag::warn_on_err!("effects", &synced, "{project}: synchronizing fonts");
         let done = (Instant::now(), fonts.filter(|_| synced.is_ok()));
         state.fonts.lock().insert(project.into(), done);
     }

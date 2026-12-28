@@ -780,9 +780,7 @@ pub async fn clean_footage(call: ToolCall) -> Answer {
                         ..crate::clean::RunAsk::default()
                     },
                 );
-                if let Err(error) = &result {
-                    diag::warn!("clean", "{run_project}: {error}");
-                }
+                diag::warn_on_err!("clean", &result, "{run_project}");
                 let _ = tell.send(Some(result));
             });
             if let Err(error) = spawned {

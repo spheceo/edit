@@ -582,13 +582,12 @@ pub fn remember_local_original(cache: &Path, key: &str, path: &Path) {
             );
             write_local_originals(cache, &known)
         });
-    if let Err(why) = noted {
-        diag::warn!(
-            "cloud",
-            "couldn't note {} as the original of {key}: {why}",
-            path.display()
-        );
-    }
+    diag::warn_on_err!(
+        "cloud",
+        noted,
+        "couldn't note {} as the original of {key}",
+        path.display()
+    );
 }
 
 /// This machine's own file of original `key`, while it's unchanged (blocking); `used` notes an export read it.
@@ -3171,9 +3170,7 @@ pub fn set_no_footage(home: &Path, id: &str, on: bool) {
                 .as_bytes(),
         )
     });
-    if let Err(error) = written {
-        diag::warn!("cloud", "noting {id}'s footage: {error}");
-    }
+    diag::warn_on_err!("cloud", written, "noting {id}'s footage");
 }
 
 /// Starts a backfill of cloud project `id` in the background (one waiting per project is enough): called after every
@@ -3683,13 +3680,12 @@ fn add_watch_keys(dir: &Path, keys: &[String]) {
             serde_json::to_vec(&json!({ "keys": all })).unwrap_or_default(),
         )
     });
-    if let Err(error) = written {
-        diag::warn!(
-            "cloud",
-            "noting the watcher's keys in {}: {error}",
-            dir.display()
-        );
-    }
+    diag::warn_on_err!(
+        "cloud",
+        written,
+        "noting the watcher's keys in {}",
+        dir.display()
+    );
 }
 
 fn media_key(path: &str) -> String {

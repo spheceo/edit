@@ -243,9 +243,7 @@ pub async fn seats(app: &App, source: &str, transcript: &Transcript) -> Result<S
         let (told, people) = (&told, &people);
         work.push(async move {
             let seen = look(app, source, transcript, (people, told), start, end).await;
-            if let Err(error) = &seen {
-                diag::warn!("watch", "seats: angle {angle} at {start:.0}s: {error}");
-            }
+            diag::warn_on_err!("watch", &seen, "seats: angle {angle} at {start:.0}s");
             (angle, seen)
         });
     }
@@ -619,9 +617,7 @@ pub fn write(file: &Path, value: &Value) {
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
         .and_then(|()| crate::files::write_atomic(file, value.to_string().as_bytes()));
-    if let Err(error) = written {
-        diag::warn!("watch", "keeping {}: {error}", file.display());
-    }
+    diag::warn_on_err!("watch", written, "keeping {}", file.display());
 }
 
 #[cfg(test)]

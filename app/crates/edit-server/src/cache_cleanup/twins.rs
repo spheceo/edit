@@ -158,9 +158,7 @@ fn pass(ledger: &Ledger, cache: &Path, now: u64, go_on: &dyn Fn() -> bool) -> Op
         let kept = serde_json::to_vec(&known).or_message().and_then(|text| {
             crate::files::write_atomic(&cache.join("twins.json"), &text).or_message()
         });
-        if let Err(error) = kept {
-            crate::diag::warn!("cache", "keeping which files are the same: {error}");
-        }
+        crate::diag::warn_on_err!("cache", kept, "keeping which files are the same");
         ledger.set_twins(rooms(&ledger.all(), &known));
     }
     (count > 0).then(|| {

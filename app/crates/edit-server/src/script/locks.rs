@@ -217,9 +217,7 @@ impl Locks {
                     super::store::pretty(&Value::Object(tokens)).as_bytes(),
                 )
             });
-        if let Err(error) = written {
-            diag::warn!("script", "keeping the scripts' locks: {error}");
-        }
+        diag::warn_on_err!("script", written, "keeping the scripts' locks");
     }
 
     /// A script page here has `id` open (it says so every HEARTBEAT).
@@ -639,9 +637,7 @@ pub async fn round(app: &Arc<App>, holder: &str, changed: &(dyn Fn(&str) -> bool
                 Ok(())
             }
         };
-        if let Err(error) = outcome {
-            diag::warn!("script", "{}'s lock: {error}", short(&id));
-        }
+        diag::warn_on_err!("script", outcome, "{}'s lock", short(&id));
         let mut locks = app.script.locks.locks.lock();
         let forget = locks.get(&id).is_some_and(|lock| {
             lock.state != State::Held

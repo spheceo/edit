@@ -383,13 +383,12 @@ fn carry_on(app: &Arc<App>, data: &Path, id: &str) {
         Ok(())
     }
     .and_then(|()| start_back(app, data, id));
-    if let Err(error) = started {
-        diag::warn!(
-            "script",
-            "{}: bringing its footage back didn't start: {error}",
-            cloud::named(id, "")
-        );
-    }
+    diag::warn_on_err!(
+        "script",
+        started,
+        "{}: bringing its footage back didn't start",
+        cloud::named(id, "")
+    );
 }
 
 /// A script page here says it has `id` open (again and again while it does): on the Mac working on it, an archive comes

@@ -99,9 +99,7 @@ fn change(app: &App, edit: impl FnOnce(&mut BTreeMap<String, Here>)) {
             serde_json::to_string(&all).unwrap_or_default().as_bytes(),
         )
     });
-    if let Err(error) = written {
-        diag::warn!("cloud", "noting the archived projects: {error}");
-    }
+    diag::warn_on_err!("cloud", written, "noting the archived projects");
 }
 
 /// Frees an archived project here (blocking): the exports Edit made for itself, never one someone saved

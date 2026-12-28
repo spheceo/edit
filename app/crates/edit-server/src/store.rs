@@ -562,9 +562,7 @@ impl Store {
         let written = serde_json::to_vec(&kept)
             .map_err(std::io::Error::other)
             .and_then(|bytes| write_atomic(&self.summaries_path(), &bytes));
-        if let Err(error) = written {
-            crate::diag::warn!("store", "keeping the summaries: {error}");
-        }
+        crate::diag::warn_on_err!("store", written, "keeping the summaries");
     }
 
     /// The summaries of `unread`, read side by side. When Edit starts that's every project there is, and Home, its

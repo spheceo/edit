@@ -258,7 +258,16 @@ macro_rules! log_error {
         $crate::diag::emit("error", $area, format!($($args)+))
     };
 }
-pub(crate) use {log_error as error, log_info as info, log_warn as warn};
+/// For best-effort work only. Evaluate the operation once, and build its
+/// diagnostic (including any expensive arguments) only on failure.
+macro_rules! warn_on_err {
+    ($area:expr, $result:expr, $($context:tt)+) => {
+        if let Err(error) = $result {
+            $crate::diag::warn!($area, "{}: {error}", format_args!($($context)+));
+        }
+    };
+}
+pub(crate) use {log_error as error, log_info as info, log_warn as warn, warn_on_err};
 
 /// Writes a line: to the file, kept in memory, and to the terminal when it's a problem.
 pub fn log(level: &'static str, area: &str, message: &str) {
@@ -569,6 +578,24 @@ fn engine_timing(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_failed_work_builds_a_warning_and_the_result_can_be_kept() {
+        let mut built = 0;
+        let mut context = || {
+            built += 1;
+            "example"
+        };
+        let saved: Result<(), &str> = Ok(());
+        warn_on_err!("save-test", saved, "writing {}", context());
+        let failed: Result<(), &str> = Err("full");
+        warn_on_err!("save-test", &failed, "writing {}", context());
+        assert_eq!(built, 1);
+        assert!(failed.is_err());
+        assert!(lines(2048).iter().any(|line| line.area == "save-test"
+            && line.level == "warn"
+            && line.message == "writing example: full"));
+    }
 
     #[test]
     fn emails_are_masked_and_urls_scrubbed() {

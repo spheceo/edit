@@ -784,12 +784,11 @@ fn run_batch(
             .and_then(|text| write_atomic(&manifest, &text))
             .and_then(|()| std::fs::remove_file(before)),
     };
-    if let Err(error) = restored {
-        crate::diag::warn!(
-            "export",
-            "{name}: putting its last export's chunk list back: {error}"
-        );
-    }
+    crate::diag::warn_on_err!(
+        "export",
+        restored,
+        "{name}: putting its last export's chunk list back"
+    );
     if kept.mode == Mode::Joined {
         app.exports.unlist(app.store.home(), id, &kept.asked);
         let _ = std::fs::remove_dir_all(&parts);

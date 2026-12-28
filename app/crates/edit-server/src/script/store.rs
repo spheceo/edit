@@ -47,12 +47,11 @@ pub fn move_old_names(home: &Path) {
                 let linked = std::os::unix::fs::symlink("script", &old);
                 #[cfg(not(unix))]
                 let linked: std::io::Result<()> = Ok(());
-                if let Err(error) = linked {
-                    crate::diag::warn!(
-                        "script",
-                        "couldn't leave a link at the old folder's name: {error}"
-                    );
-                }
+                crate::diag::warn_on_err!(
+                    "script",
+                    linked,
+                    "couldn't leave a link at the old folder's name"
+                );
             }
             Err(error) => {
                 crate::diag::warn!("script", "couldn't move script mode's folder: {error}")

@@ -1252,13 +1252,12 @@ fn save<T: Doc>(dir: Option<&Path>, held: &Held<T>) {
     let saved = serde_json::to_vec(held)
         .map_err(std::io::Error::other)
         .and_then(|bytes| write_atomic(&dir.join(file_name(held.body.id())), &bytes));
-    if let Err(error) = saved {
-        diag::warn!(
-            "team-docs",
-            "{}: couldn't keep the copy here: {error}",
-            held.body.id()
-        );
-    }
+    diag::warn_on_err!(
+        "team-docs",
+        saved,
+        "{}: couldn't keep the copy here",
+        held.body.id()
+    );
 }
 
 fn load_file<T: Doc>(state: &mut State<T>, path: &Path) -> Option<Held<T>> {

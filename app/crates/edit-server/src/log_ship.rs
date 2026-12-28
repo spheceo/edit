@@ -103,9 +103,7 @@ fn write_state(home: &Path, state: &Shipped) {
     });
     let written = std::fs::create_dir_all(home.join("logs"))
         .and_then(|()| crate::files::write_atomic(&state_path(home), value.to_string().as_bytes()));
-    if let Err(error) = written {
-        diag::warn!("reports", "keeping where the log was sent up to: {error}");
-    }
+    diag::warn_on_err!("reports", written, "keeping where the log was sent up to");
 }
 
 // ── Names ──

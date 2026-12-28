@@ -60,9 +60,7 @@ impl Drop for Swap {
         } else {
             std::fs::rename(&self.current, &self.staged)
         };
-        if let Err(error) = result {
-            crate::diag::warn!("effects", "restoring the previous render: {error}");
-        }
+        crate::diag::warn_on_err!("effects", result, "restoring the previous render");
     }
 }
 

@@ -641,13 +641,12 @@ pub fn write_state(app: &App, source: &str, state: &CleanState) {
         let text = serde_json::to_string_pretty(state).or_message()?;
         crate::files::write_atomic(&file, text.as_bytes()).or_message()
     })();
-    if let Err(error) = written {
-        diag::warn!(
-            "clean",
-            "saving clean state for {}: {error}",
-            diag::scrub(source)
-        );
-    }
+    diag::warn_on_err!(
+        "clean",
+        written,
+        "saving clean state for {}",
+        diag::scrub(source)
+    );
 }
 
 /// Where a project footage's chunks are kept, and what names them (#72): a cloud source by what it is, in
@@ -3941,12 +3940,11 @@ pub fn drain_clean_queue(app: &Arc<App>, project_id: &str) {
         };
         // One that ends without taking the row (nothing left to clean, or refused before it began) is crossed off with
         // why, and the one behind it starts: never a queue left standing behind a row no run will end again.
-        if let Err(error) = &result {
-            diag::warn!(
-                "clean",
-                "{project}: starting its next queued clean: {error}"
-            );
-        }
+        diag::warn_on_err!(
+            "clean",
+            &result,
+            "{project}: starting its next queued clean"
+        );
         let Some(row) = app.jobs.get(&key) else {
             return;
         };

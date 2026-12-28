@@ -1102,12 +1102,11 @@ pub struct Mark {
 pub async fn resolve(app: &App, data: &Path, id: &str, mark: &Mark) -> bool {
     let owed = json!({"version": mark.version, "ranges": mark.ranges, "summary": mark.summary, "outcome": mark.outcome, "at": now_ms()});
     let landed = send_mark(app, id, &owed).await;
-    if let Err(error) = &landed {
-        diag::warn!(
-            "script",
-            "review note {id}: marking it done on the review failed, so it's owed: {error}"
-        );
-    }
+    diag::warn_on_err!(
+        "script",
+        &landed,
+        "review note {id}: marking it done on the review failed, so it's owed"
+    );
     // One write for both, so a stop between can't leave it done here with nothing owed.
     change(data, |known| {
         if let Some(note) = field(known, "notes").get_mut(id) {

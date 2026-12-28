@@ -107,12 +107,11 @@ pub async fn pull(app: &Arc<App>, project: &str, loaded: bool) -> Result<(), Str
         crate::teaching::pull_draft(app, project),
         pull_chat(app, project, loaded)
     );
-    if let Err(error) = draft {
-        crate::diag::warn!(
-            "teaching",
-            "{project}: reading the teaching draft from the cloud: {error}"
-        );
-    }
+    crate::diag::warn_on_err!(
+        "teaching",
+        draft,
+        "{project}: reading the teaching draft from the cloud"
+    );
     chat
 }
 

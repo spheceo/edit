@@ -886,9 +886,7 @@ async fn report(State(app): State<Arc<App>>, request: axum::extract::Request) ->
         }
     }
     let sent = send_diagnostics(&app, &format!("Reported: {title}\n{what}")).await;
-    if let Err(why) = &sent {
-        diag::warn!("bots", "a problem report's diagnostics: {why}");
-    }
+    diag::warn_on_err!("bots", &sent, "a problem report's diagnostics");
     let issue = app
         .relay
         .json(

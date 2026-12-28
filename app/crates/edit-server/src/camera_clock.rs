@@ -678,13 +678,12 @@ fn save(media: &Media, state: &State) {
                 serde_json::to_string(state).unwrap_or_default().as_bytes(),
             )
         });
-    if let Err(error) = written {
-        diag::warn!(
-            "media",
-            "keeping camera clock reads of {}: {error}",
-            media.name
-        );
-    }
+    diag::warn_on_err!(
+        "media",
+        written,
+        "keeping camera clock reads of {}",
+        media.name
+    );
 }
 
 /// One ask's work on a file: its reads, kept as they come.

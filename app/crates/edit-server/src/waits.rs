@@ -1534,9 +1534,7 @@ fn write_watches(home: &Path, watches: &[Watch]) {
         .or_message()
         .and_then(|()| std::fs::create_dir_all(home).or_message())
         .and_then(|()| crate::files::write_atomic(&watches_file(home), &text).or_message());
-    if let Err(error) = written {
-        crate::diag::warn!("events", "couldn't keep the watches: {error}");
-    }
+    crate::diag::warn_on_err!("events", written, "couldn't keep the watches");
 }
 
 /// What a watch is of, in words: "review of Boyfriends".

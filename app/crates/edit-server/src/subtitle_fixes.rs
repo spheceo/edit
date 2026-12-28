@@ -339,9 +339,7 @@ impl Kept {
                     &serde_json::to_vec(self).map_err(std::io::Error::other)?,
                 )
             });
-        if let Err(error) = written {
-            crate::diag::warn!("subtitles", "{id}: keeping a hand fix: {error}");
-        }
+        crate::diag::warn_on_err!("subtitles", written, "{id}: keeping a hand fix");
     }
 
     fn delete(&mut self, span: Span) {

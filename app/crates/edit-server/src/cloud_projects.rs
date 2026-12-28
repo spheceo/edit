@@ -2773,9 +2773,7 @@ async fn download(app: &Arc<App>, id: &str) -> Result<(), Refused> {
                     crate::chat_sync::pull(&app, &id, app.agent.chat_loaded(&id)).await,
                 ),
             };
-            if let Err(why) = result {
-                diag::warn!("cloud", "fetching {id}'s {what}: {why}");
-            }
+            diag::warn_on_err!("cloud", result, "fetching {id}'s {what}");
         });
     }
     Ok(())

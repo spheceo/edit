@@ -127,9 +127,7 @@ pub(super) async fn keep<T: AsRef<[u8]> + Send + 'static>(
     crate::blocking(move || {
         let result = std::fs::create_dir_all(cache.join("thumbnails"))
             .and_then(|()| crate::files::write_atomic(&cache_path(&cache, &key), bytes.as_ref()));
-        if let Err(error) = result {
-            crate::diag::warn!("thumbnails", "keeping {key} here: {error}");
-        }
+        crate::diag::warn_on_err!("thumbnails", result, "keeping {key} here");
         bytes
     })
     .await

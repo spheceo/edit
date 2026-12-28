@@ -672,9 +672,7 @@ fn write_pid(home: &Path, pid: u32, program: &Path, metrics: u16) {
         json!({"pid": pid, "program": program, "metrics": metrics, "fingerprint": fingerprint});
     let written = std::fs::create_dir_all(home.join("run"))
         .and_then(|()| crate::files::write_atomic(&pid_file(home), data.to_string().as_bytes()));
-    if let Err(error) = written {
-        diag::warn!("tunnel", "keeping cloudflared's pid: {error}");
-    }
+    diag::warn_on_err!("tunnel", written, "keeping cloudflared's pid");
 }
 
 /// End only an exact match for the child previously launched by this home.
@@ -1887,9 +1885,7 @@ async fn open_door(app: &Arc<App>) -> Result<u16, String> {
             let _ = closed.await;
         })
         .await;
-        if let Err(error) = served {
-            diag::warn!("tunnel", "the door stopped: {error}");
-        }
+        diag::warn_on_err!("tunnel", served, "the door stopped");
     });
     diag::info!("tunnel", "the door listens on 127.0.0.1:{port}");
     let mut door = app.tunnel.door.lock();

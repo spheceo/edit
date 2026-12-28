@@ -346,9 +346,7 @@ pub fn keep(
         }
         Ok(())
     })();
-    if let Err(error) = kept {
-        diag::warn!("maps", "couldn't keep a map tile: {error}");
-    }
+    diag::warn_on_err!("maps", kept, "couldn't keep a map tile");
 }
 
 /// What the folder holds, worked out once (past-time tiles and pieces of writes cut short removed on the way).

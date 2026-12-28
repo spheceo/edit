@@ -482,9 +482,7 @@ impl Record {
             let text = serde_json::to_string_pretty(&estimates).map_err(std::io::Error::other)?;
             crate::files::write_atomic(&self.dir.join("estimates.json"), text.as_bytes())
         });
-        if let Err(error) = saved {
-            crate::diag::warn!("memory", "keeping what work takes: {error}");
-        }
+        crate::diag::warn_on_err!("memory", saved, "keeping what work takes");
     }
 
     /// What `edit status` shows of memory (`GET /api/memory/record`).

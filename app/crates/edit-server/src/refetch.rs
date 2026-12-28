@@ -1121,9 +1121,7 @@ pub(crate) async fn restore_proxy(app: &Arc<App>, id: &str, media: &Media, key: 
         return;
     };
     let result = one_at_a_time(&cloud.source, proxy::restore(app, id, media, key)).await;
-    if let Err(why) = result {
-        diag::warn!("cloud", "{id}: couldn't restore proxy {key}: {why}");
-    }
+    diag::warn_on_err!("cloud", result, "{id}: couldn't restore proxy {key}");
 }
 
 pub(crate) fn proxy_writer(app: &App, id: &str) -> bool {

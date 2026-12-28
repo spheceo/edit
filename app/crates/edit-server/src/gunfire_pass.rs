@@ -103,10 +103,11 @@ fn is_gunfire(label: &str) -> bool {
 
 /// The clips gone over: the footage's sound and recordings, never the narration.
 fn sounds(project: &Project) -> Vec<(&Clip, &Media)> {
-    crate::house_pass::heard_sound(project, project.duration().max(1))
+    let sources = crate::media::Sources::new(project);
+    crate::house_pass::heard_sound(&sources, project.duration().max(1))
         .into_iter()
         .filter(|(_, narration)| !narration)
-        .filter_map(|(clip, _)| Some((clip, project.media(clip.media_id()?)?)))
+        .filter_map(|(clip, _)| Some((clip, sources.file(clip.media_id()?)?)))
         .collect()
 }
 

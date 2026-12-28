@@ -2493,13 +2493,17 @@ fn watch_dir(app: &App, source: &str) -> PathBuf {
 
 /// Each stretch of `media` the timeline plays (source seconds), as the transcript must hear it.
 pub(crate) fn sound_uses(project: &Project, media: &str) -> Vec<[f64; 2]> {
+    let sources = crate::media::Sources::new(project);
     let fps = project.fps();
     project
         .clips
         .iter()
         .filter_map(|clip| {
             let (own, source_in, speed) = clip.audio_source()?;
-            (crate::captions_core::sound_source_id(project, own) == media
+            (sources
+                .file(own)
+                .map_or(own, |file| sources.source(file).id.as_str())
+                == media
                 && project.track(&clip.track).is_none_or(|track| !track.muted))
             .then(|| [source_in, source_in + clip.duration as f64 / fps * speed])
         })

@@ -39,14 +39,9 @@ const LONG_THUMB_INTERVAL: f64 = 20.0;
 /// A preview's progress is told to the page when it has moved this much.
 const PROGRESS_STEP: f32 = 0.01;
 
-pub(crate) fn by_id(items: &[Media]) -> HashMap<&str, &Media> {
-    // Project::media returns the first match, even before validation.
-    items
-        .iter()
-        .rev()
-        .map(|item| (item.id.as_str(), item))
-        .collect()
-}
+mod sources;
+pub(crate) use sources::{by_id, Sources};
+pub use sources::{is_voiceover, sound_source};
 
 /// Footage or sound Edit reads as it is (media.ts `isMediaPath`).
 pub fn is_media_path(path: &Path) -> bool {

@@ -1313,10 +1313,11 @@ pub(crate) async fn revoice_for(
 
 /// The voice-over clips playing in frames `[from, to)`, in order.
 fn voiceovers_in(project: &Project, from: i64, to: i64) -> Vec<Clip> {
+    let sources = crate::media::Sources::new(project);
     let mut out: Vec<Clip> = project
         .clips
         .iter()
-        .filter(|clip| clip.overlaps(from, to) && is_voiceover(project, clip))
+        .filter(|clip| clip.overlaps(from, to) && sources.is_voiceover(clip))
         .cloned()
         .collect();
     out.sort_by_key(|clip| clip.start);

@@ -35,28 +35,7 @@ use crate::{diag, App, ResultMessage};
 // ---------------------------------------------------------------------------
 // Shared readers
 
-/// Whether `clip` is a voice-over (voiceover.ts `isVoiceover`): one the script's narration plays, one
-/// place_voiceovers laid ("Voice-over"), or a voice-over project's take ("<voice-over> - Cut-in N").
-pub fn is_voiceover(project: &Project, clip: &Clip) -> bool {
-    let ClipContent::Audio { media, .. } = &clip.content else {
-        return false;
-    };
-    crate::voiceover::narration_ids(project).any(|id| id == clip.id)
-        || clip
-            .name
-            .as_deref()
-            .is_some_and(|name| name.starts_with("Voice-over"))
-        || project
-            .media(media)
-            .is_some_and(|media| media.name.contains(" - Cut-in "))
-}
-
-/// The media a sound really plays (music_removed.ts `soundSource`): a cleaned file's original, or the media itself.
-pub fn sound_source<'a>(project: &'a Project, media: &'a Media) -> &'a Media {
-    crate::house_rules::cleaned_info(media)
-        .and_then(|info| project.media(&info.of))
-        .unwrap_or(media)
-}
+pub use crate::media::{is_voiceover, sound_source};
 
 /// The loudness of a stretch of a file and its sample peak (library.ts `levels`): integrated over more than 3 s,
 /// else the loudest moment; "silent" when neither is above -70.
@@ -107,6 +86,7 @@ fn gain_to(project: &Project, clip: &Clip, target: f64) -> Result<f64, String> {
 /// video, not effects or voice-overs, a second or longer) averaged by energy over their length as heard; an edit with
 /// none answers with its voice-overs.
 pub(crate) fn footage_loudness(project: &Project) -> Result<f64, String> {
+    let sources = crate::media::Sources::new(project);
     let fps = project.fps();
     // (file, from, seconds of source, seconds on the timeline, gain)
     let mut spans: Vec<(PathBuf, f64, f64, f64, f64)> = Vec::new();
@@ -115,7 +95,7 @@ pub(crate) fn footage_loudness(project: &Project) -> Result<f64, String> {
         let Some((media, source_in, speed)) = clip.audio_source() else {
             continue;
         };
-        let Some(media) = project.media(media) else {
+        let Some(media) = sources.file(media) else {
             continue;
         };
         #[allow(clippy::cast_precision_loss)]
@@ -132,7 +112,7 @@ pub(crate) fn footage_loudness(project: &Project) -> Result<f64, String> {
         );
         if media.kind == MediaKind::Video {
             spans.push(span);
-        } else if is_voiceover(project, clip) {
+        } else if sources.is_voiceover(clip) {
             voiceovers.push(span);
         }
     }
@@ -228,6 +208,7 @@ fn word_times(app: &App, path: &str) -> Option<Vec<(f64, f64)>> {
 /// The footage's sound clips (sound from video, on tracks that play), in timeline order: what plays is measured (the
 /// cleaned file, its music taken out); whether it's footage, and its words, are the source's.
 pub(crate) fn footage(app: &App, project: &Project) -> Vec<Footage> {
+    let sources = crate::media::Sources::new(project);
     let fps = project.fps();
     let mut words: HashMap<String, Option<Vec<(f64, f64)>>> = HashMap::new();
     let mut out = Vec::new();
@@ -238,10 +219,10 @@ pub(crate) fn footage(app: &App, project: &Project) -> Vec<Footage> {
         if project.track(&clip.track).is_some_and(|track| track.muted) {
             continue;
         }
-        let Some(media) = project.media(media) else {
+        let Some(media) = sources.file(media) else {
             continue;
         };
-        let source = sound_source(project, media);
+        let source = sources.source(media);
         if source.kind != MediaKind::Video || !media.has_audio {
             continue;
         }
@@ -284,21 +265,19 @@ pub(crate) fn footage(app: &App, project: &Project) -> Vec<Footage> {
 
 /// The voice-overs as heard, in LUFS (energy-averaged over their length; `None`: none).
 fn voiceover_level(project: &Project) -> Option<f64> {
+    let sources = crate::media::Sources::new(project);
     let fps = project.fps();
     let (mut energy, mut seconds) = (0.0, 0.0);
     for clip in &project.clips {
         let Some((media, source_in, speed)) = clip.audio_source() else {
             continue;
         };
-        if !is_voiceover(project, clip)
+        if !sources.is_voiceover(clip)
             || project.track(&clip.track).is_some_and(|track| track.muted)
         {
             continue;
         }
-        let Some(media) = project
-            .media(media)
-            .filter(|media| !media.is_sound_effect())
-        else {
+        let Some(media) = sources.file(media).filter(|media| !media.is_sound_effect()) else {
             continue;
         };
         #[allow(clippy::cast_precision_loss)]

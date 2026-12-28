@@ -17,7 +17,6 @@ use serde_json::{json, Map, Value};
 
 use crate::captions_core::sound_source_id;
 use crate::mcp::registry::{text, Answer, ToolCall};
-use crate::mcp::tools::footage::is_voiceover;
 use crate::mcp::tools::project::linked_with;
 use crate::transcribe::Transcript;
 use crate::App;
@@ -225,16 +224,17 @@ pub fn narration_cut_off(
     project: &Project,
     transcripts: &HashMap<String, Transcript>,
 ) -> Vec<WordCut> {
+    let sources = crate::media::Sources::new(project);
     let fps = project.fps();
     let voices: Vec<&Clip> = project
         .clips
         .iter()
         .filter(|clip| {
             audio(clip).is_some_and(|(media, ..)| {
-                project
-                    .media(media)
+                sources
+                    .file(media)
                     .is_some_and(|media| media.kind == MediaKind::Audio)
-            }) && is_voiceover(project, clip)
+            }) && sources.is_voiceover(clip)
         })
         .collect();
     let span = |clip: &Clip| -> (f64, f64) {

@@ -114,7 +114,10 @@ fn crossfade_of(clip: &Clip) -> i64 {
 
 fn is_original_piece(clip: &Clip) -> bool {
     clip.name.as_deref().is_some_and(|name| {
-        name == ORIGINAL_SOUND || name.starts_with(&format!("{ORIGINAL_SOUND} · "))
+        name == ORIGINAL_SOUND
+            || name
+                .strip_prefix(ORIGINAL_SOUND)
+                .is_some_and(|rest| rest.starts_with(" · "))
     })
 }
 
@@ -124,20 +127,11 @@ fn without_label(name: Option<&str>) -> Option<String> {
         return None;
     }
     Some(
-        name.strip_prefix(&format!("{ORIGINAL_SOUND} · "))
+        name.strip_prefix(ORIGINAL_SOUND)
+            .and_then(|rest| rest.strip_prefix(" · "))
             .unwrap_or(name)
             .to_owned(),
     )
-}
-
-fn is_footage_sound(project: &Project, clip: &Clip) -> bool {
-    let Some(media) = clip.audio_id().and_then(|id| project.media(id)) else {
-        return false;
-    };
-    media.has_audio
-        && media.library.is_none()
-        && media.effect.is_none()
-        && !crate::mcp::tools::footage::is_voiceover(project, clip)
 }
 
 /// A sound playing one side of its source stays on the original: the cleaned file is one channel.
@@ -148,53 +142,72 @@ fn one_side(clip: &Clip) -> bool {
     )
 }
 
-fn muted_tracks(project: &Project) -> HashSet<String> {
-    project
-        .tracks
-        .iter()
-        .filter(|track| track.muted)
-        .map(|track| track.id.clone())
-        .collect()
+/// One selection per snapshot. The fade boundaries and the actual work
+/// must agree, and a muted track is never paid for.
+struct Sounds<'a> {
+    sources: crate::media::Sources<'a>,
+    muted: HashSet<&'a str>,
 }
 
-/// Whether remove_music cleans a sound, wherever it is (a muted track isn't heard, so it's never paid for).
-fn cleanable(project: &Project, muted: &HashSet<String>, clip: &Clip) -> bool {
-    !muted.contains(&clip.track)
-        && is_footage_sound(project, clip)
-        && !is_original_piece(clip)
-        && !one_side(clip)
-}
-
-/// The sounds in frames from–to that remove_music should clean, by the source they play.
-pub fn sounds_to_clean(project: &Project, from: i64, to: i64) -> BTreeMap<String, Vec<String>> {
-    let muted = muted_tracks(project);
-    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for clip in &project.clips {
-        if !clip.overlaps(from, to) || !cleanable(project, &muted, clip) {
-            continue;
+impl<'a> Sounds<'a> {
+    fn new(project: &'a Project) -> Self {
+        Self {
+            sources: crate::media::Sources::new(project),
+            muted: project
+                .tracks
+                .iter()
+                .filter(|t| t.muted)
+                .map(|t| t.id.as_str())
+                .collect(),
         }
-        let Some(media) = clip.audio_id().and_then(|id| project.media(id)) else {
-            continue;
-        };
-        let source = cleaned_info(media).map_or_else(|| media.id.clone(), |info| info.of);
-        out.entry(source).or_default().push(clip.id.clone());
     }
-    out
+    fn footage(&self, clip: &Clip) -> Option<&'a Media> {
+        let media = self.sources.file(clip.audio_id()?)?;
+        (media.has_audio
+            && media.library.is_none()
+            && media.effect.is_none()
+            && !self.muted.contains(clip.track.as_str())
+            && !self.sources.is_voiceover(clip))
+        .then_some(media)
+    }
+    fn cleanable(&self, clip: &Clip) -> bool {
+        !one_side(clip) && !is_original_piece(clip) && self.footage(clip).is_some()
+    }
+
+    /// Group eligible sounds by recording. Count left/right clips separately,
+    /// even if marked as original, to explain why they kept their music.
+    fn select(&self, from: i64, to: i64) -> (BTreeMap<String, Vec<String>>, usize) {
+        let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut sided = 0;
+        for clip in self
+            .sources
+            .project
+            .clips
+            .iter()
+            .filter(|clip| clip.overlaps(from, to))
+        {
+            let Some(media) = self.footage(clip) else {
+                continue;
+            };
+            if one_side(clip) {
+                sided += 1;
+            } else if !is_original_piece(clip) {
+                groups
+                    .entry(self.sources.original(media).to_owned())
+                    .or_default()
+                    .push(clip.id.clone());
+            }
+        }
+        (groups, sided)
+    }
 }
 
-/// Footage sounds in frames from–to left with their music because they play one side of the source.
+pub fn sounds_to_clean(project: &Project, from: i64, to: i64) -> BTreeMap<String, Vec<String>> {
+    Sounds::new(project).select(from, to).0
+}
+
 pub fn one_sided_in(project: &Project, from: i64, to: i64) -> usize {
-    let muted = muted_tracks(project);
-    project
-        .clips
-        .iter()
-        .filter(|clip| {
-            clip.overlaps(from, to)
-                && !muted.contains(&clip.track)
-                && is_footage_sound(project, clip)
-                && one_side(clip)
-        })
-        .count()
+    Sounds::new(project).select(from, to).1
 }
 
 /// The seconds of its source a sound plays within frames from–to.
@@ -739,8 +752,8 @@ pub async fn remove_music(
     let live = app.store.require(id).await?;
     let project = &live.project;
     let (asked, until) = span_frames(project.fps(), from, to)?;
-    let muted = muted_tracks(project);
-    let cuts = |clip: &Clip| cleanable(project, &muted, clip);
+    let sounds = Sounds::new(project);
+    let cuts = |clip: &Clip| sounds.cleanable(clip);
     let first = if from.is_none() {
         asked
     } else {
@@ -751,8 +764,7 @@ pub async fn remove_music(
     } else {
         out_of_fades(project, until, Side::End, &cuts)
     };
-    let mut groups = sounds_to_clean(project, first, last);
-    let sided = one_sided_in(project, first, last);
+    let (mut groups, sided) = sounds.select(first, last);
     if groups.is_empty() {
         return Err(if sided > 0 {
             "the footage sound there plays one side of its source (left or right), which music removal can't keep apart".to_owned()
@@ -762,7 +774,7 @@ pub async fn remove_music(
     }
     let short: Vec<Media> = groups
         .keys()
-        .filter_map(|one| project.media(one))
+        .filter_map(|one| sounds.sources.file(one))
         .filter(|source| source.duration < LEAST_SECONDS)
         .cloned()
         .collect();
@@ -1836,6 +1848,55 @@ pub async fn bring_back_sound(call: ToolCall) -> Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn music_removal_follows_the_current_mix_and_keeps_one_sided_sound() {
+        let mut project:Project=serde_json::from_value(json!({
+            "id":"p","version":1,"name":"mix","next_id":12,"settings":{"width":1280,"height":720,"fps":30},
+            "tracks":[{"id":"a","kind":"audio"},{"id":"b","kind":"audio","muted":true}],
+            "media":[
+                {"id":"cam","kind":"video","name":"cam","path":"/c","has_audio":true,"duration":60.0},
+                {"id":"copy","kind":"audio","name":"clean","path":"/s","has_audio":true,"duration":60.0},
+                {"id":"v","kind":"audio","name":"take - Cut-in 1","path":"/n","has_audio":true,"duration":60.0}
+            ],
+            "clips":[
+                {"id":"live","type":"audio","start":0,"duration":30,"media":"cam","track":"a"},
+                {"id":"clean","type":"audio","start":30,"duration":30,"media":"copy","track":"a"},
+                {"id":"left","type":"audio","start":30,"duration":30,"media":"cam","track":"a","channel":"left","name":"Original sound"},
+                {"id":"kept","type":"audio","start":30,"duration":30,"media":"cam","track":"a","name":"Original sound · radio"},
+                {"id":"off","type":"audio","start":30,"duration":30,"media":"cam","track":"b"},
+                {"id":"take","type":"audio","start":30,"duration":30,"media":"v","track":"a"},
+                {"id":"script","type":"audio","start":30,"duration":30,"media":"cam","track":"a"}
+            ],
+            "script":{"blocks":[{"kind":"narration","text":"line","voiceover":"script"}]}
+        })).unwrap();
+        project
+            .media_mut("copy")
+            .unwrap()
+            .markers
+            .push(cleaned_marker(&Cleaned {
+                of: "cam".to_owned(),
+                stretches: vec![(0., 1.)],
+                seams: BTreeMap::new(),
+            }));
+        // Both direct lookups and larger, indexed projects use the first file.
+        for _ in 0..2 {
+            let (groups, sided) = Sounds::new(&project).select(0, 60);
+            assert_eq!(sided, 1);
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups["cam"], ["live", "clean"]);
+            assert_eq!(sounds_to_clean(&project, 30, 60)["cam"], ["clean"]);
+            assert_eq!(one_sided_in(&project, 0, 30), 0);
+            let mut duplicate = project.media("copy").unwrap().clone();
+            duplicate.markers.clear();
+            project.media.extend(vec![duplicate; 6]);
+        }
+        project.script = None;
+        project.media_mut("copy").unwrap().markers.clear();
+        let groups = sounds_to_clean(&project, 30, 60);
+        assert_eq!(groups["cam"], ["script"]);
+        assert_eq!(groups["copy"], ["clean"]);
+    }
 
     #[test]
     fn requests_are_at_least_five_seconds_and_at_most_nine_minutes() {

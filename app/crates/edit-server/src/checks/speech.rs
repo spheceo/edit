@@ -800,7 +800,7 @@ fn narration_cut_off(view: &View, heard: &Heard) -> Vec<Value> {
         .filter(|clip| {
             view.media(clip)
                 .is_some_and(|media| media.kind == MediaKind::Audio)
-                && crate::mcp::tools::footage::is_voiceover(view.project, clip)
+                && view.is_voiceover(clip)
         })
         .collect();
     let mut found: Vec<Lost> = Vec::new();
@@ -1163,7 +1163,7 @@ fn narration_in_footage(view: &View, heard: &Heard) -> Vec<Value> {
             clip.is_audio()
                 && clip.volume_db() > -30.0
                 && view.heard(clip)
-                && crate::mcp::tools::footage::is_voiceover(view.project, clip)
+                && view.is_voiceover(clip)
         })
         .collect();
     if narrations.is_empty() {

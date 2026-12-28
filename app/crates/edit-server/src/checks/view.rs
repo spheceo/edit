@@ -13,7 +13,7 @@ pub struct View<'a> {
     pub fps: f64,
     pub total: i64,
     tracks: HashMap<&'a str, (&'a Track, i64)>,
-    files: HashMap<&'a str, &'a Media>,
+    sources: crate::media::Sources<'a>,
     base: Option<&'a str>,
 }
 
@@ -88,12 +88,7 @@ impl<'a> View<'a> {
             fps: project.fps(),
             total: project.duration(),
             tracks,
-            // On a small project looking directly is faster than hashing each id.
-            files: if project.media.len() <= 8 {
-                HashMap::new()
-            } else {
-                crate::media::by_id(&project.media)
-            },
+            sources: crate::media::Sources::new(project),
             base: project
                 .tracks
                 .iter()
@@ -111,11 +106,10 @@ impl<'a> View<'a> {
             .map(|(track, _)| *track)
     }
     pub fn file(&self, id: &str) -> Option<&'a Media> {
-        if self.files.is_empty() {
-            self.project.media(id)
-        } else {
-            self.files.get(id).copied()
-        }
+        self.sources.file(id)
+    }
+    pub fn is_voiceover(&self, clip: &Clip) -> bool {
+        self.sources.is_voiceover(clip)
     }
 
     /// Frames of `seconds`.
@@ -177,11 +171,7 @@ impl<'a> View<'a> {
 
     /// The media a clip's sound came from: a file with its music taken out is still its footage's.
     pub fn source(&self, clip: &Clip) -> Option<&'a Media> {
-        let media = self.media(clip)?;
-        Some(crate::mcp::tools::footage::sound_source(
-            self.project,
-            media,
-        ))
+        Some(self.sources.source(self.media(clip)?))
     }
 
     pub fn is_footage(&self, clip: &Clip) -> bool {

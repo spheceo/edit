@@ -46,11 +46,14 @@ pub(crate) struct AudioSpan<'a> {
 }
 
 impl<'a> AudioSpan<'a> {
-    pub fn of(project: &'a Project, clip: &'a Clip, (from, to): (i64, i64)) -> Option<Self> {
-        let played = clip.audio_id()?;
-        let media = sound_source(project, project.media(played)?);
-        let (source_in, speed) = clip.source_timing()?;
-        let fps = project.fps();
+    pub fn of(
+        sources: &crate::media::Sources<'a>,
+        clip: &'a Clip,
+        (from, to): (i64, i64),
+    ) -> Option<Self> {
+        let (played, source_in, speed) = clip.audio_source()?;
+        let media = sources.source(sources.file(played)?);
+        let fps = sources.project.fps();
         let at = |frame: i64| source_in + ((frame - clip.start) as f64 / fps) * speed;
         Some(Self {
             clip,
@@ -94,9 +97,10 @@ pub(crate) async fn speech<'a, T>(
     recordings: &'a mut Recordings,
     select: impl Fn(&'a [Word], f64, f64) -> (Vec<TimedWord>, T),
 ) -> Result<Vec<Speech<'a, T>>, String> {
+    let sources = crate::media::Sources::new(project);
     let cuts: Vec<_> = clips
         .iter()
-        .filter_map(|clip| AudioSpan::of(project, clip, frames))
+        .filter_map(|clip| AudioSpan::of(&sources, clip, frames))
         .collect();
     for cut in &cuts {
         let entry = recordings.entry(cut.media.id.clone());

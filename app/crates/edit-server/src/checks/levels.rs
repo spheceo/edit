@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use super::sounds::{is_moment, is_typing, named};
 use super::view::{float, one, pattern, shared, whole, View};
-use crate::mcp::tools::footage::{is_voiceover, Footage, Stretch};
+use crate::mcp::tools::footage::{Footage, Stretch};
 
 pub const OFF: f64 = 6.0;
 pub const MUSIC_UNDER: f64 = 20.0;
@@ -123,7 +123,7 @@ pub(crate) fn issues(
     };
     let narration: Vec<&Clip> = view
         .clips()
-        .filter(|clip| view.heard(clip) && is_voiceover(view.project, clip))
+        .filter(|clip| view.heard(clip) && view.is_voiceover(clip))
         .collect();
     let (mut energy, mut seconds) = (0.0, 0.0);
     for clip in &narration {
@@ -171,7 +171,7 @@ pub(crate) fn issues(
     }
     for clip in view
         .clips()
-        .filter(|clip| clip.is_audio() && view.heard(clip) && !is_voiceover(view.project, clip))
+        .filter(|clip| clip.is_audio() && view.heard(clip) && !view.is_voiceover(clip))
     {
         let (Some(media), Some(source)) = (view.media(clip), view.source(clip)) else {
             continue;

@@ -14,9 +14,7 @@ use std::sync::Arc;
 use edit_core::{Clip, ClipContent, Media, MediaKind, Mute, Project};
 use serde_json::{json, Value};
 
-use crate::subtitles::{
-    footage_sound, muted_words, star_on_screen, starred_words, suggestions, voiceover_sound, Kept,
-};
+use crate::subtitles::{dialogue, muted_words, star_on_screen, starred_words, suggestions, Kept};
 use crate::transcribe::Transcript;
 use crate::App;
 
@@ -87,13 +85,12 @@ impl Passed {
 type Adds = BTreeMap<String, (String, Vec<Mute>)>;
 
 /// The sound the pass hears: footage's, narration's (true), and recordings' (a 911 call).
-pub(crate) fn heard_sound(project: &Project, end: i64) -> Vec<(&Clip, bool)> {
-    let narration = voiceover_sound(project, 0, end);
-    let mut out: Vec<(&Clip, bool)> = footage_sound(project, 0, end)
-        .into_iter()
-        .map(|clip| (clip, false))
-        .chain(narration.into_iter().map(|clip| (clip, true)))
-        .collect();
+pub(crate) fn heard_sound<'a>(
+    sources: &crate::media::Sources<'a>,
+    end: i64,
+) -> Vec<(&'a Clip, bool)> {
+    let project = sources.project;
+    let mut out = dialogue(sources, 0, end);
     let known: HashSet<&str> = out.iter().map(|(clip, _)| clip.id.as_str()).collect();
     let recordings: Vec<(&Clip, bool)> = project
         .clips
@@ -103,7 +100,7 @@ pub(crate) fn heard_sound(project: &Project, end: i64) -> Vec<(&Clip, bool)> {
         .filter(|clip| project.track(&clip.track).is_some_and(|track| !track.muted))
         .filter(|clip| {
             clip.media_id()
-                .and_then(|id| project.media(id))
+                .and_then(|id| sources.file(id))
                 .is_some_and(|media| media.kind == MediaKind::Audio && crate::ears::speech(media))
         })
         .map(|clip| (clip, false))
@@ -118,12 +115,17 @@ fn found(
     project: &Project,
     end: i64,
     words_of: impl Fn(&Media) -> Option<Arc<Transcript>>,
-) -> (Adds, Vec<Kept>) {
+) -> (Adds, Vec<Kept>, HashSet<String>) {
     let extra = muted_words(project);
     let (mut adds, mut kept) = (Adds::new(), Vec::new());
-    for (clip, narration) in heard_sound(project, end) {
+    let sources = crate::media::Sources::new(project);
+    let mut voices = HashSet::new();
+    for (clip, narration) in heard_sound(&sources, end) {
+        if narration {
+            voices.insert(clip.id.clone());
+        }
         let Some(audio) =
-            crate::captions_core::AudioSpan::of(project, clip, (clip.start, clip.end()))
+            crate::captions_core::AudioSpan::of(&sources, clip, (clip.start, clip.end()))
         else {
             continue;
         };
@@ -137,7 +139,7 @@ fn found(
             adds.insert(clip.id.clone(), (audio.played.to_owned(), fresh));
         }
     }
-    (adds, kept)
+    (adds, kept, voices)
 }
 
 fn text_of(clip: &Clip) -> Option<&str> {
@@ -211,11 +213,8 @@ pub async fn pass(app: &Arc<App>, id: &str) -> Result<Option<Passed>, String> {
     let found = crate::mcp::tools::common::blocking(move || {
         let end = project.duration().max(1);
         let heard = crate::checks::heard(&own, &project);
-        let (adds, kept) = found(&project, end, |media| heard.get(&media.id).map(Arc::clone));
-        let narration: HashSet<String> = voiceover_sound(&project, 0, end)
-            .into_iter()
-            .map(|clip| clip.id.clone())
-            .collect();
+        let (adds, kept, narration) =
+            found(&project, end, |media| heard.get(&media.id).map(Arc::clone));
         // Tried on a copy first: an edit already right is never saved again.
         let tried = apply(&mut (*project).clone(), &adds, &kept, &narration);
         Ok((!tried.nothing()).then_some((adds, kept, narration)))
@@ -311,13 +310,14 @@ mod tests {
             *speed = 2.0;
         }
         let clip = project.clip("a").unwrap();
-        let cut = crate::captions_core::AudioSpan::of(&project, clip, (120, 180)).unwrap();
+        let sources = crate::media::Sources::new(&project);
+        let cut = crate::captions_core::AudioSpan::of(&sources, clip, (120, 180)).unwrap();
         assert_eq!((cut.from, cut.to), (6.0, 10.0));
         assert_eq!(cut.timeline_ms(7000.0), 4500.0);
-        let all = crate::captions_core::AudioSpan::of(&project, clip, (0, 500)).unwrap();
+        let all = crate::captions_core::AudioSpan::of(&sources, clip, (0, 500)).unwrap();
         assert_eq!((all.from, all.to), (4.0, 24.0));
         assert!(crate::captions_core::AudioSpan::of(
-            &project,
+            &sources,
             project.clip("c").unwrap(),
             (0, 500)
         )
@@ -344,8 +344,9 @@ mod tests {
 
     fn run(project: &mut Project, words: impl Fn(&Media) -> Option<Arc<Transcript>>) -> Passed {
         let end = project.duration();
-        let (adds, kept) = found(project, end, words);
-        apply(project, &adds, &kept, &HashSet::from(["vo".to_owned()]))
+        let (adds, kept, voices) = found(project, end, words);
+        assert_eq!(voices, HashSet::from(["vo".to_owned()]));
+        apply(project, &adds, &kept, &voices)
     }
 
     fn mutes(project: &Project, id: &str) -> Vec<(f64, f64)> {

@@ -81,20 +81,6 @@ pub fn subtitled_spans(project: &Project, start: i64, end: i64) -> Vec<(i64, i64
         .collect()
 }
 
-/// The voice-overs heard in frames from–to: audio clips on heard tracks that play a voice-over.
-pub(crate) fn voiceover_sound(project: &Project, from: i64, to: i64) -> Vec<&Clip> {
-    project
-        .clips
-        .iter()
-        .filter(|clip| {
-            clip.is_audio()
-                && clip.overlaps(from, to)
-                && project.track(&clip.track).is_some_and(|track| !track.muted)
-                && crate::mcp::tools::footage::is_voiceover(project, clip)
-        })
-        .collect()
-}
-
 /// The editors' word lists. Muted and starred out: "word = s**t" sets how
 /// one is starred, otherwise its first letter stays ("f***").
 pub const HOUSE_TERMS: [&str; 45] = [
@@ -2145,24 +2131,51 @@ pub(crate) fn full_edit(project: &Project) -> bool {
 /// removed is still the footage's; a finished video of ours played again has
 /// its own subtitles and mutes already, so its sound isn't here.
 pub(crate) fn footage_sound(project: &Project, from: i64, to: i64) -> Vec<&Clip> {
+    footage_in(&crate::media::Sources::new(project), from, to)
+}
+
+fn footage_in<'a>(sources: &crate::media::Sources<'a>, from: i64, to: i64) -> Vec<&'a Clip> {
+    let project = sources.project;
     let reused = crate::clean::reused_media(project);
     project
         .clips
         .iter()
         .filter(|clip| {
-            project
-                .track(&clip.track)
-                .is_some_and(|track| track.kind == TrackKind::Audio && !track.muted)
-                && clip.overlaps(from, to)
-                && matches!(&clip.content, ClipContent::Audio { media, .. }
-                if project.media(media).is_some_and(|played| {
-                    let source = crate::captions_core::sound_source(project, played);
-                    !reused.contains(media)
-                        && !reused.contains(&source.id)
-                        && source.kind == MediaKind::Video
+            let Some(id) = clip.audio_id() else {
+                return false;
+            };
+            clip.overlaps(from, to)
+                && !reused.contains(id)
+                && project
+                    .track(&clip.track)
+                    .is_some_and(|track| track.kind == TrackKind::Audio && !track.muted)
+                && sources.file(id).is_some_and(|played| {
+                    let source = sources.source(played);
+                    source.kind == MediaKind::Video
                         && source.has_audio
-                }))
+                        && !reused.contains(&source.id)
+                })
         })
+        .collect()
+}
+
+/// The house pass and listen agree on the footage and the narration to check.
+/// Keep footage first, including at ties when a caller sorts by start.
+pub(crate) fn dialogue<'a>(
+    sources: &crate::media::Sources<'a>,
+    from: i64,
+    to: i64,
+) -> Vec<(&'a Clip, bool)> {
+    let project = sources.project;
+    let narration = project.clips.iter().filter(|clip| {
+        clip.overlaps(from, to)
+            && sources.is_voiceover(clip)
+            && project.track(&clip.track).is_some_and(|track| !track.muted)
+    });
+    footage_in(sources, from, to)
+        .into_iter()
+        .map(|clip| (clip, false))
+        .chain(narration.map(|clip| (clip, true)))
         .collect()
 }
 
@@ -2337,15 +2350,8 @@ async fn listen(
 ) -> Result<HouseWords, String> {
     let mut extra_words = muted_words(project);
     extra_words.extend(extra.iter().cloned());
-    let mut sound: Vec<(&Clip, bool)> = footage_sound(project, from, to)
-        .into_iter()
-        .map(|clip| (clip, false))
-        .chain(
-            voiceover_sound(project, from, to)
-                .into_iter()
-                .map(|clip| (clip, true)),
-        )
-        .collect();
+    let sources = crate::media::Sources::new(project);
+    let mut sound = dialogue(&sources, from, to);
     sound.sort_by_key(|(clip, _)| clip.start);
     let mut transcripts: HashMap<String, crate::transcribe::Transcript> = HashMap::new();
     let mut out = HouseWords {
@@ -2355,7 +2361,7 @@ async fn listen(
         kept: Vec::new(),
     };
     for (clip, voice_over) in sound {
-        let Some(audio) = crate::captions_core::AudioSpan::of(project, clip, (from, to)) else {
+        let Some(audio) = crate::captions_core::AudioSpan::of(&sources, clip, (from, to)) else {
             continue;
         };
         let media = audio.media;

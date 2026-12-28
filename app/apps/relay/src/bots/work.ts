@@ -442,7 +442,7 @@ export async function status(ctx: Ctx, work: Work, seen: Seen): Promise<Status> 
       doing: seen.running ? [text(row, "stage") ?? "writing"] : [],
       problems: error === null ? [] : [{ why: error }],
       ...importing,
-      ...(stage === "writing" || importingScript(stage) ? null : scriptShare(row)),
+      ...((stage === "writing" && inner(row, "sharing") === null) || importingScript(stage) ? null : scriptShare(row)),
       review_link: text(review, "url"),
       proposals: Array.isArray(row.proposals) ? row.proposals.length : 0,
       last_reply: last ? { text: cut(last.text, 2_000), at: last.at } : null,

@@ -6,7 +6,7 @@ import { exportJWK, generateKeyPair, SignJWT, createLocalJWKSet, type JWK } from
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
 import { bots, BotEvents, type BotsEnv } from "../../../relay/src/bots";
-import { goodAddress } from "../../../relay/src/bots/events";
+import { goodAddress, tellBots } from "../../../relay/src/bots/events";
 import { alike, publicly } from "../../../relay/src/bots/reports";
 import { livePortCtx } from "../../../relay/src/db/port-kit";
 import { local } from "../../../relay/src/db/local";
@@ -822,6 +822,37 @@ describe("telling bots", () => {
     expect(delivered()[0].body).toMatchObject({ what: "needs_answer", work: "edit:p123", text: "Which one?" });
     expect((await use("notify_me")).hooks[0].last_error).toBeNull();
     expect(await use("stop_notifying")).toEqual({ stopped: 1 });
+  });
+
+  it("queues a review on the writing computer and sends one webhook per script result", async () => {
+    const id = "draft-304";
+    const work = "script:" + id;
+    const path = "/api/script/scripts/" + id;
+    const link = "https://review.example.test/words";
+    const waiting = { stage: "waiting for the script", startedAt: clock };
+    let draft: Json = { id, status: "writing", title: "Words" };
+    answers[MINI + " GET " + path] = () => draft;
+    answers[BOOK + " GET " + path] = () => ({ id, status: "ready", title: "Earlier" });
+    answers["GET " + path + "/chat"] = () => [];
+    answers[MINI + " POST " + path + "/share"] = (one) => {
+      expect(one.path).toBe(path + "/share?when_ready=true");
+      return (draft = { ...draft, sharing: waiting });
+    };
+    await use("notify_me", { url: HOOK, key: "k", kinds: ["script"], which: "mine" });
+    const queued = { state: "working", computer: "Mac mini", doing: ["Sharing for review, waiting for the script"] };
+    expect(await use("share_for_review", { work, when_ready: true })).toMatchObject(queued);
+    expect(await use("get_status", { work })).toMatchObject(queued);
+    const sendEvent = (event: Json) => tellBots(new Request("https://relay/v1/bots/events", {
+      method: "POST", body: JSON.stringify({ machine: "machine-mini", computer: "Mac mini", work, what: "finished", at: clock, ...event }),
+    }), env, "person-1");
+    const shared = { id: "script-share:draft-304:43", text: "Script shared for review.", review_link: link };
+    await sendEvent({ id: "script:draft-304:42", text: "Revision is done: Words" });
+    await sendEvent(shared);
+    await sendEvent(shared);
+    await ring();
+    const expected = [{ work, what: "finished", text: "Revision is done: Words" }, { work, what: "finished", review_link: link }];
+    expect((await use("recent_events", { kinds: ["script"] })).events).toMatchObject(expected);
+    expect(delivered().map((one) => one.body)).toMatchObject(expected);
   });
 
   it("tries a routine's webhook as it's set up, and sets up nothing that doesn't take it", async () => {

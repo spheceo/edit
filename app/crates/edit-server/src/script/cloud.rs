@@ -15,7 +15,7 @@
 //! The ledger (`<home>/script/cloud/ledger.json`): `{scripts: {id: {rev, body (sha256), files: {name: {key, size,
 //! mtime}}, summary}}, copied?, attempts?: {id: {base, bodyKey, known}}}`, as the Bun server keeps it.
 
-use crate::fields::{Fields as _, ObjectField as _, OptionalFields as _};
+use crate::fields::{Fields as _, ObjectField as _};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,7 +25,8 @@ use std::time::Duration;
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use parking_lot::Mutex;
-use serde_json::{json, Map, Value};
+use serde::Serialize;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
@@ -34,7 +35,7 @@ use super::{archive, locks, storage, versions};
 use crate::cloud::SCRIPT_KEYS;
 use crate::cloud_blocks::{Sign, Source};
 use crate::cloud_projects::display_name;
-use crate::files::{now_ms, write_atomic};
+use crate::files::{now_ms, read_json, read_state, write_atomic, write_json};
 use crate::service::ServiceError;
 use crate::{diag, App};
 
@@ -97,6 +98,13 @@ impl Problem {
         }
     }
 
+    fn storage(message: impl Into<String>) -> Self {
+        Self {
+            temporary: true,
+            ..Self::new(message)
+        }
+    }
+
     fn gone(message: impl Into<String>) -> Self {
         Self {
             gone: true,
@@ -126,32 +134,36 @@ impl std::fmt::Display for Problem {
 }
 
 /// A file as the ledger keeps it: its key in the cloud ("" when not up), its size and this Mac's mtime (ms).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
 pub struct Kept {
     pub key: String,
     pub size: u64,
     pub mtime: u64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
 pub struct Known {
     pub rev: i64,
     pub body: String,
     pub files: BTreeMap<String, Kept>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<u64>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
 struct Attempt {
     base: i64,
     body_key: String,
     known: Known,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Serialize, Clone, Debug, Default)]
 struct Ledger {
     scripts: BTreeMap<String, Known>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     copied: Option<BTreeMap<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     attempts: Option<BTreeMap<String, Attempt>>,
 }
 
@@ -163,120 +175,43 @@ fn kept_of(value: &Value) -> Kept {
     }
 }
 
-fn kept_json(kept: &Kept) -> Value {
-    json!({"key": kept.key, "size": kept.size, "mtime": kept.mtime})
+// Existing ledgers can contain partial rows or Bun's floating-point numbers.
+fn keyed<T>(value: &Value, key: &str, read: fn(&Value) -> T) -> Option<BTreeMap<String, T>> {
+    Some(
+        value
+            .object(key)?
+            .iter()
+            .map(|(id, row)| (id.clone(), read(row)))
+            .collect(),
+    )
 }
 
 fn known_of(value: &Value) -> Known {
     Known {
         rev: value.number_or_zero("rev") as i64,
         body: value.text("body").to_owned(),
-        files: value
-            .object("files")
-            .map(|files| {
-                files
-                    .iter()
-                    .map(|(name, file)| (name.clone(), kept_of(file)))
-                    .collect()
-            })
-            .unwrap_or_default(),
+        files: keyed(value, "files", kept_of).unwrap_or_default(),
         summary: value.unsigned("summary"),
     }
 }
 
-fn known_json(known: &Known) -> Value {
-    let files: Map<String, Value> = known
-        .files
-        .iter()
-        .map(|(name, kept)| (name.clone(), kept_json(kept)))
-        .collect();
-    let mut out = Map::new();
-    out.insert("rev".to_owned(), json!(known.rev));
-    out.insert("body".to_owned(), json!(known.body));
-    out.insert("files".to_owned(), Value::Object(files));
-    out.put_some("summary", known.summary);
-    Value::Object(out)
-}
-
 impl Ledger {
     fn from_value(value: &Value) -> Self {
-        let scripts = value
-            .object("scripts")
-            .map(|all| {
-                all.iter()
-                    .map(|(id, known)| (id.clone(), known_of(known)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let copied = value.object("copied").map(|all| {
-            all.iter()
-                .map(|(id, rev)| (id.clone(), rev.clone()))
-                .collect()
-        });
-        let attempts = value.object("attempts").map(|all| {
-            all.iter()
-                .map(|(id, attempt)| {
-                    (
-                        id.clone(),
-                        Attempt {
-                            base: attempt.number_or_zero("base") as i64,
-                            body_key: attempt.text("bodyKey").to_owned(),
-                            known: known_of(attempt.get("known").unwrap_or(&Value::Null)),
-                        },
-                    )
-                })
-                .collect()
-        });
         Self {
-            scripts,
-            copied,
-            attempts,
+            scripts: keyed(value, "scripts", known_of).unwrap_or_default(),
+            copied: keyed(value, "copied", Value::clone),
+            attempts: keyed(value, "attempts", |attempt| Attempt {
+                base: attempt.number_or_zero("base") as i64,
+                body_key: attempt.text("bodyKey").to_owned(),
+                known: known_of(attempt.get("known").unwrap_or(&Value::Null)),
+            }),
         }
     }
 
-    fn to_value(&self) -> Value {
-        let mut out = Map::new();
-        out.insert(
-            "scripts".to_owned(),
-            Value::Object(
-                self.scripts
-                    .iter()
-                    .map(|(id, known)| (id.clone(), known_json(known)))
-                    .collect(),
-            ),
-        );
-        if let Some(copied) = &self.copied {
-            out.insert(
-                "copied".to_owned(),
-                Value::Object(copied.clone().into_iter().collect()),
-            );
-        }
-        if let Some(attempts) = &self.attempts {
-            out.insert(
-                "attempts".to_owned(),
-                Value::Object(
-                    attempts
-                        .iter()
-                        .map(|(id, attempt)| {
-                            (
-                                id.clone(),
-                                json!({"base": attempt.base, "bodyKey": attempt.body_key, "known": known_json(&attempt.known)}),
-                            )
-                        })
-                        .collect(),
-                ),
-            );
-        }
-        Value::Object(out)
-    }
-
-    /// What the ledger holds of one script: whether a step changed it.
-    fn entry_of(&self, id: &str) -> (Option<Known>, Option<Value>, Option<Attempt>) {
-        (
-            self.scripts.get(id).cloned(),
-            self.copied.as_ref().and_then(|all| all.get(id).cloned()),
-            self.attempts.as_ref().and_then(|all| all.get(id).cloned()),
-        )
+    fn forget_attempt(&mut self, id: &str) -> bool {
+        self.attempts
+            .as_mut()
+            .is_some_and(|all| all.remove(id).is_some())
     }
 }
 
@@ -296,13 +231,10 @@ fn footage_path(data: &Path) -> PathBuf {
     data.join("cloud").join("footage.json")
 }
 
-use crate::files::read_json;
-
-fn write_json(path: &Path, value: &Value) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+fn save_queue(path: &Path, value: &impl Serialize) {
+    if let Err(error) = write_json(path, value) {
+        diag::warn!("script", "Saving {} failed: {error}", path.display());
     }
-    let _ = write_atomic(path, store::pretty(value).as_bytes());
 }
 
 /// A file's stamp (inode, size, mtime in ns), or "none".
@@ -523,45 +455,55 @@ impl Sync {
         self.stopped.store(true, Ordering::Relaxed);
     }
 
-    fn with_ledger<T>(&self, data: &Path, work: impl FnOnce(&mut Ledger) -> T) -> T {
+    // Serialize the read, change, durable rename and new stamp together. Otherwise a
+    // slower writer can replace a newer save and mark the old file as current.
+    fn access_ledger<T>(
+        &self,
+        data: &Path,
+        work: impl FnOnce(&mut Ledger) -> (T, bool),
+    ) -> Result<T, Problem> {
         let path = ledger_path(data);
-        let stamp = file_stamp(&path);
         let mut held = self.ledger.lock();
-        let fresh = !matches!(&*held, Some((was, at, _)) if *was == path && *at == stamp);
-        if fresh {
-            let ledger = if stamp == "none" {
-                Ledger::default()
-            } else {
-                read_json(&path)
-                    .map(|value| Ledger::from_value(&value))
-                    .unwrap_or_default()
-            };
-            *held = Some((path, stamp, ledger));
+        let stamp = file_stamp(&path);
+        let (path, at, ledger) = match &mut *held {
+            Some(row) if row.0 == path && row.1 == stamp => row,
+            slot => {
+                let ledger = read_state(&path)
+                    .map_err(Problem::storage)?
+                    .as_ref()
+                    .map(Ledger::from_value)
+                    .unwrap_or_default();
+                slot.insert((path, stamp, ledger))
+            }
+        };
+        let (out, changed) = work(ledger);
+        if changed {
+            if let Err(error) = write_json(path, &*ledger) {
+                *held = None;
+                return Err(Problem::storage(format!(
+                    "The script sync ledger couldn't be saved: {error}"
+                )));
+            }
+            *at = file_stamp(path);
+            self.ledger_writes.fetch_add(1, Ordering::Relaxed);
         }
-        match held.as_mut() {
-            Some((_, _, ledger)) => work(ledger),
-            None => work(&mut Ledger::default()),
-        }
+        Ok(out)
     }
 
-    /// Changes the ledger and writes it when `work` says it changed.
-    fn change_ledger<T>(&self, data: &Path, work: impl FnOnce(&mut Ledger) -> (T, bool)) -> T {
-        let path = ledger_path(data);
-        let (out, changed, value) = self.with_ledger(data, |ledger| {
-            let (out, changed) = work(ledger);
-            (out, changed, changed.then(|| ledger.to_value()))
-        });
-        if changed {
-            if let Some(value) = value {
-                write_json(&path, &value);
-                self.ledger_writes.fetch_add(1, Ordering::Relaxed);
-                let stamp = file_stamp(&path);
-                if let Some((_, at, _)) = self.ledger.lock().as_mut() {
-                    *at = stamp;
-                }
-            }
-        }
-        out
+    fn with_ledger<T: Default>(&self, data: &Path, work: impl FnOnce(&Ledger) -> T) -> T {
+        self.access_ledger(data, |ledger| (work(ledger), false))
+            .unwrap_or_else(|error| {
+                diag::warn!("script", "{error}");
+                T::default()
+            })
+    }
+
+    fn change_ledger(
+        &self,
+        data: &Path,
+        work: impl FnOnce(&mut Ledger) -> bool,
+    ) -> Result<(), Problem> {
+        self.access_ledger(data, |ledger| ((), work(ledger)))
     }
 
     fn known(&self, data: &Path, id: &str) -> Option<Known> {
@@ -570,7 +512,7 @@ impl Sync {
 
     /// The cloud's rev of this script, as this Mac last saw it; `None` if it never reached the cloud.
     pub fn rev_of(&self, data: &Path, id: &str) -> Option<i64> {
-        self.known(data, id).map(|known| known.rev)
+        self.with_ledger(data, |ledger| ledger.scripts.get(id).map(|known| known.rev))
     }
 
     /// A script file's key and size in the cloud, as this Mac last synced it.
@@ -694,7 +636,7 @@ impl Sync {
                     .collect(),
             )
         });
-        write_json(&footage_path(data), &value);
+        save_queue(&footage_path(data), &value);
     }
 
     fn slot_entry(&self, data: &Path, slot: &str) -> Option<Sending> {
@@ -790,7 +732,7 @@ pub fn left_in_cloud(data: &Path, id: &str, names: &[String]) {
         }
     }
     all.insert(id.to_owned(), json!(had));
-    write_json(&storage_path(data), &Value::Object(all));
+    save_queue(&storage_path(data), &Value::Object(all));
 }
 
 /// A file back on this Mac (a restore): no longer only in the cloud.
@@ -807,7 +749,7 @@ pub fn forget_purged(data: &Path, id: &str, name: &str) {
     }
     let left: Vec<String> = had.into_iter().filter(|one| one != name).collect();
     all.insert(id.to_owned(), json!(left));
-    write_json(&storage_path(data), &Value::Object(all));
+    save_queue(&storage_path(data), &Value::Object(all));
 }
 
 fn deleting(data: &Path) -> Vec<String> {
@@ -826,7 +768,7 @@ pub fn deleted(app: &App, data: &Path, id: &str) {
     let mut list = deleting(data);
     if !list.iter().any(|one| one == id) {
         list.push(id.to_owned());
-        write_json(&deleting_path(data), &json!(list));
+        save_queue(&deleting_path(data), &list);
     }
     app.script.sync.sync_soon();
 }
@@ -1197,11 +1139,11 @@ pub(crate) async fn fetch_checked(
         match file {
             Some(file) if file.mtime != now => {
                 file.mtime = now;
-                ((), true)
+                true
             }
-            _ => ((), false),
+            _ => false,
         }
-    });
+    })?;
     forget_purged(data, id, name);
     Ok(path)
 }
@@ -1452,6 +1394,8 @@ struct Changed {
 
 async fn round(app: &Arc<App>, data: &Path, pull: bool) -> Result<usize, Problem> {
     let sync = &app.script.sync;
+    // An unreadable file must never be mistaken for a computer's first sync.
+    sync.access_ledger(data, |_| ((), false))?;
     let mut waiting = 0_usize;
     for id in deleting(data) {
         let answer = match convex(
@@ -1481,12 +1425,13 @@ async fn round(app: &Arc<App>, data: &Path, pull: bool) -> Result<usize, Problem
             })
             .unwrap_or_default();
         remove(app, &keys).await;
-        sync.change_ledger(data, |ledger| ((), ledger.scripts.remove(&id).is_some()));
+        sync.change_ledger(data, |ledger| ledger.scripts.remove(&id).is_some())?;
         let left: Vec<String> = deleting(data)
             .into_iter()
             .filter(|one| *one != id)
             .collect();
-        write_json(&deleting_path(data), &json!(left));
+        write_json(&deleting_path(data), &left)
+            .map_err(|error| Problem::storage(error.to_string()))?;
     }
     let gone = deleting(data);
     let holder_label = lock_holder(app);
@@ -1554,7 +1499,6 @@ async fn round(app: &Arc<App>, data: &Path, pull: bool) -> Result<usize, Problem
                 continue;
             }
             sync.missing_bodies.lock().remove(&id);
-            let before = sync.with_ledger(data, |ledger| ledger.entry_of(&id));
             let outcome = pull_one(app, data, row.clone(), 0).await;
             if let Err(problem) = outcome {
                 if problem.offline {
@@ -1568,8 +1512,6 @@ async fn round(app: &Arc<App>, data: &Path, pull: bool) -> Result<usize, Problem
                 );
                 waiting += 1;
             }
-            // Saved only when this row changed what the ledger holds.
-            sync.change_ledger(data, |ledger| ((), ledger.entry_of(&id) != before));
         }
     }
     // What changed here, found first so the count of what's left can be shown.
@@ -1610,15 +1552,9 @@ async fn round(app: &Arc<App>, data: &Path, pull: bool) -> Result<usize, Problem
                 waiting += 1;
                 sync.sync_soon();
             }
-            Ok(Pushed::Landed(known)) => {
+            Ok(Pushed::Landed) => {
                 sync.backoff.lock().remove(&one.id);
                 sync.refusals.lock().remove(&one.id);
-                let files = known.files.clone();
-                sync.change_ledger(data, |ledger| {
-                    ledger.scripts.insert(one.id.clone(), known);
-                    ((), true)
-                });
-                footage_committed(sync, data, &one.id, &files);
                 unpushed.lock().remove(&one.id);
                 app.script.locks.pushed(&one.id);
             }
@@ -1936,19 +1872,24 @@ fn goes_beside(app: &App, name: &str, size: u64) -> bool {
 
 /// Whether `key` is named by a revision this Mac committed, or one it sent whose answer hasn't come.
 fn committed(sync: &Sync, data: &Path, id: &str, key: &str) -> bool {
-    sync.with_ledger(data, |ledger| {
+    // When the ledger can't be read, keep the remote file until we know.
+    sync.access_ledger(data, |ledger| {
         let named = |files: Option<&BTreeMap<String, Kept>>| {
             files.is_some_and(|files| files.values().any(|file| file.key == key))
         };
-        named(ledger.scripts.get(id).map(|known| &known.files))
-            || named(
-                ledger
-                    .attempts
-                    .as_ref()
-                    .and_then(|all| all.get(id))
-                    .map(|attempt| &attempt.known.files),
-            )
+        (
+            named(ledger.scripts.get(id).map(|known| &known.files))
+                || named(
+                    ledger
+                        .attempts
+                        .as_ref()
+                        .and_then(|all| all.get(id))
+                        .map(|attempt| &attempt.known.files),
+                ),
+            false,
+        )
     })
+    .unwrap_or(true)
 }
 
 /// Lets go of a slot: its parts or its object in the cloud too, unless a commit names it.
@@ -2528,29 +2469,47 @@ fn row_files(row: &Value) -> BTreeMap<String, Kept> {
         .collect()
 }
 
-/// Whether the cloud's row of `id` is this Mac's own commit whose answer was lost: then the ledger takes it.
-fn own_commit(app: &App, data: &Path, id: &str, row: &Value) -> bool {
-    app.script.sync.change_ledger(data, |ledger| {
-        let Some(attempt) = ledger.attempts.as_ref().and_then(|all| all.get(id)).cloned() else {
-            return (false, false);
+/// Accept an acknowledged save or a matching row after a reply was lost. The
+/// revision and the removal of its pending attempt must reach disk in one write.
+fn acknowledge(
+    sync: &Sync,
+    data: &Path,
+    id: &str,
+    body_key: &str,
+    rev: i64,
+) -> Result<bool, Problem> {
+    let files = sync.access_ledger(data, |ledger| {
+        let Some(attempts) = ledger.attempts.as_mut() else {
+            return (None, false);
         };
-        if row.number_or_zero("rev") as i64 != attempt.base + 1 || scalar(row.get("bodyKey")) != attempt.body_key {
-            return (false, false);
+        let Some(attempt) = attempts.get(id) else {
+            return (None, false);
+        };
+        if attempt.base.checked_add(1) != Some(rev) || attempt.body_key != body_key {
+            return (None, false);
         }
-        let mut known = attempt.known.clone();
-        known.rev = attempt.base + 1;
+        let Some(Attempt { mut known, .. }) = attempts.remove(id) else {
+            return (None, false);
+        };
+        known.rev = rev;
+        let files = known.files.clone();
         ledger.scripts.insert(id.to_owned(), known);
-        if let Some(all) = ledger.attempts.as_mut() {
-            all.remove(id);
-        }
-        diag::info!(
-            "script",
-            "{}: the cloud's rev {} is this Mac's own save (its answer was lost): taken as saved, no copy",
-            named(id, &scalar(row.get("title"))),
-            attempt.base + 1
-        );
-        (true, true)
-    })
+        (Some(files), true)
+    })?;
+    if let Some(files) = files {
+        footage_committed(sync, data, id, &files);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn own_commit(app: &App, data: &Path, id: &str, row: &Value) -> Result<bool, Problem> {
+    let rev = row.number_or_zero("rev") as i64;
+    let saved = acknowledge(&app.script.sync, data, id, &scalar(row.get("bodyKey")), rev)?;
+    if saved {
+        diag::info!("script","{}: the cloud's rev {rev} is this Mac's own save (its answer was lost): taken as saved, no copy",named(id, &scalar(row.get("title"))));
+    }
+    Ok(saved)
 }
 
 /// A pulled body with the cloud's `createdBy` in it, when the cloud has one and the body says otherwise.
@@ -2669,14 +2628,14 @@ fn pull_one<'a>(
                 app.script.lists.forget(&dir);
             }
             sync.unkept_deletes.lock().remove(&id);
-            sync.change_ledger(data, |ledger| ((), ledger.scripts.remove(&id).is_some()));
+            sync.change_ledger(data, |ledger| ledger.scripts.remove(&id).is_some())?;
             return Ok(());
         }
         if decision == PullDecision::Skip {
             return Ok(());
         }
         // This Mac's own commit, whose answer was lost: taken as pushed, never counted as overtaken.
-        if own_commit(app, data, &id, &row) {
+        if own_commit(app, data, &id, &row)? {
             return Ok(());
         }
         let body = get_bytes(app, &scalar(row.get("bodyKey"))).await?;
@@ -2726,8 +2685,8 @@ fn pull_one<'a>(
                             summary: Some(0),
                         },
                     );
-                    ((), true)
-                });
+                    true
+                })?;
                 sync.sync_soon();
                 return Ok(());
             }
@@ -2870,8 +2829,8 @@ fn pull_one<'a>(
             if let Some(copied) = ledger.copied.as_mut() {
                 copied.remove(&id);
             }
-            ((), true)
-        });
+            true
+        })?;
         app.script.saved_elsewhere(&id);
         Ok(())
     })
@@ -2907,7 +2866,7 @@ async fn keep_cloud_files(
 }
 
 enum Pushed {
-    Landed(Known),
+    Landed,
     Overtaken,
 }
 
@@ -2928,23 +2887,14 @@ async fn push(app: &Arc<App>, data: &Path, one: &Changed) -> Result<Pushed, Prob
         {
             Ok(Answer::Ok(value)) => Some(value),
             Ok(_) => None,
-            Err(problem) if problem.offline => return Err(problem),
-            Err(_) => None,
+            Err(problem) => return Err(problem),
         };
         if let Some(listed) = listed.filter(Value::is_object) {
-            if own_commit(app, data, id, &listed) {
-                if let Some(known) = sync.known(data, id) {
-                    return Ok(Pushed::Landed(known));
-                }
+            if own_commit(app, data, id, &listed)? {
+                return Ok(Pushed::Landed);
             }
         }
-        sync.change_ledger(data, |ledger| {
-            let removed = ledger
-                .attempts
-                .as_mut()
-                .is_some_and(|all| all.remove(id).is_some());
-            ((), removed)
-        });
+        sync.change_ledger(data, |ledger| ledger.forget_attempt(id))?;
     }
     let base = one.known.as_ref().map_or(0, |known| known.rev);
     let mut files = one.files.clone();
@@ -3016,11 +2966,15 @@ async fn push(app: &Arc<App>, data: &Path, one: &Changed) -> Result<Pushed, Prob
         digest.chars().take(12).collect::<String>()
     );
     put_bytes(app, &body_key, one.body.clone(), "application/json").await?;
+    let file_list: Vec<Value> = kept
+        .iter()
+        .map(|(name, file)| json!({"name": name, "key": file.key, "size": file.size}))
+        .collect();
     // Written down before it goes: an answer lost on the way back is known as this Mac's.
     let known_after = Known {
         rev: base + 1,
-        body: digest.clone(),
-        files: kept.clone(),
+        body: digest,
+        files: kept,
         summary: Some(SUMMARY_VERSION),
     };
     sync.change_ledger(data, |ledger| {
@@ -3029,15 +2983,11 @@ async fn push(app: &Arc<App>, data: &Path, one: &Changed) -> Result<Pushed, Prob
             Attempt {
                 base,
                 body_key: body_key.clone(),
-                known: known_after.clone(),
+                known: known_after,
             },
         );
-        ((), true)
-    });
-    let file_list: Vec<Value> = kept
-        .iter()
-        .map(|(name, file)| json!({"name": name, "key": file.key, "size": file.size}))
-        .collect();
+        true
+    })?;
     let committed = convex(
         app,
         "mutation",
@@ -3054,18 +3004,14 @@ async fn push(app: &Arc<App>, data: &Path, one: &Changed) -> Result<Pushed, Prob
         }),
     )
     .await;
-    let clear_attempt = |sync: &Sync| {
-        sync.change_ledger(data, |ledger| {
-            let removed = ledger
-                .attempts
-                .as_mut()
-                .is_some_and(|all| all.remove(id).is_some());
-            ((), removed)
-        });
-    };
     match committed {
         Ok(Answer::Ok(value)) => {
-            clear_attempt(sync);
+            let rev = value.signed("rev").unwrap_or(base + 1);
+            if !acknowledge(sync, data, id, &body_key, rev)? {
+                return Err(Problem::storage(format!(
+                    "The saved revision of {title} needs to be checked again."
+                )));
+            }
             let stale: Vec<String> = value
                 .array("stale")
                 .map(|keys| {
@@ -3075,7 +3021,6 @@ async fn push(app: &Arc<App>, data: &Path, one: &Changed) -> Result<Pushed, Prob
                 })
                 .unwrap_or_default();
             remove(app, &stale).await;
-            let rev = value.signed("rev").unwrap_or(base + 1);
             diag::info!(
                 "script",
                 "{}: saved to the cloud as rev {rev}{} in {} s",
@@ -3091,15 +3036,10 @@ async fn push(app: &Arc<App>, data: &Path, one: &Changed) -> Result<Pushed, Prob
                 },
                 now_ms().saturating_sub(began) / 1000
             );
-            Ok(Pushed::Landed(Known {
-                rev,
-                body: digest,
-                files: kept,
-                summary: Some(SUMMARY_VERSION),
-            }))
+            Ok(Pushed::Landed)
         }
         Ok(Answer::Refused { code, data: said }) => {
-            clear_attempt(sync);
+            sync.change_ledger(data, |ledger| ledger.forget_attempt(id))?;
             uploaded.push(body_key);
             remove(app, &uploaded).await;
             if code == "conflict" {
@@ -3118,6 +3058,75 @@ async fn push(app: &Arc<App>, data: &Path, one: &Changed) -> Result<Pushed, Prob
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_lost_reply_is_recovered_in_one_write_even_after_a_restart() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path();
+        let path = ledger_path(data);
+        let row =
+            json!({"rev":2.0,"body":"old","files":{"file":{"key":"k","size":10.0,"mtime":234.0}}});
+        let pending = json!({"base":2.0,"bodyKey":"new-body","known":{"body":"new","rev":3,"files":{},"summary":2}});
+        write_json(
+            &path,
+            &json!({"scripts":{"s":row},"copied":{"other":1},"attempts":{"s":pending}}),
+        )
+        .unwrap();
+        let sync = Sync::default();
+        assert_eq!(sync.file_key(data, "s", "file").unwrap().size, 10);
+        assert!(!acknowledge(&sync, data, "s", "wrong", 3).unwrap());
+        assert!(!acknowledge(&sync, data, "s", "new-body", 4).unwrap());
+        assert_eq!(sync.ledger_writes.load(Ordering::Relaxed), 0);
+        assert!(acknowledge(&sync, data, "s", "new-body", 3).unwrap());
+        assert!(!acknowledge(&sync, data, "s", "new-body", 3).unwrap());
+        assert_eq!(sync.ledger_writes.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            read_json(&path).unwrap(),
+            json!({"scripts":{"s":pending.get("known")},"copied":{"other":1},"attempts":{}})
+        );
+        assert_eq!(Sync::default().rev_of(data, "s"), Some(3));
+        write_json(&path, &json!({"scripts":{"s":row}})).unwrap();
+        assert_eq!(sync.rev_of(data, "s"), Some(2));
+        assert_eq!(
+            serde_json::to_value(sync.known(data, "s").unwrap()).unwrap(),
+            json!({"rev":2,"body":"old","files":{"file":{"key":"k","size":10,"mtime":234}}})
+        );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn concurrent_ledger_changes_survive_reopening_and_storage_errors() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path();
+        let path = ledger_path(data);
+        let sync = Sync::default();
+        std::fs::create_dir_all(&path).unwrap();
+        let insert = |i: usize| {
+            sync.change_ledger(data, |ledger| {
+                ledger
+                    .scripts
+                    .insert(i.to_string(), Known::default())
+                    .is_none()
+            })
+        };
+        assert!(insert(10).is_err());
+        assert!(committed(&sync, data, "ignored", "unknown"));
+        assert_eq!(sync.ledger_writes.load(Ordering::Relaxed), 0);
+        std::fs::remove_dir(&path).unwrap();
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let add = &insert;
+                scope.spawn(move || add(i).unwrap());
+            }
+        });
+        assert_eq!(sync.ledger_writes.load(Ordering::Relaxed), 8);
+        let read = Sync::default();
+        for i in 0..8 {
+            assert_eq!(read.rev_of(data, &i.to_string()), Some(0));
+        }
+        assert_eq!(read.rev_of(data, "10"), None);
+    }
 
     #[tokio::test]
     #[allow(clippy::unwrap_used)]

@@ -70,6 +70,15 @@ fn write_whole(path: &Path, bytes: &[u8], sync: bool) -> std::io::Result<()> {
     written
 }
 
+/// Save a JSON state file, including its parent when this is the first save.
+pub(crate) fn write_json(path: &Path, value: &impl serde::Serialize) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    write_atomic(path, &bytes)
+}
+
 /// Read an optional JSON cache where an invalid file is a miss. Use
 /// read_state instead when a failed read must prevent the next write.
 pub(crate) fn optional_json<T: serde::de::DeserializeOwned>(path: impl AsRef<Path>) -> Option<T> {

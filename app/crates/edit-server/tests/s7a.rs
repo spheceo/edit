@@ -1802,6 +1802,20 @@ async fn two_machines_share_a_script_through_the_cloud_under_its_lock() {
         locked.text()
     );
 
+    // Repeating an unchanged round must not write the same revision again.
+    let writes = |client: &Client| {
+        client
+            .app
+            .script
+            .sync
+            .ledger_writes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    assert!(script_cloud::sync_round(&a.app, true).await);
+    assert!(script_cloud::sync_round(&b.app, true).await);
+    assert_eq!(writes(&a), 2, "one pending attempt and one confirmation");
+    assert_eq!(writes(&b), 1, "one write for the downloaded revision");
+
     // A renames it: pushed as rev 2, B takes it, and the old body leaves R2.
     let renamed = a
         .put(

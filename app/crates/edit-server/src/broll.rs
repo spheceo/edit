@@ -17,7 +17,7 @@
 //! The Bun server's commentary and horror parts (the brand kit, `youtube_reference`, `tweet_reference`, the
 //! competitor rule) went with those styles and aren't here.
 
-use crate::fields::{Fields as _, WriteFields as _};
+use crate::fields::{Fields as _, ObjectField as _, WriteFields as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -32,7 +32,7 @@ use crate::{App, ResultMessage};
 type Fields = Map<String, Value>;
 
 fn research_dir(app: &App, project: &str) -> PathBuf {
-    app.store.home().join("research").join(project)
+    crate::research::dir(app.store.home(), project)
 }
 
 fn broll_file(app: &App, project: &str) -> PathBuf {
@@ -41,29 +41,33 @@ fn broll_file(app: &App, project: &str) -> PathBuf {
 
 /// What's kept in broll.json (an empty object before the first search).
 pub(crate) fn kept(app: &App, project: &str) -> Fields {
-    crate::files::optional_json::<Value>(broll_file(app, project))
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default()
+    crate::files::optional_json(broll_file(app, project)).unwrap_or_default()
 }
 
-/// A source the agent brought in, kept in research/<project>/broll.json (blocking: a small file).
-pub fn keep(app: &App, project: &str, key: &str, value: Value) -> Result<(), String> {
+/// Merge the entire batch under one lock. A failed read must never turn a
+/// new observation into a replacement for the project's entire inventory.
+fn save(path: &Path, updates: Fields) -> Result<(), String> {
+    if updates.is_empty() {
+        return Ok(());
+    }
     static WRITING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     let _held = WRITING.lock();
+    let mut saved = match crate::files::read_state(path)? {
+        None => Fields::new(),
+        Some(Value::Object(fields)) => fields,
+        Some(_) => {
+            return Err("The B-roll inventory isn't an object. Left it unchanged.".to_owned())
+        }
+    };
+    saved.extend(updates);
+    crate::files::write_json(path, &saved).or_message()
+}
+
+async fn keep_off(app: &App, project: &str, key: String, value: Value) -> Result<(), String> {
     let path = broll_file(app, project);
-    crate::files::ensure_parent(&path).or_message()?;
-    let mut saved = kept(app, project);
-    saved.insert(key.to_owned(), value);
-    let body = serde_json::to_vec_pretty(&Value::Object(saved)).or_message()?;
-    crate::files::write_atomic(&path, &body).or_message()
+    blocking(move || save(&path, Fields::from_iter([(key, value)]))).await
 }
 
-async fn keep_off(app: &Arc<App>, project: &str, key: String, value: Value) -> Result<(), String> {
-    let (app, project) = (Arc::clone(app), project.to_owned());
-    blocking(move || keep(&app, &project, &key, value)).await
-}
-
-/// Imports `path` into the project as the agent's (blocking work off the async thread): its media id, or why not.
 async fn import_one(
     app: &Arc<App>,
     project: &str,
@@ -597,34 +601,27 @@ pub async fn record_broll_observations(call: ToolCall) -> Answer {
     let Some(observations) = call.arg("observations").and_then(Value::as_array).cloned() else {
         return Err("observations must be a list".into());
     };
-    let (app, project) = (Arc::clone(&call.app), call.project.clone());
     let found = call.live().await?;
-    for one in &observations {
-        let media = one.string("media");
-        let ok = media.is_some_and(|media| found.project.media(media).is_some())
-            && one
-                .string("seen")
-                .is_some_and(|seen| !seen.trim().is_empty())
-            && one.get("purpose").is_some_and(Value::is_string);
-        if !ok {
+    let ids: std::collections::HashSet<_> = found
+        .project
+        .media
+        .iter()
+        .map(|one| one.id.as_str())
+        .collect();
+    let mut updates = Fields::new();
+    for mut one in observations {
+        if !one.string("media").is_some_and(|id| ids.contains(id))
+            || one.trimmed("seen").is_none()
+            || one.string("purpose").is_none()
+        {
             return Err("each observation needs a project media id, what its inspected frames show, and the narration purpose".into());
         }
+        let key = format!("observation:{}", one.text("media"));
+        one.put_if_object("at", json!(crate::files::now_ms()));
+        updates.insert(key, one);
     }
-    blocking(move || {
-        for one in observations {
-            let media = one.text("media").to_owned();
-            let mut kept = one.as_object().cloned().unwrap_or_default();
-            kept.put("at", json!(crate::files::now_ms()));
-            keep(
-                &app,
-                &project,
-                &format!("observation:{media}"),
-                Value::Object(kept),
-            )?;
-        }
-        Ok(())
-    })
-    .await?;
+    let path = broll_file(&call.app, &call.project);
+    blocking(move || save(&path, updates)).await?;
     Ok(text("Saved frame observations and their narration purposes. These are the editor's observations, not an automatic claim of verification."))
 }
 
@@ -676,6 +673,26 @@ pub async fn capture_evidence(call: ToolCall) -> Answer {
 mod tests {
     use super::*;
     use crate::script_import::Excerpt;
+
+    #[test]
+    fn observations_merge_together_and_never_discard_an_unreadable_inventory() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("nested/broll.json");
+        let updates = Fields::from_iter([("a".into(), json!(1)), ("b".into(), json!(2))]);
+        save(&file, updates.clone()).unwrap();
+        save(&file, Fields::from_iter([("b".into(), json!(3))])).unwrap();
+        assert_eq!(crate::files::read_json(&file), Some(json!({"a":1,"b":3})));
+        std::fs::write(&file, b"[]").unwrap();
+        assert!(save(&file, updates.clone()).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"[]");
+        std::fs::write(&file, b"broken").unwrap();
+        save(&file, updates).unwrap();
+        assert_eq!(
+            std::fs::read_dir(file.parent().unwrap()).unwrap().count(),
+            2
+        );
+        assert_eq!(crate::files::read_json(&file), Some(json!({"a":1,"b":2})));
+    }
 
     #[test]
     fn ranges_are_checked_before_anything_downloads() {

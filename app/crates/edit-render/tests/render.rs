@@ -1495,3 +1495,54 @@ fn a_stacked_video_draws_its_picture_over_what_is_beneath_by_its_alpha() {
         "half {half:?}"
     );
 }
+
+/// Switching the type of an existing waveform can change the number and order
+/// of its blurred layers. A previous layer must never show through.
+#[test]
+fn a_waveform_switches_between_glowing_bars_and_a_soft_line() {
+    let Some(mut r) = renderer(320, 180) else {
+        return;
+    };
+    r.set_peaks("music", (0..=255).cycle().take(1000).collect());
+    let mut render = |kind, enabled| {
+        r.render(&Scene {
+            width: 320,
+            height: 180,
+            layers: vec![Layer::Waveform {
+                clip: "one".into(),
+                sources: vec![WaveSource {
+                    media: "music".into(),
+                    time: 1.5,
+                    speed: 1.0,
+                    gain: 1.0,
+                    from: 0.0,
+                    to: 3.0,
+                }],
+                seconds: 1.5,
+                style: WaveformStyle {
+                    kind,
+                    width: 280.0,
+                    height: 86.0,
+                    bars: 32,
+                    glow: Glow {
+                        enabled,
+                        radius: 12.,
+                        strength: 0.85,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                transform: Transform::default(),
+                opacity: 1.0,
+            }],
+        });
+        r.read_output().unwrap()
+    };
+    let bars = render(WaveformKind::Bars, true);
+    let line = render(WaveformKind::Line, false);
+    assert!(bars != line);
+    assert!(bars != render(WaveformKind::Bars, false));
+    assert!(line != render(WaveformKind::Line, true));
+    assert!(bars == render(WaveformKind::Bars, true));
+    assert!(line == render(WaveformKind::Line, false));
+}

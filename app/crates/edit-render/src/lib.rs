@@ -10,7 +10,7 @@ use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
-use edit_core::{Grade, Layer, Scene, Transform};
+use edit_core::{BlendMode, Grade, Layer, Scene, Transform};
 use text::{FontBook, GlyphCache, LabelSpec, TextSpec};
 
 pub use wgpu;
@@ -329,152 +329,9 @@ fn media_masks_key(
     hasher.finish()
 }
 
-/// One separable region blur (`shaders/blur.wgsl` across into `scratch_view`,
-/// `shaders/region_blur.wgsl` down over `sharp` into `output_view`), shared by
-/// adjustment layers and media masks. `width`/`height` are the target's pixels;
-/// `Blur`'s coordinates are measured in them. `bounded` draws the first pass
-/// only where the second can read it.
-#[allow(clippy::too_many_arguments)]
-fn blur_region_pass(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    uniforms: &wgpu::Buffer,
-    sampler: &wgpu::Sampler,
-    region_layout: &wgpu::BindGroupLayout,
-    first_pipeline: &wgpu::RenderPipeline,
-    second_pipeline: &wgpu::RenderPipeline,
-    first_group: &wgpu::BindGroup,
-    encoder: &mut wgpu::CommandEncoder,
-    slots: &mut SlotWriter,
-    width: u32,
-    height: u32,
-    sharp: &wgpu::TextureView,
-    scratch_view: &wgpu::TextureView,
-    output_view: &wgpu::TextureView,
-    blur: &edit_core::Blur,
-    opacity: f32,
-    bounded: bool,
-) {
-    let (width, height) = (width as f32, height as f32);
-    let texel = [1.0 / width, 1.0 / height];
-    let is_smooth = blur.style == edit_core::BlurStyle::Smooth && !blur.is_whole_frame();
-    // A mosaic's block is one colour: about its average, from a blur a third its size.
-    // A smooth fill only pre-blurs the clean outer border ring slightly (matching edit-clean).
-    let sigma = if is_smooth {
-        (height / 540.0 * 3.0).clamp(2.0, 8.0)
-    } else if blur.mosaic > 0.0 {
-        (blur.mosaic * 0.35).max(0.5)
-    } else {
-        blur.radius.max(0.5)
-    };
-    let feather = if is_smooth && blur.feather <= 0.0 {
-        (height / 540.0 * 16.0).max(8.0)
-    } else {
-        blur.feather.max(0.0)
-    };
-    let taps = blur_taps(sigma);
-    let across = BlurUniforms {
-        dir: [1.0, 0.0],
-        texel,
-        sigma,
-        taps,
-        _pad: [0.0; 2],
-    };
-    let offset = slots.push(queue, uniforms, bytemuck::bytes_of(&across));
-    // The first pass only where the second reads it: the region's box
-    // grown by where its feather still covers and the second pass's
-    // reach (3σ, a texel for the filtering). The second pass leaves
-    // everything outside its feather sharp without a tap. Kroger's blurs
-    // are bands a fifth of the frame high; both passes ran over all of
-    // it, half of its render (Nov 3).
-    let bounds = (bounded && !blur.is_whole_frame()).then(|| {
-        let grow = 2.0 * feather.max(1.0) + 3.0 * sigma + 8.0;
-        let (cx, cy) = (width / 2.0 + blur.x, height / 2.0 + blur.y);
-        let (hw, hh) = (blur.width / 2.0 + grow, blur.height / 2.0 + grow);
-        let x0 = (cx - hw).floor().clamp(0.0, width);
-        let y0 = (cy - hh).floor().clamp(0.0, height);
-        let x1 = (cx + hw).ceil().clamp(0.0, width);
-        let y1 = (cy + hh).ceil().clamp(0.0, height);
-        let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
-        // Off the frame: one pixel drawn (a scissor can't be empty), the
-        // second pass still copies the picture across.
-        if w == 0 || h == 0 {
-            [0, 0, 1, 1]
-        } else {
-            [x0 as u32, y0 as u32, w, h]
-        }
-    });
-    draw_within(
-        encoder,
-        first_pipeline,
-        scratch_view,
-        first_group,
-        offset,
-        3,
-        Some(wgpu::Color::TRANSPARENT),
-        bounds,
-    );
-    let down = RegionBlurUniforms {
-        dir: [0.0, 1.0],
-        texel,
-        sigma,
-        taps,
-        shape: if blur.is_whole_frame() {
-            2.0
-        } else if is_smooth {
-            match blur.shape {
-                edit_core::BlurShape::Ellipse => 3.0,
-                edit_core::BlurShape::Rect => 4.0,
-            }
-        } else {
-            match blur.shape {
-                edit_core::BlurShape::Ellipse => 0.0,
-                edit_core::BlurShape::Rect => 1.0,
-            }
-        },
-        feather,
-        center: [width / 2.0 + blur.x, height / 2.0 + blur.y],
-        half: [blur.width / 2.0, blur.height / 2.0],
-        size: [width, height],
-        amount: opacity.clamp(0.0, 1.0),
-        mosaic: blur.mosaic.max(0.0),
-    };
-    let offset = slots.push(queue, uniforms, bytemuck::bytes_of(&down));
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: None,
-        layout: region_layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: uniforms,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(UNIFORM_SLOT),
-                }),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(scratch_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::TextureView(sharp),
-            },
-        ],
-    });
-    draw(
-        encoder,
-        second_pipeline,
-        output_view,
-        &group,
-        offset,
-        3,
-        Some(wgpu::Color::TRANSPARENT),
-    );
+enum BlurTarget {
+    Media { width: u32, height: u32 },
+    Adjustment { opacity: f32 },
 }
 
 /// Resolution of the sound levels a waveform reads (as the media cache's peaks.bin).
@@ -1237,6 +1094,32 @@ impl Renderer {
         self.videos.contains_key(media)
     }
 
+    /// All picture and graphic layers draw a quad without clearing the current picture.
+    /// Only full-frame adjustments and presentation use a different pass.
+    fn draw_layer(
+        &self,
+        pass: &mut Composition,
+        group: &wgpu::BindGroup,
+        uniforms: &LayerUniforms,
+        blend: BlendMode,
+    ) {
+        let offset = pass.push(self, uniforms);
+        let pipeline = match blend {
+            BlendMode::Normal => &self.over_pipeline,
+            BlendMode::Multiply => &self.multiply_pipeline,
+            BlendMode::Screen => &self.screen_pipeline,
+        };
+        draw(
+            &mut pass.encoder,
+            pipeline,
+            &self.accum(pass.current).view,
+            group,
+            offset,
+            4,
+            None,
+        );
+    }
+
     /// Composites `scene` into the internal output. Present or read it back afterwards.
     pub fn render(&mut self, scene: &Scene) {
         if (scene.width, scene.height) != (self.width, self.height) {
@@ -1263,20 +1146,23 @@ impl Renderer {
             self.binds.get_mut().clear();
         }
         let half_canvas = [self.width as f32 / 2.0, self.height as f32 / 2.0];
-        let mut encoder = self
+        let encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("edit frame"),
             });
-        let mut slots = SlotWriter::default();
-        let mut current = 0_usize;
+        let mut pass = Composition {
+            encoder,
+            next: 0,
+            current: 0,
+        };
 
         let base = if self.see_through.is_some() {
             wgpu::Color::TRANSPARENT
         } else {
             wgpu::Color::BLACK
         };
-        clear(&mut encoder, &self.accum(current).view, base);
+        clear(&mut pass.encoder, &self.accum(pass.current).view, base);
 
         for layer in &scene.layers {
             match layer {
@@ -1312,8 +1198,7 @@ impl Renderer {
                         source_view.clone()
                     } else {
                         self.masked_video(
-                            &mut encoder,
-                            &mut slots,
+                            &mut pass,
                             key,
                             &source_view,
                             video_width,
@@ -1381,21 +1266,8 @@ impl Renderer {
                                     MODE_BOX_SHADOW,
                                 )
                             };
-                            let offset = slots.push(
-                                &self.queue,
-                                &self.uniforms,
-                                bytemuck::bytes_of(&uniforms),
-                            );
                             let group = self.bind(&self.blank.view);
-                            draw(
-                                &mut encoder,
-                                &self.over_pipeline,
-                                &self.accum(current).view,
-                                &group,
-                                offset,
-                                4,
-                                None,
-                            );
+                            self.draw_layer(&mut pass, &group, &uniforms, BlendMode::Normal);
                         }
                         if frame.glow > 0.0 && scale > 0.0 {
                             let sigma = 9.0 * self.height as f32 / 1080.0 * scale;
@@ -1416,21 +1288,8 @@ impl Renderer {
                                     MODE_BOX_SHADOW,
                                 )
                             };
-                            let offset = slots.push(
-                                &self.queue,
-                                &self.uniforms,
-                                bytemuck::bytes_of(&uniforms),
-                            );
                             let group = self.bind(&self.blank.view);
-                            draw(
-                                &mut encoder,
-                                &self.over_pipeline,
-                                &self.accum(current).view,
-                                &group,
-                                offset,
-                                4,
-                                None,
-                            );
+                            self.draw_layer(&mut pass, &group, &uniforms, BlendMode::Normal);
                         }
                         if frame.width > 0.0 {
                             let uniforms = LayerUniforms {
@@ -1444,21 +1303,8 @@ impl Renderer {
                                     MODE_SOLID,
                                 )
                             };
-                            let offset = slots.push(
-                                &self.queue,
-                                &self.uniforms,
-                                bytemuck::bytes_of(&uniforms),
-                            );
                             let group = self.bind(&self.blank.view);
-                            draw(
-                                &mut encoder,
-                                &self.over_pipeline,
-                                &self.accum(current).view,
-                                &group,
-                                offset,
-                                4,
-                                None,
-                            );
+                            self.draw_layer(&mut pass, &group, &uniforms, BlendMode::Normal);
                         }
                     }
                     let uniforms = LayerUniforms {
@@ -1478,22 +1324,8 @@ impl Renderer {
                             },
                         )
                     };
-                    let offset =
-                        slots.push(&self.queue, &self.uniforms, bytemuck::bytes_of(&uniforms));
                     let group = self.bind(&texture);
-                    draw(
-                        &mut encoder,
-                        match blend {
-                            edit_core::BlendMode::Normal => &self.over_pipeline,
-                            edit_core::BlendMode::Multiply => &self.multiply_pipeline,
-                            edit_core::BlendMode::Screen => &self.screen_pipeline,
-                        },
-                        &self.accum(current).view,
-                        &group,
-                        offset,
-                        4,
-                        None,
-                    );
+                    self.draw_layer(&mut pass, &group, &uniforms, *blend);
                 }
                 Layer::Solid {
                     color,
@@ -1521,18 +1353,8 @@ impl Renderer {
                         uv: gradient
                             .map_or(WHOLE, |gradient| [gradient.from, gradient.to, 0.0, 0.0]),
                     };
-                    let offset =
-                        slots.push(&self.queue, &self.uniforms, bytemuck::bytes_of(&uniforms));
                     let group = self.bind(&self.blank.view);
-                    draw(
-                        &mut encoder,
-                        &self.over_pipeline,
-                        &self.accum(current).view,
-                        &group,
-                        offset,
-                        4,
-                        None,
-                    );
+                    self.draw_layer(&mut pass, &group, &uniforms, BlendMode::Normal);
                 }
                 Layer::Text {
                     clip,
@@ -1568,8 +1390,7 @@ impl Renderer {
                     let words_opacity =
                         *opacity * text_fade(animation, *local_frame, style).unwrap_or(1.0);
                     if !self.prepare_text(
-                        &mut encoder,
-                        &mut slots,
+                        &mut pass,
                         clip,
                         text,
                         style,
@@ -1635,21 +1456,8 @@ impl Renderer {
                                 leader.color.0,
                                 MODE_SOLID,
                             );
-                            let offset = slots.push(
-                                &self.queue,
-                                &self.uniforms,
-                                bytemuck::bytes_of(&uniforms),
-                            );
                             let group = self.bind(&self.blank.view);
-                            draw(
-                                &mut encoder,
-                                &self.over_pipeline,
-                                &self.accum(current).view,
-                                &group,
-                                offset,
-                                4,
-                                None,
-                            );
+                            self.draw_layer(&mut pass, &group, &uniforms, BlendMode::Normal);
                         }
                     }
                     // 1. The box behind the lines, around the words shown so far.
@@ -1699,38 +1507,15 @@ impl Renderer {
                                     MODE_BOX_SHADOW,
                                 )
                             };
-                            let offset = slots.push(
-                                &self.queue,
-                                &self.uniforms,
-                                bytemuck::bytes_of(&uniforms),
-                            );
                             let group = self.bind(&self.blank.view);
-                            draw(
-                                &mut encoder,
-                                &self.over_pipeline,
-                                &self.accum(current).view,
-                                &group,
-                                offset,
-                                4,
-                                None,
-                            );
+                            self.draw_layer(&mut pass, &group, &uniforms, BlendMode::Normal);
                         }
                         let mut tint = background.color.0;
                         tint[3] *= background.opacity;
                         let uniforms =
                             quad_uniforms(&boxed, size, half_canvas, *opacity, tint, MODE_SOLID);
-                        let offset =
-                            slots.push(&self.queue, &self.uniforms, bytemuck::bytes_of(&uniforms));
                         let group = self.bind(&self.blank.view);
-                        draw(
-                            &mut encoder,
-                            &self.over_pipeline,
-                            &self.accum(current).view,
-                            &group,
-                            offset,
-                            4,
-                            None,
-                        );
+                        self.draw_layer(&mut pass, &group, &uniforms, BlendMode::Normal);
                         // Its border: four strips just outside it, turned with it.
                         if background.border > 0.0 {
                             let line = background.border * scale;
@@ -1755,20 +1540,7 @@ impl Renderer {
                                     background.border_color.0,
                                     MODE_SOLID,
                                 );
-                                let offset = slots.push(
-                                    &self.queue,
-                                    &self.uniforms,
-                                    bytemuck::bytes_of(&uniforms),
-                                );
-                                draw(
-                                    &mut encoder,
-                                    &self.over_pipeline,
-                                    &self.accum(current).view,
-                                    &group,
-                                    offset,
-                                    4,
-                                    None,
-                                );
+                                self.draw_layer(&mut pass, &group, &uniforms, BlendMode::Normal);
                             }
                         }
                         // The label's own, smaller box above.
@@ -1792,21 +1564,8 @@ impl Renderer {
                                 tint,
                                 MODE_SOLID,
                             );
-                            let offset = slots.push(
-                                &self.queue,
-                                &self.uniforms,
-                                bytemuck::bytes_of(&uniforms),
-                            );
                             let group = self.bind(&self.blank.view);
-                            draw(
-                                &mut encoder,
-                                &self.over_pipeline,
-                                &self.accum(current).view,
-                                &group,
-                                offset,
-                                4,
-                                None,
-                            );
+                            self.draw_layer(&mut pass, &group, &uniforms, BlendMode::Normal);
                         }
                     }
                     // 2. The drop shadow, offset along its angle (clockwise from up).
@@ -1828,21 +1587,8 @@ impl Renderer {
                                 tint,
                                 MODE_SHADOW,
                             );
-                            let offset = slots.push(
-                                &self.queue,
-                                &self.uniforms,
-                                bytemuck::bytes_of(&uniforms),
-                            );
                             let group = self.bind(&blurred.view);
-                            draw(
-                                &mut encoder,
-                                &self.over_pipeline,
-                                &self.accum(current).view,
-                                &group,
-                                offset,
-                                4,
-                                None,
-                            );
+                            self.draw_layer(&mut pass, &group, &uniforms, BlendMode::Normal);
                         }
                     }
                     // 3. The glow: wide first, then close, under the text (repack's glow). 4. The text.
@@ -1851,16 +1597,7 @@ impl Renderer {
                         tint[3] *= style.glow.strength;
                         tint
                     });
-                    self.draw_slot(
-                        &mut encoder,
-                        &mut slots,
-                        current,
-                        clip,
-                        &placed,
-                        glow,
-                        words_opacity,
-                        false,
-                    );
+                    self.draw_slot(&mut pass, clip, &placed, glow, words_opacity, false);
                 }
                 Layer::Waveform {
                     clip,
@@ -1880,15 +1617,7 @@ impl Renderer {
                         edit_core::WaveformKind::Line => 2.6,
                         edit_core::WaveformKind::Bars => 1.0,
                     };
-                    self.prepare_waveform(
-                        &mut encoder,
-                        &mut slots,
-                        clip,
-                        &levels,
-                        style,
-                        transform,
-                        *seconds,
-                    );
+                    self.prepare_waveform(&mut pass, clip, &levels, style, transform, *seconds);
                     let placed = Transform {
                         scale: 1.0,
                         ..*transform
@@ -1899,9 +1628,7 @@ impl Renderer {
                         tint
                     });
                     self.draw_slot(
-                        &mut encoder,
-                        &mut slots,
-                        current,
+                        &mut pass,
                         clip,
                         &placed,
                         glow,
@@ -1918,8 +1645,8 @@ impl Renderer {
                 } => {
                     // The blur first, so the grade and shake treat it as the picture.
                     if !blur.is_off() && *opacity > 0.0 {
-                        self.blur_region(&mut encoder, &mut slots, current, blur, *opacity);
-                        current = 1 - current;
+                        self.blur_region(&mut pass, blur, *opacity);
+                        pass.current = 1 - pass.current;
                     }
                     let still = *shake == edit_core::ShakeOffset::default() && glitch.amount == 0.0;
                     if still && (*opacity <= 0.0 || *grade == Grade::default()) {
@@ -1963,19 +1690,18 @@ impl Renderer {
                         lens: grade.lens,
                         _pad2: 0.0,
                     };
-                    let offset =
-                        slots.push(&self.queue, &self.uniforms, bytemuck::bytes_of(&uniforms));
-                    let group = self.bind(&self.accum(current).view);
+                    let offset = pass.push(self, &uniforms);
+                    let group = self.bind(&self.accum(pass.current).view);
                     draw(
-                        &mut encoder,
+                        &mut pass.encoder,
                         &self.adjust_pipeline,
-                        &self.accum(1 - current).view,
+                        &self.accum(1 - pass.current).view,
                         &group,
                         offset,
                         3,
                         Some(wgpu::Color::BLACK),
                     );
-                    current = 1 - current;
+                    pass.current = 1 - pass.current;
                 }
             }
         }
@@ -1984,10 +1710,10 @@ impl Renderer {
             Some(pipeline) => pipeline.clone(),
             None => self.present_pipeline(OUTPUT_FORMAT),
         };
-        let group = self.bind(&self.accum(current).view);
-        let offset = slots.push(&self.queue, &self.uniforms, &[0; 16]);
+        let group = self.bind(&self.accum(pass.current).view);
+        let offset = pass.push(self, &[0_u8; 16]);
         draw(
-            &mut encoder,
+            &mut pass.encoder,
             &present,
             &self.output.view,
             &group,
@@ -1995,7 +1721,7 @@ impl Renderer {
             3,
             Some(wgpu::Color::BLACK),
         );
-        self.queue.submit([encoder.finish()]);
+        self.queue.submit([pass.encoder.finish()]);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(framer) = &self.framer {
             framer.run(&self.device, &self.queue);
@@ -2297,8 +2023,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     fn prepare_text(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        slots: &mut SlotWriter,
+        pass: &mut Composition,
         clip: &str,
         text: &str,
         style: &edit_core::TextStyle,
@@ -2326,18 +2051,9 @@ impl Renderer {
             local_frame
         };
         let animating = text_animating(animation, local_frame, text);
-        // Blur passes: glow close & wide (CSS text-shadow radii r/2 and r, i.e.
-        // sigma r/4 and r/2), then the shadow (grown by `size`, blurred by `blur`).
-        let mut sigmas: Vec<f32> = Vec::new();
-        if glow_radius > 0.0 {
-            sigmas.extend([glow_radius / 4.0, glow_radius / 2.0]);
-        }
-        let glow_layers = sigmas.len();
-        let shadow_layer = style.shadow.map(|shadow| {
-            sigmas.push(((shadow.blur / 2.0 + shadow.size / 2.0) * scale).max(0.5));
-            glow_layers
-        });
-
+        let shadow = style
+            .shadow
+            .map(|shadow| ((shadow.blur / 2.0 + shadow.size / 2.0) * scale).max(0.5));
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         text.hash(&mut hasher);
         style.font.hash(&mut hasher);
@@ -2369,14 +2085,6 @@ impl Renderer {
             }
         }
         let key = hasher.finish();
-        let glow_key = {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            key.hash(&mut hasher);
-            for sigma in &sigmas {
-                sigma.to_bits().hash(&mut hasher);
-            }
-            hasher.finish()
-        };
 
         let fresh = self.texts.get(clip).is_none_or(|slot| slot.key != key);
         if fresh {
@@ -2428,15 +2136,7 @@ impl Renderer {
                 slot.shown_box = image.shown_box;
             }
         }
-        self.blur_glows(
-            encoder,
-            slots,
-            clip,
-            glow_key,
-            &sigmas,
-            glow_layers,
-            shadow_layer,
-        );
+        self.blur_glows(pass, clip, glow_radius, shadow);
         true
     }
 
@@ -2511,30 +2211,33 @@ impl Renderer {
     }
 
     /// Blurred copies of `clip`'s image for its glow (and shadow), redone when they change.
-    #[allow(clippy::too_many_arguments)]
-    fn blur_glows(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        slots: &mut SlotWriter,
-        clip: &str,
-        glow_key: u64,
-        sigmas: &[f32],
-        glow_layers: usize,
-        shadow_layer: Option<usize>,
-    ) {
+    fn blur_glows(&mut self, pass: &mut Composition, clip: &str, radius: f32, shadow: Option<f32>) {
         let frame = self.frame_counter;
         let Some(slot) = self.texts.get_mut(clip) else {
             return;
         };
         slot.last_used = frame;
-        slot.glow_layers = glow_layers;
-        slot.shadow_layer = shadow_layer;
-        if !sigmas.is_empty() && slot.glow_key != glow_key {
+        // Glow close and wide (sigma r/4 and r/2), then the optional shadow or soft line.
+        let glow = (radius > 0.0).then_some([radius / 4.0, radius / 2.0]);
+        slot.glow_layers = if glow.is_some() { 2 } else { 0 };
+        slot.shadow_layer = shadow.map(|_| slot.glow_layers);
+        let count = slot.glow_layers + usize::from(shadow.is_some());
+        if count == 0 {
+            return;
+        }
+        let sigmas = glow.into_iter().flatten().chain(shadow);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        slot.key.hash(&mut hasher);
+        for sigma in sigmas.clone() {
+            sigma.to_bits().hash(&mut hasher);
+        }
+        let glow_key = hasher.finish();
+        if slot.glow_key != glow_key {
             slot.glow_key = glow_key;
             let (image_w, image_h) = (slot.image.width, slot.image.height);
             let image_view = slot.image.view.clone();
             let mut layers = std::mem::take(&mut slot.glows);
-            for (index, sigma) in sigmas.iter().copied().enumerate() {
+            for (index, sigma) in sigmas.enumerate() {
                 let sigma = sigma.max(0.5);
                 // Blur wide glows at reduced resolution: same look, fixed cost.
                 let shrink = (8.0 / sigma).clamp(0.25, 1.0);
@@ -2575,16 +2278,14 @@ impl Renderer {
                     taps: (3.0 * small_sigma).ceil().clamp(1.0, 48.0),
                     _pad: [0.0; 2],
                 };
-                let h_offset =
-                    slots.push(&self.queue, &self.uniforms, bytemuck::bytes_of(&horizontal));
-                let v_offset =
-                    slots.push(&self.queue, &self.uniforms, bytemuck::bytes_of(&vertical));
+                let h_offset = pass.push(self, &horizontal);
+                let v_offset = pass.push(self, &vertical);
                 let Some((scratch, out)) = layers.get(index) else {
                     continue;
                 };
                 let first = self.bind(&image_view);
                 draw(
-                    encoder,
+                    &mut pass.encoder,
                     &self.blur_pipeline,
                     &scratch.view,
                     &first,
@@ -2594,7 +2295,7 @@ impl Renderer {
                 );
                 let second = self.bind(&scratch.view);
                 draw(
-                    encoder,
+                    &mut pass.encoder,
                     &self.blur_pipeline,
                     &out.view,
                     &second,
@@ -2603,7 +2304,7 @@ impl Renderer {
                     Some(wgpu::Color::TRANSPARENT),
                 );
             }
-            layers.truncate(sigmas.len());
+            layers.truncate(count);
             if let Some(slot) = self.texts.get_mut(clip) {
                 slot.glows = layers;
             }
@@ -2611,11 +2312,9 @@ impl Renderer {
     }
 
     /// The waveform as an image with room for the glow, and its glow.
-    #[allow(clippy::too_many_arguments)]
     fn prepare_waveform(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        slots: &mut SlotWriter,
+        pass: &mut Composition,
         clip: &str,
         levels: &[f32],
         style: &edit_core::WaveformStyle,
@@ -2628,17 +2327,9 @@ impl Renderer {
         } else {
             0.0
         };
-        let mut sigmas: Vec<f32> = if radius > 0.0 {
-            vec![radius / 4.0, radius / 2.0]
-        } else {
-            Vec::new()
-        };
-        let glow_layers = sigmas.len();
-        // The line is drawn blurred (after its glow layers): no crisp edges anywhere.
-        let soft_layer = (style.kind == edit_core::WaveformKind::Line).then(|| {
-            sigmas.push(LINE_SOFTNESS * scale.max(0.05));
-            glow_layers
-        });
+        // The line itself is blurred after the glow, with no crisp edges.
+        let soft = (style.kind == edit_core::WaveformKind::Line)
+            .then_some(LINE_SOFTNESS * scale.max(0.05));
         let pad = radius * 2.0 + 2.0 + LINE_SOFTNESS * 3.0 * scale;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         for level in levels {
@@ -2647,7 +2338,7 @@ impl Renderer {
         for value in [style.width, style.height, style.fill, scale, pad] {
             value.to_bits().hash(&mut hasher);
         }
-        format!("{:?}", style.kind).hash(&mut hasher);
+        std::mem::discriminant(&style.kind).hash(&mut hasher);
         style.strands.hash(&mut hasher);
         let tick = line_tick(seconds);
         if style.kind == edit_core::WaveformKind::Line {
@@ -2657,14 +2348,6 @@ impl Renderer {
             value.to_bits().hash(&mut hasher);
         }
         let key = hasher.finish();
-        let glow_key = {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            key.hash(&mut hasher);
-            for sigma in &sigmas {
-                sigma.to_bits().hash(&mut hasher);
-            }
-            hasher.finish()
-        };
         if self.texts.get(clip).is_none_or(|slot| slot.key != key) {
             let image = match style.kind {
                 edit_core::WaveformKind::Bars => rasterize_waveform(levels, style, scale, pad),
@@ -2679,25 +2362,14 @@ impl Renderer {
                 [0.0, 0.0],
             );
         }
-        self.blur_glows(
-            encoder,
-            slots,
-            clip,
-            glow_key,
-            &sigmas,
-            glow_layers,
-            soft_layer,
-        );
+        self.blur_glows(pass, clip, radius, soft);
     }
 
     /// Draws `clip`'s prepared image at `placed`: its glow first (wide, then
     /// close) when tinted, then the image, or its blurred copy when `soft`.
-    #[allow(clippy::too_many_arguments)]
     fn draw_slot(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        slots: &mut SlotWriter,
-        current: usize,
+        pass: &mut Composition,
         clip: &str,
         placed: &Transform,
         glow: Option<[f32; 4]>,
@@ -2712,17 +2384,8 @@ impl Renderer {
             for (_, layer) in slot.glows.iter().take(slot.glow_layers).rev() {
                 let uniforms =
                     quad_uniforms(placed, slot.size, half_canvas, opacity, tint, MODE_GLOW);
-                let offset = slots.push(&self.queue, &self.uniforms, bytemuck::bytes_of(&uniforms));
                 let group = self.bind(&layer.view);
-                draw(
-                    encoder,
-                    &self.over_pipeline,
-                    &self.accum(current).view,
-                    &group,
-                    offset,
-                    4,
-                    None,
-                );
+                self.draw_layer(pass, &group, &uniforms, BlendMode::Normal);
             }
         }
         let uniforms = quad_uniforms(
@@ -2733,21 +2396,12 @@ impl Renderer {
             [1.0; 4],
             MODE_PREMULTIPLIED,
         );
-        let offset = slots.push(&self.queue, &self.uniforms, bytemuck::bytes_of(&uniforms));
         let body = soft
             .then(|| slot.shadow_layer.and_then(|index| slot.glows.get(index)))
             .flatten()
             .map_or(&slot.image.view, |(_, blurred)| &blurred.view);
         let group = self.bind(body);
-        draw(
-            encoder,
-            &self.over_pipeline,
-            &self.accum(current).view,
-            &group,
-            offset,
-            4,
-            None,
-        );
+        self.draw_layer(pass, &group, &uniforms, BlendMode::Normal);
     }
 
     /// `key`'s video frame with its media masks applied, made once for that
@@ -2757,8 +2411,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     fn masked_video(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        slots: &mut SlotWriter,
+        pass: &mut Composition,
         key: &str,
         source: &wgpu::TextureView,
         width: u32,
@@ -2842,28 +2495,14 @@ impl Renderer {
             if stacked {
                 blur.y += picture_height / 2.0 - height as f32 / 2.0;
             }
-            let first_group = self.bind(&sharp);
-            let out = index % 2;
-            let output = outputs.get(out)?;
-            blur_region_pass(
-                &self.device,
-                &self.queue,
-                &self.uniforms,
-                &self.sampler,
-                &self.region_layout,
-                &self.blur_pipeline,
-                &self.region_blur_source_pipeline,
-                &first_group,
-                encoder,
-                slots,
-                width,
-                height,
+            let output = outputs.get(index % 2)?;
+            self.blur_region_pass(
+                pass,
+                BlurTarget::Media { width, height },
                 &sharp,
                 &scratch,
                 output,
                 &blur,
-                1.0,
-                true,
             );
             sharp = output.clone();
         }
@@ -2874,16 +2513,163 @@ impl Renderer {
         outputs.get(last).cloned()
     }
 
+    /// One separable region blur (`shaders/blur.wgsl` across into `scratch_view`,
+    /// `shaders/region_blur.wgsl` down over `sharp` into `output_view`), shared by
+    /// adjustment layers and media masks. The target determines the pixel dimensions
+    /// and the format of both passes.
+    fn blur_region_pass(
+        &self,
+        pass: &mut Composition,
+        target: BlurTarget,
+        sharp: &wgpu::TextureView,
+        scratch_view: &wgpu::TextureView,
+        output_view: &wgpu::TextureView,
+        blur: &edit_core::Blur,
+    ) {
+        let (width, height, first_pipeline, second_pipeline, opacity, bounded) = match target {
+            BlurTarget::Media { width, height } => (
+                width,
+                height,
+                &self.blur_pipeline,
+                &self.region_blur_source_pipeline,
+                1.0,
+                true,
+            ),
+            BlurTarget::Adjustment { opacity } => (
+                self.width,
+                self.height,
+                &self.blur_accum_pipeline,
+                &self.region_blur_pipeline,
+                opacity,
+                self.blur_bounds,
+            ),
+        };
+        let first_group = self.bind(sharp);
+        let (width, height) = (width as f32, height as f32);
+        let texel = [1.0 / width, 1.0 / height];
+        let is_smooth = blur.style == edit_core::BlurStyle::Smooth && !blur.is_whole_frame();
+        // A mosaic's block is one colour: about its average, from a blur a third its size.
+        // A smooth fill only pre-blurs the clean outer border ring slightly (matching edit-clean).
+        let sigma = if is_smooth {
+            (height / 540.0 * 3.0).clamp(2.0, 8.0)
+        } else if blur.mosaic > 0.0 {
+            (blur.mosaic * 0.35).max(0.5)
+        } else {
+            blur.radius.max(0.5)
+        };
+        let feather = if is_smooth && blur.feather <= 0.0 {
+            (height / 540.0 * 16.0).max(8.0)
+        } else {
+            blur.feather.max(0.0)
+        };
+        let taps = blur_taps(sigma);
+        let across = BlurUniforms {
+            dir: [1.0, 0.0],
+            texel,
+            sigma,
+            taps,
+            _pad: [0.0; 2],
+        };
+        let offset = pass.push(self, &across);
+        // The first pass only where the second reads it: the region's box
+        // grown by where its feather still covers and the second pass's
+        // reach (3σ, a texel for the filtering). The second pass leaves
+        // everything outside its feather sharp without a tap. Kroger's blurs
+        // are bands a fifth of the frame high; both passes ran over all of
+        // it, half of its render (Nov 3).
+        let bounds = (bounded && !blur.is_whole_frame()).then(|| {
+            let grow = 2.0 * feather.max(1.0) + 3.0 * sigma + 8.0;
+            let (cx, cy) = (width / 2.0 + blur.x, height / 2.0 + blur.y);
+            let (hw, hh) = (blur.width / 2.0 + grow, blur.height / 2.0 + grow);
+            let x0 = (cx - hw).floor().clamp(0.0, width);
+            let y0 = (cy - hh).floor().clamp(0.0, height);
+            let x1 = (cx + hw).ceil().clamp(0.0, width);
+            let y1 = (cy + hh).ceil().clamp(0.0, height);
+            let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
+            // Off the frame: one pixel drawn (a scissor can't be empty), the
+            // second pass still copies the picture across.
+            if w == 0 || h == 0 {
+                [0, 0, 1, 1]
+            } else {
+                [x0 as u32, y0 as u32, w, h]
+            }
+        });
+        draw_within(
+            &mut pass.encoder,
+            first_pipeline,
+            scratch_view,
+            &first_group,
+            offset,
+            3,
+            Some(wgpu::Color::TRANSPARENT),
+            bounds,
+        );
+        let down = RegionBlurUniforms {
+            dir: [0.0, 1.0],
+            texel,
+            sigma,
+            taps,
+            shape: if blur.is_whole_frame() {
+                2.0
+            } else if is_smooth {
+                match blur.shape {
+                    edit_core::BlurShape::Ellipse => 3.0,
+                    edit_core::BlurShape::Rect => 4.0,
+                }
+            } else {
+                match blur.shape {
+                    edit_core::BlurShape::Ellipse => 0.0,
+                    edit_core::BlurShape::Rect => 1.0,
+                }
+            },
+            feather,
+            center: [width / 2.0 + blur.x, height / 2.0 + blur.y],
+            half: [blur.width / 2.0, blur.height / 2.0],
+            size: [width, height],
+            amount: opacity.clamp(0.0, 1.0),
+            mosaic: blur.mosaic.max(0.0),
+        };
+        let offset = pass.push(self, &down);
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.region_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.uniforms,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(UNIFORM_SLOT),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(scratch_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(sharp),
+                },
+            ],
+        });
+        draw(
+            &mut pass.encoder,
+            second_pipeline,
+            output_view,
+            &group,
+            offset,
+            3,
+            Some(wgpu::Color::TRANSPARENT),
+        );
+    }
+
     /// Blurs `accum(current)` into `accum(1 - current)` inside `blur`'s region:
     /// a Gaussian across into the scratch, then down, laid over the sharp picture.
-    fn blur_region(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        slots: &mut SlotWriter,
-        current: usize,
-        blur: &edit_core::Blur,
-        opacity: f32,
-    ) {
+    fn blur_region(&mut self, pass: &mut Composition, blur: &edit_core::Blur, opacity: f32) {
         if self
             .blur_scratch
             .as_ref()
@@ -2901,26 +2687,13 @@ impl Renderer {
         let Some(scratch) = &self.blur_scratch else {
             return;
         };
-        let first_group = self.bind(&self.accum(current).view);
-        blur_region_pass(
-            &self.device,
-            &self.queue,
-            &self.uniforms,
-            &self.sampler,
-            &self.region_layout,
-            &self.blur_accum_pipeline,
-            &self.region_blur_pipeline,
-            &first_group,
-            encoder,
-            slots,
-            self.width,
-            self.height,
-            &self.accum(current).view,
+        self.blur_region_pass(
+            pass,
+            BlurTarget::Adjustment { opacity },
+            &self.accum(pass.current).view,
             &scratch.view,
-            &self.accum(1 - current).view,
+            &self.accum(1 - pass.current).view,
             blur,
-            opacity,
-            self.blur_bounds,
         );
     }
 
@@ -3057,17 +2830,21 @@ fn quad_uniforms(
     }
 }
 
-#[derive(Default)]
-struct SlotWriter {
+/// Draws in one composition share the command encoder, uniform allocator and active target.
+struct Composition {
+    encoder: wgpu::CommandEncoder,
     next: u64,
+    current: usize,
 }
 
-impl SlotWriter {
-    fn push(&mut self, queue: &wgpu::Queue, buffer: &wgpu::Buffer, bytes: &[u8]) -> u32 {
+impl Composition {
+    fn push(&mut self, renderer: &Renderer, uniforms: &impl bytemuck::Pod) -> u32 {
         let slot = self.next;
         self.next += 1;
         let offset = slot * UNIFORM_SLOT;
-        queue.write_buffer(buffer, offset, bytes);
+        renderer
+            .queue
+            .write_buffer(&renderer.uniforms, offset, bytemuck::bytes_of(uniforms));
         offset as u32
     }
 }

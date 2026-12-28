@@ -1,4 +1,4 @@
-import { differences, float, read, stringify, type Value } from "./cjson";
+import { differences, finite, float, read, stringify, type Value } from "./cjson";
 import schemaJson from "./convex-schema.json";
 
 /**
@@ -12,6 +12,7 @@ import schemaJson from "./convex-schema.json";
  * a float64, an `int64` without a point), JSON columns spliced in as kept.
  */
 
+export type Doc = Record<string, unknown> & { _id: string; _creationTime: number };
 export type Kind = "text" | "real" | "integer" | "boolean" | "json";
 export type Column = { name: string; kind: Kind; nullable: boolean };
 export type Table = { home: "d1" | "machines"; fields: Record<string, { optional: boolean }>; columns: Column[]; extra: Column[]; indexes: { name: string; fields: string[] }[] };
@@ -25,13 +26,21 @@ export function tableOf(name: string): Table {
   return table;
 }
 
-/** Every column of a table's row, in order: the id, the creation time, the fields', D1's own. */
-export const columnsOf = (table: Table): Column[] => [
-  { name: "_id", kind: "text", nullable: false },
-  { name: "_creationTime", kind: "real", nullable: false },
-  ...table.columns,
-  ...table.extra,
-];
+// Table descriptors are immutable. Derive their ordered columns and field lookup only once.
+type Layout = { fields: Column[]; all: Column[]; byName: Map<string, Column> };
+const layouts = new WeakMap<Table, Layout>();
+
+function layout(table: Table): Layout {
+  const cached = layouts.get(table);
+  if (cached) return cached;
+  const fields: Column[] = [{ name: "_id", kind: "text", nullable: false }, { name: "_creationTime", kind: "real", nullable: false }, ...table.columns];
+  const all = [...fields, ...table.extra];
+  const result = { fields, all, byName: new Map(all.map((column) => [column.name, column])) };
+  layouts.set(table, result);
+  return result;
+}
+
+export const columnsOf = (table: Table): readonly Column[] => layout(table).all;
 
 /** A snapshot's document line as a row of `name` (D1's own columns null), and anything that wouldn't come back the same. */
 export function rowOf(name: string, line: string): { row: Record<string, Sql>; problems: string[] } {
@@ -40,7 +49,8 @@ export function rowOf(name: string, line: string): { row: Record<string, Sql>; p
   if (doc.t !== "object") throw new Error("A document line is an object.");
   const problems: string[] = [];
   const row: Record<string, Sql> = {};
-  for (const column of columnsOf(table)) {
+  const { all, byName } = layout(table);
+  for (const column of all) {
     const value = doc.v.get(column.name);
     if (table.extra.includes(column)) {
       row[column.name] = null;
@@ -64,25 +74,29 @@ export function rowOf(name: string, line: string): { row: Record<string, Sql>; p
     if (value.t !== wanted) problems.push(`${column.name}: ${value.t}, the schema says ${wanted}`);
     row[column.name] = value.t === "boolean" ? (value.v ? 1 : 0) : value.t === "string" || value.t === "float" || value.t === "int" ? value.v : null;
   }
-  for (const key of doc.v.keys()) if (!columnsOf(table).some((column) => column.name === key)) problems.push(`${key}: not in the schema`);
+  for (const key of doc.v.keys()) if (!byName.has(key)) problems.push(`${key}: not in the schema`);
   return { row, problems };
+}
+
+type ReadMode = "selected" | "full" | "strict";
+
+// An absent optional field disappears. A required JSON null must have the literal text "null".
+function omitEmpty(name: string, table: Table, column: Column, id: unknown, mode: ReadMode): boolean {
+  if (table.fields[column.name]?.optional) return true;
+  if (mode !== "strict") return mode === "selected" && column.name.startsWith("_");
+  if (column.nullable && column.kind !== "json") return false;
+  throw new Error(`${name} ${String(id)}: ${column.name} is empty and can't be.`);
 }
 
 /** A row of `name` (as D1 gives it back) as a snapshot's document line: Convex's fields only. */
 export function lineOf(name: string, row: Record<string, unknown>): string {
   const table = tableOf(name);
   const parts: string[] = [];
-  for (const column of columnsOf(table)) {
-    if (table.extra.includes(column)) continue;
+  for (const column of layout(table).fields) {
     const value = row[column.name];
     if (value === null || value === undefined) {
-      // Absent when it's optional; null when it may be (a JSON field's null is the text `null`, never empty).
-      if (table.fields[column.name]?.optional) continue;
-      if (column.nullable && column.kind !== "json") {
-        parts.push(`${JSON.stringify(column.name)}:null`);
-        continue;
-      }
-      throw new Error(`${name} ${String(row._id)}: ${column.name} is empty and can't be.`);
+      if (!omitEmpty(name, table, column, row._id, "strict")) parts.push(`${JSON.stringify(column.name)}:null`);
+      continue;
     }
     let text: string;
     if (column.kind === "json") text = String(value);
@@ -119,28 +133,32 @@ export function insertOf(name: string, row: Record<string, Sql>): { sql: string;
 
 // ---------------------------------------------------------------- a port's reads and writes
 
-/**
- * A row of `name` as D1 gives it back (every column, or the ones selected) as
- * Convex's document: a JSON column's value parsed, a boolean a boolean, an
- * optional field that's empty left out (as Convex leaves it out).
- */
-export function docOf(name: string, row: Record<string, unknown>): Record<string, unknown> {
+/** Selected columns stay partial. Full reads fill missing fields, strict reads enforce the snapshot contract. */
+export function docOf(name: string, row: Record<string, unknown>, mode: ReadMode = "selected"): Record<string, unknown> {
   const table = tableOf(name);
   const out: Record<string, unknown> = {};
-  for (const column of columnsOf(table)) {
-    if (table.extra.includes(column) || !(column.name in row)) continue;
-    const value = row[column.name];
+  for (const column of layout(table).fields) {
+    const { name: key, kind } = column;
+    if (mode === "selected" && !(key in row)) continue;
+    const value = row[key];
     if (value === null || value === undefined) {
-      if (!table.fields[column.name]?.optional && !column.name.startsWith("_")) out[column.name] = null;
-      continue;
-    }
-    out[column.name] = column.kind === "json" ? JSON.parse(String(value)) : column.kind === "boolean" ? value === 1 || value === true : value;
+      if (omitEmpty(name, table, column, row._id, mode)) continue;
+      out[key] = null;
+    } else if (kind === "json") out[key] = JSON.parse(String(value));
+    else if (kind === "boolean") out[key] = value === 1 || value === true;
+    else if (mode !== "strict") out[key] = value;
+    else if (kind === "real") out[key] = finite(Number(value));
+    else if (kind === "integer") out[key] = Number(BigInt(value as number));
+    else out[key] = String(value);
   }
   return out;
 }
 
+/** Decode a complete row directly, reserving lossless snapshot text for export and replay. */
+export const checkedDoc = <T = Doc>(table: string, row: Record<string, unknown>): T => docOf(table, row, "strict") as T;
+
 /** A field's value as its column keeps it: undefined (absent, or removed by a patch) is NULL; JSON as Convex-JSON text. */
-function sqlOf(column: Column, value: unknown): Sql {
+export function sqlOf(column: Column, value: unknown): Sql {
   if (value === undefined) return null;
   if (column.kind === "json") return stringify(value);
   if (value === null) return null;
@@ -148,9 +166,9 @@ function sqlOf(column: Column, value: unknown): Sql {
   return value as Sql;
 }
 
-const columnOf = (name: string, field: string): Column => {
-  const column = columnsOf(tableOf(name)).find((one) => one.name === field);
-  if (column === undefined) throw new Error(`${name} has no field ${field}.`);
+export const columnOf = (name: string, field: string): Column => {
+  const column = layout(tableOf(name)).byName.get(field);
+  if (column === undefined || field.startsWith("_")) throw new Error(`${name} has no field ${field}.`);
   return column;
 };
 

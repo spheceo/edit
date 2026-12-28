@@ -2,7 +2,7 @@ import { stringify } from "./cjson";
 import type { D1, D1Statement } from "./d1";
 import { newRowId, type Effect, type Port, type PortCtx } from "./port-kit";
 import { parse, type Parsed, type Shape } from "./validate";
-import { columnsOf, insertOf, lineOf, rowOf, tableOf, type Sql } from "./rows";
+import { checkedDoc, columnsOf, insertOf, rowOf, tableOf, type Doc, type Sql } from "./rows";
 
 /**
  * A Convex mutation's transaction on D1 (D1_REWRITE.md, "Each write's real
@@ -38,7 +38,7 @@ import { columnsOf, insertOf, lineOf, rowOf, tableOf, type Sql } from "./rows";
  * on a field that's always there.
  */
 
-export type Doc = Record<string, unknown> & { _id: string; _creationTime: number };
+export type { Doc };
 export type Scalar = string | number | boolean | null;
 
 export type Find = {
@@ -92,7 +92,6 @@ export function compareValues(a: unknown, b: unknown): number {
   return 0;
 }
 
-const docOf = (table: string, row: Record<string, unknown>) => JSON.parse(lineOf(table, row)) as Doc;
 const clone = (doc: Doc) => structuredClone(doc);
 
 /** A document's row values, checked against the table's shape (a write that wouldn't come back the same is a bug). */
@@ -193,7 +192,7 @@ export class Tx {
       rows = read!;
       this.guards.push({ sql: fpSql, values, fp: String((fp!.results[0] as { fp: string }).fp) });
     }
-    const docs = rows.results.map((row) => docOf(table, row as Record<string, unknown>));
+    const docs = rows.results.map((row) => checkedDoc(table, row));
     for (const doc of docs) this.rows.set(`${table}\0${doc._id}`, doc);
     this.ranges.set(key, docs);
     return docs;

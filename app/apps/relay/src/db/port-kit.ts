@@ -1,6 +1,6 @@
 import type { D1 } from "./d1";
 import { decode, encode } from "./ids";
-import { docOf } from "./rows";
+import { docOf, type Doc } from "./rows";
 import { ArgsError, checkArgs, type Caller, type Parsed, type Shape } from "./validate";
 
 export { ArgsError };
@@ -179,7 +179,7 @@ export async function retried<T>(attempt: () => Promise<T | typeof AGAIN>): Prom
 /** Whether a statement's result changed a row (D1's count includes the change log's: none or some, d1.ts). */
 export const changed = (result: { meta: { changes: number } }) => result.meta.changes > 0;
 
-export type Doc = Record<string, unknown> & { _id: string; _creationTime: number };
+export type { Doc };
 
 /** Convex's `.withIndex(…, q.eq(key, value)).unique()`: the one document of `table` whose `key` is `value`, or null; two are an error, as there. */
 export async function uniqueBy(ctx: PortCtx, table: string, key: string, value: unknown): Promise<Doc | null> {

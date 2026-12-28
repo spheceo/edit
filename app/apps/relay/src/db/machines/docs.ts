@@ -1,6 +1,5 @@
-import { stringify } from "../cjson";
 import { encode } from "../ids";
-import { columnsOf, tableOf, type Column } from "../rows";
+import { columnOf, docOf, sqlOf, tableOf, type Doc } from "../rows";
 import type { MachinesSql, SqlValue } from "./sql";
 
 /**
@@ -23,7 +22,7 @@ import type { MachinesSql, SqlValue } from "./sql";
  * only the live reads a commit could have changed, not every one after every write.
  */
 
-export type Doc = Record<string, unknown> & { _id: string; _creationTime: number };
+export type { Doc };
 
 export type Range = { gt?: SqlValue; gte?: SqlValue; lt?: SqlValue; lte?: SqlValue };
 
@@ -38,12 +37,11 @@ export type IndexRead = {
   take?: number;
 };
 
-const sqlOf = (column: Column, value: unknown): SqlValue => {
-  if (value === undefined || value === null) return column.kind === "json" && value === null ? "null" : null;
-  if (column.kind === "json") return stringify(value);
-  if (column.kind === "boolean") return value === true ? 1 : 0;
-  return value as SqlValue;
-};
+// The Machines object accepts only literal true as a set flag.
+function stored(table: string, name: string, value: unknown): SqlValue {
+  const column = columnOf(table, name);
+  return sqlOf(column, column.kind === "boolean" && value != null ? value === true : value);
+}
 
 /** One read of a live query: rows of `table` whose `fields` equal `values` (no fields: any row of it). */
 export type ReadKey = { table: string; fields: string[]; values: SqlValue[] };
@@ -93,27 +91,6 @@ export class Docs {
     return number;
   }
 
-  /** A row as Convex gives the document. */
-  docOf(table: string, row: Record<string, unknown>): Doc {
-    const schema = tableOf(table);
-    const doc: Record<string, unknown> = {};
-    for (const column of columnsOf(schema)) {
-      if (schema.extra.includes(column)) continue;
-      const value = row[column.name];
-      if (value === null || value === undefined) {
-        if (schema.fields[column.name]?.optional) continue;
-        doc[column.name] = null;
-        continue;
-      }
-      doc[column.name] = column.kind === "json" ? JSON.parse(String(value)) : column.kind === "boolean" ? value === 1 || value === true : value;
-    }
-    return doc as Doc;
-  }
-
-  private columns(table: string): Map<string, Column> {
-    return new Map(columnsOf(tableOf(table)).map((column) => [column.name, column]));
-  }
-
   /** `fn`, a live query, run with what it reads kept. */
   tracked<T>(fn: () => T): { value: T; reads: ReadKey[] } {
     const outer = this.reads;
@@ -141,7 +118,7 @@ export class Docs {
   get(table: string, id: string): Doc | null {
     this.read(table, ["_id"], [id]);
     const row = this.sql.all(`SELECT * FROM "${table}" WHERE "_id" = ?`, id)[0];
-    return row === undefined ? null : this.docOf(table, row);
+    return row === undefined ? null : docOf(table, row, "full") as Doc;
   }
 
   /** Documents by index `index` (convex-schema.json's name), in its order. */
@@ -186,7 +163,7 @@ export class Docs {
     const limit = read.take === undefined ? "" : ` LIMIT ${Math.max(0, Math.floor(read.take))}`;
     const rows = this.sql.all(`SELECT * FROM "${table}"${where.length > 0 ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY ${order}${limit}`, ...values);
     if (this.reads !== null) this.rowsRead += rows.length;
-    return rows.map((row) => this.docOf(table, row));
+    return rows.map((row) => docOf(table, row, "full") as Doc);
   }
 
   /** Convex's `.unique()`: the one document, null for none, and a crash for more than one. */
@@ -200,20 +177,17 @@ export class Docs {
   all(table: string, take: number, order: "asc" | "desc" = "asc"): Doc[] {
     const direction = order === "desc" ? "DESC" : "ASC";
     this.read(table, [], []);
-    return this.sql.all(`SELECT * FROM "${table}" ORDER BY "_creationTime" ${direction}, "_id" ${direction} LIMIT ${Math.floor(take)}`).map((row) => this.docOf(table, row));
+    return this.sql.all(`SELECT * FROM "${table}" ORDER BY "_creationTime" ${direction}, "_id" ${direction} LIMIT ${Math.floor(take)}`).map((row) => docOf(table, row, "full") as Doc);
   }
 
   insert(table: string, fields: Record<string, unknown>): string {
-    const columns = this.columns(table);
     const id = encode(this.number(table), this.idBytes(16));
     const names = ["_id", "_creationTime"];
     const values: SqlValue[] = [id, this.created()];
     for (const [name, value] of Object.entries(fields)) {
       if (value === undefined) continue;
-      const column = columns.get(name);
-      if (column === undefined || name.startsWith("_")) throw new Error(`${table} has no field ${name}.`);
       names.push(name);
-      values.push(sqlOf(column, value));
+      values.push(stored(table, name, value));
     }
     this.sql.run(`INSERT INTO "${table}" (${names.map((name) => `"${name}"`).join(", ")}) VALUES (${names.map(() => "?").join(", ")})`, ...values);
     if (this.watching) this.written.push({ table, before: null, after: Object.fromEntries(names.map((name, i) => [name, values[i] ?? null])) });
@@ -221,22 +195,15 @@ export class Docs {
   }
 
   patch(table: string, id: string, fields: Record<string, unknown>): void {
-    const columns = this.columns(table);
-    const sets: string[] = [];
-    const values: SqlValue[] = [];
-    for (const [name, value] of Object.entries(fields)) {
-      if (name === "_id" || name === "_creationTime") continue;
-      const column = columns.get(name);
-      if (column === undefined) throw new Error(`${table} has no field ${name}.`);
-      sets.push(`"${name}" = ?`);
-      values.push(sqlOf(column, value));
-    }
-    if (sets.length === 0) return;
+    const names = Object.keys(fields).filter((name) => name !== "_id" && name !== "_creationTime");
+    if (names.length === 0) return;
+    const values = names.map((name) => stored(table, name, fields[name]));
     const before = this.watching ? this.rowAt(table, id) : null;
-    this.sql.run(`UPDATE "${table}" SET ${sets.join(", ")} WHERE "_id" = ?`, ...values, id);
+    const set = names.map((name) => `"${name}" = ?`).join(", ");
+    this.sql.run(`UPDATE "${table}" SET ${set} WHERE "_id" = ?`, ...values, id);
     if (before !== null) {
       const after = { ...before };
-      sets.forEach((set, i) => (after[set.slice(1, set.indexOf('"', 1))] = values[i] ?? null));
+      names.forEach((name, i) => (after[name] = values[i] ?? null));
       this.written.push({ table, before, after });
     }
   }

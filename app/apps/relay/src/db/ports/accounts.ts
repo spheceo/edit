@@ -1,6 +1,6 @@
 import { channelChoices, channelGrant, oneGrantPerChannel } from "../channel-grants";
 import { ArgsError, fail as failWith, normalizeId, type Port, type PortCtx } from "../port-kit";
-import { lineOf } from "../rows";
+import { checkedDoc } from "../rows";
 import { mutation, query, type Doc, type Reader, type Tx } from "../tx";
 import { SCRIPT_APP } from "../../script_names";
 
@@ -850,7 +850,7 @@ const auditLog = queryPort({ ...ACTOR, cursor: "string|null?", limit: "number?" 
     .prepare(`SELECT * FROM "accountAudit"${after} ORDER BY "at" DESC, "_creationTime" DESC, "_id" DESC LIMIT ?`)
     .bind(...(place ?? []), numItems + 1)
     .all();
-  const docs = (rows.results ?? []).map((row) => JSON.parse(lineOf("accountAudit", row)) as Doc);
+  const docs = (rows.results ?? []).map((row) => checkedDoc("accountAudit", row));
   const page = docs.slice(0, numItems);
   const last = page[page.length - 1];
   const isDone = docs.length <= numItems;

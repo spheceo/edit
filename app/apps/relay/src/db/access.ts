@@ -23,14 +23,13 @@ import type { Style } from "@edit/types";
 import type { ProjectType } from "./channel-grants";
 import type { D1 } from "./d1";
 import { PortError, type PortCaller } from "./port-kit";
-import { lineOf } from "./rows";
+import { checkedDoc, type Doc } from "./rows";
 import { SCRIPT_APP, SCRIPTS_TABLE } from "../script_names";
 import { THUMBNAIL_APP } from "./ports/review-rules";
 
 export type { PortCaller };
 export type Caller = PortCaller;
 
-type Doc = Record<string, unknown> & { _id: string; _creationTime: number };
 
 /** Where a check reads a row: a port's transaction (its reads guarded with its writes), or D1. */
 export type Source = D1 | { unique(table: string, find: { index: string[]; eq: Record<string, string> }): Promise<Doc | null> };
@@ -40,7 +39,7 @@ async function uniqueOf(source: Source, table: string, field: string, value: str
   if (!("prepare" in source)) return source.unique(table, { index: [field], eq: { [field]: value } });
   const rows = (await source.prepare(`SELECT * FROM "${table}" WHERE "${field}" = ? ORDER BY "_creationTime" LIMIT 2`).bind(value).all()).results;
   if (rows.length > 1) throw new Error(`unique() query returned more than one result from table ${table}`);
-  return rows.length === 0 ? null : (JSON.parse(lineOf(table, rows[0] as Record<string, unknown>)) as Doc);
+  return rows.length === 0 ? null : checkedDoc(table, rows[0]!);
 }
 
 /** Refused: not this person's. `data.code` is "forbidden" (access.ts `forbidden`). */

@@ -1,7 +1,6 @@
-import { stringify } from "./cjson";
 import type { D1Statement } from "./d1";
 import { newRowId, type PortCtx } from "./port-kit";
-import { columnsOf, insertOf, tableOf, type Column, type Sql } from "./rows";
+import { columnsOf, docOf as readDoc, insertDocOf, sqlOf, tableOf, type Doc } from "./rows";
 import { changedSince } from "./tx";
 
 /**
@@ -36,7 +35,7 @@ import { changedSince } from "./tx";
  * scripts) aren't guarded, as the relay's own checks never were.
  */
 
-export type Doc = Record<string, unknown> & { _id: string; _creationTime: number };
+export type { Doc };
 
 type Entry = { table: string; doc: Doc; isNew: boolean; changed: Set<string>; deleted: boolean };
 
@@ -58,27 +57,7 @@ export function convexOrder<T>(value: T): T {
 
 /** A row as Convex's document: an optional field left out when empty, a JSON field parsed, a boolean a boolean. */
 export function docOf(table: string, row: Record<string, unknown>): Doc {
-  const shape = tableOf(table);
-  const doc: Record<string, unknown> = {};
-  for (const column of columnsOf(shape)) {
-    if (shape.extra.includes(column)) continue;
-    const value = row[column.name];
-    if (value === null || value === undefined) {
-      if (!shape.fields[column.name]?.optional) doc[column.name] = null;
-      continue;
-    }
-    doc[column.name] = column.kind === "json" ? convexOrder(JSON.parse(String(value))) : column.kind === "boolean" ? value === 1 || value === true : value;
-  }
-  return convexOrder(doc) as Doc;
-}
-
-/** A field's value as its column keeps it (cjson.ts for a JSON field: every number a float64). */
-function sqlOf(column: Column, value: unknown): Sql {
-  if (value === undefined) return null;
-  if (column.kind === "json") return stringify(value);
-  if (value === null) return null;
-  if (column.kind === "boolean") return value ? 1 : 0;
-  return value as string | number;
+  return convexOrder(readDoc(table, row, "full")) as Doc;
 }
 
 const copy = (doc: Doc): Doc => ({ ...doc });
@@ -228,17 +207,14 @@ export class Docs {
     const writes: D1Statement[] = [];
     for (const id of this.order) {
       const entry = this.entries.get(id)!;
-      const columns = columnsOf(tableOf(entry.table));
       if (entry.isNew) {
         if (entry.deleted) continue;
-        const row: Record<string, Sql> = {};
-        for (const column of columns) row[column.name] = sqlOf(column, entry.doc[column.name]);
-        const { sql, values } = insertOf(entry.table, row);
+        const { sql, values } = insertDocOf(entry.table, entry.doc);
         writes.push(db.prepare(sql).bind(...values));
       } else if (entry.deleted) {
         writes.push(db.prepare(`DELETE FROM "${entry.table}" WHERE "_id" = ?`).bind(id));
       } else if (entry.changed.size > 0) {
-        const set = columns.filter((column) => entry.changed.has(column.name));
+        const set = columnsOf(tableOf(entry.table)).filter((column) => entry.changed.has(column.name));
         if (set.length !== entry.changed.size) throw new Error(`${entry.table} has no field ${[...entry.changed].find((name) => !set.some((column) => column.name === name))}.`);
         writes.push(db.prepare(`UPDATE "${entry.table}" SET ${set.map((column) => `"${column.name}" = ?`).join(", ")} WHERE "_id" = ?`).bind(...set.map((column) => sqlOf(column, entry.doc[column.name])), id));
       }

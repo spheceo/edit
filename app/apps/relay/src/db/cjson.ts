@@ -91,9 +91,14 @@ export function read(text: string): Value {
   return v;
 }
 
+export function finite(n: number): number {
+  if (!Number.isFinite(n)) throw new Error(`Convex-JSON has no ${n}`);
+  return n;
+}
+
 /** A number as Convex writes a float64: always with a point or an exponent. */
 export function float(n: number): string {
-  if (!Number.isFinite(n)) throw new Error(`Convex-JSON has no ${n}`);
+  finite(n);
   if (Object.is(n, -0)) return "-0.0";
   const text = String(n);
   return /[.eE]/.test(text) ? text : `${text}.0`;

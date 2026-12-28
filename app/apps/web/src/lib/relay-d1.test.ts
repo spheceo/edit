@@ -21,7 +21,7 @@ import { decode, encode, newId } from "../../../relay/src/db/ids";
 import { local, MACHINES_MIGRATIONS, migrate, MIGRATIONS, type Local } from "../../../relay/src/db/local";
 import type { PortCtx } from "../../../relay/src/db/port-kit";
 import { answerOf } from "../../../relay/src/db/ports";
-import { lineOf, rowOf } from "../../../relay/src/db/rows";
+import { checkedDoc, docOf, lineOf, patchOf, rowOf } from "../../../relay/src/db/rows";
 import relay, { type Env } from "../../../relay/src/index";
 
 const sha256 = async (bytes: Uint8Array): Promise<string> => Buffer.from(await crypto.subtle.digest("SHA-256", new Uint8Array(bytes))).toString("base64");
@@ -87,12 +87,19 @@ describe("Convex-JSON and ids", () => {
     expect(row.summary).toBe('{"clips":3.0,"n":[1,2.5],"s":null}');
     expect(row.archived).toBeNull();
     expect(lineOf("editProjects", row)).toBe(line);
+    expect(checkedDoc("editProjects", row)).toStrictEqual(JSON.parse(line));
+    expect(checkedDoc("editProjects", { ...row, rev: "-0.0" }).rev).toBe(-0);
+    expect(docOf("editProjects", { name: row.name, archived: null })).toStrictEqual({ name: "A cut" });
+    expect(() => checkedDoc("editProjects", { ...row, name: null })).toThrow("name is empty");
+    expect(() => checkedDoc("editProjects", { ...row, summary: 'null,"owner":"x"' })).toThrow();
+    expect(() => patchOf("editProjects", { _id: "changed" })).toThrow("has no field _id");
     expect(rowOf("editProjects", line.replace('"rev":67.0', '"rev":67')).problems).toEqual(["rev: int, the schema says float"]);
     expect(rowOf("editProjects", line.replace('"name":"A cut",', "")).problems).toEqual(["name: missing"]);
     expect(rowOf("editProjects", line.replace('"rev":67.0', '"rev":67.0,"extra":1.0')).problems).toEqual(["extra: not in the schema"]);
     // A stored file's size is an int64, its absent content type stays absent.
     const file = `{"_id":"${encode(STORAGE, bytesOf(3))}","_creationTime":1795336931637.6914,"sha256":"ZZv66hl3u8keiJWl93anB5naMOVHM7Q6TjcnXq+nLRo=","size":9394,"internalId":"98c2c7fd-e717-486a-bb0e-0e55de955181"}`;
     expect(lineOf("_storage", rowOf("_storage", file).row)).toBe(file);
+    expect(checkedDoc("_storage", { ...rowOf("_storage", file).row, key: "internal" })).toStrictEqual(JSON.parse(file));
   });
 });
 

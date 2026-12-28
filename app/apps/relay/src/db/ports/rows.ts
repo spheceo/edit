@@ -2,7 +2,7 @@ import { stringify } from "../cjson";
 import type { D1, D1Statement } from "../d1";
 import type { Shape } from "../validate";
 import { checkedPort, type Handler, type Port } from "../port-kit";
-import { columnsOf, insertOf, lineOf, rowOf, tableOf } from "../rows";
+import { checkedDoc as docOf, insertOf, patchOf, rowOf, type Doc } from "../rows";
 
 /**
  * What the ports use beyond port-kit.ts: Convex's argument validators, rows
@@ -13,7 +13,7 @@ import { columnsOf, insertOf, lineOf, rowOf, tableOf } from "../rows";
  *   extra fields refused too (Convex's "Object contains extra field"), with
  *   `ArgsError`, which the relay answers as Convex's ArgumentValidationError.
  * - **Rows**: `docOf` reads a row as the document Convex would hand the
- *   function (`lineOf`: numbers by their type, JSON fields parsed, optional
+ *   function (`checkedDoc`: numbers by their type, JSON fields parsed, optional
  *   ones absent); `insertDoc` and `setOf` write one back (rows.ts `rowOf`).
  * - **Transactions**: Convex runs a mutation as one serializable transaction
  *   and retries it when what it read changed. A port reads, then writes in one
@@ -33,10 +33,8 @@ export function rowPort<S extends Shape>(kind: Port["kind"], shape: S, run: Hand
 
 // ---------------------------------------------------------------- rows as documents
 
-export type Doc = Record<string, unknown> & { _id: string; _creationTime: number };
-
-/** A row of `table` as Convex's document. */
-export const docOf = <T = Doc>(table: string, row: Record<string, unknown>): T => JSON.parse(lineOf(table, row)) as T;
+export type { Doc };
+export { docOf };
 
 /** Rows of `table`, each as Convex's document. */
 export const docsOf = <T = Doc>(table: string, rows: Record<string, unknown>[]): T[] => rows.map((row) => docOf<T>(table, row));
@@ -52,16 +50,8 @@ export function insertDoc(db: D1, table: string, doc: Doc, where?: string, ...wh
 
 /** `SET` for a patch of `table` (undefined clears a field, as Convex's patch does): its text and values. */
 export function setOf(table: string, fields: Record<string, unknown>): { sql: string; values: unknown[] } {
-  const columns = new Map(columnsOf(tableOf(table)).map((column) => [column.name, column]));
-  const parts: string[] = [];
-  const values: unknown[] = [];
-  for (const [name, value] of Object.entries(fields)) {
-    const column = columns.get(name);
-    if (column === undefined || name.startsWith("_")) throw new Error(`${table} has no field ${name}.`);
-    parts.push(`"${name}" = ?`);
-    values.push(value === undefined || value === null ? (column.kind === "json" && value === null ? "null" : null) : column.kind === "json" ? stringify(value) : column.kind === "boolean" ? (value ? 1 : 0) : value);
-  }
-  return { sql: parts.join(", "), values };
+  const { set, values } = patchOf(table, fields);
+  return { sql: set, values };
 }
 
 // ---------------------------------------------------------------- transactions

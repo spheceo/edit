@@ -144,7 +144,7 @@ pub fn lock_subtitles(project: &mut Project, from: i64, to: i64) -> usize {
             .name
             .as_deref()
             .is_some_and(|name| name.starts_with("Subtitle"));
-        if !subtitle || clip.start >= to || clip.end() <= from {
+        if !subtitle || !clip.overlaps(from, to) {
             continue;
         }
         let keyed = clip.keyframes.get("x").is_some_and(|keys| !keys.is_empty())

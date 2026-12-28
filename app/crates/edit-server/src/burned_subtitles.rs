@@ -681,16 +681,10 @@ pub fn on_timeline(project: &Project, from: i64, to: i64) -> (Vec<Shown>, Vec<Me
     let mut shown = Vec::new();
     let mut reading: Vec<Media> = Vec::new();
     for clip in &project.clips {
-        let ClipContent::Video {
-            media,
-            source_in,
-            speed,
-            ..
-        } = &clip.content
-        else {
+        let Some((media, source_in, speed)) = clip.video_source() else {
             continue;
         };
-        if hidden(project, &clip.track) || clip.start >= to || clip.end() <= from {
+        if hidden(project, &clip.track) || !clip.overlaps(from, to) {
             continue;
         }
         // A finished video of ours has our own subtitles burned in: never doubled.
@@ -727,8 +721,7 @@ pub fn on_timeline(project: &Project, from: i64, to: i64) -> (Vec<Shown>, Vec<Me
             .clips
             .iter()
             .filter(|other| {
-                other.start < clip.end()
-                    && other.end() > clip.start
+                other.overlaps(clip.start, clip.end())
                     && other.id != clip.id
                     && level(&other.track) > level(&clip.track)
                     && !hidden(project, &other.track)
@@ -897,8 +890,7 @@ fn blur_for(project: &Project, one: &Shown) -> Option<Clip> {
         .clips
         .iter()
         .filter(|other| {
-            other.start < one.end
-                && other.end() > one.start
+            other.overlaps(one.start, one.end)
                 && other.id != clip.id
                 && level(&other.track) > level(&clip.track)
                 && !hidden(project, &other.track)
@@ -1187,7 +1179,7 @@ pub async fn prepare(
     let played: HashSet<&str> = project
         .clips
         .iter()
-        .filter(|clip| clip.start < to && clip.end() > from)
+        .filter(|clip| clip.overlaps(from, to))
         .filter_map(Clip::media_id)
         .collect();
     for media in &project.media {

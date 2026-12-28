@@ -517,9 +517,7 @@ fn missing_sounds(project: &Project, intros: &[(i64, i64)], required: &[Value]) 
             continue;
         };
         if project.track(&clip.track).is_some_and(|t| t.muted)
-            || !intros
-                .iter()
-                .any(|(a, b)| clip.start < *b && clip.end() > *a)
+            || !intros.iter().any(|(a, b)| clip.overlaps(*a, *b))
         {
             continue;
         }

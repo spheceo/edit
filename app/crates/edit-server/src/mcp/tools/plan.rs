@@ -438,17 +438,11 @@ async fn measure(call: &ToolCall, project: &Project, operations: &[Value]) -> Si
             continue;
         };
         for c in project.clips.iter().filter(|c| ids.contains(&c.id)) {
-            if let ClipContent::Audio {
-                media,
-                source_in,
-                speed,
-                ..
-            } = &c.content
-            {
+            if let Some((media, source_in, speed)) = c.audio_source() {
                 wanted
-                    .entry(media.clone())
+                    .entry(media.to_owned())
                     .or_default()
-                    .push((*source_in, c.duration as f64 / project.fps() * speed));
+                    .push((source_in, c.duration as f64 / project.fps() * speed));
             }
         }
     }

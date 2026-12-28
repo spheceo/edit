@@ -702,8 +702,7 @@ pub fn interrogation(view: &View, parts: &[Section]) -> Vec<Value> {
         }
         let mapped = view.clips().any(|clip| {
             clip.is_video()
-                && clip.end() > part.start
-                && clip.start < part.end
+                && clip.overlaps(part.start, part.end)
                 && view.media(clip).is_some_and(|media| MAP.is(&media.name))
         });
         if !mapped {
@@ -719,7 +718,7 @@ pub fn interrogation(view: &View, parts: &[Section]) -> Vec<Value> {
     }) {
         let spans: Vec<(i64, i64)> = view
             .shown()
-            .filter(|clip| clip.start < part.end && clip.end() > part.start && pictures(view, clip))
+            .filter(|clip| clip.overlaps(part.start, part.end) && pictures(view, clip))
             .map(|clip| (clip.start.max(part.start), clip.end().min(part.end)))
             .collect();
         let shown: i64 = joined(spans, 0).iter().map(|(from, to)| to - from).sum();

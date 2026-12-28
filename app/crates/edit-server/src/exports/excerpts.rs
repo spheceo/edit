@@ -4,7 +4,7 @@
 //! only the time it covers. Never run a project-supplied URL as an input.
 use crate::keyed_locks::KeyedLocks;
 use crate::{cloud_media, file_pins, process::Group, App};
-use edit_core::{ClipContent, MediaKind, Project};
+use edit_core::{MediaKind, Project};
 use edit_engine::{
     excerpts::{self, Excerpt},
     probe, util,
@@ -102,20 +102,14 @@ fn cells(app: &App, p: &Project, from: i64, to: i64) -> Vec<Cell> {
             }
             let original = &super::originals::streamed(app, m)?.original;
             key(original, m.fps, 0)?;
-            Some((&m.id, (m, original)))
+            Some((m.id.as_str(), (m, original)))
         })
         .collect();
     if sources.is_empty() {
         return vec![];
     }
     for clip in &p.clips {
-        let ClipContent::Video {
-            media,
-            source_in,
-            speed,
-            ..
-        } = &clip.content
-        else {
+        let Some((media, source_in, speed)) = clip.video_source() else {
             continue;
         };
         let Some(&(item, original)) = sources.get(media) else {
@@ -126,7 +120,7 @@ fn cells(app: &App, p: &Project, from: i64, to: i64) -> Vec<Cell> {
         if end <= first {
             continue;
         }
-        let at = |f: i64| *source_in + f.saturating_sub(clip.start) as f64 / fps * *speed;
+        let at = |f: i64| source_in + f.saturating_sub(clip.start) as f64 / fps * speed;
         let (a, b) = (at(first), at(end));
         let low = (a.min(b) - PAD).max(0.);
         let mut high = a.max(b) + PAD;

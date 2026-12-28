@@ -45,7 +45,7 @@ pub fn snapshots(project: &Project, from: i64, to: i64) -> Vec<Snapshot> {
     let mut out: Vec<Snapshot> = project
         .clips
         .iter()
-        .filter(|clip| clip.start < to && clip.end() > from)
+        .filter(|clip| clip.overlaps(from, to))
         .filter_map(|clip| match &clip.content {
             ClipContent::Text { text, .. } => Some(Snapshot {
                 clip: clip.id.clone(),
@@ -367,13 +367,7 @@ fn said_under(project: &Project, start: i64, end: i64) -> Said {
     else {
         return Said::default();
     };
-    let ClipContent::Audio {
-        media,
-        source_in,
-        speed,
-        ..
-    } = &clip.content
-    else {
+    let Some((media, source_in, speed)) = clip.audio_source() else {
         return Said::default();
     };
     let at = |frame: i64| {

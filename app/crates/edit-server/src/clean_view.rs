@@ -253,10 +253,7 @@ pub struct Piece {
 /// The stretches of `clip`'s source that show on screen (`covers` from `covers_of`): all of it but what a clip above
 /// hides.
 pub fn pieces_of(project: &Project, clip: &Clip, covers: &[Cover], rate: f64) -> Vec<Piece> {
-    let ClipContent::Video {
-        source_in, speed, ..
-    } = &clip.content
-    else {
+    let Some((_, source_in, speed)) = clip.video_source() else {
         return Vec::new();
     };
     let level = video_tracks(project)

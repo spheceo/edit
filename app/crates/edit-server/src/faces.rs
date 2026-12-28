@@ -558,8 +558,7 @@ struct Line<'a> {
 }
 
 fn is_subtitle(clip: &Clip, from: i64, to: i64) -> bool {
-    clip.start < to
-        && clip.end() > from
+    clip.overlaps(from, to)
         && clip
             .name
             .as_deref()

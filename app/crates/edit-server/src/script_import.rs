@@ -1875,26 +1875,22 @@ pub(crate) fn recut(
         else {
             continue;
         };
-        let edit_core::ClipContent::Video {
-            source_in, speed, ..
-        } = &clip.content
-        else {
+        let Some((_, source_in, speed)) = clip.video_source() else {
             continue;
         };
-        if *speed <= 0.0 {
+        if speed <= 0.0 {
             continue;
         }
         let new_in = now[0] - offset;
         let new_out = now[1] - offset;
         #[allow(clippy::cast_precision_loss)]
-        let old_out = *source_in + clip.duration as f64 / fps * *speed;
+        let old_out = source_in + clip.duration as f64 / fps * speed;
         if (new_in - source_in).abs() < 0.5 / fps && (new_out - old_out).abs() < 0.5 / fps {
             continue;
         }
         #[allow(clippy::cast_possible_truncation)]
         let frames = (((new_out - new_in) / speed * fps).round() as i64).max(1);
         let delta = frames - clip.duration;
-        let source_in = *source_in;
         let clip = clip.clone();
         ripple_range(&mut project.clips, &clip, frames, new_in);
         changed.push(json!({"clip": clip_id, "from": was, "to": now, "frames": delta,

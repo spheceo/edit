@@ -5,7 +5,7 @@
 use crate::fields::Fields as _;
 use std::collections::HashMap;
 
-use edit_core::{Clip, ClipContent, MediaKind, Project, Track, TrackKind};
+use edit_core::{Clip, MediaKind, Project, Track, TrackKind};
 use serde_json::{Map, Value};
 
 /// How the intro's speaker captions are named ("Caption · <who>").
@@ -329,26 +329,13 @@ pub fn touches_people(patch: &Value) -> bool {
 
 /// What a clip plays of its media (which, from where, how fast, how long).
 pub fn play_key(clip: &Clip) -> Option<String> {
-    match &clip.content {
-        ClipContent::Video {
-            media,
-            source_in,
-            speed,
-            ..
-        }
-        | ClipContent::Audio {
-            media,
-            source_in,
-            speed,
-            ..
-        } => Some(format!(
-            "{media}/{}/{}/{}",
-            js_number(*source_in),
-            js_number(*speed),
-            clip.duration
-        )),
-        _ => None,
-    }
+    let (media, source_in, speed) = clip.playback()?;
+    Some(format!(
+        "{media}/{}/{}/{}",
+        js_number(source_in),
+        js_number(speed),
+        clip.duration
+    ))
 }
 
 /// A number as JavaScript prints it in a template.
@@ -364,20 +351,8 @@ pub fn js_number(value: f64) -> String {
 pub fn runs_out(project: &Project, before: &HashMap<String, Option<String>>) -> Option<String> {
     let fps = project.fps();
     for clip in &project.clips {
-        let (media_id, source_in, speed) = match &clip.content {
-            ClipContent::Video {
-                media,
-                source_in,
-                speed,
-                ..
-            }
-            | ClipContent::Audio {
-                media,
-                source_in,
-                speed,
-                ..
-            } => (media, *source_in, *speed),
-            _ => continue,
+        let Some((media_id, source_in, speed)) = clip.playback() else {
+            continue;
         };
         if before.get(&clip.id) == Some(&play_key(clip)) {
             continue;
@@ -469,7 +444,7 @@ pub fn gap_on_track(project: &Project, track: &str, frame: i64) -> Option<(i64, 
     let mut start = 0;
     let mut end = i64::MAX;
     for clip in project.clips.iter().filter(|clip| clip.track == track) {
-        if clip.start <= frame && clip.end() > frame {
+        if clip.contains(frame) {
             return None;
         }
         if clip.end() <= frame {
@@ -514,11 +489,7 @@ pub fn close_gaps(project: &mut Project, gone: &[(i64, i64)]) -> i64 {
     let merged = crate::spans::frames(gone.to_vec(), 0);
     let mut closed = 0;
     for (start, end) in merged.into_iter().rev() {
-        if project
-            .clips
-            .iter()
-            .any(|clip| clip.start < end && clip.end() > start)
-        {
+        if project.clips.iter().any(|clip| clip.overlaps(start, end)) {
             continue;
         }
         let length = end - start;

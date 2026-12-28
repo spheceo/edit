@@ -5,7 +5,7 @@ use crate::fields::ObjectField as _;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use edit_core::{ClipContent, Media, MediaKind};
+use edit_core::{Media, MediaKind};
 use serde_json::{json, Value};
 
 use crate::cloud_blocks::{Priority, BLOCK};
@@ -260,6 +260,22 @@ fn add_needs(file: &mut Preview, needs: &mut Vec<Need>) {
     }
 }
 
+// Buffer the same tracks we count towards readiness, including a missing
+// track (active by default for older projects).
+fn playing<'a>(
+    project: &edit_core::Project,
+    clip: &'a edit_core::Clip,
+) -> Option<(&'a str, f64, f64)> {
+    let source = clip.playback()?;
+    let off = project.track(&clip.track).is_some_and(|track| {
+        if clip.is_audio() {
+            track.muted
+        } else {
+            track.hidden
+        }
+    });
+    (!off).then_some(source)
+}
 fn inventory(app: &App, project: &edit_core::Project) -> (f64, BTreeMap<String, Preview>) {
     let mut files: BTreeMap<String, Preview> = BTreeMap::new();
 
@@ -270,21 +286,8 @@ fn inventory(app: &App, project: &edit_core::Project) -> (f64, BTreeMap<String, 
     let length = project.duration() as f64 / fps;
     if app.cloud.enabled() && length > 0. {
         for clip in &project.clips {
-            let track = project.track(&clip.track);
-            let (id, from, speed) = match &clip.content {
-                ClipContent::Audio {
-                    media,
-                    source_in,
-                    speed,
-                    ..
-                } if !track.is_some_and(|t| t.muted) => (media, *source_in, *speed),
-                ClipContent::Video {
-                    media,
-                    source_in,
-                    speed,
-                    ..
-                } if !track.is_some_and(|t| t.hidden) => (media, *source_in, *speed),
-                _ => continue,
+            let Some((id, from, speed)) = playing(project, clip) else {
+                continue;
             };
             let Some(media) = project.media(id) else {
                 continue;
@@ -454,21 +457,8 @@ pub(crate) fn warm(app: &Arc<App>, id: String, frame: f64) {
                 if fps <= 0. || at >= frame + 20. * fps || until <= frame {
                     continue;
                 }
-                let track = project.track(&clip.track);
-                let (id, source, speed) = match &clip.content {
-                    ClipContent::Audio {
-                        media,
-                        source_in,
-                        speed,
-                        ..
-                    } if !track.is_some_and(|t| t.muted) => (media, *source_in, *speed),
-                    ClipContent::Video {
-                        media,
-                        source_in,
-                        speed,
-                        ..
-                    } if !track.is_some_and(|t| t.hidden) => (media, *source_in, *speed),
-                    _ => continue,
+                let Some((id, source, speed)) = playing(project, clip) else {
+                    continue;
                 };
                 let Some(media) = project.media(id) else {
                     continue;

@@ -113,16 +113,8 @@ fn sounds(project: &Project) -> Vec<(&Clip, &Media)> {
 /// The source seconds a clip plays.
 #[allow(clippy::cast_precision_loss)]
 fn played(clip: &Clip, fps: f64) -> Option<(f64, f64, f64)> {
-    match &clip.content {
-        ClipContent::Audio {
-            source_in, speed, ..
-        } => Some((
-            *source_in,
-            source_in + clip.duration as f64 / fps * speed,
-            *speed,
-        )),
-        _ => None,
-    }
+    let (_, from, speed) = clip.audio_source()?;
+    Some((from, from + clip.duration as f64 / fps * speed, speed))
 }
 
 /// A burst's shots as stretches to lower.

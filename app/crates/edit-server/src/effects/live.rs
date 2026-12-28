@@ -138,19 +138,13 @@ pub(crate) async fn projects_for_visible(
     let mut missing: Vec<Missing> = Vec::new();
     for (at, frame) in frames.iter().enumerate() {
         for clip in &project.clips {
-            let ClipContent::Video {
-                media,
-                source_in,
-                speed,
-                ..
-            } = &clip.content
-            else {
+            let Some((media, source_in, speed)) = clip.video_source() else {
                 continue;
             };
             if *frame < clip.start || *frame >= clip.start + clip.duration {
                 continue;
             }
-            let Some(effect) = by_media.get(media.as_str()) else {
+            let Some(effect) = by_media.get(media) else {
                 continue;
             };
             let Some(swapped) = swaps.get_mut(at) else {
@@ -172,7 +166,7 @@ pub(crate) async fn projects_for_visible(
             let count = (effect.media.duration * fps - 1e-6).ceil().max(1.0);
             let time = source_in + (*frame - clip.start) as f64 / fps * speed;
             let index = (time * fps + 1e-6).floor().clamp(0.0, count - 1.0) as u64;
-            swapped.push((media.clone(), effect.name.clone(), index));
+            swapped.push((media.to_owned(), effect.name.clone(), index));
         }
     }
     if swaps.iter().all(Vec::is_empty) {

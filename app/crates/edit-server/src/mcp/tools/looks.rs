@@ -4,7 +4,7 @@
 use super::{clip_from, clip_json, int_of};
 use crate::fields::Fields as _;
 use crate::ResultMessage;
-use edit_core::{ClipContent, Project, TrackKind};
+use edit_core::{Project, TrackKind};
 use serde_json::{json, Map, Value};
 
 type Args = Map<String, Value>;
@@ -384,13 +384,7 @@ pub(super) fn board(
         });
         for &at in &centred {
             if p.clips.iter().any(|c| {
-                let ClipContent::Audio {
-                    media,
-                    source_in,
-                    speed,
-                    ..
-                } = &c.content
-                else {
+                let Some((media, source_in, speed)) = c.audio_source() else {
                     return false;
                 };
                 let Some(m) = p.media(media) else {
@@ -408,7 +402,7 @@ pub(super) fn board(
                     .markers
                     .iter()
                     .find(|m| m.name == crate::library::HIT)
-                    .map_or(*source_in, |m| m.time);
+                    .map_or(source_in, |m| m.time);
                 (c.start + ((own - source_in) / speed.max(0.05) * fps).round() as i64).abs_diff(at)
                     <= 8
             }) {

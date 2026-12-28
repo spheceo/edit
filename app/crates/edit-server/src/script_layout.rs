@@ -566,8 +566,7 @@ fn boundary(project: &Project, at: i64) -> Result<(), String> {
         .clips
         .iter()
         .filter(|clip| {
-            clip.start < at
-                && clip.end() > at
+            clip.straddles(at)
                 && match &clip.content {
                     ClipContent::Video { .. } => true,
                     ClipContent::Audio { media, .. } => project

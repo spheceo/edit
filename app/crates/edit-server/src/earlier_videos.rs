@@ -96,10 +96,7 @@ pub fn only_as_long(lengths: &BTreeMap<String, f64>, seconds: f64) -> Option<Str
 pub fn played_to(clips: &[&Clip], fps: f64, rate: f64, until: Option<i64>) -> i64 {
     let mut seconds = 0.0f64;
     for clip in clips {
-        let ClipContent::Video {
-            source_in, speed, ..
-        } = &clip.content
-        else {
+        let Some((_, source_in, speed)) = clip.video_source() else {
             continue;
         };
         let frames = until.map_or(clip.duration, |until| clip.duration.min(until - clip.start));

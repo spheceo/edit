@@ -253,8 +253,7 @@ fn shots<'a>(view: &View<'a>, underlying: bool) -> Vec<Shot<'a>> {
     events.entry(0).or_default();
     events.entry(view.total).or_default();
     for (i, clip) in view.shown().enumerate() {
-        if clip.start >= view.total
-            || clip.end() <= 0
+        if !clip.overlaps(0, view.total)
             || clip.duration <= 0
             || !fills(clip)
             || (underlying && super::transitions::is_one(view, clip))

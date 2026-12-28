@@ -902,6 +902,16 @@ impl Clip {
         frame >= self.start && frame < self.end()
     }
 
+    /// Does this clip intersect the frame range [from, to)? Touching an
+    /// edge doesn't count. A point inside the clip straddles a cut.
+    pub fn overlaps(&self, from: i64, to: i64) -> bool {
+        self.start < to && self.end() > from
+    }
+
+    pub fn straddles(&self, frame: i64) -> bool {
+        self.overlaps(frame, frame)
+    }
+
     /// Its own transform (as set, unanimated), for a clip that has one.
     pub fn transform(&self) -> Option<&Transform> {
         match &self.content {
@@ -930,37 +940,49 @@ impl Clip {
         matches!(self.content, ClipContent::Text { .. })
     }
 
-    pub fn video_id(&self) -> Option<&str> {
+    /// The file, source time in seconds and playback speed. Keep frozen and
+    /// reversed clips here. Mapping back to the timeline needs a positive speed.
+    pub fn video_source(&self) -> Option<(&str, f64, f64)> {
         match &self.content {
-            ClipContent::Video { media, .. } => Some(media),
-            _ => None,
-        }
-    }
-
-    pub fn audio_id(&self) -> Option<&str> {
-        match &self.content {
-            ClipContent::Audio { media, .. } => Some(media),
-            _ => None,
-        }
-    }
-
-    /// Source time in seconds and playback speed. Frozen and reversed clips
-    /// are retained here; callers converting back to timeline time need a positive speed.
-    pub fn source_timing(&self) -> Option<(f64, f64)> {
-        match self.content {
             ClipContent::Video {
-                source_in, speed, ..
-            }
-            | ClipContent::Audio {
-                source_in, speed, ..
-            } => Some((source_in, speed)),
+                media,
+                source_in,
+                speed,
+                ..
+            } => Some((media, *source_in, *speed)),
             _ => None,
         }
     }
 
-    /// Waveforms may also reference files, but they do not play them.
+    pub fn audio_source(&self) -> Option<(&str, f64, f64)> {
+        match &self.content {
+            ClipContent::Audio {
+                media,
+                source_in,
+                speed,
+                ..
+            } => Some((media, *source_in, *speed)),
+            _ => None,
+        }
+    }
+
+    /// Waveforms reference files but do not play them.
+    pub fn playback(&self) -> Option<(&str, f64, f64)> {
+        self.video_source().or_else(|| self.audio_source())
+    }
+
+    pub fn video_id(&self) -> Option<&str> {
+        self.video_source().map(|(id, _, _)| id)
+    }
+    pub fn audio_id(&self) -> Option<&str> {
+        self.audio_source().map(|(id, _, _)| id)
+    }
     pub fn media_id(&self) -> Option<&str> {
-        self.video_id().or_else(|| self.audio_id())
+        self.playback().map(|(id, _, _)| id)
+    }
+    pub fn source_timing(&self) -> Option<(f64, f64)> {
+        self.playback()
+            .map(|(_, source_in, speed)| (source_in, speed))
     }
 }
 
@@ -3079,6 +3101,61 @@ mod validation_tests {
         });
         project
     }
+    #[test]
+    fn adjacent_clips_share_no_frames_and_only_split_in_their_interior() {
+        let mut clip = project().clips.remove(0);
+        clip.start = 10;
+        clip.duration = 3;
+        for (from, to, overlaps) in [
+            (0, 10, false),
+            (9, 11, true),
+            (10, 13, true),
+            (11, 12, true),
+            (12, 13, true),
+            (13, 19, false),
+        ] {
+            assert_eq!(clip.overlaps(from, to), overlaps);
+        }
+        assert!(clip.contains(10));
+        assert!(!clip.straddles(10));
+        assert!(clip.straddles(11));
+        assert!(clip.straddles(12));
+        assert!(!clip.straddles(13));
+        assert!(!clip.contains(13));
+        clip.start = i64::MAX - 1;
+        assert!(clip.overlaps(i64::MAX - 1, i64::MAX));
+        assert!(!clip.straddles(i64::MAX));
+    }
+
+    #[test]
+    fn playback_keeps_the_file_offset_and_rate_for_each_playable_clip() {
+        let mut clip = project().clips.remove(0);
+        assert_eq!(clip.playback(), None);
+        for kind in ["video", "audio"] {
+            for speed in [0.0, -1.5, 0.25, 2.0] {
+                clip.content = serde_json::from_value(serde_json::json!({
+                    "type":kind,"media":"file","source_in":12.25,"speed":speed
+                }))
+                .unwrap();
+                let source = ("file", 12.25, speed);
+                assert_eq!(clip.playback(), Some(source));
+                assert_eq!(clip.video_source(), (kind == "video").then_some(source));
+                assert_eq!(clip.audio_source(), (kind == "audio").then_some(source));
+                assert_eq!(clip.media_id(), Some("file"));
+                assert_eq!(clip.source_timing(), Some((12.25, speed)));
+            }
+        }
+        clip.content = ClipContent::Waveform {
+            media: Some("file".into()),
+            style: Default::default(),
+            transform: Default::default(),
+            opacity: 1.0,
+        };
+        assert_eq!(clip.playback(), None);
+        assert_eq!(clip.media_id(), None);
+        assert_eq!(clip.source_timing(), None);
+    }
+
     #[test]
     fn white_is_for_a_bystander_a_witness_or_a_sources_narrator() {
         let with = |role: &str| {

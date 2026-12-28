@@ -1592,16 +1592,10 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
     // An edit's clips, by file, to watch once per stretch they use.
     let mut used: BTreeMap<String, Vec<Use>> = BTreeMap::new();
     for clip in &sound {
-        let ClipContent::Audio {
-            media: own,
-            source_in,
-            speed,
-            ..
-        } = &clip.content
-        else {
+        let Some((own, source_in, speed)) = clip.audio_source() else {
             continue;
         };
-        let id = footage_of(&project, clip).unwrap_or_else(|| own.clone());
+        let id = footage_of(&project, clip).unwrap_or_else(|| own.to_owned());
         let Some(media) = project.media(&id) else {
             continue;
         };
@@ -1611,14 +1605,14 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
         let one = Use {
             start: clip.start,
             end: clip.end(),
-            source_in: *source_in,
-            speed: *speed,
+            source_in,
+            speed,
         };
         if !set_segments {
             used.entry(media.id.clone()).or_default().push(one);
             continue;
         }
-        let from = *source_in;
+        let from = source_in;
         let to = source_in + clip.duration as f64 / fps * speed;
         let lines = lines_of(&transcript.words, from, to);
         let spans: Vec<(f64, f64)> = lines.iter().map(|line| (line.start, line.end)).collect();
@@ -2503,18 +2497,11 @@ pub(crate) fn sound_uses(project: &Project, media: &str) -> Vec<[f64; 2]> {
     project
         .clips
         .iter()
-        .filter_map(|clip| match &clip.content {
-            ClipContent::Audio {
-                media: own,
-                source_in,
-                speed,
-                ..
-            } if crate::captions_core::sound_source_id(project, own) == media
-                && project.track(&clip.track).is_none_or(|track| !track.muted) =>
-            {
-                Some([*source_in, source_in + clip.duration as f64 / fps * speed])
-            }
-            _ => None,
+        .filter_map(|clip| {
+            let (own, source_in, speed) = clip.audio_source()?;
+            (crate::captions_core::sound_source_id(project, own) == media
+                && project.track(&clip.track).is_none_or(|track| !track.muted))
+            .then(|| [source_in, source_in + clip.duration as f64 / fps * speed])
         })
         .collect()
 }

@@ -303,43 +303,25 @@ pub fn clip_row(project: &Project, clip: &Clip) -> String {
     if let Some(name) = &clip.name {
         row.push_str(&format!(" \"{name}\""));
     }
-    match &clip.content {
-        ClipContent::Video {
-            media,
-            source_in,
-            speed,
-            ..
-        } => {
-            row.push_str(&format!(" {media}@{}s", fixed(*source_in, 2)));
-            if (speed - 1.0).abs() > 1e-6 {
-                row.push_str(&format!(" x{}", fixed(*speed, 2)));
-            }
-        }
-        ClipContent::Audio {
-            media,
-            source_in,
-            speed,
-            volume_db,
-            ..
-        } => {
+    if let Some((media, source_in, speed)) = clip.playback() {
+        row.push_str(&format!(" {media}@{}s", fixed(source_in, 2)));
+        if clip.is_audio() {
+            let gain = clip.volume_db();
             row.push_str(&format!(
-                " {media}@{}s {}{}dB",
-                fixed(*source_in, 2),
-                if *volume_db >= 0.0 { "+" } else { "" },
-                fixed(f64::from(*volume_db), 1)
+                " {}{}dB",
+                if gain >= 0.0 { "+" } else { "" },
+                fixed(f64::from(gain), 1)
             ));
-            if (speed - 1.0).abs() > 1e-6 {
-                row.push_str(&format!(" x{}", fixed(*speed, 2)));
-            }
         }
-        ClipContent::Text { text, style, .. } => {
-            let short: String = text.chars().take(70).collect();
-            row.push_str(&format!(" {:?}", short.replace('\n', " / ")));
-            if let Some(label) = &style.label {
-                row.push_str(&format!(" label {:?}", label.text));
-            }
+        if (speed - 1.0).abs() > 1e-6 {
+            row.push_str(&format!(" x{}", fixed(speed, 2)));
         }
-        _ => {}
+    } else if let ClipContent::Text { text, style, .. } = &clip.content {
+        let short: String = text.chars().take(70).collect();
+        row.push_str(&format!(" {:?}", short.replace('\n', " / ")));
+        if let Some(label) = &style.label {
+            row.push_str(&format!(" label {:?}", label.text));
+        }
     }
     if let Some(link) = &clip.link {
         row.push_str(&format!(" link {link}"));

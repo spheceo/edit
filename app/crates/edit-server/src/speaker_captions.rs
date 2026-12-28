@@ -583,7 +583,7 @@ fn free_track(project: &mut Project, start: i64, end: i64) -> String {
         if !project
             .clips
             .iter()
-            .any(|clip| clip.track == *track && clip.start < end && clip.end() > start)
+            .any(|clip| clip.track == *track && clip.overlaps(start, end))
         {
             return track.clone();
         }
@@ -1011,8 +1011,7 @@ pub async fn caption_speakers(
                     .name
                     .as_deref()
                     .is_some_and(|name| name.starts_with(NAME))
-                    && clip.start < to
-                    && clip.end() > from)
+                    && clip.overlaps(from, to))
             });
             let mut placed = 0;
             let mut under_faces = 0;
@@ -1032,8 +1031,7 @@ pub async fn caption_speakers(
                     clip.name
                         .as_deref()
                         .is_some_and(|name| name.starts_with(PREFIX))
-                        && clip.start < to
-                        && clip.end() > from
+                        && clip.overlaps(from, to)
                 })
                 .map(|clip| (clip.start, clip.end()))
                 .collect();
@@ -1046,8 +1044,7 @@ pub async fn caption_speakers(
                             .name
                             .as_deref()
                             .is_some_and(|name| name.starts_with(SUBTITLE_PREFIX))
-                        && clip.start < to
-                        && clip.end() > from
+                        && clip.overlaps(from, to)
                 })
                 .filter(|clip| {
                     let covered: i64 = captions
@@ -1130,8 +1127,7 @@ pub async fn place_captions(
             .name
             .as_deref()
             .is_some_and(|name| name.starts_with(PREFIX))
-            || clip.start >= to
-            || clip.end() <= from
+            || !clip.overlaps(from, to)
         {
             continue;
         }

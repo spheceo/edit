@@ -1876,7 +1876,7 @@ pub fn graphics_in(project: &Project, range: Option<[i64; 2]>) -> Option<HashSet
         let edit_core::ClipContent::Video { media, .. } = &clip.content else {
             return None;
         };
-        let here = clip.start < end && clip.end() > start;
+        let here = clip.overlaps(start, end);
         project.media(media).filter(|_| here)?.effect.clone()
     });
     Some(shown.collect())

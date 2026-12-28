@@ -127,8 +127,7 @@ fn narration(
     let mut last = None;
     let mut heard = None;
     for clip in &project.clips {
-        if clip.start >= to
-            || clip.end() <= from
+        if !clip.overlaps(from, to)
             || !clip.is_audio()
             || !(voices.contains(clip.id.as_str())
                 || clip

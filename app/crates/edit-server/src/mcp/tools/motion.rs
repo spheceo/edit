@@ -162,7 +162,7 @@ async fn sample_of(call: &ToolCall) -> Result<(Sample, f64, f64), String> {
     let clips: Vec<&edit_core::Clip> = project
         .clips
         .iter()
-        .filter(|clip| clip.start < to && clip.end() > from)
+        .filter(|clip| clip.overlaps(from, to))
         .collect();
     let used: Vec<&str> = clips.iter().filter_map(|clip| clip.media_id()).collect();
     let media: Vec<&edit_core::Media> = project

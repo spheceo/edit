@@ -91,9 +91,7 @@ fn split_media(project: &mut Project, frame: i64, keep: Keep, hold: &HashSet<Str
         .clips
         .iter()
         .enumerate()
-        .filter(|(_, clip)| {
-            is_media(clip) && !hold.contains(&clip.id) && clip.start < frame && clip.end() > frame
-        })
+        .filter(|(_, clip)| is_media(clip) && !hold.contains(&clip.id) && clip.straddles(frame))
         .map(|(index, _)| index)
         .collect();
     let mut links: HashMap<String, String> = HashMap::new();

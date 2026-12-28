@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use edit_core::{ClipContent, Project};
+use edit_core::Project;
 use serde_json::Value;
 
 use crate::transcribe::Transcript;
@@ -97,7 +97,7 @@ fn playhead_context(
     let mut near: Vec<&edit_core::Clip> = project
         .clips
         .iter()
-        .filter(|clip| !clip.contains(at) && clip.start < to && clip.end() > from)
+        .filter(|clip| !clip.contains(at) && clip.overlaps(from, to))
         .collect();
     near.sort_by_key(|clip| clip.start);
     #[allow(clippy::cast_precision_loss)]
@@ -119,13 +119,7 @@ fn playhead_context(
     let mut words = Vec::new();
     let radius = 4.0 * fps;
     for clip in &project.clips {
-        let ClipContent::Audio {
-            media,
-            source_in,
-            speed,
-            ..
-        } = &clip.content
-        else {
+        let Some((media, source_in, speed)) = clip.audio_source() else {
             continue;
         };
         if clip.start as f64 > at as f64 + radius || (clip.end() as f64) < at as f64 - radius {
@@ -136,7 +130,7 @@ fn playhead_context(
         };
         let end = source_in + clip.duration as f64 / fps * speed;
         for word in &transcript.words {
-            if word.start < *source_in || word.end > end {
+            if word.start < source_in || word.end > end {
                 continue;
             }
             let placed = clip.start as f64 + (word.start - source_in) / speed * fps;

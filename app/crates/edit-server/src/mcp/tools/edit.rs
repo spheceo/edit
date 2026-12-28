@@ -72,7 +72,7 @@ pub async fn get_project(call: ToolCall) -> Answer {
     let clips: Vec<&Clip> = project
         .clips
         .iter()
-        .filter(|clip| clip.start < last && clip.end() > first)
+        .filter(|clip| clip.overlaps(first, last))
         .collect();
     #[allow(clippy::cast_precision_loss)]
     let mut head = json!({
@@ -237,15 +237,7 @@ pub async fn add_clip(call: ToolCall) -> Answer {
 /// (the sound's clip, its track), or None when its media has no sound.
 pub fn with_sound(project: &mut Project, id: &str) -> Option<(String, String)> {
     let clip = project.clip(id)?.clone();
-    let ClipContent::Video {
-        media,
-        source_in,
-        speed,
-        ..
-    } = &clip.content
-    else {
-        return None;
-    };
+    let (media, source_in, speed) = clip.video_source()?;
     let has_audio = project
         .media(media)
         .is_some_and(|media| media.kind == MediaKind::Video && media.has_audio);
@@ -1118,20 +1110,8 @@ fn shown_at(project: &Project, media_id: &str, time: f64) -> Vec<i64> {
     let fps = project.fps();
     let mut frames = Vec::new();
     for clip in &project.clips {
-        let (media, source_in, speed) = match &clip.content {
-            ClipContent::Video {
-                media,
-                source_in,
-                speed,
-                ..
-            }
-            | ClipContent::Audio {
-                media,
-                source_in,
-                speed,
-                ..
-            } => (media, *source_in, *speed),
-            _ => continue,
+        let Some((media, source_in, speed)) = clip.playback() else {
+            continue;
         };
         if media != media_id || speed <= 0.0 {
             continue;
@@ -1274,21 +1254,9 @@ pub fn edit_markers(project: &mut Project, args: &Value) -> Result<Value, String
             let Some(clip) = project.clip(clip_id) else {
                 return Err(fail(&format!("no clip {clip_id}")));
             };
-            let (media, source_in, speed) = match &clip.content {
-                ClipContent::Video {
-                    media,
-                    source_in,
-                    speed,
-                    ..
-                }
-                | ClipContent::Audio {
-                    media,
-                    source_in,
-                    speed,
-                    ..
-                } => (media.clone(), *source_in, *speed),
-                _ => return Err(fail("clip must be a video, image or audio clip")),
-            };
+            let (media, source_in, speed) = clip
+                .playback()
+                .ok_or_else(|| fail("clip must be a video, image or audio clip"))?;
             if !clip.contains(frame) {
                 return Err(fail(&format!(
                     "frame {frame} is outside clip {} [{}, {})",
@@ -1299,7 +1267,7 @@ pub fn edit_markers(project: &mut Project, args: &Value) -> Result<Value, String
             }
             #[allow(clippy::cast_precision_loss)]
             let time = source_in + ((frame - clip.start) as f64 / fps) * speed;
-            on_media = Some((media, time));
+            on_media = Some((media.to_owned(), time));
         }
         if let Some((id, time)) = on_media {
             let Some(media) = project.media_mut(&id) else {

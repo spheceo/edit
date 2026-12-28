@@ -93,19 +93,13 @@ fn f32_of(value: f64) -> f32 {
 
 /// The gain (dB) that brings an audio clip to `target` LUFS as heard, its peaks kept at or under -1 dBFS.
 fn gain_to(project: &Project, clip: &Clip, target: f64) -> Result<f64, String> {
-    let ClipContent::Audio {
-        media,
-        source_in,
-        speed,
-        ..
-    } = &clip.content
-    else {
+    let Some((media, source_in, speed)) = clip.audio_source() else {
         return Err(format!("{} isn't audio", clip.id));
     };
     let media = project.media(media).ok_or("missing media")?;
     #[allow(clippy::cast_precision_loss)]
     let seconds = (clip.duration as f64 / project.fps()) * speed;
-    let (lufs, peak) = levels(Path::new(&media.path), *source_in, seconds)?;
+    let (lufs, peak) = levels(Path::new(&media.path), source_in, seconds)?;
     Ok((target - lufs).min(-1.0 - peak).clamp(-40.0, 36.0))
 }
 
@@ -118,14 +112,7 @@ pub(crate) fn footage_loudness(project: &Project) -> Result<f64, String> {
     let mut spans: Vec<(PathBuf, f64, f64, f64, f64)> = Vec::new();
     let mut voiceovers = Vec::new();
     for clip in &project.clips {
-        let ClipContent::Audio {
-            media,
-            source_in,
-            speed,
-            volume_db,
-            ..
-        } = &clip.content
-        else {
+        let Some((media, source_in, speed)) = clip.audio_source() else {
             continue;
         };
         let Some(media) = project.media(media) else {
@@ -138,10 +125,10 @@ pub(crate) fn footage_loudness(project: &Project) -> Result<f64, String> {
         }
         let span = (
             PathBuf::from(&media.path),
-            *source_in,
+            source_in,
             length * speed,
             length,
-            f64::from(*volume_db),
+            f64::from(clip.volume_db()),
         );
         if media.kind == MediaKind::Video {
             spans.push(span);
@@ -245,13 +232,7 @@ pub(crate) fn footage(app: &App, project: &Project) -> Vec<Footage> {
     let mut words: HashMap<String, Option<Vec<(f64, f64)>>> = HashMap::new();
     let mut out = Vec::new();
     for clip in &project.clips {
-        let ClipContent::Audio {
-            media,
-            source_in,
-            speed,
-            ..
-        } = &clip.content
-        else {
+        let Some((media, source_in, speed)) = clip.audio_source() else {
             continue;
         };
         if project.track(&clip.track).is_some_and(|track| track.muted) {
@@ -267,7 +248,7 @@ pub(crate) fn footage(app: &App, project: &Project) -> Vec<Footage> {
         let said = words
             .entry(source.path.clone())
             .or_insert_with(|| word_times(app, &source.path));
-        let from = *source_in;
+        let from = source_in;
         #[allow(clippy::cast_precision_loss)]
         let to = from + (clip.duration as f64 / fps) * speed;
         let speech = match said {
@@ -306,14 +287,7 @@ fn voiceover_level(project: &Project) -> Option<f64> {
     let fps = project.fps();
     let (mut energy, mut seconds) = (0.0, 0.0);
     for clip in &project.clips {
-        let ClipContent::Audio {
-            media,
-            source_in,
-            speed,
-            volume_db,
-            ..
-        } = &clip.content
-        else {
+        let Some((media, source_in, speed)) = clip.audio_source() else {
             continue;
         };
         if !is_voiceover(project, clip)
@@ -329,8 +303,8 @@ fn voiceover_level(project: &Project) -> Option<f64> {
         };
         #[allow(clippy::cast_precision_loss)]
         let length = clip.duration as f64 / fps;
-        if let Ok((lufs, _)) = levels(Path::new(&media.path), *source_in, length * speed) {
-            energy += length * 10f64.powf((lufs + f64::from(*volume_db)) / 10.0);
+        if let Ok((lufs, _)) = levels(Path::new(&media.path), source_in, length * speed) {
+            energy += length * 10f64.powf((lufs + f64::from(clip.volume_db())) / 10.0);
             seconds += length;
         }
     }
@@ -935,15 +909,8 @@ impl Unsmoothed {
 
 /// What a smoothing render was made from: media, in point and speed.
 fn source_of(clip: &Clip) -> Option<String> {
-    match &clip.content {
-        ClipContent::Video {
-            media,
-            source_in,
-            speed,
-            ..
-        } => Some(format!("{media}|{source_in}|{speed}")),
-        _ => None,
-    }
+    let (media, source_in, speed) = clip.video_source()?;
+    Some(format!("{media}|{source_in}|{speed}"))
 }
 
 /// One smoothing render at a time, in a lane of its own.
@@ -1088,16 +1055,9 @@ async fn smooth_one(app: &Arc<App>, project_id: &str, clip_id: &str) -> Result<V
         .clip(clip_id)
         .ok_or_else(|| format!("no clip {clip_id}"))?
         .clone();
-    let ClipContent::Video {
-        media,
-        source_in,
-        speed,
-        ..
-    } = &clip.content
-    else {
+    let Some((media, source_in, speed)) = clip.video_source() else {
         return Err("only video clips can be slowed smoothly".to_owned().into());
     };
-    let (source_in, speed) = (*source_in, *speed);
     let source = project
         .media(media)
         .ok_or("the clip's media is missing".to_owned())?
@@ -1267,19 +1227,13 @@ async fn swap_in_smooth(
     }
     let path = out.to_path_buf();
     let probe = blocking(move || edit_engine::media::probe(&path)).await?;
-    let ClipContent::Video {
-        media: from_media,
-        source_in: from_in,
-        speed: from_speed,
-        ..
-    } = &rendered.content
-    else {
+    let Some((from_media, from_in, from_speed)) = rendered.video_source() else {
         return Err("only video clips can be slowed smoothly".to_owned().into());
     };
     let made_from = crate::slowed::Smoothed {
-        of: Some(from_media.clone()),
-        source_in: *from_in,
-        speed: *from_speed,
+        of: Some(from_media.to_owned()),
+        source_in: from_in,
+        speed: from_speed,
     };
     let out_text = out.to_string_lossy().into_owned();
     let mut gone = false;

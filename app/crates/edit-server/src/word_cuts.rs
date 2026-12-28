@@ -12,7 +12,7 @@ use crate::fields::{Fields as _, ObjectField as _};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use edit_core::{Clip, ClipContent, MediaKind, Project};
+use edit_core::{Clip, MediaKind, Project};
 use serde_json::{json, Map, Value};
 
 use crate::captions_core::sound_source_id;
@@ -88,16 +88,8 @@ fn round2(value: f64) -> f64 {
 }
 
 fn audio(clip: &Clip) -> Option<(&str, f64, f64, f32)> {
-    match &clip.content {
-        ClipContent::Audio {
-            media,
-            source_in,
-            speed,
-            volume_db,
-            ..
-        } => Some((media, *source_in, *speed, *volume_db)),
-        _ => None,
-    }
+    let (media, from, speed) = clip.audio_source()?;
+    Some((media, from, speed, clip.volume_db()))
 }
 
 /// Footage cut inside a word (edit_review.ts `cutMidWord`).

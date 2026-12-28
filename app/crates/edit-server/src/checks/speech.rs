@@ -1367,7 +1367,7 @@ fn no_arrest(view: &View, heard: &Heard, teasers: &[(i64, i64)]) -> Vec<Value> {
     let mut said = String::new();
     for clip in view
         .clips()
-        .filter(|clip| clip.is_audio() && clip.end() > window && clip.start < end)
+        .filter(|clip| clip.is_audio() && clip.overlaps(window, end))
     {
         let (source, _, speed) = view.played(clip);
         let at = |frame: i64| source + view.seconds(frame - clip.start) * speed;

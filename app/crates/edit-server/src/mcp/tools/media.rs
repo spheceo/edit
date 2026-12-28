@@ -227,12 +227,7 @@ pub fn place_sound(
         if builds {
             return clip.end() as f64;
         }
-        let ClipContent::Audio {
-            media: own,
-            source_in,
-            ..
-        } = &clip.content
-        else {
+        let Some((own, source_in, _)) = clip.audio_source() else {
             return 0.0;
         };
         let its = project.media(own);
@@ -622,14 +617,7 @@ pub async fn measure_audio(call: ToolCall) -> Answer {
         if project.track(&clip.track).is_none_or(|track| track.muted) {
             continue;
         }
-        let ClipContent::Audio {
-            media,
-            source_in,
-            speed,
-            volume_db,
-            ..
-        } = &clip.content
-        else {
+        let Some((media, source_in, speed)) = clip.audio_source() else {
             continue;
         };
         let (from, to) = (clip.start.max(start), clip.end().min(end));
@@ -649,7 +637,7 @@ pub async fn measure_audio(call: ToolCall) -> Answer {
             path: PathBuf::from(&media.path),
             source: source_in + ((from - clip.start) as f64 / fps) * speed,
             seconds: ((to - from) as f64 / fps) * speed,
-            gain: f64::from(*volume_db),
+            gain: f64::from(clip.volume_db()),
         });
     }
     spans.sort_by(|a, b| {

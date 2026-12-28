@@ -264,9 +264,7 @@ fn under(
         project
             .clips
             .iter()
-            .filter(|one| {
-                below.contains(one.track.as_str()) && one.start < end && one.end() > start
-            })
+            .filter(|one| below.contains(one.track.as_str()) && one.overlaps(start, end))
             .collect(),
         project,
         regions,
@@ -423,8 +421,7 @@ pub(crate) fn graphics_below(project: &Project, name: &str) -> Vec<String> {
     for one in &project.clips {
         if !one.is_video()
             || !below.contains(one.track.as_str())
-            || one.start >= clip.end()
-            || one.end() <= clip.start
+            || !one.overlaps(clip.start, clip.end())
         {
             continue;
         }

@@ -523,8 +523,7 @@ fn graphics_short(view: &View, outro: Option<(i64, i64)>) -> Vec<Value> {
             clip.is_text()
                 && !view.on_subtitles(clip)
                 && !is_subtitle(clip)
-                && clip.start < to
-                && clip.end() > from
+                && clip.overlaps(from, to)
         })
         .map(|clip| (clip.start, clip.end()))
         .collect();

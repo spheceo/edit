@@ -75,15 +75,12 @@ pub fn missing(wanted: &[Stretch], have: &[Stretch]) -> Vec<Stretch> {
 
 /// The seconds of its source a sound plays.
 pub fn source_range(project: &Project, clip: &Clip) -> Stretch {
-    let ClipContent::Audio {
-        source_in, speed, ..
-    } = &clip.content
-    else {
+    let Some((_, source_in, speed)) = clip.audio_source() else {
         return (0.0, 0.0);
     };
     #[allow(clippy::cast_precision_loss)]
     let length = clip.duration as f64;
-    (*source_in, source_in + (length / project.fps()) * speed)
+    (source_in, source_in + (length / project.fps()) * speed)
 }
 
 fn audio_parts(clip: &Clip) -> Option<(f64, f64, i64, Option<SoundChannel>)> {
@@ -173,7 +170,7 @@ pub fn sounds_to_clean(project: &Project, from: i64, to: i64) -> BTreeMap<String
     let muted = muted_tracks(project);
     let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for clip in &project.clips {
-        if clip.end() <= from || clip.start >= to || !cleanable(project, &muted, clip) {
+        if !clip.overlaps(from, to) || !cleanable(project, &muted, clip) {
             continue;
         }
         let Some(media) = clip.audio_id().and_then(|id| project.media(id)) else {
@@ -192,8 +189,7 @@ pub fn one_sided_in(project: &Project, from: i64, to: i64) -> usize {
         .clips
         .iter()
         .filter(|clip| {
-            clip.end() > from
-                && clip.start < to
+            clip.overlaps(from, to)
                 && !muted.contains(&clip.track)
                 && is_footage_sound(project, clip)
                 && one_side(clip)
@@ -236,7 +232,7 @@ pub fn move_to_cleaned(
             let clip = project
                 .clip(id)
                 .filter(|one| one.audio_id() == Some(original))?;
-            if clip.end() <= from || clip.start >= to {
+            if !clip.overlaps(from, to) {
                 return None;
             }
             let (start, end) = played_in(project, clip, from, to);
@@ -247,7 +243,7 @@ pub fn move_to_cleaned(
     for (track, place_from, place_to) in &places {
         for frame in [*place_from, *place_to] {
             let through = audio_at(project, track, |one| {
-                one.audio_id() == Some(original) && one.start < frame && one.end() > frame
+                one.audio_id() == Some(original) && one.straddles(frame)
             });
             if let Some(id) = through {
                 split_linked(project, &id, frame);
@@ -1035,7 +1031,7 @@ fn part_id(project: &Project, id: &str) -> String {
 
 /// What a cut at `frame` through `clip` cuts: it, what's linked to it and what follows it, all crossing the frame.
 fn cut_with(project: &Project, clip: &str, frame: i64) -> Vec<String> {
-    let crosses = |one: &Clip| one.start < frame && one.end() > frame;
+    let crosses = |one: &Clip| one.straddles(frame);
     let mut group: Vec<String> = Vec::new();
     if !project.clip(clip).is_some_and(crosses) {
         return group;
@@ -1242,16 +1238,8 @@ fn same_take(project: &Project, before: &Clip, after: &Clip) -> bool {
     {
         return false;
     }
-    let source = |clip: &Clip| match &clip.content {
-        ClipContent::Video {
-            source_in, speed, ..
-        }
-        | ClipContent::Audio {
-            source_in, speed, ..
-        } => Some((*source_in, *speed)),
-        _ => None,
-    };
-    if let (Some((before_in, before_speed)), Some((after_in, _))) = (source(before), source(after))
+    if let (Some((before_in, before_speed)), Some((after_in, _))) =
+        (before.source_timing(), after.source_timing())
     {
         #[allow(clippy::cast_precision_loss)]
         let played = before.duration as f64 / project.fps();
@@ -1488,10 +1476,7 @@ pub fn apply_bring_back(
         .clips
         .iter()
         .filter(|clip| {
-            clip.is_audio()
-                && clip.end() > from
-                && clip.start < to
-                && original_of_piece(project, clip).is_some()
+            clip.is_audio() && clip.overlaps(from, to) && original_of_piece(project, clip).is_some()
         })
         .map(|clip| clip.id.clone())
         .collect();
@@ -1541,10 +1526,7 @@ pub fn apply_bring_back(
         .clips
         .iter()
         .filter(|clip| {
-            clip.is_audio()
-                && clip.end() > from
-                && clip.start < to
-                && is_cleaned_media(project, clip)
+            clip.is_audio() && clip.overlaps(from, to) && is_cleaned_media(project, clip)
         })
         .map(|clip| {
             (

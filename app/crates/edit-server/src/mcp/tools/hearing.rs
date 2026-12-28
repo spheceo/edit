@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use edit_core::{ClipContent, Media, MediaKind, Project};
+use edit_core::{Media, MediaKind, Project};
 use serde_json::{json, Value};
 
 use super::common::{blocking, fixed};
@@ -273,13 +273,7 @@ pub fn timeline_transcript(app: &App, project: &Project) -> String {
     let mut words: Vec<(f64, String, Option<String>)> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
     for clip in &project.clips {
-        let ClipContent::Audio {
-            media,
-            source_in,
-            speed,
-            ..
-        } = &clip.content
-        else {
+        let Some((media, source_in, speed)) = clip.audio_source() else {
             continue;
         };
         if project.track(&clip.track).is_some_and(|track| track.muted) {
@@ -293,8 +287,7 @@ pub fn timeline_transcript(app: &App, project: &Project) -> String {
             crate::push_unique(&mut missing, named);
             continue;
         };
-        let from = *source_in;
-        let speed = *speed;
+        let from = source_in;
         let to = from + (clip.duration as f64 / fps) * speed;
         for word in &transcript.words {
             if !(word.start >= from && word.start < to) {

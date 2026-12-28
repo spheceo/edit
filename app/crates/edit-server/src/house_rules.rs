@@ -513,19 +513,8 @@ pub fn first_cut(project: &Project, clip: &Clip) -> Option<i64> {
             if std::ptr::eq(**one, *other) || one.end() != other.start {
                 return false;
             }
-            let (
-                ClipContent::Video {
-                    media: one_media,
-                    source_in: one_in,
-                    speed,
-                    ..
-                },
-                ClipContent::Video {
-                    media: other_media,
-                    source_in: other_in,
-                    ..
-                },
-            ) = (&one.content, &other.content)
+            let (Some((one_media, one_in, speed)), Some((other_media, other_in, _))) =
+                (one.video_source(), other.video_source())
             else {
                 return false;
             };
@@ -1796,19 +1785,9 @@ pub fn enforce_sound_room(
                 ))
             }
             None => {
-                let same_edges = old.is_some_and(|old| match &old.content {
-                    ClipContent::Audio {
-                        media: old_media,
-                        source_in: old_in,
-                        speed: old_speed,
-                        ..
-                    } => {
-                        old_media.as_str() == id.as_str()
-                            && *old_in == *source_in
-                            && old.duration == duration
-                            && *old_speed == *speed
-                    }
-                    _ => false,
+                let same_edges = old.is_some_and(|old| {
+                    old.duration == duration
+                        && old.audio_source() == Some((id.as_str(), *source_in, *speed))
                 });
                 if same_edges {
                     *room

@@ -390,9 +390,10 @@ fn fill_cards(
                 .find(|t| {
                     t.kind == TrackKind::Audio
                         && !t.locked
-                        && !p.clips.iter().any(|c| {
-                            c.track == t.id && c.start < card.end() && c.end() > card.start
-                        })
+                        && !p
+                            .clips
+                            .iter()
+                            .any(|c| c.track == t.id && c.overlaps(card.start, card.end()))
                 })
                 .map(|t| t.id.clone())
                 .unwrap_or_else(|| p.add_track(TrackKind::Audio));

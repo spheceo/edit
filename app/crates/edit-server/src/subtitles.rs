@@ -88,8 +88,7 @@ pub(crate) fn voiceover_sound(project: &Project, from: i64, to: i64) -> Vec<&Cli
         .iter()
         .filter(|clip| {
             clip.is_audio()
-                && clip.start < to
-                && clip.end() > from
+                && clip.overlaps(from, to)
                 && project.track(&clip.track).is_some_and(|track| !track.muted)
                 && crate::mcp::tools::footage::is_voiceover(project, clip)
         })
@@ -1818,8 +1817,7 @@ pub async fn repack_subtitles(
                 clip.name
                     .as_deref()
                     .is_some_and(|name| name.starts_with(NAME))
-                    && clip.start < to
-                    && clip.end() > from
+                    && clip.overlaps(from, to)
             })
             .filter_map(|clip| match &clip.content {
                 ClipContent::Text { style, .. } => Some((clip.start, clip.end(), style.clone())),
@@ -1851,8 +1849,7 @@ pub async fn repack_subtitles(
                 .name
                 .as_deref()
                 .is_some_and(|name| name.starts_with(NAME))
-                && clip.start < to
-                && clip.end() > from)
+                && clip.overlaps(from, to))
         });
         write_mutes(project, &mutes);
         tracks.push(subtitles_track(project));
@@ -2156,8 +2153,7 @@ pub(crate) fn footage_sound(project: &Project, from: i64, to: i64) -> Vec<&Clip>
             project
                 .track(&clip.track)
                 .is_some_and(|track| track.kind == TrackKind::Audio && !track.muted)
-                && clip.start < to
-                && clip.end() > from
+                && clip.overlaps(from, to)
                 && matches!(&clip.content, ClipContent::Audio { media, .. }
                 if project.media(media).is_some_and(|played| {
                     let source = crate::captions_core::sound_source(project, played);
@@ -2482,13 +2478,7 @@ pub async fn mute_house_words(
         let Some(clip) = project.clip(clip_id) else {
             continue;
         };
-        let ClipContent::Audio {
-            media,
-            source_in,
-            speed,
-            ..
-        } = &clip.content
-        else {
+        let Some((media, source_in, speed)) = clip.audio_source() else {
             continue;
         };
         let time = best.number("time").unwrap_or_default();
@@ -2560,7 +2550,7 @@ fn star_subtitles(project: &mut Project, found: &[Found], from: i64, to: i64, fp
             .name
             .as_deref()
             .is_some_and(|name| name.starts_with(NAME));
-        if !subtitle || clip.start >= to || clip.end() <= from {
+        if !subtitle || !clip.overlaps(from, to) {
             continue;
         }
         let mine = said_during(found, clip.start, clip.end(), fps);
@@ -2644,7 +2634,7 @@ pub(crate) fn star_on_screen(
     let fps = project.fps();
     let mut changed = 0;
     for clip in &mut project.clips {
-        if clip.start >= to || clip.end() <= from {
+        if !clip.overlaps(from, to) {
             continue;
         }
         // A word kept unmuted while this text is up stays readable here too.

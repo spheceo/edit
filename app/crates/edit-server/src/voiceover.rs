@@ -418,8 +418,7 @@ pub fn narration_recovery(project: &Project) -> Vec<Value> {
                     && !project.clips.iter().any(|other| {
                         other.id != card.id
                             && other.link.as_ref() != Some(link)
-                            && other.start < card.end()
-                            && other.end() > card.start
+                            && other.overlaps(card.start, card.end())
                             && (project.track(&other.track).is_some_and(|track| track.kind == TrackKind::Video)
                                 || is_voiceover(project, other)
                                 || match &other.content {
@@ -1317,7 +1316,7 @@ fn voiceovers_in(project: &Project, from: i64, to: i64) -> Vec<Clip> {
     let mut out: Vec<Clip> = project
         .clips
         .iter()
-        .filter(|clip| clip.start < to && clip.end() > from && is_voiceover(project, clip))
+        .filter(|clip| clip.overlaps(from, to) && is_voiceover(project, clip))
         .cloned()
         .collect();
     out.sort_by_key(|clip| clip.start);
@@ -1347,8 +1346,7 @@ fn excerpts_in(project: &Project, from: i64, to: i64) -> Vec<Clip> {
         .iter()
         .filter(|clip| {
             clip.is_audio()
-                && clip.start < to
-                && clip.end() > from
+                && clip.overlaps(from, to)
                 && (placed.contains(&clip.id)
                     || clip.link.as_ref().is_some_and(|link| links.contains(link)))
         })
@@ -1412,10 +1410,7 @@ struct Pause {
 }
 
 fn pauses(project: &Project, clip: &Clip, words: &[Word], max_pause: f64, keep: f64) -> Vec<Pause> {
-    let ClipContent::Audio {
-        source_in, speed, ..
-    } = &clip.content
-    else {
+    let Some((_, source_in, speed)) = clip.audio_source() else {
         return Vec::new();
     };
     let fps = project.fps();

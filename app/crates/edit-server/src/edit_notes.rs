@@ -21,7 +21,7 @@ use axum::extract::Request;
 use axum::response::IntoResponse;
 use axum::routing::{get, put};
 use axum::{Json, Router};
-use edit_core::{Clip, ClipContent, Project};
+use edit_core::{Clip, Project};
 use serde_json::{json, Map, Value};
 
 use crate::cloud::ConvexFailure;
@@ -67,22 +67,14 @@ pub fn pin_at(project: &Project, frame: i64) -> Map<String, Value> {
     let Some(clip) = footage_at(project, frame) else {
         return pin;
     };
-    let ClipContent::Video {
-        media,
-        source_in,
-        speed,
-        ..
-    } = &clip.content
-    else {
+    let Some((media, source_in, speed)) = clip.video_source() else {
         return pin;
     };
     let seconds = source_in + ((frame - clip.start) as f64 / project.fps()) * speed;
     pin.insert("clipId".to_owned(), json!(clip.id));
     pin.insert(
         "source".to_owned(),
-        json!(project
-            .media(media)
-            .map_or(media.as_str(), |one| one.name.as_str())),
+        json!(project.media(media).map_or(media, |one| one.name.as_str())),
     );
     pin.insert(
         "sourceMs".to_owned(),
@@ -105,10 +97,7 @@ pub fn frame_now(
     let Some(clip) = project.clip(clip_id) else {
         return frame;
     };
-    let ClipContent::Video {
-        source_in, speed, ..
-    } = &clip.content
-    else {
+    let Some((_, source_in, speed)) = clip.video_source() else {
         return frame;
     };
     let at =

@@ -179,23 +179,11 @@ pub fn uses_in<'a>(edit: &'a Edit, wanted: impl Fn(&Media) -> bool) -> Vec<(&'a 
     let cuts = cuts_of(project);
     let mut uses = Vec::new();
     for clip in &project.clips {
-        let (id, source_in, speed, gain) = match &clip.content {
-            ClipContent::Audio {
-                media,
-                source_in,
-                speed,
-                volume_db,
-                ..
-            } => (media, *source_in, *speed, Some(f64::from(*volume_db))),
-            ClipContent::Video {
-                media,
-                source_in,
-                speed,
-                ..
-            } => (media, *source_in, *speed, None),
-            _ => continue,
+        let Some((id, source_in, speed)) = clip.playback() else {
+            continue;
         };
-        let Some(of) = media.get(id.as_str()) else {
+        let gain = clip.is_audio().then(|| f64::from(clip.volume_db()));
+        let Some(of) = media.get(id) else {
             continue;
         };
         let (start, end) = (clip.start, clip.end());

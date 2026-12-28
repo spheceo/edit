@@ -38,8 +38,7 @@ fn used(project: &Project, plan: &Plan, format: Format) -> HashSet<String> {
     if format.has_video() {
         for clip in &project.clips {
             if let ClipContent::Video { media, .. } = &clip.content {
-                if clip.start < plan.end
-                    && clip.end() > plan.start
+                if clip.overlaps(plan.start, plan.end)
                     && project
                         .track(&clip.track)
                         .is_some_and(|t| t.kind == TrackKind::Video && !t.hidden)

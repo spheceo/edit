@@ -611,10 +611,10 @@ pub async fn subtitles(
             {
                 continue;
             }
-            if clip.start < from && clip.end() > from {
+            if clip.straddles(from) {
                 from = clip.start;
             }
-            if clip.start < to && clip.end() > to {
+            if clip.straddles(to) {
                 to = clip.end();
             }
         }
@@ -648,12 +648,7 @@ pub async fn subtitles(
         .collect();
     let on_timeline = |line: &Line, seconds: f64| -> Option<f64> {
         let clip = project.clip(&line.clip)?;
-        let ClipContent::Audio {
-            source_in, speed, ..
-        } = &clip.content
-        else {
-            return None;
-        };
+        let (_, source_in, speed) = clip.audio_source()?;
         Some(clip.start as f64 + (seconds - source_in) / speed * fps)
     };
     let before_captions = lines.len();
@@ -721,7 +716,7 @@ pub async fn subtitles(
                     .clips
                     .iter()
                     .filter(|clip| {
-                        !missing_only && is_subtitle(clip) && clip.start < to && clip.end() > from
+                        !missing_only && is_subtitle(clip) && clip.overlaps(from, to)
                     })
                     .map(|clip| clip.id.clone())
                     .collect();

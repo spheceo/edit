@@ -729,12 +729,9 @@ pub(crate) async fn revise(
     if asked.own {
         return turn(app, job, dir, &script, asked, &earlier, None).await;
     }
-    let session = Arc::new(turn_tools::Session::new(app, &data, &script));
+    let session = Arc::new(turn_tools::Session::new(&data, &script));
     let done = {
-        let grant = app.mcp.scoped.grant(
-            Server::ScriptTurn,
-            Arc::new(turn_tools::Tools(Arc::clone(&session))),
-        )?;
+        let grant = app.mcp.scoped.grant(Server::ScriptTurn, session.clone())?;
         let tools = Some((grant.token.as_str(), session.as_ref()));
         turn(app, job, dir, &script, asked, &earlier, tools).await
     };

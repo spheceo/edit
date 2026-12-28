@@ -3090,16 +3090,15 @@ async fn chats_see_and_move_their_card_on_kanban() {
 
     // A script's chat: its own card when none is named, another by its link, whichever tool the link is given to.
     let session = Arc::new(turn_tools::Session::new(
-        &client.app,
         home.path(),
         &json!({ "id": SCRIPT, "title": "Two stops", "trello": card }),
     ));
     let chat = "/mcp/script-turn/kanban";
-    client.app.mcp.scoped.open(
-        Server::ScriptTurn,
-        "kanban",
-        Arc::new(turn_tools::Tools(Arc::clone(&session))),
-    );
+    client
+        .app
+        .mcp
+        .scoped
+        .open(Server::ScriptTurn, "kanban", session.clone());
     let (failed, said) = told(&client, chat, "read_kanban", json!({})).await;
     assert!(!failed && said.contains("Scripted"), "{said}");
     told(&client, chat, "read_kanban", json!({ "boards": true })).await;

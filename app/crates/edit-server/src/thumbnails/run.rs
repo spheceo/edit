@@ -13,7 +13,7 @@ use edit_formats::JoinText as _;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -34,7 +34,8 @@ use crate::ideas::frames;
 use crate::ideas::sources::clock;
 use crate::ideas::types::hex_token;
 use crate::lanes;
-use crate::mcp::scoped::{self, tool, Server, ToolFuture, ToolResult};
+use crate::mcp::registry;
+use crate::mcp::scoped::{self, tool, Call, Server, ToolFuture};
 use crate::run_lease::Ending;
 pub use crate::team_chat::stale;
 use crate::team_docs::{now, Failure};
@@ -65,59 +66,21 @@ struct Working {
     videos: frames::Videos,
 }
 
-struct Tools {
-    app: Weak<App>,
-    working: Arc<Working>,
-}
-
-impl scoped::Session for Tools {
-    fn channel(&self) -> Option<String> {
-        self.working.channel.clone()
+impl scoped::Session for Working {
+    fn shared_lane(&self) -> Option<&lanes::Place> {
+        self.place.as_ref()
+    }
+    fn channel(&self) -> Option<&str> {
+        self.channel.as_deref()
     }
 
     fn tools(&self) -> Vec<Value> {
         let mut all = tools();
         all.extend(graphics::tools());
-        if self.working.place.is_some() {
-            all.extend(lanes::tools_for("thumbnails"));
-        }
         all
     }
-
-    fn call(&self, name: &str, args: Value) -> ToolFuture {
-        let app = self.app.upgrade();
-        let working = Arc::clone(&self.working);
-        let name = name.to_owned();
-        Box::pin(async move {
-            let Some(app) = app else {
-                return ToolResult::text(Server::Thumbnails.ended(), true);
-            };
-            let answered = if graphics::NAMES.contains(&name.as_str()) {
-                match get(&app, &working.id).await {
-                    Ok(thumb) => {
-                        let turn = graphics::Turn {
-                            id: working.id.clone(),
-                            by: working.by.clone(),
-                            folder: working.folder.clone(),
-                            channel: working.channel.clone(),
-                        };
-                        graphics::call(&app, &turn, &thumb, &name, &args).await
-                    }
-                    Err(error) => Err(error),
-                }
-            } else {
-                match &working.place {
-                    Some(place) if lanes::TOOL_NAMES.contains(&name.as_str()) => {
-                        lanes::call(&app, place, &name, &args).await
-                    }
-                    _ => call(&app, &working, &name, &args).await,
-                }
-            };
-            match answered {
-                Ok(text) => ToolResult::text(text, false),
-                Err(error) => ToolResult::text(error, true),
-            }
-        })
+    fn call<'a>(&'a self, Call { app, name, args }: Call<'a>) -> ToolFuture<'a> {
+        Box::pin(async move { call(app, self, name, args).await.map(registry::text) })
     }
 }
 
@@ -570,6 +533,16 @@ async fn call(
     name: &str,
     args: &Value,
 ) -> Result<String, String> {
+    if graphics::NAMES.contains(&name) {
+        let thumb = get(app, &working.id).await?;
+        let turn = graphics::Turn {
+            id: working.id.clone(),
+            by: working.by.clone(),
+            folder: working.folder.clone(),
+            channel: working.channel.clone(),
+        };
+        return graphics::call(app, &turn, &thumb, name, args).await;
+    }
     let docs = &app.thumbnails.docs;
     let version = || {
         args.owned_string("version")
@@ -1851,12 +1824,8 @@ impl crate::team_chat::Workspace for Thumbnail {
             videos: frames::Videos::default(),
         });
         let ask = prompt(app, &working, &thumb, &asked, &given, cx.carried).await;
-        let session = Arc::new(Tools {
-            app: Arc::downgrade(app),
-            working: Arc::clone(&working),
-        });
         let said = cx
-            .ask(session, |tools| Question {
+            .ask(working.clone(), |tools| Question {
                 model: crate::agent::models::OPUS.id.to_owned(),
                 system: system(app, channel.as_deref()),
                 prompt: ask,

@@ -20,7 +20,7 @@ use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use common::{Answer, Client, Home, HOST};
 use edit_server::mcp::registry::CORE_TOOLS;
-use edit_server::mcp::scoped::{Server, Session, ToolFuture, ToolResult};
+use edit_server::mcp::scoped::{Call, Server, Session, ToolFuture};
 use serde_json::{json, Value};
 
 /// A JSON-RPC body posted to `path` (with a session when given).
@@ -332,18 +332,31 @@ async fn the_edit_project_prompt() {
 
 // ── The scoped servers ──
 
-struct Ideas;
+struct Ideas(Option<edit_server::lanes::Place>);
 
 impl Session for Ideas {
+    fn shared_lane(&self) -> Option<&edit_server::lanes::Place> {
+        self.0.as_ref()
+    }
     fn tools(&self) -> Vec<Value> {
         vec![
             json!({ "name": "save_idea", "description": "Keeps an idea.", "inputSchema": { "type": "object" } }),
         ]
     }
 
-    fn call(&self, name: &str, args: Value) -> ToolFuture {
-        let said = format!("{name}: {}", args["title"].as_str().unwrap_or(""));
-        Box::pin(async move { ToolResult::text(said, false) })
+    fn call<'a>(&'a self, Call { name, args, .. }: Call<'a>) -> ToolFuture<'a> {
+        use edit_server::mcp::registry::{image, text};
+        Box::pin(async move {
+            assert!(args.is_object());
+            match name {
+                "save_idea" => Ok(text(format!(
+                    "{name}: {}",
+                    args["title"].as_str().unwrap_or("")
+                ))),
+                "frame" => Ok(image(vec![0, 255], "Still", "image/jpeg")),
+                _ => Err("unknown tool".to_owned()),
+            }
+        })
     }
 }
 
@@ -382,7 +395,7 @@ async fn scoped_servers_answer_by_their_token() {
         .app
         .mcp
         .scoped
-        .open(Server::Ideas, "tok", Arc::new(Ideas));
+        .open(Server::Ideas, "tok", Arc::new(Ideas(None)));
     let batch = post(
         &client,
         "/mcp/ideas/tok",
@@ -401,6 +414,25 @@ async fn scoped_servers_answer_by_their_token() {
         replies[1]["result"],
         json!({ "content": [{ "type": "text", "text": "save_idea: Bodycam" }], "isError": false })
     );
+    assert!(!replies[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["name"] == "remember"));
+    // A failed call in a batch doesn't poison the next tool or drop its picture.
+    let recovered = post(&client, "/mcp/ideas/tok", &json!([
+        { "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "unknown" } },
+        { "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "frame", "arguments": [] } }
+    ]), None).await.json();
+    assert_eq!(
+        recovered,
+        json!([
+            { "jsonrpc": "2.0", "id": 3, "result": {"isError":true, "content":[{"type":"text", "text":"unknown tool"}]} },
+            { "jsonrpc": "2.0", "id": 4, "result": {"isError":false, "content":[
+                {"type":"image", "mimeType":"image/jpeg", "data":"AP8="}, {"type":"text", "text":"Still"}
+            ]} }
+        ])
+    );
     // Another workspace's token is another server's.
     let elsewhere = post(
         &client,
@@ -417,7 +449,18 @@ async fn scoped_servers_answer_by_their_token() {
         (Server::Script, "/mcp/script/web"),
         (Server::ScriptTurn, "/mcp/script-turn/web"),
     ] {
-        client.app.mcp.scoped.open(server, "web", Arc::new(Ideas));
+        let lane = match server {
+            Server::Ideas | Server::Thumbnails => {
+                edit_server::lanes::Place::of(Some("news"), server.path(), "chat")
+            }
+            _ => None,
+        };
+        let taught = lane.is_some();
+        client
+            .app
+            .mcp
+            .scoped
+            .open(server, "web", Arc::new(Ideas(lane)));
         let listed = post(
             &client,
             path,
@@ -437,6 +480,9 @@ async fn scoped_servers_answer_by_their_token() {
             .chain(&edit_server::kanban::NAMES)
         {
             assert!(names.contains(name), "{path}: {name}");
+        }
+        for name in edit_server::lanes::TOOL_NAMES {
+            assert_eq!(names.contains(name), taught, "{path}: {name}");
         }
         client.app.mcp.scoped.close(server, "web");
     }

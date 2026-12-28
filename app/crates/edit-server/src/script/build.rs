@@ -35,7 +35,8 @@ use super::ready;
 use super::store;
 use super::tidy;
 use crate::files::now_ms;
-use crate::mcp::scoped::{self, Server, ToolFuture, ToolResult};
+use crate::mcp::registry;
+use crate::mcp::scoped::{self, Call, Server, ToolFuture};
 use crate::{diag, App};
 
 /// Items one call may add or replace: small replies, whatever the script's length.
@@ -731,18 +732,18 @@ fn tool(name: &str, description: &str, properties: &Value, required: &[&str]) ->
 }
 
 impl scoped::Session for Draft {
-    fn channel(&self) -> Option<String> {
+    fn channel(&self) -> Option<&str> {
         let channel = self.shared.script.text("channel");
-        (!channel.is_empty()).then(|| channel.to_owned())
+        (!channel.is_empty()).then_some(channel)
     }
 
     /// Read alone while it's being written: a build that starts again would write on the card twice.
-    fn card(&self, name: &str) -> Result<Option<String>, String> {
+    fn card(&self, name: &str) -> Result<Option<&str>, String> {
         if name != crate::kanban::READ {
             return Err("Cards aren't changed while the script is being written. Say so in the report: the producer can ask for it in the script's chat.".to_owned());
         }
         let card = self.shared.script.text("trello");
-        Ok((!card.is_empty()).then(|| card.to_owned()))
+        Ok((!card.is_empty()).then_some(card))
     }
 
     /// The same list in every phase of a fast build, so the tools stay in the prompt cache from one to the next.
@@ -775,16 +776,14 @@ impl scoped::Session for Draft {
         tools
     }
 
-    fn call(&self, name: &str, args: Value) -> ToolFuture {
-        // Checking a long plan is work: off the server's threads.
-        let (draft, name) = (self.clone(), name.to_owned());
+    fn call<'a>(&'a self, Call { name, args, .. }: Call<'a>) -> ToolFuture<'a> {
+        // Validating a long plan belongs on a blocking worker.
+        let (draft, name, args) = (self.clone(), name.to_owned(), args.clone());
         Box::pin(async move {
-            let done = crate::spawn_blocking(move || draft.take(&name, &args)).await;
-            match done {
-                Ok(Ok(said)) => ToolResult::text(said, false),
-                Ok(Err(said)) => ToolResult::text(said, true),
-                Err(error) => ToolResult::text(format!("This is a bug in Edit: {error}"), true),
-            }
+            crate::spawn_blocking(move || draft.take(&name, &args))
+                .await
+                .map_err(|error| format!("This is a bug in Edit: {error}"))?
+                .map(registry::text)
         })
     }
 }

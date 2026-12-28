@@ -9,9 +9,8 @@
 
 use crate::fields::{Fields as _, ObjectField as _};
 use crate::http::Target;
+use futures_util::future::BoxFuture;
 use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -22,7 +21,8 @@ use axum::Router;
 use parking_lot::RwLock;
 use serde_json::{json, Value};
 
-use crate::{kanban, web_tools, App};
+use crate::mcp::registry::{self, Content};
+use crate::{kanban, lanes, web_tools, App};
 
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 pub const PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", DEFAULT_PROTOCOL_VERSION];
@@ -82,41 +82,59 @@ impl Server {
     }
 }
 
-/// A tool's result: its content and whether it failed.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ToolResult {
-    pub content: Vec<Value>,
-    pub is_error: bool,
+/// The request already holds the app and session open. Borrow both until
+/// the tool answers, including any images or long transcripts in the arguments.
+pub struct Call<'a> {
+    pub app: &'a Arc<App>,
+    pub name: &'a str,
+    pub args: &'a Value,
 }
+pub type ToolFuture<'a> = BoxFuture<'a, Result<Vec<Content>, String>>;
 
-impl ToolResult {
-    /// `textResult`: one line of text.
-    pub fn text(text: impl Into<String>, is_error: bool) -> Self {
-        Self {
-            content: vec![json!({ "type": "text", "text": text.into() })],
-            is_error,
-        }
-    }
-
-    fn to_json(&self) -> Value {
-        json!({ "content": self.content, "isError": self.is_error })
-    }
-}
-
-pub type ToolFuture = Pin<Box<dyn Future<Output = ToolResult> + Send>>;
-
-/// One workspace session's tools.
 pub trait Session: Send + Sync {
     fn tools(&self) -> Vec<Value>;
-    fn call(&self, name: &str, args: Value) -> ToolFuture;
-    /// The channel it works for, by its key: the one `channel_videos` means when none is named.
-    fn channel(&self) -> Option<String> {
+    fn call<'a>(&'a self, request: Call<'a>) -> ToolFuture<'a>;
+
+    /// Opt in to the standard teaching tools. Scripts track lesson changes
+    /// alongside their revisions, so they handle those calls themselves.
+    fn shared_lane(&self) -> Option<&lanes::Place> {
         None
     }
-    /// The card its work is from, by its link, for the Kanban tool `name`; or why that tool isn't for it now.
-    fn card(&self, _name: &str) -> Result<Option<String>, String> {
+    fn channel(&self) -> Option<&str> {
+        self.shared_lane().map(|place| place.channel.as_str())
+    }
+    /// The card its work is from, or why the requested tool is unavailable.
+    fn card(&self, _name: &str) -> Result<Option<&str>, String> {
         Ok(None)
     }
+}
+
+async fn run_tool(
+    app: &Arc<App>,
+    session: &dyn Session,
+    name: &str,
+    args: &Value,
+) -> Result<Vec<Content>, String> {
+    // A card opened as a page is subject to the very same access checks.
+    let opened = kanban::opened(name, args);
+    let (name, args) = opened
+        .as_ref()
+        .map_or((name, args), |link| (kanban::READ, link));
+    if web_tools::NAMES.contains(&name) {
+        return web_tools::answer(app, session.channel(), name, args).await;
+    }
+    if kanban::NAMES.contains(&name) {
+        return kanban::answer(app, session.card(name)?, name, args).await;
+    }
+    if let Some(place) = session
+        .shared_lane()
+        .filter(|_| lanes::TOOL_NAMES.contains(&name))
+    {
+        return lanes::call(app, place, name, args)
+            .await
+            .map(registry::text);
+    }
+    session.call(Call { app, name, args }).await
 }
 
 /// The sessions by workspace and token.
@@ -188,7 +206,11 @@ pub async fn answer_scoped(
     let id = fields.get("id").cloned();
     let method = fields.get("method");
     let params = fields.get("params");
-    let reply = |result: Value| json!({ "jsonrpc": "2.0", "id": id, "result": result });
+    let reply = |result: Value| {
+        let mut envelope = json!({ "jsonrpc": "2.0", "id": id });
+        envelope.put_if_object("result", result);
+        envelope
+    };
     let failure = |code: i64, message: &str| json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } });
     match method.and_then(Value::as_str) {
         Some("initialize") => {
@@ -207,8 +229,13 @@ pub async fn answer_scoped(
             None => failure(-32001, server.ended()),
             Some(session) => {
                 let mut tools = session.tools();
+                if let Some(place) = session.shared_lane() {
+                    tools.extend(lanes::tools_for(place.lane));
+                }
                 tools.extend(web_tools::tools());
-                reply(json!({ "tools": tools }))
+                let mut list = json!({});
+                list.put_if_object("tools", Value::Array(tools));
+                reply(list)
             }
         }),
         Some("tools/call") => {
@@ -218,36 +245,16 @@ pub async fn answer_scoped(
             let name = params
                 .and_then(|params| params.string("name"))
                 .unwrap_or("");
+            let empty = json!({});
             let args = params
                 .and_then(|params| params.get("arguments"))
                 .filter(|args| args.is_object())
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            // Opened as what it is, by the same rule on who may as if it had been asked for by name.
-            let (name, args) =
-                kanban::opened(name, &args).map_or((name, args), |args| (kanban::READ, args));
-            let shared = if web_tools::NAMES.contains(&name) {
-                Some(web_tools::answer(app, session.channel().as_deref(), name, &args).await)
-            } else if kanban::NAMES.contains(&name) {
-                Some(match session.card(name) {
-                    Ok(own) => kanban::answer(app, own.as_deref(), name, &args).await,
-                    Err(why) => Err(why),
-                })
-            } else {
-                None
-            };
-            let result = if let Some(shared) = shared {
-                match shared {
-                    Ok(content) => ToolResult {
-                        content: content.iter().map(web_tools::Content::to_json).collect(),
-                        is_error: false,
-                    },
-                    Err(error) => ToolResult::text(error, true),
-                }
-            } else {
-                session.call(name, args).await
-            };
-            Some(reply(result.to_json()))
+                .unwrap_or(&empty);
+            let answer = run_tool(app, session.as_ref(), name, args).await;
+            let mut result = json!({ "isError": answer.is_err() });
+            let content = answer.unwrap_or_else(registry::text);
+            result.put_if_object("content", registry::content_json(&content));
+            Some(reply(result))
         }
         other => id.is_some().then(|| {
             let said = match other {
@@ -361,8 +368,8 @@ mod tests {
         fn tools(&self) -> Vec<Value> {
             Vec::new()
         }
-        fn call(&self, _: &str, _: Value) -> ToolFuture {
-            Box::pin(async { ToolResult::text("unused", false) })
+        fn call<'a>(&'a self, _: Call<'a>) -> ToolFuture<'a> {
+            Box::pin(async { Ok(registry::text("unused")) })
         }
     }
 

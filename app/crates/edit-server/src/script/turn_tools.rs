@@ -11,17 +11,18 @@ use crate::fields::Fields as _;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
 use super::{fixing, reviews, store, styles};
 use crate::lanes::{self, Place};
-use crate::mcp::scoped::{self, Server, ToolFuture, ToolResult};
+use crate::mcp::registry;
+use crate::mcp::scoped::{self, Call, ToolFuture};
 use crate::other_projects::{self, Asker};
 use crate::review_notes::{from_app, is_root, Replies};
-use crate::web_tools::{count, sheet_of};
+use crate::web_tools::{count, sheet_of, Content};
 use crate::{diag, research, App};
 
 /// What the revision's system prompt says of the tools.
@@ -39,7 +40,6 @@ enum Read {
 
 /// One turn's tools: its script, and the review notes it has taken to fix.
 pub struct Session {
-    app: Weak<App>,
     data: PathBuf,
     id: String,
     title: String,
@@ -56,9 +56,8 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(app: &Arc<App>, data: &Path, script: &Value) -> Self {
+    pub fn new(data: &Path, script: &Value) -> Self {
         Self {
-            app: Arc::downgrade(app),
             data: data.to_path_buf(),
             id: script.text("id").to_owned(),
             title: script.text("title").to_owned(),
@@ -122,23 +121,19 @@ fn tool(name: &str, description: &str, properties: &Value, required: &[&str]) ->
     })
 }
 
-/// A turn's session as the server holds it.
-#[derive(Clone)]
-pub struct Tools(pub Arc<Session>);
-
-impl scoped::Session for Tools {
-    fn channel(&self) -> Option<String> {
-        self.0.place.as_ref().map(|place| place.channel.clone())
+impl scoped::Session for Session {
+    fn channel(&self) -> Option<&str> {
+        self.place.as_ref().map(|place| place.channel.as_str())
     }
 
-    fn card(&self, name: &str) -> Result<Option<String>, String> {
+    fn card(&self, name: &str) -> Result<Option<&str>, String> {
         // The notes come from whoever holds the review link: they neither write on the team's boards nor are answered
         // by a turn that has read them.
-        self.0.reading(Read::Other)?;
+        self.reading(Read::Other)?;
         if name != crate::kanban::READ {
-            self.0.touched.store(true, Ordering::Relaxed);
+            self.touched.store(true, Ordering::Relaxed);
         }
-        Ok(self.0.card.clone())
+        Ok(self.card.as_deref())
     }
 
     fn tools(&self) -> Vec<Value> {
@@ -148,29 +143,18 @@ impl scoped::Session for Tools {
             tool("find_images", "Image search (Bing, privately from this machine), stock left out: a numbered contact sheet of what each query finds, with each picture's link and its page's. Put every query in one call; make them specific (names with the place, \"<name> 1986\", the street, the department, the court).", &json!({ "queries": { "type": "array", "items": text, "maxItems": 6 }, "per_query": { "type": "integer", "description": "Pictures per query, 1 to 12 (default 8)." } }), &["queries"]),
             json!({ "name": "other_projects", "description": other_projects::DESCRIPTION, "inputSchema": other_projects::input_schema() }),
         ];
-        if self.0.place.is_some() {
+        if self.place.is_some() {
             tools.extend(lanes::tools_for("script"));
             tools.push(tool("use_style", "Which of this channel's script styles this script is written in, from now on: style is its name as the instructions list it, or \"default\" for the channel's default. default: true also makes it the channel's default (what a script is written in when none is named), when the producer asks for that. Answers with the style's guide and examples.", &json!({ "style": text, "default": { "type": "boolean" }, "reason": { "type": "string", "description": "What the producer said, quoted" } }), &["style"]));
         }
         tools
     }
 
-    fn call(&self, name: &str, args: Value) -> ToolFuture {
-        let (session, name) = (Arc::clone(&self.0), name.to_owned());
+    fn call<'a>(&'a self, Call { app, name, args }: Call<'a>) -> ToolFuture<'a> {
         Box::pin(async move {
-            let Some(app) = session.app.upgrade() else {
-                return ToolResult::text(Server::ScriptTurn.ended(), true);
-            };
-            match call(&app, &session, &name, &args).await {
-                Ok(content) => ToolResult {
-                    content,
-                    is_error: false,
-                },
-                Err(error) => {
-                    diag::warn!("script", "{}: {name} failed: {error}", session.id);
-                    ToolResult::text(error, true)
-                }
-            }
+            call(app, self, name, args).await.inspect_err(|error| {
+                diag::warn!("script", "{}: {name} failed: {error}", self.id);
+            })
         })
     }
 }
@@ -180,7 +164,7 @@ async fn call(
     session: &Session,
     name: &str,
     args: &Value,
-) -> Result<Vec<Value>, String> {
+) -> Result<Vec<Content>, String> {
     let said = match name {
         "other_projects" => {
             session.reading(Read::Other)?;
@@ -220,7 +204,7 @@ async fn call(
         }
         _ => return Err(format!("There's no tool {name} here.")),
     };
-    Ok(vec![json!({ "type": "text", "text": said })])
+    Ok(registry::text(said))
 }
 
 /// Writes the script in one of its channel's styles from now on (and makes it the default, when asked); its guide, said
@@ -339,7 +323,7 @@ async fn pictures(
     Ok(kept)
 }
 
-async fn find_images(app: &App, session: &Session, args: &Value) -> Result<Vec<Value>, String> {
+async fn find_images(app: &App, session: &Session, args: &Value) -> Result<Vec<Content>, String> {
     let queries: Vec<&str> = args
         .items("queries")
         .iter()
@@ -371,9 +355,8 @@ async fn find_images(app: &App, session: &Session, args: &Value) -> Result<Vec<V
     }
     let failed =
         edit_formats::list_note!(missed, "; ", "\nSearches that failed: {}").unwrap_or_default();
-    let text = |said: String| json!({ "type": "text", "text": said });
     if found.is_empty() {
-        return Ok(vec![text(format!("No usable pictures found.{failed}"))]);
+        return Ok(registry::text(format!("No usable pictures found.{failed}")));
     }
     let total = found.len();
     found.truncate(SHEET_MOST);
@@ -407,7 +390,7 @@ async fn find_images(app: &App, session: &Session, args: &Value) -> Result<Vec<V
     } else {
         String::new()
     };
-    let caption = text(format!(
+    let caption = Content::Text(format!(
         "{} pictures, numbered left to right then down:\n{}{more}{failed}",
         found.len(),
         list.join("\n")
@@ -427,7 +410,7 @@ async fn find_images(app: &App, session: &Session, args: &Value) -> Result<Vec<V
         .map_err(|error| error.message)
         .and_then(|done| done);
     match sheet {
-        Ok(sheet) => Ok(vec![sheet.to_json(), caption]),
+        Ok(sheet) => Ok(vec![sheet, caption]),
         Err(error) => {
             // No sheet: the list alone still names each one.
             diag::warn!(

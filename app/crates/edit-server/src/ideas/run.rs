@@ -12,7 +12,7 @@ use crate::fields::Fields as _;
 use edit_formats::JoinText as _;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -28,7 +28,8 @@ use super::types::{
 };
 use super::{board, cloud, frames, sources};
 use crate::lanes::{self, Teaching};
-use crate::mcp::scoped::{self, tool, Server, ToolFuture, ToolResult};
+use crate::mcp::registry;
+use crate::mcp::scoped::{self, tool, Call, Server, ToolFuture};
 use crate::run_lease::Ending;
 pub use crate::team_chat::stale;
 use crate::team_docs::{now, Failure};
@@ -99,53 +100,22 @@ struct Working {
     stop: Stop,
 }
 
-struct Tools {
-    app: Weak<App>,
-    working: Arc<Working>,
-}
-
-impl scoped::Session for Tools {
-    fn channel(&self) -> Option<String> {
-        self.working
-            .place
-            .as_ref()
-            .map(|place| place.channel.clone())
+impl scoped::Session for Working {
+    fn shared_lane(&self) -> Option<&lanes::Place> {
+        self.place.as_ref()
     }
-
-    fn card(&self, name: &str) -> Result<Option<String>, String> {
+    fn card(&self, name: &str) -> Result<Option<&str>, String> {
         if name == "add_card" {
             return Err("An idea goes on its board with the person's Send button, with its titles and thumbnail. Say so instead of adding a card.".to_owned());
         }
-        Ok(self.working.card.clone())
+        Ok(self.card.as_deref())
     }
 
     fn tools(&self) -> Vec<Value> {
-        let mut all = tools();
-        if self.working.place.is_some() {
-            all.extend(lanes::tools_for("ideas"));
-        }
-        all
+        tools()
     }
-
-    fn call(&self, name: &str, args: Value) -> ToolFuture {
-        let app = self.app.upgrade();
-        let working = Arc::clone(&self.working);
-        let name = name.to_owned();
-        Box::pin(async move {
-            let Some(app) = app else {
-                return ToolResult::text(Server::Ideas.ended(), true);
-            };
-            let answered = match &working.place {
-                Some(place) if lanes::TOOL_NAMES.contains(&name.as_str()) => {
-                    lanes::call(&app, place, &name, &args).await
-                }
-                _ => call(&app, &working, &name, &args).await,
-            };
-            match answered {
-                Ok(text) => ToolResult::text(text, false),
-                Err(error) => ToolResult::text(error, true),
-            }
-        })
+    fn call<'a>(&'a self, Call { app, name, args }: Call<'a>) -> ToolFuture<'a> {
+        Box::pin(async move { call(app, self, name, args).await.map(registry::text) })
     }
 }
 
@@ -1546,12 +1516,8 @@ impl crate::team_chat::Workspace for Idea {
             prompt.push_str(&competitors_of(app, channel));
         }
         let choice = app.agent.choice();
-        let session = Arc::new(Tools {
-            app: Arc::downgrade(app),
-            working: Arc::clone(&working),
-        });
         let said = cx
-            .ask(session, |tools| Question {
+            .ask(working.clone(), |tools| Question {
                 model: if idea.titles.is_empty() {
                     crate::agent::models::OPUS.id.to_owned()
                 } else {

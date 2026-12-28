@@ -215,6 +215,33 @@ pub fn proposals_text(script: &J, short: &str) -> String {
     lines.join("\n")
 }
 
+/// A retry supersedes the last failure. A newer failure supersedes
+/// the previous review link, even if the script itself is still ready.
+fn share_progress(script: &J) -> Result<Option<String>, &str> {
+    let sharing = script.get("sharing");
+    if !sharing.is_null() && sharing.bool() != Some(false) && sharing.str() != Some("") {
+        let stage = sharing
+            .string("stage")
+            .or_else(|| sharing.str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("under way");
+        return Ok(Some(match sharing.number("progress") {
+            Some(progress) => format!("{stage} {}%", (progress * 100.0).round()),
+            None => stage.to_owned(),
+        }));
+    }
+    let failed = script.get("shareFailed");
+    let newer = script
+        .get("review")
+        .number("sharedAt")
+        .zip(failed.number("at"))
+        .is_some_and(|(shared, failed)| shared > failed);
+    match failed.string("error") {
+        Some(why) if !newer && !why.is_empty() => Err(why),
+        _ => Ok(None),
+    }
+}
+
 /// `edit script <id>`'s summary.
 pub fn script_detail_text(
     script: &J,
@@ -264,12 +291,10 @@ pub fn script_detail_text(
             project.text_at("id")
         ));
     }
-    let sharing = script.get("sharing");
-    if !sharing.is_null() && sharing.bool() != Some(false) {
-        lines.push(format!(
-            "Sharing: {}",
-            sharing.string("stage").unwrap_or("under way")
-        ));
+    match share_progress(script) {
+        Ok(Some(stage)) => lines.push(format!("Sharing: {stage}")),
+        Err(why) => lines.push(format!("Share failed: {why}")),
+        Ok(None) => {}
     }
     let importing = found.get("importing");
     if !importing.is_null() {
@@ -839,16 +864,14 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 .post(&format!("{}/share", script_path(id)), &obj! {})
                 .await?;
             let sharing = started.get("sharing");
-            let sharing_now =
-                !sharing.is_null() && sharing.bool() != Some(false) && sharing.str() != Some("");
+            let progress = share_progress(&started)
+                .map_err(|why| Fail::new(format!("Share failed: {why}")))?;
             let review = started.get("review");
+            let linked = !review.text_at("url").is_empty();
             if !given.has("wait") {
-                let words = if sharing_now {
-                    format!(
-                        "{title} ({short}): sharing ({}). Follow with: edit wait script {short}",
-                        sharing.cell()
-                    )
-                } else if !review.is_null() {
+                let words = if let Some(stage) = progress {
+                    format!("{title} ({short}): sharing ({stage}). Follow with: edit wait script {short}")
+                } else if linked {
                     format!(
                         "{title} ({short}): shared {} (v{})",
                         review.text_at("url"),
@@ -861,7 +884,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 say!(given.json, value, words);
                 return Ok(());
             }
-            if !sharing_now && !review.is_null() {
+            if progress.is_none() && linked {
                 let value = obj! { "script" => id, "url" => review.get("url").clone(), "version" => review.get("version").clone() };
                 say!(
                     given.json,

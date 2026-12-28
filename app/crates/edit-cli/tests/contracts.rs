@@ -267,6 +267,58 @@ fn projects_lists_them_with_their_channels() {
         .all(|one| one.header("x-edit-token") == Some(TOKEN)));
 }
 
+fn share_script(result: serde_json::Value, args: &[&str]) -> common::Ran {
+    let server = mock(move |req| match (req.method.as_str(), req.route()) {
+        ("GET", "/api/host/scripts/resolve") => {
+            Some(json(j!({"id":"script-one","short":"one","title":"Trial"})))
+        }
+        ("POST", "/api/script/scripts/script-one/share") => Some(json(result.clone())),
+        _ => None,
+    });
+    let home = running_home(server.port);
+    edit(
+        home.path(),
+        server.port,
+        &[&["script", "share", "one"][..], args].concat(),
+    )
+}
+
+#[test]
+fn a_failed_script_share_cannot_report_the_previous_link_as_new() {
+    let mut reply = j!({"shareFailed":{"at":200,"error":"upload interrupted"},"review":{"url":"https://example.test/review","version":2,"sharedAt":100}});
+    let failed = share_script(reply.clone(), &["--wait"]);
+    assert_ne!(failed.code, 0, "{}", failed.stdout);
+    assert!(
+        failed.stderr.contains("upload interrupted"),
+        "{}",
+        failed.stderr
+    );
+    assert!(!failed.stdout.contains("https://"));
+    reply["review"]["sharedAt"] = j!(300);
+    let restored = share_script(reply, &["--wait"]);
+    assert_eq!(restored.code, 0, "{}", restored.stderr);
+    assert_eq!(restored.stdout.trim(), "https://example.test/review v2");
+}
+
+#[test]
+fn sharing_a_script_reports_its_stage_without_dumping_the_internal_steps() {
+    let reply = j!({"sharing":{"stage":"uploading","progress":0.42,"steps":[{"internal":true}]},"shareFailed":{"at":100,"error":"prior attempt"}});
+    let running = share_script(reply.clone(), &[]);
+    assert_eq!(running.code, 0, "{}", running.stderr);
+    assert!(
+        running.stdout.contains("uploading 42%"),
+        "{}",
+        running.stdout
+    );
+    assert!(!running.stdout.contains("internal"));
+    let raw = share_script(reply.clone(), &["--json"]);
+    assert_eq!(raw.code, 0, "{}", raw.stderr);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&raw.stdout).unwrap()["sharing"],
+        reply["sharing"]
+    );
+}
+
 #[test]
 fn scripts_all_asks_for_every_script() {
     let server = mock(|req| match req.route() {

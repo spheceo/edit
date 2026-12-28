@@ -86,10 +86,6 @@ impl Waits {
     }
 }
 
-fn script(data: &Path, id: &str) -> Option<Value> {
-    store::read(&store::script_dir(data, id).ok()?).ok()
-}
-
 fn string(value: &Value, field: &str) -> Option<String> {
     value.get(field)?.as_str().map(str::to_owned)
 }
@@ -145,7 +141,10 @@ fn import_outcome(state: &Value) -> Option<Outcome> {
 impl Live<'_> {
     pub(super) fn script_title(&self, id: &str) -> Option<String> {
         let app = self.0;
-        string(&script(&store::data_dir(app.store.home()), id)?, "title")
+        app.script
+            .header(&store::data_dir(app.store.home()), id)
+            .ok()?
+            .owned_string("title")
     }
 
     pub(super) fn script(&self, spec: &Spec) -> Outcome {
@@ -156,7 +155,7 @@ impl Live<'_> {
             .or(spec.project.as_deref())
             .unwrap_or_default();
         let data = store::data_dir(app.store.home());
-        let Some(body) = script(&data, id) else {
+        let Ok(body) = app.script.header(&data, id) else {
             return Outcome::none(format!("no script {id} (edit scripts lists them)"));
         };
         let title = body.text("title");
@@ -218,7 +217,7 @@ impl Live<'_> {
             if !error.is_empty() {
                 return Outcome::failed(error);
             }
-            let proposals = body.array("proposals").map_or(0, Vec::len);
+            let proposals = body.unsigned("proposalsCount").unwrap_or(0);
             let mut line = one_line(job.text("report"));
             if line.is_empty() {
                 line = format!("{title} done");
@@ -245,7 +244,10 @@ impl Live<'_> {
         let app = self.0;
         let (review, items) = if let Some(id) = &spec.script {
             let data = store::data_dir(app.store.home());
-            let body = script(&data, id).ok_or_else(|| Outcome::none(format!("no script {id}")))?;
+            let body = app
+                .script
+                .header(&data, id)
+                .map_err(|_| Outcome::none(format!("no script {id}")))?;
             (
                 body.get("review").cloned().unwrap_or_default(),
                 crate::script::reviews::notes_of(&data, id)

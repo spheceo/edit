@@ -1050,102 +1050,93 @@ async fn feedback_route(Target(app, id): Target) -> Reply {
 
 // ------------------------------------------------------------------------------------------------ scripts
 
-/// One of this machine's scripts as the CLI lists it.
-fn script_row(app: &App, data: &Path, script: &Value) -> Option<Value> {
-    let id = script.owned_string("id")?;
-    let dir = script_store::script_dir(data, &id).ok()?;
-    let title = script.text("title").to_owned();
-    let linked = script
-        .child("edit")
-        .owned_string("project")
-        .or_else(|| crate::script_handoff::project_for(app, &id));
-    let edit_project = linked.map(|project| {
-        let name = app
-            .store
-            .get(&project)
-            .map_or_else(|| title.clone(), |live| live.project.name.clone());
-        json!({ "id": project, "short": short_id(&project), "name": name })
-    });
-    let building = app.script.jobs.running(&id);
-    let share = app.script.share_state(&id);
-    let failed = script_store::run_failed(&dir).is_some();
-    let review = script.get("review");
-    let review_text = |key: &str| {
-        review
-            .and_then(|review| review.get(key))
-            .cloned()
-            .unwrap_or(Value::Null)
-    };
-    let sharing = share
-        .get("sharing")
-        .filter(|sharing| !sharing.is_null() && *sharing != &Value::Bool(false))
-        .map(|sharing| match sharing {
-            Value::String(text) => json!(text),
-            other => json!(other.to_string()),
-        })
-        .unwrap_or(Value::Null);
-    // Its footage still coming in: how far it is, and what it waits for.
-    let importing = (script.string("status") != Some("ready"))
-        .then(|| {
-            crate::script::imports::progress(app)
-                .into_iter()
-                .find(|one| one.string("id") == Some(id.as_str()))
-        })
-        .flatten()
-        .map(|one| {
+/// The CLI and agent use the same current job and handoff snapshot for each row.
+fn local_scripts(app: &App) -> Vec<Value> {
+    let data = script_store::data_dir(app.store.home());
+    let project_for = crate::script_handoff::projects(app);
+    let progress = crate::script::imports::progress(app);
+    let imports: HashMap<_, _> = progress.iter().map(|one| (one.text("id"), one)).collect();
+    let row = |key: String| {
+        let script = app.script.header(&data, &key).ok()?;
+        let id = script.string("id")?;
+        let dir = script_store::script_dir(&data, id).ok()?;
+        let title = script.text("title");
+        let edit = script
+            .owned_string("editProject")
+            .or_else(|| project_for(id))
+            .map(|project| {
+                let live = app.store.get(&project);
+                let name = live
+                    .as_ref()
+                    .map_or(title, |live| live.project.name.as_str());
+                json!({ "id": project, "short": short_id(&project), "name": name })
+            });
+        let building = app.script.jobs.running(id);
+        let status = script_store::writing_status(
+            script.text("status"),
+            script.is_true("written"),
+            building,
+            script_store::run_failed(&dir).is_some(),
+        );
+        let review = script.child("review");
+        // Older clients expect the stage or a stringified step object.
+        let share = app.script.share_state(id);
+        let sharing = share
+            .get("sharing")
+            .filter(|v| !v.is_null() && **v != false)
+            .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned));
+        let importing = imports.get(id).filter(|_| script.text("status") != "ready").map(|one| {
             json!({ "stage": one.get("stage"), "percent": one.get("percent"), "detail": one.get("detail") })
         });
-    Some(json!({
-        "id": id,
-        "short": short_id(&id),
-        "title": title,
-        "channel": script.value_or_null("channel"),
-        "trello": script.value_or_null("trello"),
-        "status": script_store::writing_state(script, building, failed),
-        "stage": script.value_or_null("stage"),
-        "revision": script.unsigned("revision").unwrap_or(0),
-        "reviewUrl": review_text("url"),
-        "reviewToken": review_text("token"),
-        "reviewVersion": review_text("version"),
-        "proposalsCount": script.array("proposals").map_or(0, Vec::len),
-        "building": building,
-        "sharing": sharing,
-        "importing": importing,
-        "editProject": edit_project,
-        "updatedAt": script.number_or_zero("updatedAt"),
-        "here": true,
-        "holder": null,
-    }))
+        Some(json!({
+            "id": id,
+            "short": short_id(id),
+            "title": title,
+            "channel": script.get("channel"),
+            "trello": script.get("trello"),
+            "status": status,
+            "stage": script.get("stage"),
+            "revision": script.unsigned("revision").unwrap_or(0),
+            "reviewUrl": review.get("url"),
+            "reviewToken": review.get("token"),
+            "reviewVersion": review.get("version"),
+            "proposalsCount": script.get("proposalsCount"),
+            "building": building,
+            "sharing": sharing,
+            "importing": importing,
+            "editProject": edit,
+            "updatedAt": script.number_or_zero("updatedAt"),
+            "here": true,
+            "holder": null
+        }))
+    };
+    script_store::ids(&data)
+        .into_iter()
+        .filter_map(row)
+        .collect()
 }
 
 /// One of the cloud's scripts not on this machine as the CLI lists it (#196).
 fn cloud_row(raw: &Value) -> Option<Value> {
-    let id = raw.owned_string("scriptId")?;
-    let empty = Map::new();
-    let summary = raw.object("summary").unwrap_or(&empty);
-    let from_summary = |key: &str| summary.get(key).cloned().filter(|one| !one.is_null());
+    let id = raw.string("scriptId")?;
+    let summary = raw.child("summary");
     let holder = raw
         .child("lock")
         .string("holder")
-        .filter(|holder| !holder.trim().is_empty())
-        .or_else(|| raw.string("updatedBy").filter(|by| !by.trim().is_empty()));
-    let title = raw
-        .nonempty("title")
-        .map(str::to_owned)
-        .or_else(|| summary.owned_string("title"))
-        .unwrap_or_else(|| id.clone());
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| raw.string("updatedBy").filter(|s| !s.trim().is_empty()));
     Some(json!({
         "id": id,
-        "short": short_id(&id),
-        "title": title,
-        "channel": raw.get("channel").filter(|one| one.is_string()).cloned().or_else(|| from_summary("channel").filter(Value::is_string)).unwrap_or(Value::Null),
-        "trello": from_summary("trello").filter(Value::is_string).unwrap_or(Value::Null),
-        "status": from_summary("status").filter(Value::is_string).unwrap_or_else(|| json!("cloud")),
-        "stage": from_summary("stage").filter(Value::is_string).unwrap_or(Value::Null),
+        "short": short_id(id),
+        "title": raw.nonempty("title").or_else(|| summary.string("title")).unwrap_or(id),
+        "channel": raw.string("channel").or_else(|| summary.string("channel")),
+        "trello": summary.string("trello"),
+        "status": summary.string("status").unwrap_or("cloud"),
+        "stage": summary.string("stage"),
         "revision": raw.unsigned("rev").unwrap_or(0),
-        "reviewUrl": from_summary("reviewUrl").filter(Value::is_string).unwrap_or(Value::Null),
+        "reviewUrl": summary.string("reviewUrl"),
         "reviewToken": null,
-        "reviewVersion": from_summary("reviewVersion").filter(Value::is_number).unwrap_or(Value::Null),
+        "reviewVersion": summary.get("reviewVersion").filter(|v| v.is_number()),
         "proposalsCount": summary.unsigned("proposalsCount").unwrap_or(0),
         "building": false,
         "sharing": null,
@@ -1174,19 +1165,7 @@ async fn cloud_scripts(app: &App) -> Option<Vec<Value>> {
 /// Every script on this machine, newest change first; with `cloud`, the cloud's not here yet too (#196).
 pub async fn list_scripts(app: &Arc<App>, cloud: bool) -> ApiResult<Vec<Value>> {
     let worker = Arc::clone(app);
-    let mut rows = blocking(move || {
-        let data = script_store::data_dir(worker.store.home());
-        script_store::ids(&data)
-            .into_iter()
-            .filter_map(|id| {
-                let dir = script_store::script_dir(&data, &id).ok()?;
-                // Unreadable or being written: skipped.
-                let script = script_store::read(&dir).ok()?;
-                script_row(&worker, &data, &script)
-            })
-            .collect::<Vec<Value>>()
-    })
-    .await?;
+    let mut rows = blocking(move || local_scripts(&worker)).await?;
     if cloud {
         let here: HashSet<String> = rows
             .iter()

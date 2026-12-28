@@ -47,9 +47,7 @@ fn imports_file(home: &Path) -> PathBuf {
 }
 
 fn imports(home: &Path) -> Map<String, Value> {
-    crate::files::optional_json::<Value>(imports_file(home))
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default()
+    crate::files::optional_json(imports_file(home)).unwrap_or_default()
 }
 
 /// Forgets that any script became project `project` here (`edit script detach`, #195): Script mode no longer
@@ -73,12 +71,20 @@ pub fn forget_project(home: &Path, project: &str) -> Result<Vec<String>, String>
 
 /// The Edit project made from script `id` here, while it's still a project.
 pub fn project_for(app: &App, id: &str) -> Option<String> {
-    imports(app.store.home())
-        .string(id)
-        .filter(|project| {
-            app.store.get(project).is_some() && app.store.unavailable(project).is_none()
-        })
-        .map(str::to_owned)
+    projects(app)(id)
+}
+
+/// Snapshot the handoff file once for a list. A deleted or unavailable
+/// project is never offered, even when its old mapping is still here.
+pub(crate) fn projects(app: &App) -> impl Fn(&str) -> Option<String> + '_ {
+    let made = imports(app.store.home());
+    move |id| {
+        made.string(id)
+            .filter(|project| {
+                app.store.get(project).is_some() && app.store.unavailable(project).is_none()
+            })
+            .map(str::to_owned)
+    }
 }
 
 /// A script clip's comments as its edit keeps them, each with the words it's on.
@@ -372,7 +378,7 @@ pub async fn list(app: &Arc<App>) -> Result<Vec<Value>, String> {
     }
     let data = crate::script::data_of(app);
     let rows = crate::script::cloud::cloud_scripts(app, &data).await?;
-    let made = imports(app.store.home());
+    let project_for = projects(app);
     let gone = crate::script::cloud::being_deleted(&data);
     let mut out: Vec<Value> = rows
         .iter()
@@ -399,7 +405,7 @@ pub async fn list(app: &Arc<App>) -> Result<Vec<Value>, String> {
             });
             let mut entry = json!({
                 "id": id,
-                "title": Some(row.text("title")).filter(|title| !title.is_empty()).unwrap_or("Untitled"),
+                "title": row.nonempty("title").unwrap_or("Untitled"),
                 "rev": row.number_or_zero("rev"),
                 "updatedAt": row.number_or_zero("updatedAt"),
                 "updatedBy": row.get("updatedBy").filter(|by| by.is_string()),
@@ -412,7 +418,7 @@ pub async fn list(app: &Arc<App>) -> Result<Vec<Value>, String> {
                 "runFailed": summary.get("runFailed").filter(|failed| failed.get("at").is_some_and(Value::is_number)),
                 "readiness": crate::script::ready::shown(&summary, crate::files::now_ms()),
                 "handoff": handoff,
-                "project": made.string(id).filter(|project| app.store.get(project).is_some() && app.store.unavailable(project).is_none()),
+                "project": project_for(id),
             });
             if let Some(fields) = entry.as_object_mut() {
                 fields.put_value("builtAt", built_at);

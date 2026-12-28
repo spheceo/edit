@@ -43,7 +43,7 @@
 
 use crate::fields::{Fields as _, WriteFields as _};
 use edit_formats::JoinText as _;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -211,15 +211,15 @@ pub fn key_of(id: &str) -> String {
 pub fn progress(app: &App) -> Vec<Value> {
     let mut out = app.script.progress();
     let now = now_ms();
-    for job in app.jobs.list_kind(KIND) {
+    let mut listed: HashSet<_> = out.iter().map(|row| row.text("id").to_owned()).collect();
+    for job in app.jobs.snapshot().iter().filter(|job| job.kind == KIND) {
         // A ready script's first build waiting for the channel's lessons isn't an import (`wait_for_lessons`).
         if job.state != State::Waiting
-            || out.iter().any(|one| one.text("id") == job.project)
             || job.why.as_deref() == Some(crate::script_agent::UNREAD)
+            || !listed.insert(job.project.clone())
         {
             continue;
         }
-        let text = |field: &str| job.args.text(field).to_owned();
         let when = job.retry_at.map_or_else(String::new, |at| {
             if at <= now {
                 " now".to_owned()
@@ -229,10 +229,10 @@ pub fn progress(app: &App) -> Vec<Value> {
         });
         let mut one = json!({
             "id": job.project,
-            "title": text("title"),
-            "stage": text("stage"),
+            "title": job.args.text("title"),
+            "stage": job.args.text("stage"),
             "percent": job.args.unsigned("percent").unwrap_or(0),
-            "detail": format!("{}: Edit tries again by itself{when}.", job.why.clone().unwrap_or_else(|| "Waiting for the connection".to_owned()).trim_end_matches('.')),
+            "detail": format!("{}: Edit tries again by itself{when}.", job.why.as_deref().unwrap_or("Waiting for the connection").trim_end_matches('.')),
         });
         let fields = store::object(&mut one);
         fields.put_value("movedAt", job.args.get("moved_ms").cloned());

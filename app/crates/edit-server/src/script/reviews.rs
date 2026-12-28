@@ -633,17 +633,14 @@ pub fn notes_of(data: &Path, id: &str) -> Vec<Value> {
 }
 
 /// Every script's link, read from the scripts themselves: for a review shared on another Mac.
-fn scan_links(data: &Path) -> Map<String, Value> {
+fn scan_links(app: &App, data: &Path) -> Map<String, Value> {
     let mut links = Map::new();
     for id in store::ids(data) {
-        let Ok(dir) = store::script_dir(data, &id) else {
+        let Ok(head) = app.script.header(data, &id) else {
             continue;
         };
-        if let Ok(script) = store::read(&dir) {
-            let review = script.child("review").string("reviewId");
-            if let Some(review) = review.filter(|one| !one.is_empty()) {
-                links.insert(review.to_owned(), json!(id));
-            }
+        if let Some(review) = head.child("review").nonempty("reviewId") {
+            links.put(review, id);
         }
     }
     links
@@ -745,7 +742,11 @@ pub async fn poll(app: &App, data: &Path) -> Result<bool, String> {
     let scan = notes.iter().any(|one| {
         one.get("scriptId").is_none_or(Value::is_null) && links.get(one.text("reviewId")).is_none()
     });
-    let scanned = if scan { scan_links(data) } else { Map::new() };
+    let scanned = if scan {
+        scan_links(app, data)
+    } else {
+        Map::new()
+    };
     let changed = try_change(data, |known| {
         field(known, "links").extend(scanned);
         let links = known.get("links").cloned().unwrap_or_else(|| json!({}));

@@ -77,7 +77,7 @@ use serde_json::{json, Map, Value};
 
 use crate::cloud_projects::{CloudProjects, SyncTiming};
 use crate::files::{now_ms, write_atomic};
-use crate::http::error::{failed, not_found, ApiResult};
+use crate::http::error::{failed, not_found, ApiError, ApiResult};
 use crate::App;
 
 type Saved = Arc<dyn Fn(&str, &Value) + Send + Sync>;
@@ -101,8 +101,8 @@ pub struct ScriptMode {
     pub imports: imports::Imports,
     pub reviews: reviews::Reviews,
     pub trello: trello::Trello,
-    /// What `can` reads of a script, kept by its script.json's stamp.
-    seen: Mutex<HashMap<PathBuf, (String, Value)>>,
+    /// The in-memory listing and access fields of each script, keyed by file revision.
+    seen: Mutex<HashMap<PathBuf, (String, Arc<Value>)>>,
     saved: Mutex<Vec<Saved>>,
     pulled: Mutex<Vec<Pulled>>,
     share_state: Mutex<Option<ShareState>>,
@@ -260,35 +260,23 @@ impl ScriptMode {
         state
     }
 
-    /// What `can` reads of script `id`, parsed once a change: refused when the person may not see it.
-    pub fn check_for(&self, app: &App, data: &Path, id: &str) -> ApiResult<()> {
+    pub(crate) fn header(&self, data: &Path, id: &str) -> ApiResult<Arc<Value>> {
         let dir = store::script_dir(data, id)?;
-        let path = dir.join("script.json");
-        let stamp = stamp_of(&path).ok_or_else(|| not_found("That script is missing."))?;
-        let kept = self
-            .seen
-            .lock()
-            .get(&dir)
-            .filter(|(at, _)| *at == stamp)
-            .map(|(_, fields)| fields.clone());
-        let fields = match kept {
-            Some(fields) => fields,
-            None => {
-                let script = store::read(&dir)?;
-                let fields = json!({
-                    "sourceKind": script.value_or_null("sourceKind"),
-                    "compilation": script.value_or_null("compilation"),
-                    "kind": script.value_or_null("kind"),
-                    "channel": script.get("channel"),
-                    "createdBy": script.get("createdBy"),
-                });
-                self.seen.lock().insert(dir, (stamp, fields.clone()));
-                fields
-            }
-        };
-        can::require_script(&fields, &app.store.signed.snapshot()).map_err(|message| {
-            crate::http::error::ApiError::new(axum::http::StatusCode::FORBIDDEN, message)
-        })
+        let stamp = store::stamp_of(&dir.join("script.json"));
+        if stamp == "none" {
+            return Err(not_found("That script is missing."));
+        }
+        if let Some((_, fields)) = self.seen.lock().get(&dir).filter(|(at, _)| *at == stamp) {
+            return Ok(Arc::clone(fields));
+        }
+        let fields = Arc::new(store::header(&dir)?);
+        self.seen.lock().insert(dir, (stamp, Arc::clone(&fields)));
+        Ok(fields)
+    }
+
+    pub fn check_for(&self, app: &App, data: &Path, id: &str) -> ApiResult<()> {
+        let fields = self.header(data, id)?;
+        can::require_script(&fields, &app.store.signed.snapshot()).map_err(ApiError::forbidden)
     }
 
     /// Whether the signed-in person may see script `id`.
@@ -303,9 +291,7 @@ impl ScriptMode {
             return Err(not_found("That script is missing."));
         }
         let script = store::read(&dir)?;
-        can::require_script(&script, &app.store.signed.snapshot()).map_err(|message| {
-            crate::http::error::ApiError::new(axum::http::StatusCode::FORBIDDEN, message)
-        })?;
+        can::require_script(&script, &app.store.signed.snapshot()).map_err(ApiError::forbidden)?;
         Ok(script)
     }
 
@@ -352,17 +338,6 @@ impl ScriptMode {
         fields.extend(self.current_share(&id, shared_at));
         script
     }
-}
-
-fn stamp_of(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    let at = meta
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_nanos();
-    Some(format!("{}:{at}", meta.len()))
 }
 
 /// Where a script's footage is on its way up, as the page says it.

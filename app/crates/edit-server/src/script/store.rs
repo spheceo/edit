@@ -99,10 +99,8 @@ pub const TEST_FILE: &str = "test.json";
 pub const NOTE_FILE: &str = "note.json";
 pub const NOTE_LIMIT: usize = 500;
 
-fn read_body(dir: &Path) -> ApiResult<Value> {
-    let text = std::fs::read_to_string(dir.join("script.json"))
-        .map_err(|_| bad("That script is missing."))?;
-    parse_body(&text)
+fn read_text(dir: &Path) -> ApiResult<String> {
+    std::fs::read_to_string(dir.join("script.json")).map_err(|_| bad("That script is missing."))
 }
 
 fn parse_body(text: &str) -> ApiResult<Value> {
@@ -112,9 +110,53 @@ fn parse_body(text: &str) -> ApiResult<Value> {
     }
 }
 
+/// Status, discovery and permissions never need to allocate transcript words.
+/// Keep review details in memory only. Never save this partial view as a script.
+pub(super) fn header(dir: &Path) -> ApiResult<Value> {
+    #[derive(Deserialize)]
+    struct WithoutTranscript {
+        #[serde(rename = "words", default)]
+        _words: serde::de::IgnoredAny,
+        #[serde(flatten)]
+        fields: Map<String, Value>,
+    }
+    let text = read_text(dir)?;
+    let mut script = match serde_json::from_str::<WithoutTranscript>(&text) {
+        Ok(head) => Value::Object(head.fields),
+        Err(_) => parse_body(&text)?,
+    };
+    let written = written(&script);
+    let proposals = script.items("proposals").len();
+    let project = script.child("edit").owned_string("project");
+    let fields = object(&mut script);
+    fields.retain(|key, _| {
+        matches!(
+            key.as_str(),
+            "id" | "sourceKind"
+                | "compilation"
+                | "kind"
+                | "channel"
+                | "createdBy"
+                | "title"
+                | "review"
+                | "stage"
+                | "status"
+                | "trello"
+                | "revision"
+                | "updatedAt"
+                | "firstBuild"
+                | "originalPath"
+        )
+    });
+    fields.put_some("editProject", project);
+    fields.put("written", written);
+    fields.put("proposalsCount", proposals);
+    Ok(script)
+}
+
 /// A script as the server works with it: its words, clips and overview there even when the file left them out.
 pub fn read(dir: &Path) -> ApiResult<Value> {
-    let script = read_body(dir)?;
+    let script = parse_body(&read_text(dir)?)?;
     Ok(completed(dir, script))
 }
 
@@ -371,8 +413,7 @@ pub fn is_cut_in(clip: &Value) -> bool {
 /// Whether the script itself is written: it has its narration cards (or a build saved it). A compilation's source
 /// clips before its build aren't.
 pub fn written(script: &Value) -> bool {
-    clips(script).iter().any(is_cut_in)
-        || script.get("builtAt").is_some_and(|one| !one.is_null())
+    script.get("builtAt").is_some_and(|one| !one.is_null())
         || !import_layout(clips(script), script.number("durationMs"))
 }
 
@@ -646,7 +687,7 @@ fn index_path(data: &Path) -> PathBuf {
 }
 
 /// A file's stamp as the Bun server's bigint stat gives it: inode, size and mtime in ns.
-fn stamp_of(path: &Path) -> String {
+pub(super) fn stamp_of(path: &Path) -> String {
     let Ok(meta) = std::fs::metadata(path) else {
         return "none".to_owned();
     };
@@ -826,7 +867,7 @@ pub fn ids(data: &Path) -> Vec<String> {
 pub fn originals(data: &Path) -> HashSet<String> {
     ids(data)
         .iter()
-        .filter_map(|id| read(&scripts_root(data).join(id)).ok())
+        .filter_map(|id| header(&scripts_root(data).join(id)).ok())
         .map(|script| script.text("originalPath").to_owned())
         .filter(|path| !path.is_empty())
         .collect()
@@ -843,6 +884,49 @@ pub fn remove(data: &Path, id: &str) -> ApiResult<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn header_preserves_decisions_without_retaining_transcripts_or_edit_snapshots() {
+        use crate::fields::Fields;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("script.json");
+        for clips in [
+            json!(null),
+            json!([]),
+            json!([{"startMs":0,"endMs":998}]),
+            json!([{"startMs":30,"endMs":300}]),
+            json!([{"kind":"cut-in"}]),
+        ] {
+            let saved = json!({"id":"abc","clips":clips,"durationMs":1000,"words":[{"text":"abc"}],
+                "edit":{"project":"xyz","snapshot":[1,2,3]},"proposals":[null,{}],"kind":"foia",
+                "compilation":true,"channel":"a","createdBy":{"sub":"b"},"review":{"version":3},"firstBuild":""});
+            std::fs::write(&path, saved.to_string()).unwrap();
+            let header = super::header(dir.path()).unwrap();
+            let full = super::read(dir.path()).unwrap();
+            for key in [
+                "kind",
+                "compilation",
+                "channel",
+                "createdBy",
+                "review",
+                "firstBuild",
+            ] {
+                assert_eq!(header[key], full[key]);
+            }
+            assert_eq!(header["written"], super::written(&full));
+            assert_eq!(header["proposalsCount"], full.items("proposals").len());
+            assert_eq!(header["editProject"], "xyz");
+            for key in ["words", "edit", "clips", "proposals"] {
+                assert!(header.get(key).is_none());
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), saved.to_string());
+        }
+        for invalid in ["", "[]", "[{},{}]", "null", "42", r#"{"words":[1,"#] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(super::header(dir.path()).is_err());
+        }
+    }
+
     #[test]
     fn persisted_scripts_borrow_the_transcript_and_keep_machine_fields_local() {
         let plain = serde_json::json!({"words":[{"text":"kept"}],"custom":{"archive":"also kept"}});

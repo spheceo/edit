@@ -99,6 +99,29 @@ async function after(d1: Local, sql: { all(query: string): Record<string, unknow
   };
 }
 
+it("rolls back a rejected commit and recovers for the next nested transaction", async () => {
+  const sql = await localSql();
+  try {
+    sql.run("PRAGMA foreign_keys = ON");
+    sql.run("CREATE TABLE parent(id INTEGER PRIMARY KEY)");
+    sql.run("CREATE TABLE child(p INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)");
+    const insert = (id: number) => sql.run("INSERT INTO child VALUES (?)", id);
+    expect(() => sql.transaction(() => insert(1))).toThrow(/foreign key/i);
+    expect(sql.all("SELECT * FROM child")).toEqual([]);
+    sql.transaction(() => {
+      sql.run("INSERT INTO parent VALUES (1)");
+      expect(() => sql.transaction(() => {
+        insert(2);
+        throw new Error("nested refusal");
+      })).toThrow("nested refusal");
+      sql.transaction(() => insert(1));
+    });
+    expect(sql.all("SELECT * FROM child")).toEqual([{ p: 1 }]);
+  } finally {
+    sql.close();
+  }
+});
+
 describe("a kick on D1", () => {
   let d1: Local;
   beforeAll(async () => {

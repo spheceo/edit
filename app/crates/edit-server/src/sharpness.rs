@@ -163,70 +163,6 @@ pub fn detail(image: &Luma) -> f64 {
     sum / count
 }
 
-/// `image` resized to `width` × `height`: averaged over each new pixel's area going down, bilinear going up.
-pub fn resize(image: &Luma, width: usize, height: usize) -> Luma {
-    let (sw, sh) = (image.width.max(1), image.height.max(1));
-    let (width, height) = (width.max(1), height.max(1));
-    #[allow(clippy::cast_precision_loss)]
-    let (fx, fy) = (sw as f64 / width as f64, sh as f64 / height as f64);
-    let mut pixels = Vec::with_capacity(width * height);
-    if fx >= 1.0 && fy >= 1.0 {
-        // Down: each new pixel the mean of the old ones it covers (their covered share weighed).
-        for y in 0..height {
-            #[allow(clippy::cast_precision_loss)]
-            let (top, bottom) = (y as f64 * fy, (y + 1) as f64 * fy);
-            for x in 0..width {
-                #[allow(clippy::cast_precision_loss)]
-                let (left, right) = (x as f64 * fx, (x + 1) as f64 * fx);
-                let (mut sum, mut weight) = (0.0_f64, 0.0_f64);
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                for sy in top.floor() as usize..(bottom.ceil() as usize).min(sh) {
-                    #[allow(clippy::cast_precision_loss)]
-                    let wy = (bottom.min((sy + 1) as f64) - top.max(sy as f64)).max(0.0);
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    for sx in left.floor() as usize..(right.ceil() as usize).min(sw) {
-                        #[allow(clippy::cast_precision_loss)]
-                        let wx = (right.min((sx + 1) as f64) - left.max(sx as f64)).max(0.0);
-                        sum += f64::from(image.at(sx, sy)) * wx * wy;
-                        weight += wx * wy;
-                    }
-                }
-                #[allow(clippy::cast_possible_truncation)]
-                pixels.push(if weight > 0.0 {
-                    (sum / weight) as f32
-                } else {
-                    0.0
-                });
-            }
-        }
-    } else {
-        // Up: bilinear between the old pixels' centres.
-        for y in 0..height {
-            #[allow(clippy::cast_precision_loss)]
-            let sy = ((y as f64 + 0.5) * fy - 0.5).clamp(0.0, (sh - 1) as f64);
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let (y0, ty) = (sy.floor() as usize, sy - sy.floor());
-            for x in 0..width {
-                #[allow(clippy::cast_precision_loss)]
-                let sx = ((x as f64 + 0.5) * fx - 0.5).clamp(0.0, (sw - 1) as f64);
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let (x0, tx) = (sx.floor() as usize, sx - sx.floor());
-                let top =
-                    f64::from(image.at(x0, y0)) * (1.0 - tx) + f64::from(image.at(x0 + 1, y0)) * tx;
-                let bottom = f64::from(image.at(x0, y0 + 1)) * (1.0 - tx)
-                    + f64::from(image.at(x0 + 1, y0 + 1)) * tx;
-                #[allow(clippy::cast_possible_truncation)]
-                pixels.push((top * (1.0 - ty) + bottom * ty) as f32);
-            }
-        }
-    }
-    Luma {
-        width,
-        height,
-        pixels,
-    }
-}
-
 /// The side of the stretches whose spectrum is read (rows and columns of the window's middle).
 const SPAN: usize = 512;
 
@@ -816,6 +752,39 @@ pub fn zoom_past_source_issues(project: &Project) -> Vec<Value> {
 mod tests {
     use super::*;
 
+    /// Bilinear enlargement for the soft source fixture.
+    fn upscale(image: &Luma, width: usize, height: usize) -> Luma {
+        let (sw, sh) = (image.width.max(1), image.height.max(1));
+        assert!(width > sw && height > sh);
+        #[allow(clippy::cast_precision_loss)]
+        let (fx, fy) = (sw as f64 / width as f64, sh as f64 / height as f64);
+        let mut pixels = Vec::with_capacity(width * height);
+        // Up: bilinear between the old pixels' centres.
+        for y in 0..height {
+            #[allow(clippy::cast_precision_loss)]
+            let sy = ((y as f64 + 0.5) * fy - 0.5).clamp(0.0, (sh - 1) as f64);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let (y0, ty) = (sy.floor() as usize, sy - sy.floor());
+            for x in 0..width {
+                #[allow(clippy::cast_precision_loss)]
+                let sx = ((x as f64 + 0.5) * fx - 0.5).clamp(0.0, (sw - 1) as f64);
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let (x0, tx) = (sx.floor() as usize, sx - sx.floor());
+                let top =
+                    f64::from(image.at(x0, y0)) * (1.0 - tx) + f64::from(image.at(x0 + 1, y0)) * tx;
+                let bottom = f64::from(image.at(x0, y0 + 1)) * (1.0 - tx)
+                    + f64::from(image.at(x0 + 1, y0 + 1)) * tx;
+                #[allow(clippy::cast_possible_truncation)]
+                pixels.push((top * (1.0 - ty) + bottom * ty) as f32);
+            }
+        }
+        Luma {
+            width,
+            height,
+            pixels,
+        }
+    }
+
     /// A picture of fine random detail, `width` × `height`.
     fn sharp(width: usize, height: usize, seed: u64) -> Luma {
         let mut state = seed;
@@ -841,7 +810,7 @@ mod tests {
         let full = sharp(1024, 576, 7);
         assert_eq!(frame_share(&full), Some(1.0));
         // 480p's worth of detail, upscaled to 1080p's size: soft, and about where it came from.
-        let upscaled = resize(&sharp(455, 256, 9), 1024, 576);
+        let upscaled = upscale(&sharp(455, 256, 9), 1024, 576);
         let share = frame_share(&upscaled).unwrap();
         assert!(share < SOFT_SHARE, "{share}");
         assert!((0.33..=0.6).contains(&share), "{share}");

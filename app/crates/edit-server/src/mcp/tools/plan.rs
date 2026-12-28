@@ -268,17 +268,6 @@ fn resolve(value: Value, refs: &HashMap<String, Value>) -> Result<Value, String>
     }
 }
 
-fn clip_type(clip: &Clip) -> &'static str {
-    match &clip.content {
-        ClipContent::Video { .. } => "video",
-        ClipContent::Audio { .. } => "audio",
-        ClipContent::Text { .. } => "text",
-        ClipContent::Adjustment { .. } => "adjustment",
-        ClipContent::Solid { .. } => "solid",
-        ClipContent::Waveform { .. } => "waveform",
-    }
-}
-
 /// The clips a selector picks, sorted (edit_plan.ts `selected`).
 pub fn selected(project: &Project, select: Option<&Value>) -> Result<Vec<String>, String> {
     const FIELDS: [&str; 8] = [
@@ -367,7 +356,7 @@ pub fn selected(project: &Project, select: Option<&Value>) -> Result<Vec<String>
                 .is_some_and(|prefix| !clip.name.as_deref().is_some_and(|name| name.starts_with(prefix.as_str())))
             || start.is_some_and(|start| clip.start < start)
             || end.is_some_and(|end| clip.start >= end)
-            || kind.as_ref().is_some_and(|kind| clip_type(clip) != kind)
+            || kind.as_ref().is_some_and(|kind| super::common::clip_type(clip) != kind)
         {
             continue;
         }

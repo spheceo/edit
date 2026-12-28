@@ -457,33 +457,28 @@ pub fn unvoiced(project: &Project) -> bool {
             .any(|line| line.string("state") == Some("missing"))
 }
 
-/// Media the script's narration already plays as voice-overs.
-fn placed_voiceovers(project: &Project) -> Vec<String> {
+/// Placed narration in script order. A script may repeat a take.
+pub(crate) fn narration_ids(project: &Project) -> impl Iterator<Item = &str> {
     project
         .script_blocks()
         .iter()
         .filter_map(|block| match block {
-            ScriptBlock::Narration {
-                voiceover: Some(id),
-                ..
-            } => project.clip(id).and_then(Clip::media_id).map(str::to_owned),
+            ScriptBlock::Narration { voiceover, .. } => voiceover.as_deref(),
             _ => None,
         })
+}
+
+/// Media the script's narration already plays as voice-overs.
+fn placed_voiceovers(project: &Project) -> Vec<String> {
+    narration_ids(project)
+        .filter_map(|id| project.clip(id)?.media_id().map(str::to_owned))
         .collect()
 }
 
 /// The audio track voice-overs go on: where they are already, else a new one.
 fn voiceover_track(project: &mut Project) -> String {
-    let before = project
-        .script_blocks()
-        .iter()
-        .find_map(|block| match block {
-            ScriptBlock::Narration {
-                voiceover: Some(id),
-                ..
-            } => project.clip(id).map(|clip| clip.track.clone()),
-            _ => None,
-        })
+    let before = narration_ids(project)
+        .find_map(|id| project.clip(id).map(|clip| clip.track.clone()))
         .filter(|track| project.track(track).is_some());
     before.unwrap_or_else(|| project.add_track(TrackKind::Audio))
 }

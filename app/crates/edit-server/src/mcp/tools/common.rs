@@ -1,7 +1,7 @@
 //! What every tool reads and saves through (edit_tools.ts's small readers, `live`, and the store's update as the
 //! agent's): arguments read as serde_json's `as_*` would, the project as it is, and a save kept as the tool's.
 
-use edit_core::{Clip, Keyframe, Project};
+use edit_core::{Clip, ClipContent, Keyframe, Project};
 use serde_json::Value;
 
 use crate::mcp::registry::ToolCall;
@@ -36,6 +36,18 @@ pub use crate::tool_work as blocking;
 pub fn strings(value: Option<&Value>, prefix: &str) -> Result<Vec<String>, String> {
     serde_json::from_value::<Vec<String>>(value.cloned().unwrap_or(Value::Null))
         .map_err(|error| format!("{prefix}{error}"))
+}
+
+/// The saved type tag, without serializing the clip and its keyframes.
+pub(super) fn clip_type(clip: &Clip) -> &'static str {
+    match &clip.content {
+        ClipContent::Video { .. } => "video",
+        ClipContent::Audio { .. } => "audio",
+        ClipContent::Text { .. } => "text",
+        ClipContent::Adjustment { .. } => "adjustment",
+        ClipContent::Solid { .. } => "solid",
+        ClipContent::Waveform { .. } => "waveform",
+    }
 }
 
 /// A clip from its JSON, serde's error said after `prefix`.

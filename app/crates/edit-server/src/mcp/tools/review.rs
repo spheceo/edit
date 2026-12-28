@@ -290,14 +290,7 @@ pub async fn get_project_brief(call: ToolCall) -> Answer {
 
 /// A clip in one line (edit_tools.ts `clipRow`).
 pub fn clip_row(project: &Project, clip: &Clip) -> String {
-    let kind = match &clip.content {
-        ClipContent::Video { .. } => "video",
-        ClipContent::Audio { .. } => "audio",
-        ClipContent::Text { .. } => "text",
-        ClipContent::Adjustment { .. } => "adjustment",
-        ClipContent::Solid { .. } => "solid",
-        ClipContent::Waveform { .. } => "waveform",
-    };
+    let kind = super::common::clip_type(clip);
     let mut row = format!(
         "{} {} {kind} [{},{})",
         clip.id,

@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use edit_core::{Clip, ClipContent, Media, MediaKind, Project, ScriptBlock};
+use edit_core::{Clip, ClipContent, Media, MediaKind, Project};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -41,12 +41,7 @@ pub fn is_voiceover(project: &Project, clip: &Clip) -> bool {
     let ClipContent::Audio { media, .. } = &clip.content else {
         return false;
     };
-    let narrated = project.script.as_ref().is_some_and(|script| {
-        script.blocks.iter().any(|block| {
-            matches!(block, ScriptBlock::Narration { voiceover: Some(id), .. } if *id == clip.id)
-        })
-    });
-    narrated
+    crate::voiceover::narration_ids(project).any(|id| id == clip.id)
         || clip
             .name
             .as_deref()

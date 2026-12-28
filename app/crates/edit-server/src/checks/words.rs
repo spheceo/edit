@@ -653,12 +653,15 @@ fn windows(view: &View) -> Vec<Value> {
     let drawn = view
         .clips()
         .filter(|clip| {
-            crate::mcp::tools::shots::shows(project, clip, &["windows-desktop"])
-                || view
-                    .media(clip)
-                    .filter(|_| clip.is_video())
-                    .and_then(|media| media.effect_from.as_deref().or(media.effect.as_deref()))
-                    .is_some_and(|effect| OWN_DESKTOP.is(effect))
+            clip.is_video()
+                && view.media(clip).is_some_and(|media| {
+                    crate::mcp::tools::shots::shows(media, &["windows-desktop"])
+                        || media
+                            .effect_from
+                            .as_deref()
+                            .or(media.effect.as_deref())
+                            .is_some_and(|effect| OWN_DESKTOP.is(effect))
+                })
         })
         .count();
     let screens = i64::try_from(named.len() + drawn).unwrap_or(i64::MAX);

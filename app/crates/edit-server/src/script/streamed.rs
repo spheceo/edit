@@ -498,16 +498,14 @@ pub async fn from_youtube(
     let record = app
         .cloud
         .query("edit:getMedia", &json!({"source": source}))
-        .await
-        .map_err(|failure| failure.message())?;
+        .await?;
     let known_key = record.owned_string("originalKey");
     if record.get("originalReady") == Some(&json!(true)) {
         if let Some(key) = &known_key {
             let url = app
                 .cloud
                 .presign(key, Verb::Get, Some(READ_SECONDS), false)
-                .await
-                .map_err(|error| error.message().to_owned())?;
+                .await?;
             keep_shared(dir, None, &source, key);
             return Ok(InCloud {
                 source,
@@ -532,8 +530,7 @@ pub async fn from_youtube(
                 "edit:putMedia",
                 &json!({"source": source, "name": name, "originalKey": key, "size": 0}),
             )
-            .await
-            .map_err(|failure| failure.message())?;
+            .await?;
     }
     let path = dir
         .join(".originals")
@@ -566,14 +563,12 @@ pub async fn from_youtube(
             "edit:putMedia",
             &json!({"source": source, "originalReady": true, "size": size}),
         )
-        .await
-        .map_err(|failure| failure.message())?;
+        .await?;
     keep_shared(dir, Some(&path), &source, &key);
     let url = app
         .cloud
         .presign(&key, Verb::Get, Some(READ_SECONDS), false)
-        .await
-        .map_err(|error| error.message().to_owned())?;
+        .await?;
     diag::info!(
         "script",
         "YouTube {id} downloaded and put in Edit's originals ({} MB); its copy on {} stays while there's room",

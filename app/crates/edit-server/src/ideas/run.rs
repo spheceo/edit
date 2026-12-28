@@ -1510,9 +1510,7 @@ impl crate::team_chat::Workspace for Idea {
                 .iter()
                 .filter_map(|one| one.video_id().map(str::to_owned))
                 .collect();
-            let found = board::duplicates(app, &ids, &board::where_of(app, &idea))
-                .await
-                .map_err(|error| error.message())?;
+            let found = board::duplicates(app, &ids, &board::where_of(app, &idea)).await?;
             if let Some(hit) = ids.iter().find_map(|one| found.get(one)) {
                 let duplicate = Duplicate {
                     card_id: hit.text("cardId").to_owned(),

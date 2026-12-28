@@ -331,8 +331,7 @@ async fn sent_from(signed: &Signed, name: Option<&String>) -> Result<String, Str
     let macs: Vec<String> = signed
         .cloud
         .list(prefix)
-        .await
-        .map_err(|error| error.message().to_owned())?
+        .await?
         .into_iter()
         .filter_map(|one| crate::log_read::report_machine(&one.key))
         .collect();

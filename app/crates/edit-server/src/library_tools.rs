@@ -702,8 +702,7 @@ pub async fn read_meta(
     let target = scratch.path().join(META_FILE);
     app.cloud
         .download(&library::file_key(&entry.sha256), &target, None)
-        .await
-        .map_err(|error| error.message().to_owned())?;
+        .await?;
     let read = std::fs::read_to_string(&target).map_err(|error| error.to_string())?;
     let meta = serde_json::from_str::<Value>(&read)
         .ok()

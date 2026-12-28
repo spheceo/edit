@@ -38,8 +38,7 @@ pub async fn video(app: &App, id: &str) -> Result<Video, String> {
             "YouTube's details",
             Duration::from_secs(30),
         )
-        .await
-        .map_err(|error| error.message().to_owned())?;
+        .await?;
     let text = |field: &str| found.text(field).to_owned();
     Ok(Video {
         source: Source::Youtube {
@@ -208,8 +207,7 @@ async fn fetch_picture(app: &App, url: &str) -> Result<Vec<u8>, String> {
             Duration::from_secs(60),
             None,
         )
-        .await
-        .map_err(|error| error.message().to_owned())?;
+        .await?;
     if answer.status != 200 {
         return Err(format!("the board's picture: {}", answer.status));
     }

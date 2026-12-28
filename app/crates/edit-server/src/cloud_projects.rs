@@ -1712,9 +1712,7 @@ async fn remote_push(
 /// The project stored at `url`, and its text.
 async fn remote_download(app: &App, url: &str) -> Result<(Project, String), String> {
     let slow = projects_of(app).timing().slow;
-    let bytes = storage(app, None, url, slow)
-        .await
-        .map_err(|failure| failure.message())?;
+    let bytes = storage(app, None, url, slow).await?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
     let project =
         crate::store::parse(&text).map_err(|error| format!("the cloud's project file: {error}"))?;
@@ -1730,10 +1728,7 @@ fn with_creator(mut project: Project, meta: &Meta) -> Project {
 /// Project `id` as the cloud has it now, read only. Fetched only when its revision changed.
 pub async fn cloud_body(app: &App, id: &str) -> Result<Option<CloudBody>, String> {
     let projects = projects_of(app);
-    let Some(meta) = remote_get(app, id)
-        .await
-        .map_err(|failure| failure.message())?
-    else {
+    let Some(meta) = remote_get(app, id).await? else {
         return Ok(None);
     };
     if meta.body_url.is_empty() {
@@ -2215,8 +2210,7 @@ async fn own_save(app: &Arc<App>, id: &str) -> bool {
     };
     let checked: Result<bool, String> = async {
         let Some(meta) = remote_get(app, id)
-            .await
-            .map_err(|failure| failure.message())?
+            .await?
         else {
             return Ok(false);
         };
@@ -2225,8 +2219,7 @@ async fn own_save(app: &Arc<App>, id: &str) -> bool {
         }
         let slow = projects.timing().slow;
         let body = storage(app, None, &meta.body_url, slow)
-            .await
-            .map_err(|failure| failure.message())?;
+            .await?;
         let landed = body_hash(&String::from_utf8_lossy(&body));
         if !is_own_save(Some(&attempt), meta.rev, &landed) {
             return Ok(false);
@@ -3035,9 +3028,7 @@ pub async fn listed(app: &Arc<App>) -> Result<Option<Vec<(String, String, u64)>>
     if !projects_of(app).on() {
         return Ok(None);
     }
-    let items = remote_list(app)
-        .await
-        .map_err(|failure| failure.message())?;
+    let items = remote_list(app).await?;
     Ok(Some(
         items
             .iter()

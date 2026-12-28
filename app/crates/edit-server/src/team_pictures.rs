@@ -24,10 +24,7 @@ pub(crate) async fn put(
 ) -> Result<String, String> {
     let key = key_of(folder, &bytes, extension);
     crate::reject_if(!key.starts_with("edit/"), "Not an Edit picture key.")?;
-    app.cloud
-        .put_document(&key, bytes, content_type)
-        .await
-        .map_err(|e| e.message().to_owned())?;
+    app.cloud.put_document(&key, bytes, content_type).await?;
     Ok(key)
 }
 
@@ -36,11 +33,7 @@ pub(crate) async fn fetch(
     key: &str,
     timeout: Duration,
 ) -> Result<reqwest::Response, String> {
-    let url = app
-        .cloud
-        .presign(key, Verb::Get, None, false)
-        .await
-        .map_err(|error| error.message().to_owned())?;
+    let url = app.cloud.presign(key, Verb::Get, None, false).await?;
     app.cloud
         .send_r2(
             app.relay.http().get(url).timeout(timeout),

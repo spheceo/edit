@@ -36,8 +36,7 @@ pub(super) async fn restore(
     } else if let Some(head) = app
         .cloud
         .head(original)
-        .await
-        .map_err(|err| err.message().to_owned())?
+        .await?
         .filter(|head| cloud.size == 0 || head.size == cloud.size)
     {
         let local = cloud_media::local_path(&cache, original);
@@ -107,8 +106,7 @@ pub(super) async fn restore(
     if !head_at(app, key, 0).await? {
         app.cloud
             .upload_behind(&proxy, key, None, Some(&app.cloud_media.stopping))
-            .await
-            .map_err(|err| err.message().to_owned())?;
+            .await?;
         let size = tokio::fs::metadata(&proxy)
             .await
             .map_err(|err| err.to_string())?

@@ -252,10 +252,7 @@ pub(super) async fn attempt(app: &Arc<App>, upload: &Upload, job: &str) -> Resul
         if clock.stalled(upload.size) {
             // If the relay may still be writing, keep the job for another
             // check instead of racing a PUT to the same immutable key.
-            app.cloud
-                .relay_json("jobs/cancel", &request)
-                .await
-                .map_err(|e| e.message().to_owned())?;
+            app.cloud.relay_json("jobs/cancel", &request).await?;
             return Ok(false);
         }
         let slept = Instant::now();

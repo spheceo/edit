@@ -302,8 +302,7 @@ async fn relay_json(app: &App, route: &str) -> Result<Value, String> {
     let answer = app
         .relay
         .ask(Method::GET, route, None, Duration::from_secs(30), None)
-        .await
-        .map_err(|error| error.message().to_owned())?;
+        .await?;
     serde_json::from_slice(&answer.body)
         .map_err(|error| format!("unexpected answer from the map search: {error}"))
 }

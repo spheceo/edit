@@ -72,12 +72,7 @@ pub(super) async fn generation(app: &Arc<App>, key: &str) -> Result<Option<Strin
     if let Some(checked) = kept(app, key) {
         return Ok(checked);
     }
-    match app
-        .cloud
-        .head(key)
-        .await
-        .map_err(|err| err.message().to_owned())?
-    {
+    match app.cloud.head(key).await? {
         Some(head) => {
             let etag = head.etag.ok_or("R2 gave no ETag for the proxy")?;
             record(app, key, Some(etag.clone()));

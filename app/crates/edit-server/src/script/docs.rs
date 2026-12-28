@@ -60,8 +60,7 @@ async fn google(
         bytes,
         Duration::from_secs(120),
     )
-    .await
-    .map_err(|error| error.message().to_owned())?;
+    .await?;
     let value: Value = serde_json::from_slice(&answer.body).unwrap_or_else(|_| json!({}));
     if !(200..300).contains(&answer.status) {
         let reason: String = value

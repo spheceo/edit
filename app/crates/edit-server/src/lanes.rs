@@ -517,9 +517,7 @@ pub async fn keep_style(
         latest,
         source: None,
     };
-    let n = skills::save_skill(app, name, text, reason, Some(note), keeping)
-        .await
-        .map_err(|failure| failure.message())?;
+    let n = skills::save_skill(app, name, text, reason, Some(note), keeping).await?;
     Ok(format!(
         "Kept the style {name} (version {n}) in {}'s script style{}.",
         name_of(app, channel),

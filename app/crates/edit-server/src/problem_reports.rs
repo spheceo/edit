@@ -121,10 +121,7 @@ async fn send_report(app: &App, report: &str, keep_copy: bool) -> Result<String,
         write(&local, &text)?;
     }
     let length = text.chars().count();
-    app.cloud
-        .upload_bytes(text.into_bytes(), &key)
-        .await
-        .map_err(|error| error.message().to_owned())?;
+    app.cloud.upload_bytes(text.into_bytes(), &key).await?;
     diag::info!("reports", "sent a problem report ({} characters)", length);
     Ok(key)
 }
@@ -198,11 +195,7 @@ pub async fn latest_into(cloud: &crate::cloud::Cloud, inbox: &Path) -> Result<Ve
     let inbox = inbox.join("latest");
     std::fs::create_dir_all(&inbox).map_err(|error| error.to_string())?;
     let mut out = Vec::new();
-    for object in cloud
-        .list(LATEST)
-        .await
-        .map_err(|error| error.message().to_owned())?
-    {
+    for object in cloud.list(LATEST).await? {
         let name = object
             .key
             .strip_prefix(LATEST)
@@ -210,10 +203,7 @@ pub async fn latest_into(cloud: &crate::cloud::Cloud, inbox: &Path) -> Result<Ve
             .replace('/', "_");
         let path = inbox.join(name);
         let _ = std::fs::remove_file(&path);
-        cloud
-            .download(&object.key, &path, None)
-            .await
-            .map_err(|error| error.message().to_owned())?;
+        cloud.download(&object.key, &path, None).await?;
         out.push(pulled(&object.key, &path));
     }
     Ok(newest_first(out))
@@ -238,11 +228,7 @@ pub async fn pull_into(
     let now = now_ms();
     for back in 0..days.clamp(1, 60) {
         let prefix = format!("{PREFIX}{}/", day(now.saturating_sub(back * 86_400_000)));
-        for object in cloud
-            .list(&prefix)
-            .await
-            .map_err(|error| error.message().to_owned())?
-        {
+        for object in cloud.list(&prefix).await? {
             let name = object
                 .key
                 .strip_prefix(PREFIX)
@@ -250,10 +236,7 @@ pub async fn pull_into(
                 .replace('/', "_");
             let path = inbox.join(name);
             if !path.exists() {
-                cloud
-                    .download(&object.key, &path, None)
-                    .await
-                    .map_err(|error| error.message().to_owned())?;
+                cloud.download(&object.key, &path, None).await?;
             }
             out.push(pulled(&object.key, &path));
         }

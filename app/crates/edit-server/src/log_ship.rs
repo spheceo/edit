@@ -552,11 +552,7 @@ fn gzip(text: &str) -> Result<Vec<u8>, String> {
 
 async fn put(app: &App, key: &str, text: &str) -> Result<(), String> {
     let body = gzip(text)?;
-    let url = app
-        .cloud
-        .presign(key, Verb::Put, None, false)
-        .await
-        .map_err(|error| error.message().to_owned())?;
+    let url = app.cloud.presign(key, Verb::Put, None, false).await?;
     let answer = app
         .relay
         .http()
@@ -748,11 +744,7 @@ pub async fn pull_from(
     let mut at = from - from % DAY;
     while at <= now {
         let day = day_of(&iso(at));
-        for object in cloud
-            .list(&format!("{prefix}{mac}/{day}/"))
-            .await
-            .map_err(|error| error.message().to_owned())?
-        {
+        for object in cloud.list(&format!("{prefix}{mac}/{day}/")).await? {
             if key_time(&object.key).is_some_and(|time| time >= from)
                 && object.key.ends_with(ending)
             {
@@ -766,10 +758,7 @@ pub async fn pull_from(
     for key in keys {
         let path = dir.join(key.rsplit('/').next().unwrap_or(&key));
         if !path.exists() {
-            cloud
-                .download(&key, &path, None)
-                .await
-                .map_err(|error| error.message().to_owned())?;
+            cloud.download(&key, &path, None).await?;
         }
         out.push(path);
     }

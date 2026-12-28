@@ -2308,8 +2308,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
                 "reviews:setMeta",
                 &json!({ "sourceId": project, "version": n, "meta": meta }),
             )
-            .await
-            .map_err(|error| error.message())?;
+            .await?;
         crate::export_speeds::note_publish(
             &home,
             seconds,
@@ -2390,8 +2389,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
                         "by": app.machine,
                     }),
                 )
-                .await
-                .map_err(|error| error.message())?;
+                .await?;
             crate::export_speeds::note_publish(
                 &home,
                 seconds,
@@ -3738,8 +3736,7 @@ async fn language_full(
     let review = app
         .cloud
         .query("reviews:get", &json!({ "sourceId": source }))
-        .await
-        .map_err(|error| error.message())?;
+        .await?;
     let versions = review.array("versions");
     let languages = versions
         .into_iter()
@@ -4303,8 +4300,7 @@ pub async fn approve(app: &Arc<App>, project: &str) -> Result<Value, String> {
             "reviews:approve",
             &json!({ "sourceId": project, "version": version, "by": app.machine }),
         )
-        .await
-        .map_err(|error| error.message())?;
+        .await?;
     let approved = answer.value_or_null("approved");
     update(app, |state| {
         if let Some(shared) = state
@@ -4488,8 +4484,7 @@ pub async fn remove_link(app: &Arc<App>, project: &str) -> Result<Value, String>
     let answer = app
         .cloud
         .mutation("reviews:remove", &json!({ "sourceId": project }))
-        .await
-        .map_err(|error| error.message())?;
+        .await?;
     let mut keys: Vec<String> = answer
         .items("keys")
         .iter()

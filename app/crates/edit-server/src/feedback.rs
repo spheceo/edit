@@ -733,8 +733,7 @@ pub async fn resolve_carried(app: &App, project: Option<&str>) -> Result<(), Str
                     "fixSummary": fix.get("summary").cloned().unwrap_or_else(|| json!("")),
                 }),
             )
-            .await
-            .map_err(|failure| failure.message())?;
+            .await?;
         reviews::update(app, |state| {
             if let Some(own) = state
                 .get_mut("notes")
@@ -814,8 +813,7 @@ pub async fn unfixed(app: &App, project: &str, given: &str, reason: &str) -> Res
                 "reviews:reply",
                 &json!({ "noteId": id, "text": format!("Not changed: {reason}"), "author": "Edit's agent" }),
             )
-            .await
-            .map_err(|failure| failure.message())?;
+            .await?;
         left = false;
     }
     reviews::update(app, |state| {
@@ -1264,11 +1262,7 @@ pub async fn adopt(app: &App, project: &str) -> Result<Option<Value>, String> {
     if let Some(have) = shared_of(&reviews::read(app), project) {
         return Ok(Some(have));
     }
-    let rows = app
-        .cloud
-        .query("reviews:open", &json!({}))
-        .await
-        .map_err(|failure| failure.message())?;
+    let rows = app.cloud.query("reviews:open", &json!({})).await?;
     let Some(row) = rows.as_array().and_then(|rows| {
         rows.iter()
             .find(|row| row.string("sourceId") == Some(project))
@@ -1281,8 +1275,7 @@ pub async fn adopt(app: &App, project: &str) -> Result<Option<Value>, String> {
     let review = app
         .cloud
         .query("reviews:get", &json!({ "sourceId": project }))
-        .await
-        .map_err(|failure| failure.message())?;
+        .await?;
     let fallback = app
         .store
         .get(project)
@@ -1352,16 +1345,12 @@ async fn app_notes(app: &App, project: &str) -> Result<Vec<Value>, String> {
     let rows = app
         .cloud
         .query("edit:listNotes", &json!({ "projectId": project }))
-        .await
-        .map_err(|failure| failure.message())?;
+        .await?;
     Ok(rows.as_array().cloned().unwrap_or_default())
 }
 
 async fn resolve_app(app: &App, project: &str, args: Value) -> Result<(), String> {
-    app.cloud
-        .mutation("edit:resolveNote", &args)
-        .await
-        .map_err(|failure| failure.message())?;
+    app.cloud.mutation("edit:resolveNote", &args).await?;
     notes_changed(app, project);
     Ok(())
 }
@@ -1389,8 +1378,7 @@ pub async fn app_take(
     let sent = app
         .cloud
         .mutation("edit:sendNotes", &json!({ "projectId": project }))
-        .await
-        .map_err(|failure| failure.message())?;
+        .await?;
     let sent = sent.as_array().cloned().unwrap_or_default();
     if !sent.is_empty() {
         let ids: Vec<String> = sent
@@ -1996,8 +1984,7 @@ pub async fn feedback_answer(call: ToolCall) -> Answer {
             "reviews:resolve",
             &json!({ "noteId": note, "version": latest + 1, "changedRanges": [], "fixSummary": said }),
         )
-        .await
-        .map_err(|failure| failure.message())?;
+        .await.map_err(String::from)?;
     reviews::update(app, |saved| {
         if let Some(found) = saved
             .get_mut("notes")
@@ -2173,8 +2160,7 @@ pub async fn pull(
                             "reviews:claim",
                             &json!({ "noteIds": ids, "by": app.machine, "machine": crate::accounts::machine_id(), "manual": true }),
                         )
-                        .await
-                        .map_err(|failure| failure.message())?;
+                        .await?;
                     claimed.extend(
                         answer
                             .items("claimed")

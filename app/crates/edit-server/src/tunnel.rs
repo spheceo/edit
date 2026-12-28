@@ -492,8 +492,7 @@ async fn ask(app: &Arc<App>) -> Result<(String, String), String> {
             "reaching this computer from afar",
             Duration::from_secs(30),
         )
-        .await
-        .map_err(|error| error.message().to_owned())?;
+        .await?;
     let hostname = answer.string("hostname");
     let token = answer.string("token");
     let (Some(hostname), Some(token)) = (hostname, token.filter(|token| !token.is_empty())) else {

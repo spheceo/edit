@@ -575,8 +575,7 @@ pub(crate) async fn drive_get(app: &App, url: &str, timeout: Duration) -> Result
         None,
         timeout,
     )
-    .await
-    .map_err(|error| error.message().to_owned())?;
+    .await?;
     if answer.status != 200 {
         return Err(drive_error(answer.status, &answer.text()));
     }
@@ -676,8 +675,7 @@ pub async fn picture_file(
             if !there {
                 app.cloud
                     .download(&upload_key(channel, sha256, ext), &path, None)
-                    .await
-                    .map_err(|error| error.message().to_owned())?;
+                    .await?;
             }
             Ok((
                 path,

@@ -314,8 +314,7 @@ impl<S: Conversation> TeamDocs<S> {
             }),
             Some(LEASE_SETTLE_MS),
         )
-        .await
-        .map_err(|error| error.message())?;
+        .await?;
         if !ours.load(Ordering::Acquire) || !run_lease::can_resume(app, job, &holder, started_at) {
             return Ok(None);
         }
@@ -363,8 +362,7 @@ impl<S: Conversation> TeamDocs<S> {
                             }),
                             None,
                         )
-                        .await
-                        .map_err(|error| error.message())?;
+                        .await?;
                     if current
                         .run()
                         .as_ref()
@@ -534,8 +532,7 @@ impl<S: Workspace> Context<'_, S> {
                 }),
                 None,
             )
-            .await
-            .map_err(|error| error.message())?;
+            .await?;
         if !doc.permitted(self.app.store.signed.granted().as_deref())
             || !doc
                 .run()

@@ -289,9 +289,8 @@ impl Live<'_> {
             return Ok(None);
         }
         let runtime = tokio::runtime::Handle::try_current().map_err(|e| e.to_string())?;
-        let review = runtime
-            .block_on(app.cloud.query("reviews:get", &json!({"sourceId":project})))
-            .map_err(|e| e.message())?;
+        let review =
+            runtime.block_on(app.cloud.query("reviews:get", &json!({"sourceId":project})))?;
         Ok(Some(CloudReview {
             url: string(&review, "url"),
             versions: review.array("versions").map(|rows| {

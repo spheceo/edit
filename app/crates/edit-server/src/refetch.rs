@@ -594,8 +594,7 @@ async fn head_at(app: &App, key: &str, size: u64) -> Result<bool, String> {
     Ok(app
         .cloud
         .head(key)
-        .await
-        .map_err(|error| error.message().to_owned())?
+        .await?
         .is_some_and(|there| size == 0 || there.size == size))
 }
 

@@ -144,9 +144,7 @@ async fn code_of(app: &App, image: &ThumbImage) -> Result<String, String> {
             image.id
         ));
     };
-    let bytes = cloud::bytes_of(app, key)
-        .await
-        .map_err(|error| error.message())?;
+    let bytes = cloud::bytes_of(app, key).await?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -225,8 +223,7 @@ async fn keep(
             }),
             None,
         )
-        .await
-        .map_err(|error| error.message())?;
+        .await?;
     let path = turn.folder.join(format!("{}.png", image.id));
     std::fs::write(&path, &bytes).map_err(|error| error.to_string())?;
     let moved = *moved.lock();

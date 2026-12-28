@@ -584,8 +584,7 @@ async fn share_original(
     let record = app
         .cloud
         .query("edit:getMedia", &json!({ "source": source }))
-        .await
-        .map_err(|failure| failure.message())?;
+        .await?;
     let key = match record.text("originalKey") {
         "" => streamed::original_key(&source, name),
         key => key.to_owned(),

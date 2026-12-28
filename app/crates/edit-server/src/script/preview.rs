@@ -1971,11 +1971,7 @@ pub fn mark_reused_script(parsed: &mut Parsed, url: &str) {
 /// A finished video by its review link: its project's approved (else newest) version with a full-quality file.
 async fn look_up(app: &App, url: &str) -> Result<(String, String, u64), String> {
     let code = review_code(url).ok_or("That isn't a review link (feedback.spheceo.com/r/…).")?;
-    let rows = app
-        .cloud
-        .query("reviews:open", &json!({}))
-        .await
-        .map_err(|failure| failure.message())?;
+    let rows = app.cloud.query("reviews:open", &json!({})).await?;
     let row = rows
         .as_array()
         .into_iter()
@@ -1995,8 +1991,7 @@ async fn look_up(app: &App, url: &str) -> Result<(String, String, u64), String> 
     let review = app
         .cloud
         .query("reviews:get", &json!({"sourceId": source}))
-        .await
-        .map_err(|failure| failure.message())?;
+        .await?;
     let versions: Vec<&Value> = review
         .items("versions")
         .iter()

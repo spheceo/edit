@@ -473,8 +473,7 @@ pub async fn get_record(app: &App, source: &str) -> Result<Option<Record>, Strin
     let value = app
         .cloud
         .query("edit:getMedia", &json!({ "source": source }))
-        .await
-        .map_err(|failure| failure.message())?;
+        .await?;
     if value.is_null() {
         return Ok(None);
     }
@@ -487,8 +486,7 @@ pub async fn list_records(app: &App, sources: &[String]) -> Result<Vec<Record>, 
     let value = app
         .cloud
         .query("edit:listMedia", &json!({ "sources": sources }))
-        .await
-        .map_err(|failure| failure.message())?;
+        .await?;
     Ok(value
         .as_array()
         .into_iter()
@@ -769,10 +767,7 @@ pub async fn fetch_key(app: &App, key: &str, local: &Path) -> Result<(), String>
         }
         let _ = std::fs::remove_file(local);
         crate::files::ensure_parent(local).map_err(|error| error.to_string())?;
-        app.cloud
-            .download(key, local, None)
-            .await
-            .map_err(|error| error.message().to_owned())?;
+        app.cloud.download(key, local, None).await?;
         if !has_bytes(local) {
             let _ = std::fs::remove_file(local);
             return Err(format!(
@@ -1209,9 +1204,7 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
                 Some(report),
                 Some(&app.cloud_media.stopping),
             );
-            keeping_fresh(app, &upload.source, FRESH_EVERY, sent)
-                .await
-                .map_err(|error| error.message().to_owned())?;
+            keeping_fresh(app, &upload.source, FRESH_EVERY, sent).await?;
             if !app
                 .cloud
                 .head(proxy)
@@ -1470,11 +1463,7 @@ pub(crate) async fn put_hashed(
             }
             // Another Mac's proxy there already (its row not marked yet) is used, never sent over: blocks of it are
             // kept on Macs and at the relay's edge by its key alone.
-            let there = app
-                .cloud
-                .head(&proxy)
-                .await
-                .map_err(|error| error.message().to_owned())?;
+            let there = app.cloud.head(&proxy).await?;
             if there.is_none() {
                 upload_now(app, &local, &proxy).await?;
             } else if made_here {
@@ -1572,11 +1561,7 @@ pub(crate) async fn put_back(
     // The proxy: (its key, the file here sent to it, whether that file was made now).
     let mut proxy: Option<(String, Option<PathBuf>, bool)> = None;
     if let Some(old) = old {
-        let there = app
-            .cloud
-            .head(&old)
-            .await
-            .map_err(|error| error.message().to_owned())?;
+        let there = app.cloud.head(&old).await?;
         proxy = Some(if there.is_some() {
             (old, None, false)
         } else {
@@ -1649,12 +1634,7 @@ pub(crate) async fn put_back(
             let landed = landed(app, &cloud.original, size).await?
                 && match &proxy {
                     Some((key, Some(file), _)) => landed(app, key, size_of(file)).await?,
-                    Some((key, None, _)) => app
-                        .cloud
-                        .head(key)
-                        .await
-                        .map_err(|error| error.message().to_owned())?
-                        .is_some(),
+                    Some((key, None, _)) => app.cloud.head(key).await?.is_some(),
                     None => true,
                 };
             if landed {
@@ -1700,11 +1680,7 @@ pub(crate) async fn put_back(
 
 /// Sends `path` to `key` unless R2 holds it at `size` (whether it did); another file there is refused, never replaced.
 async fn send_unless_there(app: &App, path: &Path, key: &str, size: u64) -> Result<bool, String> {
-    let there = app
-        .cloud
-        .head(key)
-        .await
-        .map_err(|error| error.message().to_owned())?;
+    let there = app.cloud.head(key).await?;
     match there {
         Some(there) if there.size == size => Ok(true),
         Some(there) => Err(format!(
@@ -1765,10 +1741,7 @@ pub(crate) async fn upload_render_version(
         let (app, path) = (Arc::clone(app), path.to_path_buf());
         crate::blocking(move || sha256_file(&app, &path)).await??
     };
-    let exists = crate::effect_cloud::head(app, &key)
-        .await
-        .map_err(|e| e.message().to_owned())?
-        .is_some();
+    let exists = crate::effect_cloud::head(app, &key).await?.is_some();
     if exists && !matches!(upload, RenderUpload::New) {
         return Err(format!("the render's object key {key} is already taken"));
     }
@@ -1818,8 +1791,7 @@ pub async fn streaming_url(app: &App, key: &str, edge: bool) -> Result<String, S
     let url = app
         .cloud
         .presign(key, Verb::Get, Some(SIGN_SECONDS), edge)
-        .await
-        .map_err(|error| error.message().to_owned())?;
+        .await?;
     state(app)
         .signed
         .lock()
@@ -2103,9 +2075,7 @@ async fn size_in_cloud(app: &App, key: &str) -> Result<Option<u64>, String> {
     if let Some(size) = state(app).sizes.lock().get(key) {
         return Ok(Some(*size));
     }
-    let head = crate::effect_cloud::head(app, key)
-        .await
-        .map_err(|error| error.message().to_owned())?;
+    let head = crate::effect_cloud::head(app, key).await?;
     if let Some(head) = &head {
         state(app).sizes.lock().insert(key.to_owned(), head.size);
     }

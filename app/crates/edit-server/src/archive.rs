@@ -190,11 +190,7 @@ fn present(value: Option<&Value>) -> bool {
 
 /// One look at the cloud's list: archives freed here, restores asked for started, cleared footage known.
 pub async fn poll(app: &Arc<App>) -> Result<(), String> {
-    let rows = app
-        .cloud
-        .query("edit:listProjects", &json!({}))
-        .await
-        .map_err(|failure| failure.message())?;
+    let rows = app.cloud.query("edit:listProjects", &json!({})).await?;
     let here = archived(app.store.home());
     for row in rows.as_array().into_iter().flatten() {
         let Some(id) = row.string("projectId") else {
@@ -317,8 +313,7 @@ pub async fn footage_state(app: &App, id: &str) -> Result<Option<String>, String
     let row = app
         .cloud
         .query("edit:getProject", &json!({ "projectId": id }))
-        .await
-        .map_err(|failure| failure.message())?;
+        .await?;
     know(app, id, row.get("footageCleared"));
     Ok(if present(row.get("footageCleared")) {
         Some("its footage was cleared".to_owned())
@@ -576,8 +571,7 @@ async fn bring_back_now(
     if cleared {
         app.cloud
             .mutation("edit:clearRestore", &json!({ "projectId": id }))
-            .await
-            .map_err(|failure| failure.message())?;
+            .await?;
         app.archive.cleared.lock().remove(id);
     }
     diag::info!("cloud", "{id}: its footage is back ({count} sources)");

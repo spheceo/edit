@@ -600,10 +600,7 @@ pub async fn copy_item(app: &App, from: &Item, to_key: &str, reason: &str) -> Re
         }
     }
     library::note_project(&mut args);
-    app.cloud
-        .mutation("edit:saveLibraryVersion", &args)
-        .await
-        .map_err(|error| error.message())?;
+    app.cloud.mutation("edit:saveLibraryVersion", &args).await?;
     forget(app);
     Ok(true)
 }

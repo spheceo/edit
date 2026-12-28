@@ -126,8 +126,7 @@ async fn allowed(app: &App, j: &Job) -> Result<(), String> {
         let review = app
             .cloud
             .query("reviews:get", &json!({"sourceId":target}))
-            .await
-            .map_err(|e| e.message())?;
+            .await?;
         if reviews::approved_version(app, target).is_some()
             || review.get("approved").is_some_and(|a| !a.is_null())
         {

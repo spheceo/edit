@@ -196,11 +196,7 @@ async fn query<T: serde::de::DeserializeOwned>(
     path: &str,
     args: Value,
 ) -> Result<T, String> {
-    let answer = app
-        .cloud
-        .query(path, &args)
-        .await
-        .map_err(|error| error.message())?;
+    let answer = app.cloud.query(path, &args).await?;
     serde_json::from_value(answer)
         .map_err(|error| format!("{path} answered what Edit can't read: {error}"))
 }
@@ -327,16 +323,8 @@ pub async fn put_files(
         .map(|(key, copy)| {
             let app = Arc::clone(app);
             async move {
-                if !app
-                    .cloud
-                    .has(&key)
-                    .await
-                    .map_err(|error| error.message().to_owned())?
-                {
-                    app.cloud
-                        .upload_file(&copy, &key, None, None)
-                        .await
-                        .map_err(|error| error.message().to_owned())?;
+                if !app.cloud.has(&key).await? {
+                    app.cloud.upload_file(&copy, &key, None, None).await?;
                 }
                 Ok::<_, String>(())
             }
@@ -522,8 +510,7 @@ pub(crate) async fn get_files_from(
                     }
                     app.cloud
                         .download(&file_key(&file.sha256), &target, None)
-                        .await
-                        .map_err(|e| e.message().to_owned())?;
+                        .await?;
                     let expected = file.clone();
                     if !crate::spawn_blocking(move || matches_file(&target, &expected))
                         .await

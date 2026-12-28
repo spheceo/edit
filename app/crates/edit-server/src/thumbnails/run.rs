@@ -757,9 +757,7 @@ async fn file_of(app: &Arc<App>, working: &Working, image: &ThumbImage) -> Resul
         .folder
         .join(format!("{}.{}", image.id, extension_of(&image.key)));
     if !path.exists() {
-        let from = assets::local_path(app, &image.key)
-            .await
-            .map_err(|error| error.message())?;
+        let from = assets::local_path(app, &image.key).await?;
         std::fs::copy(from, &path).map_err(|error| error.to_string())?;
     }
     Ok(path)
@@ -1595,9 +1593,7 @@ async fn make_picture(app: &Arc<App>, working: &Working, args: &Value) -> Result
     let mut references = Vec::new();
     for one in &asked {
         if let Some(asset) = asset_of(one) {
-            let (bytes, kind) = assets::bytes_of(app, asset)
-                .await
-                .map_err(|error| error.message())?;
+            let (bytes, kind) = assets::bytes_of(app, asset).await?;
             references.push(openart::Reference {
                 bytes,
                 content_type: kind.to_owned(),
@@ -1611,9 +1607,7 @@ async fn make_picture(app: &Arc<App>, working: &Working, args: &Value) -> Result
             ));
         };
         references.push(openart::Reference {
-            bytes: assets::cached(app, &image.key)
-                .await
-                .map_err(|error| error.message())?,
+            bytes: assets::cached(app, &image.key).await?,
             content_type: assets::type_of(&image.key).to_owned(),
             name: image.name.clone(),
         });

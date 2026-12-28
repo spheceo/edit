@@ -107,6 +107,12 @@ impl ServiceError {
     }
 }
 
+impl From<ServiceError> for String {
+    fn from(error: ServiceError) -> Self {
+        error.message().to_owned()
+    }
+}
+
 impl std::fmt::Display for ServiceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.message())

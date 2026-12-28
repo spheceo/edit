@@ -175,6 +175,15 @@ impl From<ServiceError> for CloudError {
     }
 }
 
+impl From<CloudError> for String {
+    fn from(error: CloudError) -> Self {
+        match error {
+            CloudError::Local(message) => message,
+            CloudError::Service(error) => error.into(),
+        }
+    }
+}
+
 impl std::fmt::Display for CloudError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.message())
@@ -718,6 +727,12 @@ impl ConvexFailure {
                 Self::relay(&message, None)
             }
         }
+    }
+}
+
+impl From<ConvexFailure> for String {
+    fn from(error: ConvexFailure) -> Self {
+        error.message()
     }
 }
 
@@ -2232,6 +2247,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(failed.message(), "held");
         assert_eq!(failed.service_kind(), Kind::Later);
+        assert_eq!(String::from(failed), "held");
         assert_eq!(
             convex_value(json!({ "status": "success" })).unwrap(),
             Value::Null

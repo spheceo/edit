@@ -358,10 +358,7 @@ async fn cloud(args: Vec<String>) -> Result<(), String> {
                 }
                 None => json!({}),
             };
-            cloud
-                .convex(&kind, &path, &given)
-                .await
-                .map_err(|failure| failure.message())?
+            cloud.convex(&kind, &path, &given).await?
         }
     };
     println!(

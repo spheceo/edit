@@ -77,6 +77,12 @@ impl Failure {
     }
 }
 
+impl From<Failure> for String {
+    fn from(error: Failure) -> Self {
+        error.message()
+    }
+}
+
 impl std::fmt::Display for Failure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.message())

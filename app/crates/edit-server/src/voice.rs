@@ -563,8 +563,7 @@ impl Voices {
                 "voices",
                 Duration::from_secs(300),
             )
-            .await
-            .map_err(|error| error.message().to_owned())?;
+            .await?;
         *LISTING.lock() = Some((Instant::now(), listing.clone()));
         Ok(listing)
     }

@@ -320,6 +320,54 @@ fn sharing_a_script_reports_its_stage_without_dumping_the_internal_steps() {
 }
 
 #[test]
+fn script_build_and_revision_share_progress_but_keep_distinct_requests() {
+    let server = mock(|req| match (req.method.as_str(), req.route()) {
+        ("GET", "/api/host/scripts/resolve") => {
+            Some(json(j!({"id":"s","short":"one","title":"Trial"})))
+        }
+        ("GET", "/api/script/scripts/s") => Some(json(j!({"builtAt":1}))),
+        ("POST", "/api/script/scripts/s/build" | "/api/script/scripts/s/revise") => {
+            Some(json(j!({"stage":"preparing"})))
+        }
+        _ => None,
+    });
+    let home = running_home(server.port);
+    let run = |args: &[&str]| edit(home.path(), server.port, args);
+    let build = run(&["script", "build", "one", "--note", "hello", "--no-review"]);
+    assert_eq!(build.code, 0, "{}", build.stderr);
+    assert!(
+        build.stdout.contains("build started (preparing)"),
+        "{}",
+        build.stdout
+    );
+    assert_eq!(
+        server
+            .find("POST", "/api/script/scripts/s/build")
+            .unwrap()
+            .json(),
+        j!({"note":"hello","review":false})
+    );
+    let empty = run(&["script", "revise", "one"]);
+    assert_ne!(empty.code, 0);
+    assert!(server
+        .find("POST", "/api/script/scripts/s/revise")
+        .is_none());
+    let revised = run(&["script", "revise", "one", "add", "detail", "--json"]);
+    assert_eq!(revised.code, 0, "{}", revised.stderr);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&revised.stdout).unwrap(),
+        j!({"script":"s","short":"one","status":{"stage":"preparing"}})
+    );
+    assert_eq!(
+        server
+            .find("POST", "/api/script/scripts/s/revise")
+            .unwrap()
+            .json(),
+        j!({"request":"add detail"})
+    );
+}
+
+#[test]
 fn scripts_all_asks_for_every_script() {
     let server = mock(|req| match req.route() {
         "/api/host/scripts" => Some(json(j!({ "scripts": [

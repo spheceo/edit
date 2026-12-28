@@ -460,6 +460,14 @@ async fn follow(client: &Client, given: &Flags, found_id: &str, title: &str) -> 
     }
 }
 
+fn script_identity(found: &J) -> (&str, &str, &str) {
+    (
+        found.text_at("id"),
+        found.text_at("short"),
+        found.text_at("title"),
+    )
+}
+
 fn script_path(id: &str) -> String {
     format!("/api/script/scripts/{}", encode(id))
 }
@@ -583,60 +591,44 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             }
             follow(client, &given, &id, script.text_at("title")).await
         }
-        "build" => {
-            given.check(
-                &["note", "no-review", "wait", "timeout", "notify"],
-                SCRIPT_USAGE,
-            )?;
-            let [reference] = more else {
-                return Err(Fail::new("usage: edit script build <id|review link> [--note <note>] [--no-review] [--wait]"));
+        action @ ("build" | "revise") => {
+            let (reference, body, task) = if action == "build" {
+                given.check(
+                    &["note", "no-review", "wait", "timeout", "notify"],
+                    SCRIPT_USAGE,
+                )?;
+                let [reference] = more else {
+                    return Err(Fail::new("usage: edit script build <id|review link> [--note <note>] [--no-review] [--wait]"));
+                };
+                let body = obj! { "note" => given.get("note").unwrap_or_default(), "review" => !given.has("no-review") };
+                (reference, body, "build")
+            } else {
+                given.check(&["wait", "timeout", "notify"], SCRIPT_USAGE)?;
+                const USAGE: &str = "usage: edit script revise <id|review link> \"<request>\" [--wait] [--timeout 1h] [--notify]";
+                let (reference, words) = more
+                    .split_first()
+                    .filter(|(_, words)| !words.is_empty())
+                    .ok_or(USAGE)?;
+                (reference, obj! { "request" => words.join(" ") }, "revision")
             };
             let found = client.resolve_script(reference).await?;
-            let (id, short, title) = (
-                found.text_at("id"),
-                found.text_at("short"),
-                found.text_at("title"),
-            );
-            let started = client.post(&format!("{}/build", script_path(id)), &obj! { "note" => given.get("note").unwrap_or_default(), "review" => !given.has("no-review") }).await?;
-            if !given.has("wait") {
-                let value = obj! { "script" => id, "short" => short, "status" => started.clone() };
-                say!(given.json, value, format!("{title} ({short}): build started ({}). Follow with: edit wait script {short}", started.string("stage").unwrap_or("running")));
-                return Ok(());
-            }
-            follow(client, &given, id, title).await
-        }
-        "revise" => {
-            given.check(&["wait", "timeout", "notify"], SCRIPT_USAGE)?;
-            let [reference, words @ ..] = more else {
-                return Err(Fail::new("usage: edit script revise <id|review link> \"<request>\" [--wait] [--timeout 1h] [--notify]"));
-            };
-            if words.is_empty() {
-                return Err(Fail::new("usage: edit script revise <id|review link> \"<request>\" [--wait] [--timeout 1h] [--notify]"));
-            }
-            let found = client.resolve_script(reference).await?;
-            let (id, short, title) = (
-                found.text_at("id"),
-                found.text_at("short"),
-                found.text_at("title"),
-            );
-            let before = client.get(&script_path(id)).await?;
-            if needs_first_build(&before) {
+            let (id, short, title) = script_identity(&found);
+            let path = script_path(id);
+            if action == "revise" && needs_first_build(&client.get(&path).await?) {
                 return Err(Fail::new(format!("{title} ({short}) hasn't finished its first build. Run: edit script build {short}")));
             }
-            let started = client
-                .post(
-                    &format!("{}/revise", script_path(id)),
-                    &obj! { "request" => words.join(" ") },
-                )
-                .await?;
+            let started = client.post(&format!("{path}/{action}"), &body).await?;
             if !given.has("wait") {
                 let value = obj! { "script" => id, "short" => short, "status" => started.clone() };
-                say!(given.json, value, format!("{title} ({short}): revision started ({}). Follow with: edit wait script {short}", started.string("stage").unwrap_or("running")));
+                let stage = started.string("stage").unwrap_or("running");
+                say!(given.json, value, format!(
+                    "{title} ({short}): {task} started ({stage}). Follow with: edit wait script {short}"
+                ));
                 return Ok(());
             }
             follow(client, &given, id, title).await?;
-            if !given.json {
-                if let Ok(after) = client.get(&script_path(id)).await {
+            if action == "revise" && !given.json {
+                if let Ok(after) = client.get(&path).await {
                     if !after.items("proposals").is_empty() {
                         out(&format!("\n{}", proposals_text(&after, short)));
                     }
@@ -652,11 +644,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 ));
             };
             let found = client.resolve_script(reference).await?;
-            let (id, short, title) = (
-                found.text_at("id"),
-                found.text_at("short"),
-                found.text_at("title"),
-            );
+            let (id, short, title) = script_identity(&found);
             let detail = client.get(&script_path(id)).await?;
             let pending = detail.items("proposals");
             let Some((action, pids)) = rest.split_first() else {
@@ -732,11 +720,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 return Err(Fail::new("usage: edit script versions <id|review link>"));
             };
             let found = client.resolve_script(reference).await?;
-            let (id, short, title) = (
-                found.text_at("id"),
-                found.text_at("short"),
-                found.text_at("title"),
-            );
+            let (id, short, title) = script_identity(&found);
             let versions = client.get(&format!("{}/versions", script_path(id))).await?;
             say!(
                 given.json,
@@ -756,11 +740,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 ));
             };
             let found = client.resolve_script(reference).await?;
-            let (id, short, title) = (
-                found.text_at("id"),
-                found.text_at("short"),
-                found.text_at("title"),
-            );
+            let (id, short, title) = script_identity(&found);
             let (path, listed) = (script_path(id), format!("{}/versions", script_path(id)));
             let (detail, versions) = tokio::join!(
                 client.api("GET", &path, None),
@@ -799,11 +779,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 )));
             };
             let found = client.resolve_script(reference).await?;
-            let (id, short, title) = (
-                found.text_at("id"),
-                found.text_at("short"),
-                found.text_at("title"),
-            );
+            let (id, short, title) = script_identity(&found);
             let path = script_path(id);
             let (answer, words) = match what {
                 "stop" => {
@@ -855,11 +831,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 ));
             };
             let found = client.resolve_script(reference).await?;
-            let (id, short, title) = (
-                found.text_at("id"),
-                found.text_at("short"),
-                found.text_at("title"),
-            );
+            let (id, short, title) = script_identity(&found);
             let started = client
                 .post(&format!("{}/share", script_path(id)), &obj! {})
                 .await?;
@@ -907,7 +879,8 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 say!(given.json, outline, outline_text(&outline, width()));
                 return Ok(());
             }
-            let (path, building) = (script_path(id), format!("{}/build", script_path(id)));
+            let path = script_path(id);
+            let building = format!("{path}/build");
             let (detail, build) = tokio::join!(
                 client.api("GET", &path, None),
                 client.api("GET", &building, None)

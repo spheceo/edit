@@ -274,13 +274,13 @@ impl Live<'_> {
                 .get("shared")
                 .and_then(|all| all.get(project))
                 .and_then(|row| string(row, "url")),
-            newest: reviews::newest_version(app, project).and_then(|v| v.get("n")?.as_u64()),
+            newest: reviews::newest_version(&state, project).and_then(|v| v.get("n")?.as_u64()),
         })
     }
 
     pub(super) fn share_line(&self, project: &str) -> Option<String> {
         let app = self.0;
-        reviews::share_now(app, project, None).0
+        reviews::share_now(app, project).0
     }
 
     pub(super) fn cloud_review(&self, project: &str) -> Result<Option<CloudReview>, String> {

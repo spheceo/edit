@@ -30,7 +30,7 @@
 //!
 //! Review copies reuse matching export chunks and carry chapters and timed speaker transcripts, and the edit's timeline
 //! for the page to draw (`timeline.rs`).
-use crate::fields::{Fields as _, WriteFields as _};
+use crate::fields::{Fields as _, ObjectField as _, WriteFields as _};
 use edit_formats::JoinText as _;
 mod ahead;
 mod copy;
@@ -222,13 +222,6 @@ impl Reviews {
 
 // ── The file ──
 
-/// Sets `name` on a JSON object (nothing on anything else).
-fn put(value: &mut Value, name: &str, to: Value) {
-    if let Some(object) = value.as_object_mut() {
-        object.insert(name.to_owned(), to);
-    }
-}
-
 fn empty() -> Value {
     json!({ "cursor": 0, "shared": {}, "notes": {} })
 }
@@ -317,11 +310,8 @@ pub fn link_of(app: &App, project: &str) -> Option<String> {
     (!link.is_empty()).then(|| link.to_owned())
 }
 
-fn versions_of(shared: Option<&Value>) -> Vec<Value> {
-    shared
-        .and_then(|one| one.array("versions"))
-        .cloned()
-        .unwrap_or_default()
+fn versions_of(shared: Option<&Value>) -> &[Value] {
+    shared.map_or(&[], |one| one.items("versions"))
 }
 
 fn n_of(version: &Value) -> i64 {
@@ -329,61 +319,43 @@ fn n_of(version: &Value) -> i64 {
 }
 
 /// The newest version shared of the project.
-pub fn newest_version(app: &App, project: &str) -> Option<Value> {
-    versions_of(shared_of(&read(app), project))
-        .into_iter()
-        .max_by_key(n_of)
+pub(crate) fn newest_version<'a>(state: &'a Value, project: &str) -> Option<&'a Value> {
+    versions_of(shared_of(state, project))
+        .iter()
+        .max_by_key(|one| n_of(one))
 }
 
 /// The edit a version's video is of.
-fn edit_of(version: &Value) -> String {
+fn edit_of(version: &Value) -> &str {
     version
         .string("made")
         .or_else(|| version.string("timeline"))
         .unwrap_or_default()
-        .to_owned()
 }
 
-/// Whether the project's edit (`edit_now`, its `timeline_hash`) is its latest version's: that version's number.
-pub fn unchanged_since(app: &App, project: &str, edit_now: &str) -> Option<i64> {
-    newest_version(app, project)
-        .filter(|newest| edit_of(newest) == edit_now)
-        .map(|newest| n_of(&newest))
-}
-
-/// The reviewers' notes (not replies, not the app's) on a project's latest shared version.
-pub fn on_latest(state: &Value, project: &str) -> usize {
-    let latest = versions_of(shared_of(state, project))
-        .iter()
-        .map(n_of)
-        .max()
-        .unwrap_or(0);
-    notes_of(state)
-        .filter(|note| {
-            note.string("project") == Some(project)
-                && note.signed("version") == Some(latest)
-                && is_root(note)
-                && note.get("fromApp") != Some(&Value::Bool(true))
-        })
-        .count()
-}
-
-/// What the project's next share makes: the version, and whether it replaces the latest (no comment on it).
+/// The next share replaces a local, unapproved version only until a reviewer comments on it.
 pub fn next_share(app: &App, project: &str) -> (i64, bool) {
-    let state = read(app);
-    let versions = versions_of(shared_of(&state, project));
+    next_in(&read(app), project)
+}
+
+fn next_in(state: &Value, project: &str) -> (i64, bool) {
+    let shared = shared_of(state, project);
+    let versions = versions_of(shared);
     let latest = versions.iter().map(n_of).max().unwrap_or(0);
-    // An approved cut stays approved. Another project's upload also lives
-    // under that project's storage prefix, so never overwrite it in place.
     let replace = versions.iter().any(|one| {
         n_of(one) == latest
             && one
                 .string("exportProject")
                 .is_none_or(|owner| owner == project)
-    }) && shared_of(&state, project)
+    }) && shared
         .and_then(|v| v.get("approved"))
         .is_none_or(Value::is_null)
-        && on_latest(&state, project) == 0;
+        && !notes_of(state).any(|note| {
+            note.string("project") == Some(project)
+                && note.signed("version") == Some(latest)
+                && is_root(note)
+                && !review_notes::from_app(note)
+        });
     (if replace { latest } else { latest + 1 }, replace)
 }
 
@@ -423,40 +395,26 @@ fn share_going(app: &App, project: &str) -> bool {
     app.reviews.sharing_now(project) || share_job(app, project).is_some_and(|job| job.live())
 }
 
-/// Where a project's share is: the line while it runs (`None` otherwise) and how the last one stands.
-pub fn share_now(
-    app: &App,
-    project: &str,
-    edit_now: Option<&str>,
-) -> (Option<String>, Option<Value>) {
+/// Progress readers need the live line and job even when a review has thousands of clips.
+pub(crate) fn share_now(app: &App, project: &str) -> (Option<String>, Option<Job>) {
     let job = share_job(app, project);
-    let going = job.as_ref().is_some_and(Job::live);
-    let line = app
-        .reviews
-        .sharing
-        .lock()
-        .get(project)
-        .cloned()
-        .or_else(|| {
-            going.then(|| {
-                job.as_ref()
-                    .and_then(|job| job.step.clone())
-                    .unwrap_or_else(|| "sharing".to_owned())
-            })
-        });
-    let Some(job) = job else {
-        return (line, None);
-    };
+    let line = app.reviews.sharing_line(project).or_else(|| {
+        let running = job.as_ref().filter(|job| job.live())?;
+        Some(running.step.clone().unwrap_or_else(|| "sharing".to_owned()))
+    });
+    (line, job)
+}
+
+fn share_details(job: Job, newest_one: Option<&Value>, edit_now: Option<&str>) -> Value {
+    let going = job.live();
     let published = job.args.get("published").filter(|one| one.is_object());
-    let error = job.error.clone().or_else(|| job.given_up.clone());
+    let error = job.error.or(job.given_up);
     let replace = job.args.get("replace") == Some(&Value::Bool(true));
-    let newest_one = newest_version(app, project);
-    let newest = newest_one.as_ref().map_or(0, n_of);
+    let newest = newest_one.map_or(0, n_of);
     let same = !replace
         && published.is_none()
         && going
         && newest_one
-            .as_ref()
             .zip(edit_now)
             .is_some_and(|(one, now)| edit_of(one) == now);
     let target = match published {
@@ -466,7 +424,7 @@ pub fn share_now(
                 "replace": replace,
             });
             if published.get("unchanged") == Some(&Value::Bool(true)) {
-                put(&mut target, "unchanged", json!(true));
+                target.put_if_object("unchanged", json!(true));
             }
             target
         }
@@ -489,18 +447,18 @@ pub fn share_now(
         "target": target,
     });
     if let Some(published) = published {
-        put(&mut share, "version", published.value_or_null("version"));
-        put(&mut share, "url", published.value_or_null("url"));
+        share.put_if_object("version", published.value_or_null("version"));
+        share.put_if_object("url", published.value_or_null("url"));
     }
     if let Some(failed) = job.args.get("languageFailures") {
-        put(&mut share, "languageFailures", failed.clone());
+        share.put_if_object("languageFailures", failed.clone());
     }
     if !going && job.state != State::Done {
         if let Some(error) = error {
-            put(&mut share, "error", json!(error));
+            share.put_if_object("error", json!(error));
         }
     }
-    (line, Some(share))
+    share
 }
 
 // ── What the UI shows ──
@@ -513,7 +471,7 @@ pub fn frame_now(project: &Project, version: Option<&Value>, ms: f64) -> i64 {
     let Some(version) = version else {
         return at;
     };
-    let clips = version.items("clips").to_vec();
+    let clips = version.items("clips");
     // The topmost picture there on the export (the last listed of those under it).
     for entry in clips.iter().rev() {
         let (Some(id), Some(start), Some(duration)) = (
@@ -535,7 +493,6 @@ pub fn frame_now(project: &Project, version: Option<&Value>, ms: f64) -> i64 {
 
 /// A fix's stretches on the timeline now: its clips where they are, else where they were.
 fn bands_now(project: &Project, fix: &Value) -> Value {
-    let ranges = fix.get("ranges").cloned().unwrap_or_else(|| json!([]));
     let mut spans: Vec<(i64, i64)> = fix
         .items("clips")
         .iter()
@@ -544,7 +501,7 @@ fn bands_now(project: &Project, fix: &Value) -> Value {
         .map(|clip| (clip.start, clip.end()))
         .collect();
     if spans.is_empty() {
-        return ranges;
+        return fix.get("ranges").cloned().unwrap_or_else(|| json!([]));
     }
     spans.sort_unstable();
     let join = (JOIN_SECONDS * project.fps()).round() as i64;
@@ -607,11 +564,12 @@ pub async fn view(app: &Arc<App>, id: &str) -> Value {
     let edit_now = live
         .as_ref()
         .map(|live| exports::timeline_hash(&live.project));
-    let (line, share) = share_now(app, id, edit_now.as_deref());
-    let same = match (shared, edit_now.as_deref()) {
-        (Some(_), Some(now)) => unchanged_since(app, id, now),
-        _ => None,
-    };
+    let newest = newest_version(&state, id);
+    let (line, job) = share_now(app, id);
+    let share = job.map(|job| share_details(job, newest, edit_now.as_deref()));
+    let same = newest
+        .filter(|one| Some(edit_of(one)) == edit_now.as_deref())
+        .map(n_of);
     let watermark = match &live {
         Some(live) => next_watermark(app, &live.project, &state).await,
         None => state
@@ -630,7 +588,7 @@ pub async fn view(app: &Arc<App>, id: &str) -> Value {
         })
     });
     let next = shared.map(|_| {
-        let (version, replace) = next_share(app, id);
+        let (version, replace) = next_in(&state, id);
         match same {
             Some(same) => json!({ "version": same, "replace": replace, "unchanged": true }),
             None => json!({ "version": version, "replace": replace }),
@@ -1793,17 +1751,26 @@ async fn export_end(
     }
 }
 
-/// Where a version's files go: its own folder by the edit it's made of, or the version's that it goes over (`latest`),
-/// where what isn't the link's video and poster goes in the share's own (`share`), to change over at once.
+/// Keep just the version number and folder name across the upload.
+fn replacing(app: &App, project: &str, replace: bool) -> Option<(i64, Option<String>)> {
+    if !replace {
+        return None;
+    }
+    let state = read(app);
+    let latest = newest_version(&state, project)?;
+    Some((n_of(latest), latest.owned_string("timeline")))
+}
+
+/// Replacement assets get their own subfolder so the video and poster can change together.
 fn folders_of(
     project: &str,
     made_of: &str,
-    latest: Option<&Value>,
+    latest: Option<&(i64, Option<String>)>,
     replace: bool,
     share: &str,
 ) -> (String, String, String) {
     let timeline = latest
-        .and_then(|latest| latest.string("timeline"))
+        .and_then(|(_, name)| name.as_deref())
         .unwrap_or(made_of)
         .to_owned();
     let prefix = format!("edit/reviews/{project}/{timeline}");
@@ -1853,7 +1820,7 @@ fn begin_ahead(
         plan.end - plan.start,
     );
     let replace = args.get("replace") == Some(&Value::Bool(true));
-    let latest = replace.then(|| newest_version(app, project)).flatten();
+    let latest = replacing(app, project, replace);
     let share = args.text("id");
     let (_, prefix, assets) = folders_of(project, &made, latest.as_ref(), replace, share);
     let work = app.store.home().join("cache").join("reviews").join(project);
@@ -2051,11 +2018,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
             );
         }
     }
-    let latest = if replace {
-        newest_version(app, project)
-    } else {
-        None
-    };
+    let latest = replacing(app, project, replace);
     crate::reject_if(replace && latest.is_none(), "nothing shared yet to replace")?;
     // The project can change while it renders. Every review asset describes the same snapshot.
     let edit = match kept_edit(app, project, &args) {
@@ -2239,8 +2202,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         copy: copy.clone(),
         carries,
     };
-    if let Some(latest) = latest {
-        let n = n_of(&latest);
+    if let Some((n, _)) = latest {
         let replaced_at = now_ms();
         app.reviews.say(project, "publishing");
         let mut meta = extra.clone();
@@ -2288,7 +2250,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
                 .and_then(Value::as_object_mut)
             {
                 version.put("path", json!(chosen.path));
-                version.insert("clips".to_owned(), clips.clone());
+                version.put("clips", clips);
                 version.put("fps", json!(fps));
                 version.put("durationMs", json!(duration_ms));
                 version.put("made", json!(made_of));
@@ -2363,40 +2325,25 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
             (review_id.to_owned(), url.to_owned(), version)
         }
     };
-    let unchanged = versions_of(shared_of(&read(app), &source))
-        .iter()
-        .any(|one| n_of(one) == version);
-    update(app, |state| {
-        let shared = state.entry("shared").or_insert_with(|| json!({}));
-        let Some(shared) = shared.as_object_mut() else {
-            return;
-        };
-        let was = shared.get(&source);
-        let mut versions: Vec<Value> = match was {
-            Some(was) if was.string("reviewId") == Some(review_id.as_str()) => {
-                versions_of(Some(was))
-            }
-            _ => Vec::new(),
-        };
-        versions.retain(|one| n_of(one) != version);
-        versions.push(json!({
-            "n": version,
-            "exportProject":project,
-            "timeline": timeline,
-            "made": made_of,
-            "path": chosen.path,
-            "fps": fps,
-            "durationMs": duration_ms,
-            "clips": clips,
-        }));
-        let mut entry = json!({ "reviewId": review_id, "url": url, "versions": versions });
-        if let Some(approved) = was.and_then(|was| was.get("approved")).filter(|_| {
-            unchanged && was.and_then(|was| was.string("reviewId")) == Some(review_id.as_str())
-        }) {
-            put(&mut entry, "approved", approved.clone());
-        }
-        shared.insert(source.clone(), entry);
+    let mut added = json!({
+        "n":version, "exportProject":project, "timeline":timeline, "made":made_of,
+        "path":chosen.path, "fps":fps, "durationMs":duration_ms,
     });
+    added.put_if_object("clips", clips);
+    let unchanged = try_update(app, |state| {
+        let Some(shared) = state.get_mut("shared").and_then(Value::as_object_mut) else {
+            return false;
+        };
+        save_version(
+            shared.entry(source).or_insert(Value::Null),
+            &review_id,
+            &url,
+            added,
+        )
+    })
+    .map_err(|error| {
+        format!("The review was published, but Edit couldn't save its link here. {error}")
+    })?;
     crate::diag::info(
         "review",
         &if unchanged {
@@ -2415,6 +2362,34 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         });
     }
     Ok(published(app, &hand, version, &url, unchanged, false))
+}
+
+/// The same version can come back after a retry. Only the same link can keep
+/// its earlier versions and approval, even if a new link starts again at v1.
+fn save_version(entry: &mut Value, id: &str, url: &str, added: Value) -> bool {
+    let n = n_of(&added);
+    let mut versions = if entry.string("reviewId") == Some(id) {
+        entry
+            .get_mut("versions")
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let before = versions.len();
+    versions.retain(|one| n_of(one) != n);
+    let unchanged = versions.len() < before;
+    versions.push(added);
+    let mut next = json!({"reviewId":id, "url":url});
+    next.put_if_object("versions", Value::Array(versions));
+    if unchanged {
+        if let Some(approved) = entry.get_mut("approved") {
+            next.put_if_object("approved", approved.take());
+        }
+    }
+    *entry = next;
+    unchanged
 }
 
 /// One full-quality file to go up behind a version: the version's own, or one of its other languages'.
@@ -2498,10 +2473,10 @@ fn published(
     let files = std::iter::once(&hand.full).chain(&hand.others);
     let mut said = json!({ "version": version, "url": url });
     if unchanged {
-        put(&mut said, "unchanged", json!(true));
+        said.put_if_object("unchanged", json!(true));
     }
     if replaced {
-        put(&mut said, "replaced", json!(true));
+        said.put_if_object("replaced", json!(true));
     }
     app.jobs.hand_off(
         &share_key(&hand.project),
@@ -2522,7 +2497,7 @@ fn published(
     );
     let mut data = json!({ "url": url, "version": version });
     if replaced {
-        put(&mut data, "replaced", json!(true));
+        data.put_if_object("replaced", json!(true));
     }
     app.feed.publish_about(
         "review",
@@ -3275,7 +3250,7 @@ async fn describe(
                 let mut mark =
                     json!({ "kind": "blur", "fromMs": from, "toMs": ms(clip.end() as f64) });
                 if let Some(name) = clip.name.as_deref().filter(|name| !name.is_empty()) {
-                    put(&mut mark, "text", json!(name));
+                    mark.put_if_object("text", json!(name));
                 }
                 marks.push((from, mark));
             }
@@ -3648,7 +3623,7 @@ fn with_language_full(
     if entry.string("fullKey") == Some(key) {
         return Ok(None);
     }
-    put(entry, "fullKey", json!(key));
+    entry.put_if_object("fullKey", json!(key));
     Ok(Some(Value::Array(list)))
 }
 
@@ -3876,16 +3851,16 @@ fn forget(app: &App, project: &str) {
 /// Deletes the exports shared as versions other than `kept` (never the one it is, nor one someone saved), and the
 /// review copies here.
 pub fn clear_others(app: &App, project: &str, kept: i64) -> Vec<String> {
-    let versions = versions_of(shared_of(&read(app), project));
+    let state = read(app);
+    let versions = versions_of(shared_of(&state, project));
     let keep = versions
         .iter()
         .find(|one| n_of(one) == kept)
-        .and_then(|one| one.string("path"))
-        .map(str::to_owned);
+        .and_then(|one| one.string("path"));
     let mut deleted = Vec::new();
-    for one in &versions {
+    for one in versions {
         let path = one.string("path").unwrap_or_default();
-        if n_of(one) == kept || Some(path) == keep.as_deref() || path.is_empty() {
+        if n_of(one) == kept || Some(path) == keep || path.is_empty() {
             continue;
         }
         match app.exports.delete_managed(app.store.home(), project, path) {
@@ -4221,11 +4196,8 @@ pub fn start(app: &Arc<App>) {
 
 /// Approves the latest version: the cloud notes it, and the other versions' exports here go.
 pub async fn approve(app: &Arc<App>, project: &str) -> Result<Value, String> {
-    let versions = versions_of(shared_of(&read(app), project));
-    let version = versions
-        .iter()
+    let version = newest_version(&read(app), project)
         .map(n_of)
-        .max()
         .ok_or("this project hasn't been shared for review")?;
     let answer = app
         .cloud
@@ -4441,15 +4413,17 @@ fn file_name(path: &str) -> Option<String> {
 /// The exact video a reviewer is shown for the latest version, downloaded beside the export it was made from (or the
 /// home's exports folder when that folder is gone).
 pub async fn pull_review_file(app: &Arc<App>, project: &str) -> Result<Value, String> {
+    let state = read(app);
     let newest =
-        newest_version(app, project).ok_or("nothing is up on this project's review yet")?;
-    let n = n_of(&newest);
+        newest_version(&state, project).ok_or("nothing is up on this project's review yet")?;
+    let n = n_of(newest);
     let key = format!(
         "edit/reviews/{project}/{}/video.mp4",
-        newest.string("timeline").unwrap_or_default()
+        newest.text("timeline")
     );
-    let path = newest.string("path").unwrap_or_default();
-    let exported = Path::new(path);
+    let path = newest.text("path").to_owned();
+    drop(state);
+    let exported = Path::new(&path);
     crate::drives::require(exported).await?;
     let folder = exported
         .parent()
@@ -4556,6 +4530,46 @@ pub async fn review_target(app: &App, input: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_retries_reuse_the_same_versions_and_approval_only_on_the_same_link() {
+        let mut entry =
+            json!({"reviewId":"old","approved":{"version":1},"versions":[{"n":1},{"n":2}]});
+        assert!(save_version(
+            &mut entry,
+            "old",
+            "/old",
+            json!({"n":1,"path":"retry"})
+        ));
+        assert_eq!(
+            entry,
+            json!({"reviewId":"old","url":"/old","versions":[{"n":2},{"n":1,"path":"retry"}],"approved":{"version":1}})
+        );
+        assert!(!save_version(&mut entry, "new", "/new", json!({"n":1})));
+        assert_eq!(
+            entry,
+            json!({"reviewId":"new","url":"/new","versions":[{"n":1}]})
+        );
+        entry.put_if_object("approved", json!({"version":1}));
+        assert!(!save_version(&mut entry, "new", "/new", json!({"n":2})));
+        assert_eq!(
+            entry,
+            json!({"reviewId":"new","url":"/new","versions":[{"n":1},{"n":2}]})
+        );
+    }
+
+    #[test]
+    fn a_single_review_snapshot_decides_the_displayed_and_next_version() {
+        let mut state = json!({"shared":{"edit":{"versions":[{"n":3,"timeline":"hash"},{"n":1}]}},
+            "notes": {"reply":{"project":"edit","version":3,"parentId":"root"},
+                "system":{"project":"edit","version":3,"fromApp":true},
+                "other":{"project":"other","version":3}}});
+        assert_eq!(newest_version(&state, "edit").map(edit_of), Some("hash"));
+        assert_eq!(next_in(&state, "edit"), (3, true));
+        state["notes"]["root"] = json!({"project":"edit","version":3});
+        assert_eq!(next_in(&state, "edit"), (4, false));
+        assert_eq!(next_in(&state, "other"), (1, false));
+    }
 
     #[tokio::test]
     async fn cancel_beats_a_late_export_waiter_and_a_ready_next_stage() {

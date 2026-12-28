@@ -22,15 +22,14 @@ pub(super) struct Review {
 
 impl Review {
     pub fn read(app: &App, id: &str, now: u64) -> Self {
-        let (line, share) = share_now(app, id, None);
+        let (line, job) = share_now(app, id);
         if line.is_none() {
             return Self::default();
         }
-        let field = |key: &str| share.as_ref().and_then(|meta| meta.get(key));
         Self {
             line,
-            started: field("started").and_then(|v| v.as_u64()),
-            step: field("step").and_then(|v| v.as_str()).map(str::to_owned),
+            started: job.as_ref().map(|job| job.started_ms),
+            step: job.and_then(|job| job.step),
             upload: app.waits.share_upload(id, now),
         }
     }

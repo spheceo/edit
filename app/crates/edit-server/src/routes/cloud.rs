@@ -314,7 +314,7 @@ async fn statuses(State(app): State<Arc<App>>) -> Reply {
                     "footage": crate::routes::media::readiness::coming(&app,&live.project,&queued),
                     "imported_ms": job.as_ref().and_then(|job| job.get("done_at")),
                     "importing": job.as_ref().and_then(importing),
-                    "sharing": crate::reviews::share_now(&app, &summary.id, None).0,
+                    "sharing": crate::reviews::share_now(&app, &summary.id).0,
                     "working": working,
                     "working_line": line,
                 }),

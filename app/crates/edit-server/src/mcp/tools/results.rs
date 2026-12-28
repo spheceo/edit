@@ -839,9 +839,10 @@ pub async fn check_sound(call: ToolCall) -> Answer {
     let file = match of {
         "" | "edit" => None,
         "review" => {
-            let path = crate::reviews::newest_version(&call.app, &call.project)
-                .and_then(|one| Some(PathBuf::from(one.string("path")?)))
-                .ok_or("this edit hasn't been shared for review from this computer")?;
+            let path =
+                crate::reviews::newest_version(&crate::reviews::read(&call.app), &call.project)
+                    .and_then(|one| Some(PathBuf::from(one.string("path")?)))
+                    .ok_or("this edit hasn't been shared for review from this computer")?;
             Some(path)
         }
         path if call.caller.in_app => {

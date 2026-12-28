@@ -2463,7 +2463,7 @@ pub async fn share_for_review(call: ToolCall) -> Answer {
         .await
         .map_err(|error| format!("the share crashed ({error}); this is a bug in Edit"))??;
     // The file it was made from, to check moments of: another export of the whole edit was made for that (#230).
-    let file = reviews::newest_version(app, &project)
+    let file = reviews::newest_version(&reviews::read(app), &project)
         .and_then(|one| one.owned_string("path"))
         .map_or_else(String::new, |path| {
             format!("\nThe file it was made from: {path} (check_sound with of \"review\" hears it, look_at_media with this path shows it).")

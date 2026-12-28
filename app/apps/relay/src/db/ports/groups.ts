@@ -1,7 +1,7 @@
 import { forbidden } from "../access";
 import { PortError, type Port } from "../port-kit";
-import { read, transact, type Doc, type Tx } from "../tx";
-import { callerArg, creatorFields, keptCreator, parse, shownCreator, v, type Caller, type Creator } from "../validate";
+import { mutationPort, queryPort, type Doc, type Tx } from "../tx";
+import { callerArg, creatorFields, keptCreator, shownCreator, v, type Caller, type Creator } from "../validate";
 import { accessOf, channelByKey, LANES, lanesArg, uuidHex, withHeldGrants, type Lane } from "./channels";
 import { libraryRow, LIBRARY_LIMIT } from "./library";
 
@@ -144,189 +144,141 @@ async function takeOut(tx: Tx, group: Doc, channel: Doc, by: Creator) {
 
 // ---------------------------------------------------------------- the functions
 
-const listGroups: Port = {
-  kind: "query",
-  run: (ctx, raw) =>
-    read(ctx, async (tx) => {
-      const args = parse<{ archived?: boolean; caller: Caller }>({ archived: v.optional(v.boolean()), caller: callerArg }, raw);
-      const caller = await withHeldGrants(tx, args.caller);
-      const channels = (await tx.query("channels", { take: LIMIT })).filter((row) => row.group !== undefined && (args.archived === true || row.archived !== true) && accessOf(caller, row.key as string) !== null).sort((a, b) => a._creationTime - b._creationTime);
-      const groups = (await tx.query("channelGroups", { take: LIMIT })).filter((row) => row.archived !== true);
-      return groups.map((row) => shown(row, channels.filter((one) => one.group === row.key).map((one) => one.key as string))).filter((group) => group.channels.length > 0);
-    }),
-};
+const listGroups = queryPort({ archived: v.optional(v.boolean()), caller: callerArg }, async (tx, args) => {
+  const caller = await withHeldGrants(tx, args.caller);
+  const channels = (await tx.query("channels", { take: LIMIT })).filter((row) => row.group !== undefined && (args.archived === true || row.archived !== true) && accessOf(caller, row.key as string) !== null).sort((a, b) => a._creationTime - b._creationTime);
+  const groups = (await tx.query("channelGroups", { take: LIMIT })).filter((row) => row.archived !== true);
+  return groups.map((row) => shown(row, channels.filter((one) => one.group === row.key).map((one) => one.key as string))).filter((group) => group.channels.length > 0);
+});
 
-const makeGroup: Port = {
-  kind: "mutation",
-  run: (ctx, raw) => {
-    const args = parse<{ channels: string[]; from: string; actor?: Creator; caller: Caller }>({ channels: v.array(v.string()), from: v.string(), actor: v.optional(creatorFields), caller: callerArg }, raw);
-    return transact(ctx, async (tx) => {
-      needTeacher(args.caller);
-      const keys = [...new Set(args.channels)];
-      if (keys.length < 2 || keys.length > 50) throw fail("a group is 2 to 50 channels.");
-      if (!keys.includes(args.from)) throw fail("its style starts from one of its channels.");
-      // Convex reads these at once (Promise.all), and refuses with the first of the keys that isn't a channel.
-      const rows: Doc[] = [];
-      for (const key of keys) rows.push(await channelOf(tx, key));
-      needFull(await withHeldGrants(tx, args.caller), rows);
-      const grouped = rows.find((row) => row.group !== undefined);
-      if (grouped !== undefined) throw fail(`${grouped.title as string} is in a group already: take it out of that one first.`);
-      const by = byOf(args.actor);
-      const at = tx.ctx.now();
-      const from = rows.find((row) => row.key === args.from)!;
-      const key = await freshKey(tx);
-      const id = await tx.insert("channelGroups", { key, lanes: { ...lanesOf(from) }, at, by });
-      for (const lane of LANES) for (const item of await itemsOf(tx, laneKey(from.key as string, lane))) await moveItem(tx, item, laneKey(key, lane));
-      for (const row of rows) await tx.patch("channels", row._id, { group: key, ...(row._id === from._id ? { lanes: {} } : {}), at, by });
-      return shown((await tx.get("channelGroups", id))!, rows.map((row) => row.key as string));
-    });
-  },
-};
+const makeGroup = mutationPort({ channels: v.array(v.string()), from: v.string(), actor: v.optional(creatorFields), caller: callerArg }, async (tx, args) => {
+  needTeacher(args.caller);
+  const keys = [...new Set(args.channels)];
+  if (keys.length < 2 || keys.length > 50) throw fail("a group is 2 to 50 channels.");
+  if (!keys.includes(args.from)) throw fail("its style starts from one of its channels.");
+  // Convex reads these at once (Promise.all), and refuses with the first of the keys that isn't a channel.
+  const rows: Doc[] = [];
+  for (const key of keys) rows.push(await channelOf(tx, key));
+  needFull(await withHeldGrants(tx, args.caller), rows);
+  const grouped = rows.find((row) => row.group !== undefined);
+  if (grouped !== undefined) throw fail(`${grouped.title as string} is in a group already: take it out of that one first.`);
+  const by = byOf(args.actor);
+  const at = tx.ctx.now();
+  const from = rows.find((row) => row.key === args.from)!;
+  const key = await freshKey(tx);
+  const id = await tx.insert("channelGroups", { key, lanes: { ...lanesOf(from) }, at, by });
+  for (const lane of LANES) for (const item of await itemsOf(tx, laneKey(from.key as string, lane))) await moveItem(tx, item, laneKey(key, lane));
+  for (const row of rows) await tx.patch("channels", row._id, { group: key, ...(row._id === from._id ? { lanes: {} } : {}), at, by });
+  return shown((await tx.get("channelGroups", id))!, rows.map((row) => row.key as string));
+});
 
-const setGroup: Port = {
-  kind: "mutation",
-  run: (ctx, raw) => {
-    const args = parse<{ key: string; lanes?: Lanes; actor?: Creator; caller: Caller }>({ key: v.string(), lanes: v.optional(lanesArg), actor: v.optional(creatorFields), caller: callerArg }, raw);
-    return transact(ctx, async (tx) => {
-      needTeacher(args.caller);
-      const group = await groupOf(tx, args.key);
-      const members = await membersOf(tx, group.key as string);
-      needFull(await withHeldGrants(tx, args.caller), members);
-      const given = args.lanes ?? {};
-      for (const lane of LANES) if ((given[lane] ?? "").length > 4000) throw fail(`keep the ${lane} lane's description to 4,000 characters.`);
-      const lanes: Lanes = { ...lanesOf(group) };
-      for (const lane of LANES) if (given[lane] !== undefined) lanes[lane] = given[lane]!.trim();
-      await tx.patch("channelGroups", group._id, { lanes, at: tx.ctx.now(), by: byOf(args.actor) });
-      return shown((await tx.get("channelGroups", group._id))!, members.map((row) => row.key as string));
-    });
-  },
-};
+const setGroup = mutationPort({ key: v.string(), lanes: v.optional(lanesArg), actor: v.optional(creatorFields), caller: callerArg }, async (tx, args) => {
+  needTeacher(args.caller);
+  const group = await groupOf(tx, args.key);
+  const members = await membersOf(tx, group.key as string);
+  needFull(await withHeldGrants(tx, args.caller), members);
+  const given = args.lanes ?? {};
+  for (const lane of LANES) if ((given[lane] ?? "").length > 4000) throw fail(`keep the ${lane} lane's description to 4,000 characters.`);
+  const lanes: Lanes = { ...lanesOf(group) };
+  for (const lane of LANES) if (given[lane] !== undefined) lanes[lane] = given[lane]!.trim();
+  await tx.patch("channelGroups", group._id, { lanes, at: tx.ctx.now(), by: byOf(args.actor) });
+  return shown((await tx.get("channelGroups", group._id))!, members.map((row) => row.key as string));
+});
 
-const addChannel: Port = {
-  kind: "mutation",
-  run: (ctx, raw) => {
-    const args = parse<{ key: string; channel: string; actor?: Creator; caller: Caller }>({ key: v.string(), channel: v.string(), actor: v.optional(creatorFields), caller: callerArg }, raw);
-    return transact(ctx, async (tx) => {
-      needTeacher(args.caller);
-      const group = await groupOf(tx, args.key);
-      const channel = await channelOf(tx, args.channel);
-      const members = await membersOf(tx, group.key as string);
-      needFull(await withHeldGrants(tx, args.caller), [...members, channel]);
-      if (channel.group === group.key) return shown(group, members.map((row) => row.key as string));
-      if (channel.group !== undefined) throw fail(`${channel.title as string} is in another group: take it out of that one first.`);
-      await tx.patch("channels", channel._id, { group: group.key, at: tx.ctx.now(), by: byOf(args.actor) });
-      return shown(group, [...members, channel].map((row) => row.key as string));
-    });
-  },
-};
+const addChannel = mutationPort({ key: v.string(), channel: v.string(), actor: v.optional(creatorFields), caller: callerArg }, async (tx, args) => {
+  needTeacher(args.caller);
+  const group = await groupOf(tx, args.key);
+  const channel = await channelOf(tx, args.channel);
+  const members = await membersOf(tx, group.key as string);
+  needFull(await withHeldGrants(tx, args.caller), [...members, channel]);
+  if (channel.group === group.key) return shown(group, members.map((row) => row.key as string));
+  if (channel.group !== undefined) throw fail(`${channel.title as string} is in another group: take it out of that one first.`);
+  await tx.patch("channels", channel._id, { group: group.key, at: tx.ctx.now(), by: byOf(args.actor) });
+  return shown(group, [...members, channel].map((row) => row.key as string));
+});
 
-const removeChannel: Port = {
-  kind: "mutation",
-  run: (ctx, raw) => {
-    const args = parse<{ key: string; channel: string; actor?: Creator; caller: Caller }>({ key: v.string(), channel: v.string(), actor: v.optional(creatorFields), caller: callerArg }, raw);
-    return transact(ctx, async (tx) => {
-      needTeacher(args.caller);
-      const group = await groupOf(tx, args.key);
-      const members = await membersOf(tx, group.key as string);
-      needFull(await withHeldGrants(tx, args.caller), members);
-      const channel = members.find((row) => row.key === args.channel);
-      if (channel === undefined) throw fail(`${args.channel} isn't in this group.`);
-      const by = byOf(args.actor);
-      await takeOut(tx, group, channel, by);
-      const left = members.filter((row) => row._id !== channel._id);
-      if (left.length >= 2) return { key: group.key, channels: left.map((row) => row.key), archived: false };
-      for (const row of left) await takeOut(tx, group, row, by);
-      await tx.patch("channelGroups", group._id, { archived: true, at: tx.ctx.now(), by });
-      return { key: group.key, channels: [], archived: true };
-    });
-  },
-};
+const removeChannel = mutationPort({ key: v.string(), channel: v.string(), actor: v.optional(creatorFields), caller: callerArg }, async (tx, args) => {
+  needTeacher(args.caller);
+  const group = await groupOf(tx, args.key);
+  const members = await membersOf(tx, group.key as string);
+  needFull(await withHeldGrants(tx, args.caller), members);
+  const channel = members.find((row) => row.key === args.channel);
+  if (channel === undefined) throw fail(`${args.channel} isn't in this group.`);
+  const by = byOf(args.actor);
+  await takeOut(tx, group, channel, by);
+  const left = members.filter((row) => row._id !== channel._id);
+  if (left.length >= 2) return { key: group.key, channels: left.map((row) => row.key), archived: false };
+  for (const row of left) await takeOut(tx, group, row, by);
+  await tx.patch("channelGroups", group._id, { archived: true, at: tx.ctx.now(), by });
+  return { key: group.key, channels: [], archived: true };
+});
 
-const archiveGroup: Port = {
-  kind: "mutation",
-  run: (ctx, raw) => {
-    const args = parse<{ key: string; actor?: Creator; caller: Caller }>({ key: v.string(), actor: v.optional(creatorFields), caller: callerArg }, raw);
-    return transact(ctx, async (tx) => {
-      needTeacher(args.caller);
-      const group = await groupOf(tx, args.key);
-      const members = await membersOf(tx, group.key as string);
-      needFull(await withHeldGrants(tx, args.caller), members);
-      const by = byOf(args.actor);
-      for (const channel of members) await takeOut(tx, group, channel, by);
-      await tx.patch("channelGroups", group._id, { archived: true, at: tx.ctx.now(), by });
-      return { key: group.key, archived: true };
-    });
-  },
-};
+const archiveGroup = mutationPort({ key: v.string(), actor: v.optional(creatorFields), caller: callerArg }, async (tx, args) => {
+  needTeacher(args.caller);
+  const group = await groupOf(tx, args.key);
+  const members = await membersOf(tx, group.key as string);
+  needFull(await withHeldGrants(tx, args.caller), members);
+  const by = byOf(args.actor);
+  for (const channel of members) await takeOut(tx, group, channel, by);
+  await tx.patch("channelGroups", group._id, { archived: true, at: tx.ctx.now(), by });
+  return { key: group.key, archived: true };
+});
 
-const moveIntoGroup: Port = {
-  kind: "mutation",
-  run: (ctx, raw) => {
-    const args = parse<{ item: string; actor?: Creator; caller: Caller }>({ item: v.string(), actor: v.optional(creatorFields), caller: callerArg }, raw);
-    return transact(ctx, async (tx) => {
-      needTeacher(args.caller);
-      const place = /^[a-z]+:@([a-z0-9-]+)--([a-z]+)\//.exec(args.item);
-      const lane = place?.[2] as Lane | undefined;
-      if (place === null || lane === undefined || !LANES.includes(lane)) throw fail("item is a channel lane's own (<kind>:@<channel>--<lane>/<name>).");
-      const channel = await channelOf(tx, place[1]!);
-      if (channel.group === undefined) throw fail(`${channel.title as string} isn't in a group.`);
-      const group = await groupOf(tx, channel.group as string);
-      needFull(await withHeldGrants(tx, args.caller), await membersOf(tx, group.key as string));
-      const item = await libraryRow(tx, args.item);
-      if (item === null) throw fail(`no ${args.item}.`);
-      const to = laneKey(group.key as string, lane);
-      const by = byOf(args.actor);
-      if ((await libraryRow(tx, keyAt(item, to))) === null) await moveItem(tx, item, to);
-      else {
-        await copyItem(tx, item, to, `moved in from ${channel.title as string}`, by, true);
-        await tx.patch("editLibrary", item._id, { archived: true, at: tx.ctx.now(), by });
+const moveIntoGroup = mutationPort({ item: v.string(), actor: v.optional(creatorFields), caller: callerArg }, async (tx, args) => {
+  needTeacher(args.caller);
+  const place = /^[a-z]+:@([a-z0-9-]+)--([a-z]+)\//.exec(args.item);
+  const lane = place?.[2] as Lane | undefined;
+  if (place === null || lane === undefined || !LANES.includes(lane)) throw fail("item is a channel lane's own (<kind>:@<channel>--<lane>/<name>).");
+  const channel = await channelOf(tx, place[1]!);
+  if (channel.group === undefined) throw fail(`${channel.title as string} isn't in a group.`);
+  const group = await groupOf(tx, channel.group as string);
+  needFull(await withHeldGrants(tx, args.caller), await membersOf(tx, group.key as string));
+  const item = await libraryRow(tx, args.item);
+  if (item === null) throw fail(`no ${args.item}.`);
+  const to = laneKey(group.key as string, lane);
+  const by = byOf(args.actor);
+  if ((await libraryRow(tx, keyAt(item, to))) === null) await moveItem(tx, item, to);
+  else {
+    await copyItem(tx, item, to, `moved in from ${channel.title as string}`, by, true);
+    await tx.patch("editLibrary", item._id, { archived: true, at: tx.ctx.now(), by });
+  }
+  return { key: keyAt(item, to) };
+});
+
+const pairs = v.optional(v.array(v.object({ from: v.string(), to: v.string() })));
+
+const followLibrary = mutationPort({ moves: pairs, copies: pairs, fold: v.optional(v.object({ item: v.string(), into: v.string() })), actor: v.optional(creatorFields) }, async (tx, args) => {
+  const owner = /^(?:ch|gr)-[0-9a-f]{10}$/;
+  const by = byOf(args.actor);
+  const counts = { moved: 0, copied: 0, folded: 0 };
+  const into = async (item: Doc, place: string) => {
+    if ((await libraryRow(tx, keyAt(item, place))) === null) await moveItem(tx, item, place);
+    else {
+      await copyItem(tx, item, place, "moved in on the channel list's deployment", by, true);
+      await tx.patch("editLibrary", item._id, { archived: true, at: tx.ctx.now(), by });
+    }
+  };
+  for (const { from, to } of [...(args.moves ?? []), ...(args.copies ?? [])]) if (!owner.test(from) || !owner.test(to)) throw fail(`${from} → ${to} isn't a pair of channel or group keys.`);
+  for (const { from, to } of args.moves ?? [])
+    for (const lane of LANES)
+      for (const item of await itemsOf(tx, laneKey(from, lane))) {
+        await into(item, laneKey(to, lane));
+        counts.moved++;
       }
-      return { key: keyAt(item, to) };
-    });
-  },
-};
-
-type Pair = { from: string; to: string };
-
-const followLibrary: Port = {
-  kind: "mutation",
-  run: (ctx, raw) => {
-    const pairs = v.optional(v.array(v.object({ from: v.string(), to: v.string() })));
-    const args = parse<{ moves?: Pair[]; copies?: Pair[]; fold?: { item: string; into: string }; actor?: Creator }>({ moves: pairs, copies: pairs, fold: v.optional(v.object({ item: v.string(), into: v.string() })), actor: v.optional(creatorFields) }, raw);
-    return transact(ctx, async (tx) => {
-      const owner = /^(?:ch|gr)-[0-9a-f]{10}$/;
-      const by = byOf(args.actor);
-      const counts = { moved: 0, copied: 0, folded: 0 };
-      const into = async (item: Doc, place: string) => {
-        if ((await libraryRow(tx, keyAt(item, place))) === null) await moveItem(tx, item, place);
-        else {
-          await copyItem(tx, item, place, "moved in on the channel list's deployment", by, true);
-          await tx.patch("editLibrary", item._id, { archived: true, at: tx.ctx.now(), by });
-        }
-      };
-      for (const { from, to } of [...(args.moves ?? []), ...(args.copies ?? [])]) if (!owner.test(from) || !owner.test(to)) throw fail(`${from} → ${to} isn't a pair of channel or group keys.`);
-      for (const { from, to } of args.moves ?? [])
-        for (const lane of LANES)
-          for (const item of await itemsOf(tx, laneKey(from, lane))) {
-            await into(item, laneKey(to, lane));
-            counts.moved++;
-          }
-      for (const { from, to } of args.copies ?? [])
-        for (const lane of LANES)
-          for (const item of await itemsOf(tx, laneKey(from, lane))) if (item.archived !== true && (await copyItem(tx, item, laneKey(to, lane), "kept from its group on the channel list's deployment", by))) counts.copied++;
-      if (args.fold !== undefined) {
-        const place = /^((?:ch|gr)-[0-9a-f]{10})--([a-z]+)$/.exec(args.fold.into);
-        if (place === null || !LANES.includes(place[2] as Lane)) throw fail("fold.into is a lane's place (<group>--<lane>).");
-        const item = await libraryRow(tx, args.fold.item);
-        if (item !== null && item.archived !== true && !(item.key as string).startsWith(`${item.kind as string}:@${args.fold.into}/`)) {
-          await into(item, args.fold.into);
-          counts.folded++;
-        }
-      }
-      return counts;
-    });
-  },
-};
+  for (const { from, to } of args.copies ?? [])
+    for (const lane of LANES)
+      for (const item of await itemsOf(tx, laneKey(from, lane))) if (item.archived !== true && (await copyItem(tx, item, laneKey(to, lane), "kept from its group on the channel list's deployment", by))) counts.copied++;
+  if (args.fold !== undefined) {
+    const place = /^((?:ch|gr)-[0-9a-f]{10})--([a-z]+)$/.exec(args.fold.into);
+    if (place === null || !LANES.includes(place[2] as Lane)) throw fail("fold.into is a lane's place (<group>--<lane>).");
+    const item = await libraryRow(tx, args.fold.item);
+    if (item !== null && item.archived !== true && !(item.key as string).startsWith(`${item.kind as string}:@${args.fold.into}/`)) {
+      await into(item, args.fold.into);
+      counts.folded++;
+    }
+  }
+  return counts;
+});
 
 export const groupPorts: [string, Port][] = [
   ["groups:listGroups", listGroups],

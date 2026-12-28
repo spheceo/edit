@@ -1,6 +1,7 @@
 import { stringify } from "./cjson";
 import type { D1, D1Statement } from "./d1";
-import { newRowId, type PortCtx } from "./port-kit";
+import { newRowId, type Port, type PortCtx } from "./port-kit";
+import { parse, type Parsed, type Shape } from "./validate";
 import { columnsOf, insertOf, lineOf, rowOf, tableOf, type Sql } from "./rows";
 
 /**
@@ -276,4 +277,22 @@ export async function transact<T>(ctx: PortCtx, work: (tx: Tx) => Promise<T>): P
 /** A query: `work` against a `Tx` that doesn't write, its clock stopped at its start. */
 export async function read<T>(ctx: PortCtx, work: (tx: Tx) => Promise<T>): Promise<T> {
   return work(new Tx(runOf(ctx), false));
+}
+
+// A port's input type comes from its exact runtime validator. A mutation
+// retries the same checked arguments in a fresh transaction after a conflict.
+type Handler<S extends Shape> = (tx: Tx, args: Parsed<S>) => Promise<unknown>;
+
+export function queryPort<S extends Shape>(shape: S, run: Handler<S>): Port {
+  return { kind: "query", run: (ctx, raw) => read(ctx, (tx) => run(tx, parse<Parsed<S>>(shape, raw))) };
+}
+
+export function mutationPort<S extends Shape>(shape: S, run: Handler<S>): Port {
+  return {
+    kind: "mutation",
+    run(ctx, raw) {
+      const args = parse<Parsed<S>>(shape, raw);
+      return transact(ctx, (tx) => run(tx, args));
+    },
+  };
 }

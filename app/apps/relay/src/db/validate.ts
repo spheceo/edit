@@ -1,4 +1,4 @@
-import { ArgsError, type PortCaller } from "./port-kit";
+import { ArgsError } from "./port-kit";
 
 /**
  * Convex's argument validators (`v` in convex/values) for the D1 ports, so a
@@ -12,7 +12,13 @@ import { ArgsError, type PortCaller } from "./port-kit";
  * which a port has no use for, so `parse` leaves it out before checking.
  */
 
-export type Validator = { check(value: unknown, path: string): void; optional?: true };
+export type Validator<T = unknown> = { check(value: unknown, path: string): asserts value is T; optional?: true };
+export type Shape = Record<string, Validator>;
+export type Decoded<V> = V extends Validator<infer T> ? T : never;
+type OptionalKeys<S extends Shape> = { [K in keyof S]: S[K] extends { optional: true } ? K : never }[keyof S];
+export type Parsed<S extends Shape> =
+  { [K in Exclude<keyof S, OptionalKeys<S>>]: Decoded<S[K]> } &
+  { [K in OptionalKeys<S>]?: Decoded<S[K]> };
 
 const refuse = (path: string, wanted: string): never => {
   throw new ArgsError(`Value does not match validator. Path: ${path || "."} Validator: ${wanted}`);
@@ -21,24 +27,25 @@ const refuse = (path: string, wanted: string): never => {
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
 export const v = {
-  string: (): Validator => ({ check: (value, path) => void (typeof value === "string" || refuse(path, "v.string()")) }),
-  number: (): Validator => ({ check: (value, path) => void (typeof value === "number" || refuse(path, "v.float64()")) }),
-  boolean: (): Validator => ({ check: (value, path) => void (typeof value === "boolean" || refuse(path, "v.boolean()")) }),
-  null: (): Validator => ({ check: (value, path) => void (value === null || refuse(path, "v.null()")) }),
+  string: (): Validator<string> => ({ check: (value, path) => void (typeof value === "string" || refuse(path, "v.string()")) }),
+  number: (): Validator<number> => ({ check: (value, path) => void (typeof value === "number" || refuse(path, "v.float64()")) }),
+  boolean: (): Validator<boolean> => ({ check: (value, path) => void (typeof value === "boolean" || refuse(path, "v.boolean()")) }),
+  null: (): Validator<null> => ({ check: (value, path) => void (value === null || refuse(path, "v.null()")) }),
   any: (): Validator => ({ check: (value, path) => void (value !== undefined || refuse(path, "v.any()")) }),
   /** One of these values (`v.literal(a)`, or `v.union(v.literal(a), v.literal(b)…)` as one). */
-  literal: (...literals: (string | number | boolean)[]): Validator => ({ check: (value, path) => void (literals.includes(value as string) || refuse(path, `v.literal(${literals.map((one) => JSON.stringify(one)).join(" | ")})`)) }),
-  optional: (inner: Validator): Validator => ({ check: (value, path) => (value === undefined ? undefined : inner.check(value, path)), optional: true }),
-  array: (inner: Validator): Validator => ({
+  literal: <T extends string | number | boolean>(...literals: T[]): Validator<T> => ({ check: (value, path) => void (literals.includes(value as T) || refuse(path, `v.literal(${literals.map((one) => JSON.stringify(one)).join(" | ")})`)) }),
+  optional: <T>(inner: Validator<T>): Validator<T | undefined> & { optional: true } => ({ check: (value, path) => (value === undefined ? undefined : inner.check(value, path)), optional: true }),
+  array: <T>(inner: Validator<T>): Validator<T[]> => ({
     check(value, path) {
       if (!Array.isArray(value)) refuse(path, "v.array()");
       (value as unknown[]).forEach((item, i) => inner.check(item, `${path}[${i}]`));
     },
   }),
-  object: (shape: Record<string, Validator>): Validator => ({ check: (value, path) => checkObject(shape, value, path) }),
-  union: (...members: Validator[]): Validator => ({
+  object: <S extends Shape>(shape: S): Validator<Parsed<S>> => ({ check: (value, path) => checkObject(shape, value, path) }),
+  union: <V extends Validator[]>(...members: V): Validator<Decoded<V[number]>> => ({
     check(value, path) {
-      for (const member of members) {
+      for (const alternative of members) {
+        const member: Validator = alternative;
         try {
           member.check(value, path);
           return;
@@ -53,7 +60,8 @@ export const v = {
 
 function checkObject(shape: Record<string, Validator>, value: unknown, path: string): void {
   if (!isObject(value)) return refuse(path, "v.object()");
-  for (const [name, validator] of Object.entries(shape)) {
+  for (const name of Object.keys(shape)) {
+    const validator: Validator = shape[name];
     const field = value[name];
     if (field === undefined) {
       if (!validator.optional) refuse(`${path}.${name}`, "required");
@@ -83,11 +91,11 @@ export function validate<T = Record<string, unknown>>(args: Record<string, unkno
 
 /** Who's asking (access.ts `callerArg`): optional. */
 export const callerArg = v.optional(v.object({ sub: v.string(), admin: v.boolean(), perms: v.array(v.string()) }));
-export type Caller = PortCaller | undefined;
+export type Caller = Decoded<typeof callerArg>;
 
 /** Who did it, as kept on a row (creator.ts `creatorFields`). */
 export const creatorFields = v.object({ sub: v.string(), name: v.string(), email: v.optional(v.string()), picture: v.optional(v.string()) });
-export type Creator = { sub: string; name: string; email?: string; picture?: string };
+export type Creator = Decoded<typeof creatorFields>;
 
 /** creator.ts `keptCreator`: each part within reason, absent parts left out. */
 export const keptCreator = (actor: Creator): Creator => ({

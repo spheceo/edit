@@ -1,8 +1,8 @@
 import { forbidden } from "../access";
 import { channelGrant } from "../channel-grants";
 import { PortError, type Port, type PortCaller, type PortCtx } from "../port-kit";
-import { read, transact, type Doc, type Tx } from "../tx";
-import { callerArg, creatorFields, keptCreator, parse, shownCreator, v, type Caller, type Creator } from "../validate";
+import { mutationPort, queryPort, type Doc, type Tx } from "../tx";
+import { callerArg, creatorFields, keptCreator, shownCreator, v, type Caller, type Creator, type Decoded } from "../validate";
 import { SCRIPTS_TABLE } from "../../script_names";
 
 /**
@@ -64,7 +64,7 @@ export const watermarkLook = v.object({ opacity: v.number(), size: v.number(), s
 export const trello = v.object({ boardId: v.string(), name: v.string(), url: v.string(), lanes: v.array(v.object({ id: v.string(), name: v.string() })) });
 export const lanesArg = v.object({ ideas: v.optional(v.string()), thumbnails: v.optional(v.string()), script: v.optional(v.string()), edit: v.optional(v.string()) });
 
-type YouTube = { youtubeId: string; handle?: string; title: string; description: string } & Record<string, unknown>;
+type YouTube = Decoded<typeof youtube>;
 type Lanes = Partial<Record<Lane, string>>;
 
 // ---------------------------------------------------------------- who sees what
@@ -270,332 +270,262 @@ const youtubeRow = (given: YouTube, at: number) => ({
 
 // ---------------------------------------------------------------- the functions
 
-const listChannels: Port = {
-  kind: "query",
-  run: (ctx, raw) =>
-    read(ctx, async (tx) => {
-      const args = parse<{ archived?: boolean; caller: Caller }>({ archived: v.optional(v.boolean()), caller: callerArg }, raw);
-      const rows = await tx.query("channels", { take: LIMIT });
-      return visible(tx, rows.filter((row) => args.archived === true || row.archived !== true).sort((a, b) => (b.at as number) - (a.at as number)), await withHeldGrants(tx, args.caller));
-    }),
-};
+const listChannels = queryPort({ archived: v.optional(v.boolean()), caller: callerArg }, async (tx, args) => {
+  const rows = await tx.query("channels", { take: LIMIT });
+  return visible(tx, rows.filter((row) => args.archived === true || row.archived !== true).sort((a, b) => (b.at as number) - (a.at as number)), await withHeldGrants(tx, args.caller));
+});
 
-const getChannel: Port = {
-  kind: "query",
-  run: (ctx, raw) =>
-    read(ctx, async (tx) => {
-      const args = parse<{ key: string; caller: Caller }>({ key: v.string(), caller: callerArg }, raw);
-      const row = await channelByKey(tx, args.key);
-      return row === null ? null : ((await visible(tx, [row], await withHeldGrants(tx, args.caller)))[0] ?? null);
-    }),
-};
+const getChannel = queryPort({ key: v.string(), caller: callerArg }, async (tx, args) => {
+  const row = await channelByKey(tx, args.key);
+  return row === null ? null : ((await visible(tx, [row], await withHeldGrants(tx, args.caller)))[0] ?? null);
+});
 
-const saveChannel: Port = {
-  kind: "mutation",
-  run: (ctx, raw) => {
-    const args = parse<{ youtube: YouTube; actor?: Creator; caller: Caller }>({ youtube, actor: v.optional(creatorFields), caller: callerArg }, raw);
-    return transact(ctx, async (tx) => {
-      needTeacher(args.caller);
-      const given = args.youtube;
-      if (!YOUTUBE_ID.test(given.youtubeId)) throw fail("youtubeId is a channel's id (UC and 22 more).");
-      if (given.title.trim() === "") throw fail("a channel has a title.");
-      const by = byOf(args.actor);
-      const at = tx.ctx.now();
-      const fields = youtubeRow(given, at);
-      const had = await tx.unique("channels", { index: "by_youtube", eq: { youtubeId: given.youtubeId } });
-      if (had !== null) {
-        const caller = await withHeldGrants(tx, args.caller);
-        if (accessOf(caller, had.key as string) !== "full") throw already(had, caller);
-        await tx.patch("channels", had._id, { ...fields, archived: undefined, at, by });
-        return (await visible(tx, [(await tx.get("channels", had._id))!], caller))[0] ?? null;
-      }
-      return added(tx, { key: await freshKey(tx), ...fields, addedBy: by, at, by }, args.caller);
-    });
-  },
-};
+const saveChannel = mutationPort({ youtube, actor: v.optional(creatorFields), caller: callerArg }, async (tx, args) => {
+  needTeacher(args.caller);
+  const given = args.youtube;
+  if (!YOUTUBE_ID.test(given.youtubeId)) throw fail("youtubeId is a channel's id (UC and 22 more).");
+  if (given.title.trim() === "") throw fail("a channel has a title.");
+  const by = byOf(args.actor);
+  const at = tx.ctx.now();
+  const fields = youtubeRow(given, at);
+  const had = await tx.unique("channels", { index: "by_youtube", eq: { youtubeId: given.youtubeId } });
+  if (had !== null) {
+    const caller = await withHeldGrants(tx, args.caller);
+    if (accessOf(caller, had.key as string) !== "full") throw already(had, caller);
+    await tx.patch("channels", had._id, { ...fields, archived: undefined, at, by });
+    return (await visible(tx, [(await tx.get("channels", had._id))!], caller))[0] ?? null;
+  }
+  return added(tx, { key: await freshKey(tx), ...fields, addedBy: by, at, by }, args.caller);
+});
 
-const addPlaceholder: Port = {
-  kind: "mutation",
-  run: (ctx, raw) => {
-    const args = parse<{ title: string; actor?: Creator; caller: Caller }>({ title: v.string(), actor: v.optional(creatorFields), caller: callerArg }, raw);
-    return transact(ctx, async (tx) => {
-      needTeacher(args.caller);
-      const title = args.title.trim().slice(0, 200);
-      if (title === "") throw fail("a placeholder has a name.");
-      const by = byOf(args.actor);
-      const at = tx.ctx.now();
-      return added(tx, { key: await freshKey(tx), title, description: "", fetchedAt: 0, addedBy: by, at, by }, args.caller);
-    });
-  },
-};
+const addPlaceholder = mutationPort({ title: v.string(), actor: v.optional(creatorFields), caller: callerArg }, async (tx, args) => {
+  needTeacher(args.caller);
+  const title = args.title.trim().slice(0, 200);
+  if (title === "") throw fail("a placeholder has a name.");
+  const by = byOf(args.actor);
+  const at = tx.ctx.now();
+  return added(tx, { key: await freshKey(tx), title, description: "", fetchedAt: 0, addedBy: by, at, by }, args.caller);
+});
 
-const linkChannel: Port = {
-  kind: "mutation",
-  run: (ctx, raw) => {
-    const args = parse<{ key: string; youtube: YouTube; actor?: Creator; caller: Caller }>({ key: v.string(), youtube, actor: v.optional(creatorFields), caller: callerArg }, raw);
-    return transact(ctx, async (tx) => {
-      needTeacher(args.caller);
-      const given = args.youtube;
-      if (!YOUTUBE_ID.test(given.youtubeId)) throw fail("youtubeId is a channel's id (UC and 22 more).");
-      if (given.title.trim() === "") throw fail("a channel has a title.");
-      const row = await channelByKey(tx, args.key);
-      if (row === null) throw fail(`no channel ${args.key}.`);
-      const caller = await withHeldGrants(tx, args.caller);
-      if (accessOf(caller, row.key as string) !== "full") throw forbidden(`Only someone who sees ${row.key as string} in full links it.`);
-      if (row.youtubeId !== undefined) throw fail(`${row.title as string} is linked to its YouTube channel already.`);
-      const had = await tx.first("channels", { index: "by_youtube", eq: { youtubeId: given.youtubeId } });
-      if (had !== null) throw already(had, caller);
-      const at = tx.ctx.now();
-      await tx.patch("channels", row._id, { ...youtubeRow(given, at), at, by: byOf(args.actor) });
-      return (await visible(tx, [(await tx.get("channels", row._id))!], caller))[0] ?? null;
-    });
-  },
-};
+const linkChannel = mutationPort({ key: v.string(), youtube, actor: v.optional(creatorFields), caller: callerArg }, async (tx, args) => {
+  needTeacher(args.caller);
+  const given = args.youtube;
+  if (!YOUTUBE_ID.test(given.youtubeId)) throw fail("youtubeId is a channel's id (UC and 22 more).");
+  if (given.title.trim() === "") throw fail("a channel has a title.");
+  const row = await channelByKey(tx, args.key);
+  if (row === null) throw fail(`no channel ${args.key}.`);
+  const caller = await withHeldGrants(tx, args.caller);
+  if (accessOf(caller, row.key as string) !== "full") throw forbidden(`Only someone who sees ${row.key as string} in full links it.`);
+  if (row.youtubeId !== undefined) throw fail(`${row.title as string} is linked to its YouTube channel already.`);
+  const had = await tx.first("channels", { index: "by_youtube", eq: { youtubeId: given.youtubeId } });
+  if (had !== null) throw already(had, caller);
+  const at = tx.ctx.now();
+  await tx.patch("channels", row._id, { ...youtubeRow(given, at), at, by: byOf(args.actor) });
+  return (await visible(tx, [(await tx.get("channels", row._id))!], caller))[0] ?? null;
+});
 
-type SetArgs = {
-  key: string;
-  narration?: { kind: "voice"; id: string; name: string } | { kind: "recorded" };
-  style?: string | null;
-  compilation?: boolean;
-  lanes?: Lanes;
-  label?: string;
-  watermark?: string | { sha256: string; ext: string } | null;
-  watermarkLook?: { opacity: number; size: number; speed: number; motion: boolean } | null;
-  trello?: { boardId: string; name: string; url: string; lanes: { id: string; name: string }[] } | null;
-  competitors?: string;
-  actor?: Creator;
-  caller: Caller;
-};
+const setChannel = mutationPort({
+  key: v.string(),
+  narration: v.optional(narration),
+  style: v.optional(v.union(style, v.null())),
+  compilation: v.optional(v.boolean()),
+  lanes: v.optional(lanesArg),
+  label: v.optional(v.string()),
+  watermark: v.optional(v.union(v.string(), watermarkUpload, v.null())),
+  watermarkLook: v.optional(v.union(watermarkLook, v.null())),
+  trello: v.optional(v.union(trello, v.null())),
+  competitors: v.optional(v.string()),
+  actor: v.optional(creatorFields),
+  caller: callerArg,
+}, async (tx, args) => {
+  needTeacher(args.caller);
+  const row = await channelByKey(tx, args.key);
+  if (row === null) throw fail(`no channel ${args.key}.`);
+  const caller = await withHeldGrants(tx, args.caller);
+  const access = accessOf(caller, row.key as string);
+  if (access === null) throw fail(`no channel ${args.key}.`);
+  if ((args.watermark !== undefined || args.watermarkLook !== undefined) && access !== "full") throw forbidden("Only someone who sees this channel in full sets its watermark: an admin can give it to you at accounts.spheceo.com.");
+  if (typeof args.watermark === "string" && !DRIVE_ID.test(args.watermark)) throw fail("a watermark is its picture's Drive file id.");
+  if (typeof args.watermark === "object" && args.watermark !== null && !SHA256.test(args.watermark.sha256)) throw fail("an uploaded watermark is named by its sha256.");
+  if (args.watermarkLook) {
+    for (const [name, [low, high]] of Object.entries(LOOK_RANGE)) {
+      const value = args.watermarkLook[name as keyof typeof LOOK_RANGE];
+      if (!Number.isFinite(value) || value < low || value > high) throw fail(`a watermark's ${name} is between ${low} and ${high}.`);
+    }
+  }
+  if (args.narration?.kind === "voice" && (args.narration.id.trim() === "" || args.narration.id.length > 100)) throw fail("a voice is its ElevenLabs id.");
+  const given = args.lanes ?? {};
+  for (const lane of LANES) if ((given[lane] ?? "").length > 4000) throw fail(`keep the ${lane} lane's description to 4,000 characters.`);
+  const nextLanes: Lanes = { ...lanesOf(row) };
+  for (const lane of LANES) if (given[lane] !== undefined) nextLanes[lane] = given[lane]!.trim();
+  if (args.label !== undefined && args.label.trim().length > 60) throw fail("keep a label to 60 characters.");
+  if ((args.trello !== undefined || args.competitors !== undefined) && access !== "full") throw forbidden("Only someone who sees this channel in full sets its Trello board and competitors: an admin can give it to you at accounts.spheceo.com.");
+  if (args.trello) {
+    if (!TRELLO_ID.test(args.trello.boardId) || !args.trello.url.startsWith("https://trello.com/b/") || args.trello.name.length > 200) throw fail("a Trello board is its id, its trello.com/b/ link and its name.");
+    if (args.trello.lanes.length > 20 || args.trello.lanes.some((lane) => !TRELLO_ID.test(lane.id) || lane.name.length > 200)) throw fail("a board's lanes are its lists' ids and names.");
+  }
+  if (args.competitors !== undefined && args.competitors.length > 50_000) throw fail("keep the competitors to 50,000 characters.");
+  await tx.patch("channels", row._id, {
+    ...(args.label !== undefined ? { label: args.label.trim() === "" ? undefined : args.label.trim() } : {}),
+    ...(args.narration !== undefined ? { narration: args.narration.kind === "voice" ? { kind: "voice" as const, id: args.narration.id.trim(), name: args.narration.name.slice(0, 200) } : args.narration } : {}),
+    ...(args.style !== undefined ? { style: args.style ?? undefined } : {}),
+    ...(args.compilation !== undefined ? { compilation: args.compilation } : {}),
+    ...(args.watermark !== undefined ? { watermark: typeof args.watermark === "string" ? args.watermark : undefined, watermarkUpload: typeof args.watermark === "object" && args.watermark !== null ? args.watermark : undefined } : {}),
+    ...(args.watermarkLook !== undefined ? { watermarkLook: args.watermarkLook ?? undefined } : {}),
+    ...(args.trello !== undefined ? { trello: args.trello ?? undefined } : {}),
+    ...(args.competitors !== undefined ? { competitors: args.competitors.trim() === "" ? undefined : args.competitors.trim() } : {}),
+    lanes: nextLanes,
+    at: tx.ctx.now(),
+    by: byOf(args.actor),
+  });
+  return (await visible(tx, [(await tx.get("channels", row._id))!], caller))[0] ?? null;
+});
 
-const setChannel: Port = {
-  kind: "mutation",
-  run: (ctx, raw) => {
-    const args = parse<SetArgs>(
-      {
-        key: v.string(),
-        narration: v.optional(narration),
-        style: v.optional(v.union(style, v.null())),
-        compilation: v.optional(v.boolean()),
-        lanes: v.optional(lanesArg),
-        label: v.optional(v.string()),
-        watermark: v.optional(v.union(v.string(), watermarkUpload, v.null())),
-        watermarkLook: v.optional(v.union(watermarkLook, v.null())),
-        trello: v.optional(v.union(trello, v.null())),
-        competitors: v.optional(v.string()),
-        actor: v.optional(creatorFields),
-        caller: callerArg,
-      },
-      raw,
-    );
-    return transact(ctx, async (tx) => {
-      needTeacher(args.caller);
-      const row = await channelByKey(tx, args.key);
-      if (row === null) throw fail(`no channel ${args.key}.`);
-      const caller = await withHeldGrants(tx, args.caller);
-      const access = accessOf(caller, row.key as string);
-      if (access === null) throw fail(`no channel ${args.key}.`);
-      if ((args.watermark !== undefined || args.watermarkLook !== undefined) && access !== "full") throw forbidden("Only someone who sees this channel in full sets its watermark: an admin can give it to you at accounts.spheceo.com.");
-      if (typeof args.watermark === "string" && !DRIVE_ID.test(args.watermark)) throw fail("a watermark is its picture's Drive file id.");
-      if (typeof args.watermark === "object" && args.watermark !== null && !SHA256.test(args.watermark.sha256)) throw fail("an uploaded watermark is named by its sha256.");
-      if (args.watermarkLook) {
-        for (const [name, [low, high]] of Object.entries(LOOK_RANGE)) {
-          const value = args.watermarkLook[name as keyof typeof LOOK_RANGE];
-          if (!Number.isFinite(value) || value < low || value > high) throw fail(`a watermark's ${name} is between ${low} and ${high}.`);
-        }
-      }
-      if (args.narration?.kind === "voice" && (args.narration.id.trim() === "" || args.narration.id.length > 100)) throw fail("a voice is its ElevenLabs id.");
-      const given = args.lanes ?? {};
-      for (const lane of LANES) if ((given[lane] ?? "").length > 4000) throw fail(`keep the ${lane} lane's description to 4,000 characters.`);
-      const nextLanes: Lanes = { ...lanesOf(row) };
-      for (const lane of LANES) if (given[lane] !== undefined) nextLanes[lane] = given[lane]!.trim();
-      if (args.label !== undefined && args.label.trim().length > 60) throw fail("keep a label to 60 characters.");
-      if ((args.trello !== undefined || args.competitors !== undefined) && access !== "full") throw forbidden("Only someone who sees this channel in full sets its Trello board and competitors: an admin can give it to you at accounts.spheceo.com.");
-      if (args.trello) {
-        if (!TRELLO_ID.test(args.trello.boardId) || !args.trello.url.startsWith("https://trello.com/b/") || args.trello.name.length > 200) throw fail("a Trello board is its id, its trello.com/b/ link and its name.");
-        if (args.trello.lanes.length > 20 || args.trello.lanes.some((lane) => !TRELLO_ID.test(lane.id) || lane.name.length > 200)) throw fail("a board's lanes are its lists' ids and names.");
-      }
-      if (args.competitors !== undefined && args.competitors.length > 50_000) throw fail("keep the competitors to 50,000 characters.");
-      await tx.patch("channels", row._id, {
-        ...(args.label !== undefined ? { label: args.label.trim() === "" ? undefined : args.label.trim() } : {}),
-        ...(args.narration !== undefined ? { narration: args.narration.kind === "voice" ? { kind: "voice" as const, id: args.narration.id.trim(), name: args.narration.name.slice(0, 200) } : args.narration } : {}),
-        ...(args.style !== undefined ? { style: args.style ?? undefined } : {}),
-        ...(args.compilation !== undefined ? { compilation: args.compilation } : {}),
-        ...(args.watermark !== undefined ? { watermark: typeof args.watermark === "string" ? args.watermark : undefined, watermarkUpload: typeof args.watermark === "object" && args.watermark !== null ? args.watermark : undefined } : {}),
-        ...(args.watermarkLook !== undefined ? { watermarkLook: args.watermarkLook ?? undefined } : {}),
-        ...(args.trello !== undefined ? { trello: args.trello ?? undefined } : {}),
-        ...(args.competitors !== undefined ? { competitors: args.competitors.trim() === "" ? undefined : args.competitors.trim() } : {}),
-        lanes: nextLanes,
-        at: tx.ctx.now(),
-        by: byOf(args.actor),
-      });
-      return (await visible(tx, [(await tx.get("channels", row._id))!], caller))[0] ?? null;
-    });
-  },
-};
-
-const archiveChannel: Port = {
-  kind: "mutation",
-  run: (ctx, raw) => {
-    const args = parse<{ key: string; archived: boolean; actor?: Creator; caller: Caller }>({ key: v.string(), archived: v.boolean(), actor: v.optional(creatorFields), caller: callerArg }, raw);
-    return transact(ctx, async (tx) => {
-      if (args.archived) needTeacher(args.caller);
-      const row = await channelByKey(tx, args.key);
-      if (row === null) throw fail(`no channel ${args.key}.`);
-      const access = accessOf(await withHeldGrants(tx, args.caller), row.key as string);
-      if (access === null) throw fail(`no channel ${args.key}.`);
-      if (!args.archived && access !== "full") throw forbidden("Only someone who sees this channel in full brings it back: an admin can give it to you at accounts.spheceo.com.");
-      await tx.patch("channels", row._id, { archived: args.archived ? true : undefined, at: tx.ctx.now(), by: byOf(args.actor) });
-      return { key: args.key, archived: args.archived };
-    });
-  },
-};
+const archiveChannel = mutationPort({ key: v.string(), archived: v.boolean(), actor: v.optional(creatorFields), caller: callerArg }, async (tx, args) => {
+  if (args.archived) needTeacher(args.caller);
+  const row = await channelByKey(tx, args.key);
+  if (row === null) throw fail(`no channel ${args.key}.`);
+  const access = accessOf(await withHeldGrants(tx, args.caller), row.key as string);
+  if (access === null) throw fail(`no channel ${args.key}.`);
+  if (!args.archived && access !== "full") throw forbidden("Only someone who sees this channel in full brings it back: an admin can give it to you at accounts.spheceo.com.");
+  await tx.patch("channels", row._id, { archived: args.archived ? true : undefined, at: tx.ctx.now(), by: byOf(args.actor) });
+  return { key: args.key, archived: args.archived };
+});
 
 // ---------------------------------------------------------------- internal: an admin's, never Edit's
 
 /** `scriptChanged` (ports/scripts.ts): what every write to a script's row adds. */
 const scriptChanged = (tx: Tx) => ({ changedAt: tx.ctx.now() });
 
-const rekey: Port = {
-  kind: "mutation",
-  run: (ctx, raw) => {
-    const args = parse<{ from: string }>({ from: v.string() }, raw);
-    return transact(ctx, async (tx) => {
-      const row = await channelByKey(tx, args.from);
-      if (row === null) throw fail(`no channel ${args.from}.`);
-      if (MEANINGLESS.test(row.key as string)) return { from: args.from, to: row.key, already: true };
-      const to = await freshKey(tx);
-      const counts = { library: 0, versions: 0, projects: 0, ideas: 0, thumbnails: 0, scripts: 0, grants: 0 };
-      await tx.patch("channels", row._id, { key: to });
-      const place = `:@${args.from}--`;
-      const moved = (key: string) => key.replace(place, `:@${to}--`);
-      for (const item of await tx.query("editLibrary", { take: 10_000 }))
-        if ((item.key as string).includes(place)) {
-          await tx.patch("editLibrary", item._id, { key: moved(item.key as string) });
-          counts.library++;
-        }
-      for (const version of await tx.query("editLibraryVersions", { take: 50_000 }))
-        if ((version.key as string).includes(place)) {
-          await tx.patch("editLibraryVersions", version._id, { key: moved(version.key as string) });
-          counts.versions++;
-        }
-      const names = (value: unknown) => typeof value === "object" && value !== null && (value as { channel?: unknown }).channel === args.from;
-      const renamed = <T>(value: T): T => ({ ...(value as object), channel: to }) as T;
-      for (const project of await tx.query("editProjects", { take: 10_000 }))
-        if (names(project.summary)) {
-          await tx.patch("editProjects", project._id, { summary: renamed(project.summary) });
-          counts.projects++;
-        }
-      for (const idea of await tx.query("ideas", { take: 10_000 }))
-        if (names(idea.summary) || names(idea.body)) {
-          await tx.patch("ideas", idea._id, { summary: names(idea.summary) ? renamed(idea.summary) : idea.summary, body: names(idea.body) ? renamed(idea.body) : idea.body });
-          counts.ideas++;
-        }
-      for (const thumb of await tx.query("thumbnails", { take: 10_000 }))
-        if (names(thumb.summary) || names(thumb.body)) {
-          await tx.patch("thumbnails", thumb._id, { summary: names(thumb.summary) ? renamed(thumb.summary) : thumb.summary, body: names(thumb.body) ? renamed(thumb.body) : thumb.body });
-          counts.thumbnails++;
-        }
-      for (const script of await tx.query(SCRIPTS_TABLE, { take: 10_000 }))
-        if (names(script.summary)) {
-          await tx.patch(SCRIPTS_TABLE, script._id, { summary: renamed(script.summary), ...scriptChanged(tx) });
-          counts.scripts++;
-        }
-      for (const person of await tx.query("accountPeople", { take: 10_000 })) {
-        const had = person.perms as string[];
-        const perms = had.map((perm) => remapGrant(perm, (key) => key === args.from ? to : undefined));
-        if (perms.some((perm, at) => perm !== had[at])) {
-          await tx.patch("accountPeople", person._id, { perms });
-          counts.grants++;
-        }
-      }
-      return { from: args.from, to, ...counts };
-    });
-  },
-};
+const rekey = mutationPort({ from: v.string() }, async (tx, args) => {
+  const row = await channelByKey(tx, args.from);
+  if (row === null) throw fail(`no channel ${args.from}.`);
+  if (MEANINGLESS.test(row.key as string)) return { from: args.from, to: row.key, already: true };
+  const to = await freshKey(tx);
+  const counts = { library: 0, versions: 0, projects: 0, ideas: 0, thumbnails: 0, scripts: 0, grants: 0 };
+  await tx.patch("channels", row._id, { key: to });
+  const place = `:@${args.from}--`;
+  const moved = (key: string) => key.replace(place, `:@${to}--`);
+  for (const item of await tx.query("editLibrary", { take: 10_000 }))
+    if ((item.key as string).includes(place)) {
+      await tx.patch("editLibrary", item._id, { key: moved(item.key as string) });
+      counts.library++;
+    }
+  for (const version of await tx.query("editLibraryVersions", { take: 50_000 }))
+    if ((version.key as string).includes(place)) {
+      await tx.patch("editLibraryVersions", version._id, { key: moved(version.key as string) });
+      counts.versions++;
+    }
+  const names = (value: unknown) => typeof value === "object" && value !== null && (value as { channel?: unknown }).channel === args.from;
+  const renamed = <T>(value: T): T => ({ ...(value as object), channel: to }) as T;
+  for (const project of await tx.query("editProjects", { take: 10_000 }))
+    if (names(project.summary)) {
+      await tx.patch("editProjects", project._id, { summary: renamed(project.summary) });
+      counts.projects++;
+    }
+  for (const idea of await tx.query("ideas", { take: 10_000 }))
+    if (names(idea.summary) || names(idea.body)) {
+      await tx.patch("ideas", idea._id, { summary: names(idea.summary) ? renamed(idea.summary) : idea.summary, body: names(idea.body) ? renamed(idea.body) : idea.body });
+      counts.ideas++;
+    }
+  for (const thumb of await tx.query("thumbnails", { take: 10_000 }))
+    if (names(thumb.summary) || names(thumb.body)) {
+      await tx.patch("thumbnails", thumb._id, { summary: names(thumb.summary) ? renamed(thumb.summary) : thumb.summary, body: names(thumb.body) ? renamed(thumb.body) : thumb.body });
+      counts.thumbnails++;
+    }
+  for (const script of await tx.query(SCRIPTS_TABLE, { take: 10_000 }))
+    if (names(script.summary)) {
+      await tx.patch(SCRIPTS_TABLE, script._id, { summary: renamed(script.summary), ...scriptChanged(tx) });
+      counts.scripts++;
+    }
+  for (const person of await tx.query("accountPeople", { take: 10_000 })) {
+    const had = person.perms as string[];
+    const perms = had.map((perm) => remapGrant(perm, (key) => key === args.from ? to : undefined));
+    if (perms.some((perm, at) => perm !== had[at])) {
+      await tx.patch("accountPeople", person._id, { perms });
+      counts.grants++;
+    }
+  }
+  return { from: args.from, to, ...counts };
+});
 
-const remapKeys: Port = {
-  kind: "mutation",
-  run: (ctx, raw) => {
-    const args = parse<{ pairs: { from: string; to: string }[]; drop?: boolean; dryRun?: boolean }>({ pairs: v.array(v.object({ from: v.string(), to: v.string() })), drop: v.optional(v.boolean()), dryRun: v.optional(v.boolean()) }, raw);
-    return transact(ctx, async (tx) => {
-      const map = new Map(args.pairs.map((pair) => [pair.from, pair.to]));
-      for (const [from, to] of map) if (!CHANNEL_KEY.test(from) || !CHANNEL_KEY.test(to) || from === to) throw fail(`${from} → ${to} isn't a pair of keys.`);
-      const write = args.dryRun !== true;
-      const counts = { library: 0, versions: 0, projects: 0, ideas: 0, thumbnails: 0, scripts: 0, grants: 0, channels: 0, groups: 0 };
-      const placed = (text: string) => {
-        const found = /^([a-z]+:@)([a-z0-9-]+)(--[a-z]+\/.*)$/s.exec(text) ?? /^()([a-z0-9-]+)(--[a-z]+)$/.exec(text);
-        const to = found === null ? undefined : map.get(found[2]!);
-        return found === null || to === undefined ? text : `${found[1]}${to}${found[3]}`;
-      };
-      const items = await tx.query("editLibrary", { take: 10_000 });
-      const taken = new Set(items.map((item) => item.key as string));
-      for (const item of items) {
-        const key = placed(item.key as string);
-        const had = item.niches as string[] | undefined;
-        const niches = had?.map(placed);
-        if (key === item.key && (niches ?? []).every((one, at) => one === had![at])) continue;
-        if (key !== item.key && taken.has(key)) throw fail(`${key} is in the library already: nothing was moved.`);
-        if (write) await tx.patch("editLibrary", item._id, { key, ...(niches !== undefined ? { niches } : {}) });
-        counts.library++;
-      }
-      for (const version of await tx.query("editLibraryVersions", { take: 50_000 })) {
-        const key = placed(version.key as string);
-        const had = version.from as { key: string; n: number } | undefined;
-        const from = had === undefined ? undefined : { ...had, key: placed(had.key) };
-        if (key === version.key && from?.key === had?.key) continue;
-        if (write) await tx.patch("editLibraryVersions", version._id, { key, ...(from !== undefined ? { from } : {}) });
-        counts.versions++;
-      }
-      const moved = (value: unknown) => {
-        const channel = typeof value === "object" && value !== null ? (value as { channel?: unknown }).channel : undefined;
-        return typeof channel === "string" ? map.get(channel) : undefined;
-      };
-      const renamed = <T>(value: T): T => {
-        const to = moved(value);
-        return to === undefined ? value : ({ ...(value as object), channel: to } as T);
-      };
-      for (const project of await tx.query("editProjects", { take: 10_000 }))
-        if (moved(project.summary) !== undefined) {
-          if (write) await tx.patch("editProjects", project._id, { summary: renamed(project.summary) });
-          counts.projects++;
-        }
-      for (const idea of await tx.query("ideas", { take: 10_000 }))
-        if (moved(idea.summary) !== undefined || moved(idea.body) !== undefined) {
-          if (write) await tx.patch("ideas", idea._id, { summary: renamed(idea.summary), body: renamed(idea.body) });
-          counts.ideas++;
-        }
-      for (const thumb of await tx.query("thumbnails", { take: 10_000 }))
-        if (moved(thumb.summary) !== undefined || moved(thumb.body) !== undefined) {
-          if (write) await tx.patch("thumbnails", thumb._id, { summary: renamed(thumb.summary), body: renamed(thumb.body) });
-          counts.thumbnails++;
-        }
-      for (const script of await tx.query(SCRIPTS_TABLE, { take: 10_000 }))
-        if (moved(script.summary) !== undefined) {
-          if (write) await tx.patch(SCRIPTS_TABLE, script._id, { summary: renamed(script.summary), ...scriptChanged(tx) });
-          counts.scripts++;
-        }
-      for (const person of await tx.query("accountPeople", { take: 10_000 })) {
-        const had = person.perms as string[];
-        const perms = had.map((perm) => remapGrant(perm, (key) => map.get(key)));
-        if (perms.some((perm, at) => perm !== had[at])) {
-          if (write) await tx.patch("accountPeople", person._id, { perms });
-          counts.grants++;
-        }
-      }
-      if (args.drop === true) {
-        for (const row of await tx.query("channels", { take: LIMIT })) {
-          if (write) await tx.delete("channels", row._id);
-          counts.channels++;
-        }
-        for (const row of await tx.query("channelGroups", { take: LIMIT })) {
-          if (write) await tx.delete("channelGroups", row._id);
-          counts.groups++;
-        }
-      }
-      return { dryRun: !write, ...counts };
-    });
-  },
-};
+const remapKeys = mutationPort({ pairs: v.array(v.object({ from: v.string(), to: v.string() })), drop: v.optional(v.boolean()), dryRun: v.optional(v.boolean()) }, async (tx, args) => {
+  const map = new Map(args.pairs.map((pair) => [pair.from, pair.to]));
+  for (const [from, to] of map) if (!CHANNEL_KEY.test(from) || !CHANNEL_KEY.test(to) || from === to) throw fail(`${from} → ${to} isn't a pair of keys.`);
+  const write = args.dryRun !== true;
+  const counts = { library: 0, versions: 0, projects: 0, ideas: 0, thumbnails: 0, scripts: 0, grants: 0, channels: 0, groups: 0 };
+  const placed = (text: string) => {
+    const found = /^([a-z]+:@)([a-z0-9-]+)(--[a-z]+\/.*)$/s.exec(text) ?? /^()([a-z0-9-]+)(--[a-z]+)$/.exec(text);
+    const to = found === null ? undefined : map.get(found[2]!);
+    return found === null || to === undefined ? text : `${found[1]}${to}${found[3]}`;
+  };
+  const items = await tx.query("editLibrary", { take: 10_000 });
+  const taken = new Set(items.map((item) => item.key as string));
+  for (const item of items) {
+    const key = placed(item.key as string);
+    const had = item.niches as string[] | undefined;
+    const niches = had?.map(placed);
+    if (key === item.key && (niches ?? []).every((one, at) => one === had![at])) continue;
+    if (key !== item.key && taken.has(key)) throw fail(`${key} is in the library already: nothing was moved.`);
+    if (write) await tx.patch("editLibrary", item._id, { key, ...(niches !== undefined ? { niches } : {}) });
+    counts.library++;
+  }
+  for (const version of await tx.query("editLibraryVersions", { take: 50_000 })) {
+    const key = placed(version.key as string);
+    const had = version.from as { key: string; n: number } | undefined;
+    const from = had === undefined ? undefined : { ...had, key: placed(had.key) };
+    if (key === version.key && from?.key === had?.key) continue;
+    if (write) await tx.patch("editLibraryVersions", version._id, { key, ...(from !== undefined ? { from } : {}) });
+    counts.versions++;
+  }
+  const moved = (value: unknown) => {
+    const channel = typeof value === "object" && value !== null ? (value as { channel?: unknown }).channel : undefined;
+    return typeof channel === "string" ? map.get(channel) : undefined;
+  };
+  const renamed = <T>(value: T): T => {
+    const to = moved(value);
+    return to === undefined ? value : ({ ...(value as object), channel: to } as T);
+  };
+  for (const project of await tx.query("editProjects", { take: 10_000 }))
+    if (moved(project.summary) !== undefined) {
+      if (write) await tx.patch("editProjects", project._id, { summary: renamed(project.summary) });
+      counts.projects++;
+    }
+  for (const idea of await tx.query("ideas", { take: 10_000 }))
+    if (moved(idea.summary) !== undefined || moved(idea.body) !== undefined) {
+      if (write) await tx.patch("ideas", idea._id, { summary: renamed(idea.summary), body: renamed(idea.body) });
+      counts.ideas++;
+    }
+  for (const thumb of await tx.query("thumbnails", { take: 10_000 }))
+    if (moved(thumb.summary) !== undefined || moved(thumb.body) !== undefined) {
+      if (write) await tx.patch("thumbnails", thumb._id, { summary: renamed(thumb.summary), body: renamed(thumb.body) });
+      counts.thumbnails++;
+    }
+  for (const script of await tx.query(SCRIPTS_TABLE, { take: 10_000 }))
+    if (moved(script.summary) !== undefined) {
+      if (write) await tx.patch(SCRIPTS_TABLE, script._id, { summary: renamed(script.summary), ...scriptChanged(tx) });
+      counts.scripts++;
+    }
+  for (const person of await tx.query("accountPeople", { take: 10_000 })) {
+    const had = person.perms as string[];
+    const perms = had.map((perm) => remapGrant(perm, (key) => map.get(key)));
+    if (perms.some((perm, at) => perm !== had[at])) {
+      if (write) await tx.patch("accountPeople", person._id, { perms });
+      counts.grants++;
+    }
+  }
+  if (args.drop === true) {
+    for (const row of await tx.query("channels", { take: LIMIT })) {
+      if (write) await tx.delete("channels", row._id);
+      counts.channels++;
+    }
+    for (const row of await tx.query("channelGroups", { take: LIMIT })) {
+      if (write) await tx.delete("channelGroups", row._id);
+      counts.groups++;
+    }
+  }
+  return { dryRun: !write, ...counts };
+});
 
 export const channelPorts: [string, Port][] = [
   ["channels:listChannels", listChannels],

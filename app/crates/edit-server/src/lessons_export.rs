@@ -114,6 +114,25 @@ fn in_use(taught: &Value, field: &str) -> Vec<Value> {
         .collect()
 }
 
+/// Refuses lessons whose words couldn't be read just now (`taught_to` gives those without a text): the zip would
+/// hold an empty one that reads as whole.
+fn all_read(title: &str, lessons: &[Value]) -> Result<(), ApiError> {
+    let unread: Vec<&str> = lessons
+        .iter()
+        .filter(|one| one.string("text").is_none())
+        .map(|one| one.text("name"))
+        .collect();
+    if unread.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError::gateway(
+        format!(
+            "{title}'s lessons couldn't all be read from the cloud just now ({}): export them again in a moment",
+            unread.join(", ")
+        ),
+    ))
+}
+
 struct Channel {
     slug: String,
     title: String,
@@ -539,6 +558,7 @@ async fn export(app: &Arc<App>, keys: Option<Vec<String>>) -> ApiResult<Value> {
             name.push_str("-2");
         }
         let (lessons, effects) = (in_use(&taught, "lessons"), in_use(&taught, "effects"));
+        all_read(&title, &lessons)?;
         for one in &effects {
             homes
                 .entry(one.text("key").to_owned())
@@ -690,6 +710,15 @@ mod tests {
                 against: None,
             }],
         }
+    }
+
+    #[test]
+    fn a_lesson_that_could_not_be_read_fails_the_export() {
+        let mut lessons = channel().lessons;
+        assert!(all_read("Sam's Bodycam", &lessons).is_ok());
+        lessons[1]["text"] = Value::Null;
+        let error = all_read("Sam's Bodycam", &lessons).unwrap_err();
+        assert!(error.message.contains("(maps)"), "{}", error.message);
     }
 
     #[test]

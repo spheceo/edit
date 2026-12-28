@@ -10,7 +10,8 @@
 //!   case at Max (Dec 18) thought 128k tokens twice, ~17 min each, wrote nothing and met `TURN_TIME`, and its steps
 //!   build after it the same.
 //! - A failure is said plainly (`explain`). Each ends with the answer, the job's stop, or `TURN_TIME`.
-//! - A long case's transcript is taken whole: past ~120k tokens the window Claude Code compacts at grows with it.
+//! - A long case's transcript is taken whole: past ~120k tokens the window Claude Code compacts at grows with it (one
+//!   longer than Claude's own window is read in parts first, long.rs).
 //! - Each model attempt logs its script, stage, queue and run times, calls, cache usage and API price.
 
 use crate::fields::{Fields as _, WriteFields as _};
@@ -25,6 +26,12 @@ use crate::agent::plan;
 use crate::files::now_ms;
 use crate::mcp::scoped::Server;
 use crate::{claude, diag, App};
+
+/// What `text` comes to in Claude's tokens, a little over: a transcript, with its ids and times, runs 2.3 to 2.7
+/// characters to the token (2,641,327 made 1,105,590).
+pub fn tokens(text: &str) -> usize {
+    text.chars().count() * 4 / 9
+}
 
 /// Waits before another try.
 const AGAIN: [Duration; 2] = [Duration::from_secs(20), Duration::from_secs(60)];
@@ -382,13 +389,13 @@ async fn ask_now(
         options.include_partial_messages = true;
         options.mcp_servers.put("script", json!({"type": "http", "url": format!("http://127.0.0.1:{}/mcp/{}/{token}", app.port(), server.path())}));
     }
-    // About 3.5 characters a token, 150k for the work past the prompt.
-    let tokens = (turn.system.chars().count() + turn.prompt.chars().count()) as u64 * 2 / 7;
+    // 150k for the work past the prompt, more past a long one: compacted, its transcript would be gone.
+    let tokens = (tokens(&turn.system) + tokens(&turn.prompt)) as u64;
     if tokens >= 120_000 {
         options.set_env(
             "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
             claude::FULL_COMPACT_WINDOW
-                .min(tokens + 150_000)
+                .min(tokens + 150_000.max(tokens / 2))
                 .to_string(),
         );
     }

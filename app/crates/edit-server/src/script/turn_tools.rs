@@ -16,7 +16,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
-use super::{fixing, reviews, store, styles};
+use super::{fixing, long, reviews, store, styles};
 use crate::lanes::{self, Place};
 use crate::mcp::registry;
 use crate::mcp::scoped::{self, Call, ToolFuture};
@@ -51,6 +51,8 @@ pub struct Session {
     /// Whether the notes it took were settled on the review.
     settled: AtomicBool,
     read: Mutex<Option<Read>>,
+    /// The evidence isn't the whole transcript (long.rs): the rest is read with `read_transcript`.
+    long: bool,
     /// Whether a tool changed something: the turn isn't asked again from the start.
     touched: Arc<AtomicBool>,
 }
@@ -66,6 +68,7 @@ impl Session {
             pulled: Mutex::new(Vec::new()),
             settled: AtomicBool::new(false),
             read: Mutex::new(None),
+            long: long::too_long(script),
             touched: Arc::default(),
         }
     }
@@ -147,6 +150,9 @@ impl scoped::Session for Session {
             tools.extend(lanes::tools_for("script"));
             tools.push(tool("use_style", "Which of this channel's script styles this script is written in, from now on: style is its name as the instructions list it, or \"default\" for the channel's default. default: true also makes it the channel's default (what a script is written in when none is named), when the producer asks for that. Answers with the style's guide and examples.", &json!({ "style": text, "default": { "type": "boolean" }, "reason": { "type": "string", "description": "What the producer said, quoted" } }), &["style"]));
         }
+        if self.long {
+            tools.push(long::tool());
+        }
         tools
     }
 
@@ -179,6 +185,10 @@ async fn call(
             } else {
                 pull_feedback(app, session).await?
             }
+        }
+        long::TOOL if session.long => {
+            let (dir, args) = (session.dir()?, args.clone());
+            crate::routes::blocking(move || long::read(&store::read(&dir)?, &args)).await??
         }
         "find_images" => return find_images(app, session, args).await,
         "use_style" => {

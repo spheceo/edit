@@ -1136,12 +1136,19 @@ pub async fn box_stills(
         };
         let drawn = match input {
             Ok(input) => {
-                let argv: Vec<String> = vec![
+                let mut argv: Vec<String> = vec![
                     crate::config::tool("ffmpeg").to_string_lossy().into_owned(),
                     "-v".into(),
                     "error".into(),
                     "-nostdin".into(),
                     "-y".into(),
+                ];
+                argv.extend(
+                    edit_engine::util::url_args(Path::new(&input))
+                        .iter()
+                        .map(|one| (*one).to_owned()),
+                );
+                argv.extend([
                     "-ss".into(),
                     fixed(ms / 1000.0, 3),
                     "-i".into(),
@@ -1153,7 +1160,7 @@ pub async fn box_stills(
                     "-q:v".into(),
                     "3".into(),
                     dest.to_string_lossy().into_owned(),
-                ];
+                ]);
                 let folder = folder.clone();
                 crate::blocking(move || {
                     std::fs::create_dir_all(&folder).or_message()?;

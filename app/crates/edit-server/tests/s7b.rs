@@ -30,6 +30,7 @@ use axum::{Json, Router};
 use common::{Client, Home, HOST};
 use edit_core::ScriptBlock;
 use edit_server::cloud::SCRIPT_KEYS;
+use edit_server::script::long::{Limits, LIMITS};
 use edit_server::skills::{use_for_tests, Skill};
 use edit_server::App;
 use serde_json::{json, Value};
@@ -1256,6 +1257,167 @@ async fn a_short_follow_up_keeps_legacy_feedback_and_a_long_transcript() {
     let chat = read_json(&dir.join("chat.json"));
     assert_eq!(chat[0]["role"], "producer");
     assert_eq!(chat[1]["role"], "editor");
+}
+
+/// Claude's window shrunk for a test, put back as it ends.
+struct SmallClaude(Limits);
+
+impl SmallClaude {
+    fn now() -> Self {
+        let small = Limits {
+            whole: 6_000,
+            part: 3_000,
+            kept: 2_000,
+        };
+        Self(std::mem::replace(&mut *LIMITS.lock(), small))
+    }
+}
+
+impl Drop for SmallClaude {
+    fn drop(&mut self) {
+        *LIMITS.lock() = self.0;
+    }
+}
+
+/// JJ's 64 hours (Dec 27), refused whole: read in parts first, the script written from what they kept, the rest a tool
+/// away. A part that fails leaves the others read for the next build, and a revision reads nothing again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transcript_too_long_for_claude_is_read_in_parts_and_built_from_them() {
+    let _turn = SERIAL.lock().await;
+    if !python() || !media_tools() {
+        return;
+    }
+    let _sizes = SmallClaude::now();
+    let home = Home::new();
+    let (relay, _world) = mock().await;
+    let edit = Edit::start(&home, &relay).await;
+    let mut script = footage_script(SCRIPT, "Jane Doe Interview");
+    let words: Vec<Value> = (0..1_500)
+        .map(|i| {
+            let at = i as u64 * 1_000;
+            let text = match i {
+                1_400 => "Trooper".to_owned(),
+                _ if i % 5 == 4 => format!("said{i}."),
+                _ => format!("said{i}"),
+            };
+            let speaker = if i / 10 % 2 == 0 { "Detective" } else { "Jane" };
+            word(i, &text, at, at + 900, speaker)
+        })
+        .collect();
+    script["words"] = json!(words);
+    script["durationMs"] = json!(1_500_000);
+    let dir = put_script(&edit.app, &script, true);
+
+    let kept = |part: usize, first: usize| {
+        json!({
+            "when": format!("YOUR PART: {part} of "), "answer": "", "calls": [],
+            "structured": { "summary": format!("Part {part}'s map."), "stretches": [
+                { "firstWordId": format!("w{first}"), "lastWordId": format!("w{}", first + 9), "worth": 3 },
+            ] },
+        })
+    };
+    let path = format!("/api/script/scripts/{SCRIPT}/build");
+    let build = || edit.send(Method::POST, &path, Some(json!({})));
+    let part_prompts = || {
+        edit.prompts()
+            .iter()
+            .filter(|entry| entry["prompt"].as_str().unwrap().contains("YOUR PART: "))
+            .count()
+    };
+
+    // The second part's reader answers with nothing, twice: the build stops, the others' parts kept.
+    let silent = json!({ "when": "YOUR PART: 2 of ", "answer": "Nothing.", "calls": [] });
+    edit.phases(&json!([
+        kept(1, 100),
+        silent,
+        kept(3, 1_100),
+        kept(4, 1_200)
+    ]));
+    assert_eq!(build().await.0, 200);
+    let job = edit.job_ended(SCRIPT).await;
+    assert!(
+        job["error"].as_str().unwrap().contains("expected shape"),
+        "{job}"
+    );
+    let first = part_prompts();
+    let read = read_json(&dir.join("long-read.json"));
+    assert_eq!(read["whole"], false);
+    let count = read["parts"].as_array().unwrap().len() + 1;
+    assert_eq!(first, count + 1);
+
+    edit.phases(&json!([
+        kept(2, 700),
+        { "when": "YOUR PHASE: THE OUTLINE", "answer": "Outlined.", "calls": [
+            ["read_transcript", { "find": "trooper" }],
+            ["read_transcript", { "from": "w1400", "to": "w1404" }],
+            ["set_outline", {
+                "opening": "one-run",
+                "report": "One cut-in before the interview.",
+                "sections": [{ "title": "Opening", "plan": "Her answer, w100 to w109.", "seconds": 10 }],
+            }],
+        ] },
+        { "when": "YOUR PHASE: SECTION 1 OF 1", "answer": "Written.", "calls": [
+            ["add_section", { "items": [
+                { "kind": "clip", "firstWordId": "w100", "lastWordId": "w104" },
+                { "kind": "cut-in", "narration": "She came in on a Monday." },
+                { "kind": "clip", "firstWordId": "w100", "lastWordId": "w109" },
+                { "kind": "clip", "firstWordId": "w1400", "lastWordId": "w1404" },
+                { "kind": "cut-in", "narration": "Her answer never changed." },
+            ] }],
+            ["finish_section", {}],
+        ] },
+        { "when": "YOUR PHASE: THE FINISH", "answer": "Finished.", "calls": [
+            ["finish", { "report": "One cut-in before the interview.", "blockers": [] }],
+        ] },
+        { "when": "fresh eyes", "answer": "", "calls": [], "structured": { "answer": "Nothing to fix.", "edits": [], "blockers": [] } },
+        { "when": "The producer asks: Do so", "answer": "", "calls": [["read_transcript", { "from": "w700", "to": "w704" }]],
+          "structured": { "answer": "It stands.", "edits": [] } },
+    ]));
+    assert_eq!(build().await.0, 200);
+    let job = edit.job_ended(SCRIPT).await;
+    assert!(job["error"].is_null(), "{job}");
+    assert_eq!(part_prompts(), first + 1, "only the missing part is read");
+    assert_eq!(read_json(&dir.join("long-read.json"))["whole"], true);
+
+    let prompts = edit.prompts();
+    let outline = prompts
+        .iter()
+        .find(|entry| entry["prompt"].as_str().unwrap().contains("THE OUTLINE"))
+        .unwrap()["system"]
+        .as_str()
+        .unwrap();
+    assert!(outline.contains("Part 2's map.") && outline.contains("said705"));
+    assert!(outline.contains("left out …]") && !outline.contains("said800"));
+    let fresh = prompts
+        .iter()
+        .filter_map(|entry| entry["prompt"].as_str())
+        .find(|prompt| prompt.contains("with fresh eyes"))
+        .unwrap();
+    assert!(fresh.contains("Part 2's map.") && !fresh.contains("read_transcript"));
+    // The script's own clip, which no reader kept.
+    assert!(fresh.contains("Trooper"));
+
+    let (status, started) = edit
+        .send(
+            Method::POST,
+            &format!("/api/script/scripts/{SCRIPT}/revise"),
+            Some(json!({"request":"Do so"})),
+        )
+        .await;
+    assert_eq!(status, 200, "{started}");
+    let job = edit.job_ended(SCRIPT).await;
+    assert!(job["error"].is_null(), "{job}");
+    assert_eq!(part_prompts(), first + 1, "a revision reads nothing again");
+    let reads: Vec<Value> = edit
+        .log()
+        .into_iter()
+        .filter(|entry| entry["mcp"] == "read_transcript")
+        .collect();
+    assert_eq!(reads.len(), 3, "{reads:?}");
+    assert!(reads.iter().all(|read| read["error"] == false), "{reads:?}");
+    assert!(reads[0]["text"].as_str().unwrap().contains("at w1400"));
+    assert!(reads[1]["text"].as_str().unwrap().contains("said1404."));
+    assert!(reads[2]["text"].as_str().unwrap().contains("said704."));
 }
 
 /// JJ's 19-hour case at Max (Dec 18): the outline's thinking met the output limit and Claude Code thought on until the

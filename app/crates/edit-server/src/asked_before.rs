@@ -34,7 +34,7 @@ use serde_json::{json, Value};
 use crate::agent_library as library;
 use crate::http::error::{failed, ApiError, ApiResult};
 use crate::skills;
-use crate::teaching::DraftLesson;
+use crate::teaching::{DraftLesson, DRAFT_LANES};
 use crate::teaching_read::{day, try_read_draft};
 use crate::{diag, App};
 
@@ -66,11 +66,18 @@ pub(crate) struct Asked {
     pub against: Option<String>,
 }
 
-/// What's read at once: each channel's asks, and the lessons of theirs the team put away (name and words).
+/// What's read at once: each channel's asks, and the lessons of theirs the team put away.
 #[derive(Default)]
 pub(crate) struct Known {
     asks: ByChannel,
-    away: Vec<(String, String)>,
+    away: Vec<Away>,
+}
+
+/// A lesson the team put away.
+struct Away {
+    lane: String,
+    name: String,
+    text: String,
 }
 
 pub(crate) type ByChannel = HashMap<String, Vec<Asked>>;
@@ -219,20 +226,22 @@ fn short(text: &str, most: usize) -> String {
 }
 
 /// What `draft_teaching` adds to its answer; "" when nothing like it was asked for before.
-fn said_of(drafted: &[DraftLesson], others: &[&Asked], away: &[(String, String)]) -> String {
+fn said_of(drafted: &[DraftLesson], others: &[&Asked], away: &[Away]) -> String {
     let gone: Vec<String> = drafted
         .iter()
         .flat_map(|lesson| {
             let mine = about(&lesson.name, &lesson.text, "");
             away.iter()
-                .filter(move |(name, text)| {
-                    likeness(&mine, &about(name, text, ""), &|_| 1.0) >= PUT_AWAY
+                .filter(move |one| {
+                    one.lane == lesson.lane
+                        && likeness(&mine, &about(&one.name, &one.text, ""), &|_| 1.0) >= PUT_AWAY
                 })
-                .map(|(name, text)| {
+                .map(|one| {
                     format!(
-                        "- {}: like {name}, put away: {}",
+                        "- {}: like {}, put away: {}",
                         lesson.name,
-                        short(text, 220)
+                        one.name,
+                        short(&one.text, 220)
                     )
                 })
         })
@@ -287,25 +296,31 @@ fn together(app: &App, channel: &str) -> Vec<String> {
     all
 }
 
-/// The lessons of the channels and their group that the team put away. None when they can't be read: that only leaves
+/// The lessons of the channels and their group that the team put away, of every kind of work. None when they can't be read: that only leaves
 /// a repeat unmarked.
-async fn put_away(app: &App, channels: &[String]) -> Vec<(String, String)> {
-    let mut places = Vec::new();
-    for channel in channels {
-        for place in skills::places_of(channel, "edit") {
-            crate::push_unique(&mut places, place);
-        }
-    }
+async fn put_away(app: &App, channels: &[String]) -> Vec<Away> {
+    let places: HashSet<String> = channels
+        .iter()
+        .flat_map(|channel| {
+            DRAFT_LANES
+                .iter()
+                .flat_map(move |lane| skills::places_of(channel, lane))
+        })
+        .collect();
     let items = library::list(app, "skill", true).await.unwrap_or_default();
-    let away = items.into_iter().filter(|one| {
-        one.archived
-            && library::own_place_of(&one.key)
-                .is_some_and(|place| places.iter().any(|known| known == place))
+    let away = items.into_iter().filter_map(|one| {
+        let place = library::own_place_of(&one.key).filter(|place| places.contains(*place))?;
+        let (_, lane) = crate::channels::lane_of(place)?;
+        one.archived.then_some((lane, one))
     });
     stream::iter(away)
-        .map(|one| async move {
+        .map(|(lane, one)| async move {
             let version = skills::current(app, &one).await.ok()??;
-            Some((one.name, version.text?))
+            Some(Away {
+                lane,
+                name: one.name,
+                text: version.text?,
+            })
         })
         .buffer_unordered(AT_ONCE)
         .filter_map(|one| async { one })
@@ -625,18 +640,28 @@ mod tests {
             "Put a riser before each cut-in.",
             "a riser here",
         );
-        let away = [
-            (
-                "riser-before-cut-ins".to_owned(),
-                "A riser before every cut-in.".to_owned(),
-            ),
-            (
-                "outro-music".to_owned(),
-                "Sad pads in the outro.".to_owned(),
-            ),
+        let away = |lane: &str, name: &str, text: &str| Away {
+            lane: lane.to_owned(),
+            name: name.to_owned(),
+            text: text.to_owned(),
+        };
+        let riser = "A riser before every cut-in.";
+        let all = [
+            away("edit", "riser-before-cut-ins", riser),
+            away("script", "script-riser-cut-ins", riser),
+            away("edit", "outro-music", "Sad pads in the outro."),
         ];
-        let said = said_of(&[lesson], &[], &away);
+        let said = said_of(std::slice::from_ref(&lesson), &[], &all);
         assert!(said.contains("PUT AWAY") && said.contains("riser-before-cut-ins"));
         assert!(!said.contains("outro-music"), "{said}");
+        // Each kind of work's drafts are held against its own.
+        assert!(!said.contains("script-riser-cut-ins"), "{said}");
+        let script = DraftLesson {
+            lane: "script".to_owned(),
+            ..lesson
+        };
+        let said = said_of(&[script], &[], &all);
+        assert!(said.contains("like script-riser-cut-ins"), "{said}");
+        assert!(!said.contains("like riser-before-cut-ins"), "{said}");
     }
 }

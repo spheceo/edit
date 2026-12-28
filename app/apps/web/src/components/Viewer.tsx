@@ -29,7 +29,7 @@ import { toggleTimeline, useTimelineShown } from "../lib/timelineShown";
 import { EffectLayer } from "./EffectLayer";
 import { VideoComments } from "./VideoComments";
 import { ProblemView } from "./ProblemView";
-import { WaitingFiles } from "./WaitingFiles";
+import { FailedImport, WaitingFiles } from "./WaitingFiles";
 import { cx, IconButton } from "./ui";
 import { rate } from "../lib/types";
 
@@ -355,7 +355,11 @@ export function Viewer() {
               <span className="h-1 w-56 overflow-hidden rounded-full bg-white/10">
                 <span className={cx("block h-full rounded-full transition-[width] duration-500", job?.state === "failed" ? "bg-danger" : "bg-white/70")} style={{ width: `${Math.max(2, Math.round(importing.fraction * 100))}%` }} />
               </span>
-              <span className="text-[11px] text-faint tabular">{Math.round(importing.fraction * 100)}% · the edit appears here as soon as it’s laid out</span>
+              {job?.state === "failed" && project ? (
+                <FailedImport project={project} />
+              ) : (
+                <span className="text-[11px] text-faint tabular">{Math.round(importing.fraction * 100)}% · the edit appears here as soon as it’s laid out</span>
+              )}
             </div>
           )}
           {!error && empty && importing === null && !benchShown && (

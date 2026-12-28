@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { api } from "../lib/api";
 import type { Project, ScriptJob } from "../lib/types";
-import { WaitingFiles } from "./WaitingFiles";
+import { FailedImport, WaitingFiles } from "./WaitingFiles";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -48,5 +48,16 @@ describe("an import waiting on the person", () => {
     const answer = vi.spyOn(api, "answerFootage").mockResolvedValue({ job: { ...job, state: "placing" } } as never);
     await act(async () => [...document.querySelectorAll("button")].find((button) => button.textContent?.trim() === "Make the edit with its parts black")!.click());
     expect(answer).toHaveBeenCalledWith("p1", "b", { skip: true });
+  });
+});
+
+// Dec 27, JJ: "Couldn't finish the import" at 85% over an empty edit, with nothing to press.
+describe("an import that stopped for good", () => {
+  it("carries on at a press", async () => {
+    mount(<FailedImport project={project} />);
+    expect(buttons()).toEqual(["Try again"]);
+    const resume = vi.spyOn(api, "resumeScript").mockResolvedValue({ job: { state: "downloading", files: [] } } as never);
+    await act(async () => document.querySelector("button")!.click());
+    expect(resume).toHaveBeenCalledWith("p1");
   });
 });

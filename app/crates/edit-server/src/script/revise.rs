@@ -23,6 +23,7 @@ use super::asking::{self, Turn};
 use super::audit::{self, Format};
 use super::blocks::{edit_note, note_anchor, stamp as clock};
 use super::jobs::Job;
+use super::long::Reading;
 use super::plan::{self, intro_range, word_at, CUT_IN_MS};
 use super::tidy::{self, part_at, Clip, Word};
 use super::turn_tools::{self, TOOLS_NOTE};
@@ -72,6 +73,8 @@ pub struct Ask<'a> {
     pub chat: &'a str,
     pub research: Option<&'a Value>,
     pub names: &'a [String],
+    /// A transcript too long to give whole, as read in parts (long.rs).
+    pub reading: Option<&'a Reading>,
     pub peaks: &'a [f32],
     /// Writes rewrites of saved narration straight in.
     pub direct: bool,
@@ -1213,7 +1216,13 @@ pub async fn revise(
         lanes::refresh(app).await;
     }
     let system = system_prompt(app, script, ask.tools.is_some());
-    let evidence = plan::evidence(script, ask.research, ask.names);
+    let evidence = plan::evidence(
+        script,
+        ask.research,
+        ask.names,
+        ask.reading,
+        ask.tools.is_some(),
+    );
     let earlier = match ask.chat.trim() {
         "" => String::new(),
         _ => format!("THE CONVERSATION SO FAR\n{}\n\n", ask.chat),

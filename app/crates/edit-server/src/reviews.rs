@@ -3152,10 +3152,7 @@ fn limit_review(project: &mut Project, clips: &mut Value, end: i64) {
     }
 }
 
-fn transcript(
-    project: &Project,
-    heard: &HashMap<String, crate::transcribe::Transcript>,
-) -> Option<Vec<u8>> {
+fn transcript(project: &Project, heard: &crate::checks::speech::Heard) -> Option<Vec<u8>> {
     let fps = project.fps();
     let mut words = Vec::new();
     for clip in &project.clips {
@@ -3243,7 +3240,7 @@ async fn describe(
     if out.child("review").get("audio").is_some() {
         let (reader, edit) = (Arc::clone(app), project.clone());
         let words = crate::spawn_blocking(move || {
-            let heard = crate::word_cuts::cached_transcripts(&reader, &edit, false);
+            let heard = crate::checks::heard(&reader, &edit);
             transcript(&edit, &heard)
         })
         .await
@@ -4804,7 +4801,8 @@ mod tests {
         heard
             .words
             .push(crate::transcribe::Word::new("after", 11.9, 12.1));
-        let bytes = transcript(&project, &HashMap::from([("m".into(), heard)])).expect("kept");
+        let bytes =
+            transcript(&project, &HashMap::from([("m".into(), Arc::new(heard))])).expect("kept");
         assert_eq!(
             serde_json::from_slice::<Value>(&bytes).expect("words"),
             json!({"words":[{"t":"yes","s":1250,"e":1500,"who":"Witness"}]})
@@ -4830,7 +4828,7 @@ mod tests {
         let mut clips = json!([["intro", 0, 45], ["crossing", 45, 30], ["later", 60, 60]]);
         limit_review(&mut project, &mut clips, 60);
         assert_eq!(clips, json!([["intro", 0, 45], ["crossing", 45, 15]]));
-        let heard = HashMap::from([("m".into(), heard)]);
+        let heard = HashMap::from([("m".into(), Arc::new(heard))]);
         let bytes = transcript(&project, &heard).expect("kept");
         assert_eq!(
             serde_json::from_slice::<Value>(&bytes).expect("words"),

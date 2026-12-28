@@ -25,16 +25,11 @@ pub type Heard = HashMap<String, Arc<Transcript>>;
 
 /// How long before its words a subtitle comes up (ms).
 const LEAD_MS: f64 = 250.0;
-/// Longer than this, a word's times are the transcriber's mistake.
-const LONGEST_WORD: f64 = 2.0;
-/// A gap between the narrator's words that ends a phrase.
-const PHRASE_PAUSE: f64 = 0.6;
 /// Room between the footage's voice and the narration at a cut-in's either end.
 const ROOM_SECONDS: f64 = 0.25;
 /// Seconds of nothing said inside a teaser that's dead air: between two words, and at a clip's ends.
 const DEAD_BETWEEN: f64 = 0.9;
 const DEAD_AT_END: f64 = 0.7;
-const EXTEND: &str = "extend_clip (no arguments fixes every one: the word plays to its end and the rest of the timeline moves on)";
 
 /// Words too common to tie a quote to the moment it's spoken.
 const COMMON: [&str; 68] = [
@@ -120,7 +115,6 @@ const FILLER: [&str; 17] = [
 
 pattern!(SPOKEN_LINE, r"^(Caption|Subtitle)");
 pattern!(FOLLOWS_SPEECH, r"^(Subtitle|Caption|Countdown|Film look)");
-pattern!(SENTENCE_END, r#"[.?!…]["”’')\]]*$"#);
 pattern!(
     ARREST,
     r"(?i)\b(you'?re|you are) (now )?under arrest\b|\bunder arrest\b|\bcuff (you|her|him)\b|\bhands behind your back\b"
@@ -236,8 +230,7 @@ pub fn issues(view: &View, heard: &Heard, teasers: &[(i64, i64)], arrest: bool) 
     issues.extend(text_not_said(view, heard));
     issues.extend(text_late(view, &all));
     issues.extend(unsubtitled(view, heard));
-    issues.extend(cut_mid_word(view, heard));
-    issues.extend(narration_cut_off(view, heard));
+    issues.extend(crate::word_cuts::reports(view, heard));
     issues.extend(dead_air(view, heard, teasers));
     if arrest {
         issues.extend(no_arrest(view, heard, teasers));
@@ -702,199 +695,6 @@ fn text_not_said(view: &View, heard: &Heard) -> Vec<Value> {
         }
     }
     issues
-}
-
-/// Footage cut inside a word that goes on past the cut, unless the next clip carries the same moment on.
-fn cut_mid_word(view: &View, heard: &Heard) -> Vec<Value> {
-    const MARGIN: f64 = 0.06;
-    let sounds: Vec<&Clip> = view
-        .footage_sound()
-        .filter(|clip| clip.volume_db() > -40.0)
-        .collect();
-    let narrations: Vec<&Clip> = view.clips().filter(|clip| is_narration(clip)).collect();
-    let second = view.frames(1.0);
-    let mut issues = Vec::new();
-    for clip in &sounds {
-        let Some(transcript) = clip.media_id().and_then(|id| heard.get(id)) else {
-            continue;
-        };
-        let own = view.source(clip).map(|media| &media.id);
-        let (from, to, _) = view.played(clip);
-        let carried = |at: f64, frame: i64, into: bool| {
-            sounds.iter().any(|other| {
-                let (starts, stops, _) = view.played(other);
-                let (meets, picks) = if into {
-                    (other.end(), stops)
-                } else {
-                    (other.start, starts)
-                };
-                other.id != clip.id
-                    && view.source(other).map(|media| &media.id) == own
-                    && (meets - frame).abs() <= 1
-                    && (picks - at).abs() <= 0.1
-            })
-        };
-        // Beside a cut-in, even the start of a word at the cut is heard in the narration's room.
-        let out_margin = if narrations
-            .iter()
-            .any(|voice| (0..=second).contains(&(voice.start - clip.end())))
-        {
-            0.0
-        } else {
-            MARGIN
-        };
-        let in_margin = if narrations
-            .iter()
-            .any(|voice| (0..=second).contains(&(clip.start - voice.end())))
-        {
-            0.0
-        } else {
-            MARGIN
-        };
-        for word in &transcript.words {
-            // Most of a long transcript belongs to other clips. Reject those
-            // before measuring the letters of a squeezed word at a cut.
-            if word.end <= from || word.start >= to || word.end - word.start > LONGEST_WORD {
-                continue;
-            }
-            let over = word.spoken_end();
-            let text = word.text.trim();
-            if word.start < to - out_margin
-                && over > to + MARGIN
-                && word.end > from
-                && !carried(to, clip.end(), false)
-            {
-                issues.push(json!({ "kind": "cut_mid_word", "clip": clip.id, "at": clip.end(), "side": "out", "word": text, "word_ends": two(over), "fix": EXTEND }));
-            }
-            if word.start < from - MARGIN
-                && word.end > from + in_margin
-                && word.start < to
-                && !carried(from, clip.start, true)
-            {
-                // Right after a narration, the end of the sentence before is trimmed away; any other word is the
-                // line's own, extended over.
-                let fix = if in_margin == 0.0 && SENTENCE_END.is(text) {
-                    format!("trim its start to after the word (to {} s in the source): it ends the sentence before, and an earlier start would run into the narration's room", two(word.end + 0.1))
-                } else {
-                    EXTEND.to_owned()
-                };
-                issues.push(json!({ "kind": "cut_mid_word", "clip": clip.id, "at": clip.start, "side": "in", "word": text, "word_starts": two(word.start), "fix": fix }));
-            }
-        }
-    }
-    issues
-}
-
-/// Words of a narrator's recording just before a voice-over's in point or after its out point that no clip plays,
-/// running on into it without a pause.
-fn narration_cut_off(view: &View, heard: &Heard) -> Vec<Value> {
-    struct Lost {
-        phrase: (usize, usize),
-        pause: f64,
-        clip: String,
-        into: bool,
-        issue: Value,
-    }
-    let voices: Vec<&Clip> = view
-        .clips()
-        .filter(|clip| {
-            view.media(clip)
-                .is_some_and(|media| media.kind == MediaKind::Audio)
-                && view.is_voiceover(clip)
-        })
-        .collect();
-    let mut found: Vec<Lost> = Vec::new();
-    for clip in &voices {
-        let Some(transcript) = clip.media_id().and_then(|id| heard.get(id)) else {
-            continue;
-        };
-        let words = &transcript.words;
-        let (from, to, _) = view.played(clip);
-        let played = |word: &Word| {
-            voices.iter().any(|other| {
-                let (a, b, _) = view.played(other);
-                other.media_id() == clip.media_id()
-                    && a <= word.start + 0.02
-                    && b >= word.end - 0.02
-            })
-        };
-        let (Some(first), Some(last)) = (
-            words.iter().position(|word| word.start >= from - 0.02),
-            words.iter().rposition(|word| word.end <= to + 0.02),
-        ) else {
-            continue;
-        };
-        if last < first {
-            continue;
-        }
-        let gap = |before: usize, after: usize| match (words.get(before), words.get(after)) {
-            (Some(before), Some(after)) => after.start - before.end,
-            _ => f64::MAX,
-        };
-        let said = |from: usize, to: usize| -> String {
-            words
-                .get(from..=to)
-                .unwrap_or_default()
-                .iter()
-                .map(|word| word.text.trim())
-                .join_text(" ")
-        };
-        let mut start = first;
-        while start > 0
-            && first - start < 12
-            && gap(start - 1, start) < PHRASE_PAUSE
-            && words
-                .get(start - 1)
-                .is_some_and(|word| !played(word) && word.end <= from + 0.02)
-        {
-            start -= 1;
-        }
-        if start < first {
-            found.push(Lost {
-                phrase: (start, first - 1),
-                pause: gap(first - 1, first),
-                clip: clip.id.clone(),
-                into: true,
-                issue: json!({ "kind": "narration_cut_off", "clip": clip.id, "at": clip.start, "side": "in", "words": said(start, first - 1), "word_starts": words.get(start).map(|word| two(word.start)), "fix": "extend_clip (no arguments) starts the voice-over before them, moving what follows" }),
-            });
-        }
-        let mut end = last;
-        while end - last < 12
-            && gap(end, end + 1) < PHRASE_PAUSE
-            && words
-                .get(end + 1)
-                .is_some_and(|word| !played(word) && word.start >= to - 0.02)
-        {
-            end += 1;
-        }
-        if end > last {
-            found.push(Lost {
-                phrase: (last + 1, end),
-                pause: gap(last, last + 1),
-                clip: clip.id.clone(),
-                into: false,
-                issue: json!({ "kind": "narration_cut_off", "clip": clip.id, "at": clip.end(), "side": "out", "words": said(last + 1, end), "word_ends": words.get(end).map(|word| two(word.end)), "fix": "extend_clip (no arguments) plays the voice-over on through them, moving what follows" }),
-            });
-        }
-    }
-    // A phrase lost between two lines belongs to the one it runs into with the shorter pause, never both.
-    let keeps = |lost: &Lost| {
-        found
-            .iter()
-            .find(|other| {
-                other.clip != lost.clip
-                    && other.phrase.0 <= lost.phrase.1
-                    && lost.phrase.0 <= other.phrase.1
-            })
-            .is_none_or(|rival| {
-                lost.pause < rival.pause || (lost.pause == rival.pause && lost.into)
-            })
-    };
-    found
-        .iter()
-        .filter(|lost| keeps(lost))
-        .map(|lost| lost.issue.clone())
-        .collect()
 }
 
 /// A script range as it's in its media: label, media, seconds from and to, its clip.

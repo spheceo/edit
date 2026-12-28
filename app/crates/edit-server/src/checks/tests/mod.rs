@@ -906,6 +906,59 @@ fn a_caption_that_isnt_what_is_said_or_is_over_silence_is_flagged() {
 }
 
 #[test]
+fn a_short_word_ending_before_a_cut_cannot_extend_it() {
+    let mut edit = footage();
+    edit.set("c25", json!({"source_in":1.0, "duration":3}))
+        .says("m7", &[("Unintentionally,", 0.87, 0.95)]);
+    // Its estimated pronunciation reaches beyond the cut. The transcript
+    // says none of the word is in this clip.
+    for speed in [1.0, 0.0] {
+        edit.set("c25", json!({"speed":speed}));
+        let project = edit.project();
+        let view = crate::checks::view::View::new(&project);
+        assert!(crate::word_cuts::reports(&view, &edit.heard).is_empty());
+    }
+    edit.set("c25", json!({"speed":1.0}))
+        .says("m7", &[("Unintentionally,", 1.01, 1.09)]);
+    assert_eq!(
+        of(&edit.kinds("cut_mid_word"), "word"),
+        ["Unintentionally,"]
+    );
+}
+
+#[test]
+fn separate_takes_can_each_lose_the_same_word_number() {
+    let mut edit = Edit::new("bodycam");
+    for (track, id, at, word) in [
+        ("a1", "first", 0, "today"),
+        ("a2", "second", 90, "tomorrow"),
+    ] {
+        edit.media(id, "audio", "take.wav", 3.0, json!({}))
+            .clip(
+                "audio",
+                id,
+                track,
+                (at, 30),
+                json!({"media":id,"name":"Voice-over"}),
+            )
+            .says(id, &[("left", 0.1, 0.85), (word, 1.05, 1.40)]);
+    }
+    let issues = edit.kinds("narration_cut_off");
+    assert_eq!(of(&issues, "clip"), ["first", "second"]);
+    assert_eq!(of(&issues, "words"), ["today", "tomorrow"]);
+    assert_eq!(of(&issues, "side"), ["out", "out"]);
+    // A following clip of the same take covers that word in the first take only.
+    edit.clip(
+        "audio",
+        "after",
+        "a1",
+        (30, 30),
+        json!({"media":"first","source_in":1.0,"name":"Voice-over"}),
+    );
+    assert_eq!(of(&edit.kinds("narration_cut_off"), "clip"), ["second"]);
+}
+
+#[test]
 fn footage_cut_inside_a_word_is_flagged_with_where_the_word_ends() {
     let mut edit = footage();
     edit.set("c25", json!({ "duration": 72 }));

@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use super::sounds::{is_moment, is_typing, named};
 use super::view::{float, one, pattern, shared, whole, View};
-use crate::mcp::tools::footage::{Footage, Stretch};
+use crate::mcp::tools::footage::{mix_level, Footage, Stretch};
 
 pub const OFF: f64 = 6.0;
 pub const MUSIC_UNDER: f64 = 20.0;
@@ -109,7 +109,7 @@ fn stretch(view: &View, clip: &Clip, media: &Media, (from, to): (i64, i64)) -> S
 /// The issues, and the stretches that have to be measured for the rest.
 pub(crate) fn issues(
     view: &View,
-    footage: &[Footage],
+    footage: &[Footage<'_>],
     level: impl Fn(&Stretch) -> Level,
     category: impl Fn(&str) -> Option<String>,
 ) -> (Vec<Value>, Vec<Stretch>) {
@@ -125,23 +125,16 @@ pub(crate) fn issues(
         .clips()
         .filter(|clip| view.heard(clip) && view.is_voiceover(clip))
         .collect();
-    let (mut energy, mut seconds) = (0.0, 0.0);
-    for clip in &narration {
-        let Some(media) = view.media(clip).filter(|media| !media.is_sound_effect()) else {
-            continue;
-        };
-        let length = view.seconds(clip.duration);
-        if let Some(lufs) = heard(stretch(view, clip, media, (clip.start, clip.end()))) {
-            energy += length * 10_f64.powf((lufs + f64::from(clip.volume_db())) / 10.0);
-            seconds += length;
-        }
-    }
-    let narrated = (seconds > 0.0).then(|| 10.0 * (energy / seconds).log10());
+    let narrated = mix_level(narration.iter().filter_map(|&clip| {
+        let media = view.media(clip).filter(|media| !media.is_sound_effect())?;
+        let lufs = heard(stretch(view, clip, media, (clip.start, clip.end())))?;
+        Some((clip, view.seconds(clip.duration), lufs))
+    }));
     let mut off: Vec<(&Clip, f64)> = Vec::new();
     for own in footage {
         let lufs = own.speech.clone().and_then(&mut heard);
         if let Some((lufs, narrated)) = lufs.zip(narrated) {
-            off.push((&own.clip, lufs + f64::from(own.clip.volume_db()) - narrated));
+            off.push((own.clip, lufs + f64::from(own.clip.volume_db()) - narrated));
         }
     }
     let mut issues = Vec::new();

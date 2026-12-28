@@ -57,7 +57,7 @@ fn found(
 ) -> (Vec<Value>, usize) {
     let project = edit.project();
     let view = View::new(&project);
-    let clip = project.clip("r1").unwrap().clone();
+    let clip = project.clip("r1").unwrap();
     let said = [Footage {
         clip,
         speech: Some(Stretch {

@@ -87,51 +87,45 @@ fn gain_to(project: &Project, clip: &Clip, target: f64) -> Result<f64, String> {
 /// none answers with its voice-overs.
 pub(crate) fn footage_loudness(project: &Project) -> Result<f64, String> {
     let sources = crate::media::Sources::new(project);
-    let fps = project.fps();
-    // (file, from, seconds of source, seconds on the timeline, gain)
-    let mut spans: Vec<(PathBuf, f64, f64, f64, f64)> = Vec::new();
-    let mut voiceovers = Vec::new();
-    for clip in &project.clips {
-        let Some((media, source_in, speed)) = clip.audio_source() else {
-            continue;
-        };
-        let Some(media) = sources.file(media) else {
-            continue;
-        };
-        #[allow(clippy::cast_precision_loss)]
-        let length = clip.duration as f64 / fps;
-        if media.is_sound_effect() || length < 1.0 {
-            continue;
-        }
-        let span = (
-            PathBuf::from(&media.path),
-            source_in,
-            length * speed,
-            length,
-            f64::from(clip.volume_db()),
-        );
-        if media.kind == MediaKind::Video {
-            spans.push(span);
-        } else if sources.is_voiceover(clip) {
-            voiceovers.push(span);
+    let mut footage = Vec::new();
+    let mut voices = Vec::new();
+    for sound in sources
+        .sounds()
+        .filter(|s| !s.media.is_sound_effect() && s.length >= 1.0)
+    {
+        if sound.media.kind == MediaKind::Video {
+            footage.push(sound);
+        } else if sources.is_voiceover(sound.clip) {
+            voices.push(sound);
         }
     }
-    if spans.is_empty() {
-        spans = voiceovers;
-    }
-    edit_engine::loudness::prepare(&spans.iter().map(|span| span.0.clone()).collect::<Vec<_>>());
+    let clips = if footage.is_empty() { voices } else { footage };
+    edit_engine::loudness::prepare(
+        &clips
+            .iter()
+            .map(|s| PathBuf::from(&s.media.path))
+            .collect::<Vec<_>>(),
+    );
+    mix_level(clips.into_iter().filter_map(|s| {
+        Some((
+            s.clip,
+            s.length,
+            levels(Path::new(&s.media.path), s.from, s.seconds())
+                .ok()?
+                .0,
+        ))
+    }))
+    .ok_or_else(|| "no footage sound or voice-over on the timeline to match".to_owned())
+}
+
+/// Average in energy after clip gain, weighted by time on the timeline.
+pub(crate) fn mix_level<'a>(spans: impl Iterator<Item = (&'a Clip, f64, f64)>) -> Option<f64> {
     let (mut energy, mut seconds) = (0.0, 0.0);
-    for (path, from, source_seconds, length, gain) in &spans {
-        let Ok((lufs, _)) = levels(path, *from, *source_seconds) else {
-            continue;
-        };
-        energy += length * 10f64.powf((lufs + gain) / 10.0);
+    for (clip, length, lufs) in spans {
+        energy += length * 10_f64.powf((lufs + f64::from(clip.volume_db())) / 10.0);
         seconds += length;
     }
-    if seconds == 0.0 {
-        return Err("no footage sound or voice-over on the timeline to match".to_owned());
-    }
-    Ok(10.0 * (energy / seconds).log10())
+    (seconds > 0.0).then(|| 10.0 * (energy / seconds).log10())
 }
 
 pub async fn set_loudness(call: ToolCall) -> Answer {
@@ -187,76 +181,73 @@ pub(crate) struct Stretch {
 }
 
 /// A footage clip and the stretch of it that's speech (`None`: nothing said in it).
-pub(crate) struct Footage {
-    pub clip: Clip,
+pub(crate) struct Footage<'a> {
+    pub clip: &'a Clip,
     pub speech: Option<Stretch>,
 }
 
-/// The words' times of a file's transcript, if it's been transcribed.
-fn word_times(app: &App, path: &str) -> Option<Vec<(f64, f64)>> {
-    let raw = std::fs::read(app.media.paths(path).transcript).ok()?;
-    let value: Value = serde_json::from_slice(&raw).ok()?;
-    let words = value.array("words")?;
-    Some(
-        words
+/// A partial transcript may still have good times for a word with no text.
+struct Speech {
+    times: Vec<(f64, f64)>,
+    ordered: bool,
+}
+
+impl Speech {
+    fn read(path: &Path) -> Option<Self> {
+        let value = crate::files::read_json(path)?;
+        let times: Vec<_> = value
+            .array("words")?
             .iter()
-            .filter_map(|word| Some((word.number("start")?, word.number("end")?)))
-            .collect(),
-    )
+            .filter_map(|w| Some((w.number("start")?, w.number("end")?)))
+            .collect();
+        Some(Self {
+            ordered: times.is_sorted_by(|a, b| a.0 <= b.0 && a.1 <= b.1),
+            times,
+        })
+    }
+
+    fn span(&self, from: f64, to: f64) -> Option<(f64, f64)> {
+        let mut inside =
+            crate::spans::candidates(&self.times, self.ordered, |w| w.1 <= from, |w| w.0 < to)
+                .iter()
+                .filter(|w| w.1 > from && w.0 < to);
+        let first = inside.next()?;
+        let last = inside.next_back().unwrap_or(first);
+        Some((first.0.max(from), last.1.min(to)))
+    }
 }
 
 /// The footage's sound clips (sound from video, on tracks that play), in timeline order: what plays is measured (the
 /// cleaned file, its music taken out); whether it's footage, and its words, are the source's.
-pub(crate) fn footage(app: &App, project: &Project) -> Vec<Footage> {
+pub(crate) fn footage<'a>(app: &App, project: &'a Project) -> Vec<Footage<'a>> {
     let sources = crate::media::Sources::new(project);
-    let fps = project.fps();
-    let mut words: HashMap<String, Option<Vec<(f64, f64)>>> = HashMap::new();
+    let mut words = HashMap::new();
     let mut out = Vec::new();
-    for clip in &project.clips {
-        let Some((media, source_in, speed)) = clip.audio_source() else {
-            continue;
-        };
-        if project.track(&clip.track).is_some_and(|track| track.muted) {
-            continue;
-        }
-        let Some(media) = sources.file(media) else {
-            continue;
-        };
+    for sound in sources.playing() {
+        let media = sound.media;
         let source = sources.source(media);
         if source.kind != MediaKind::Video || !media.has_audio {
             continue;
         }
         let said = words
-            .entry(source.path.clone())
-            .or_insert_with(|| word_times(app, &source.path));
-        let from = source_in;
-        #[allow(clippy::cast_precision_loss)]
-        let to = from + (clip.duration as f64 / fps) * speed;
-        let speech = match said {
-            // Not transcribed: the whole clip stands for its speech.
-            None => Some(Stretch {
+            .entry(source.path.as_str())
+            .or_insert_with(|| Speech::read(&app.media.paths(&source.path).transcript));
+        let from = sound.from;
+        let to = from + sound.seconds();
+        // Not transcribed: the whole clip stands for its speech. No words: silence.
+        let span = said
+            .as_ref()
+            .map_or(Some((from, to)), |words| words.span(from, to));
+        let speech = span
+            .filter(|(a, b)| b - a > 0.05)
+            .map(|(from, to)| Stretch {
                 path: PathBuf::from(&media.path),
                 from,
                 seconds: to - from,
-            }),
-            Some(said) => {
-                let inside: Vec<&(f64, f64)> = said
-                    .iter()
-                    .filter(|(start, end)| *end > from && *start < to)
-                    .collect();
-                match (inside.first(), inside.last()) {
-                    (Some(first), Some(last)) => Some(Stretch {
-                        path: PathBuf::from(&media.path),
-                        from: first.0.max(from),
-                        seconds: last.1.min(to) - first.0.max(from),
-                    }),
-                    _ => None,
-                }
-            }
-        };
+            });
         out.push(Footage {
-            clip: clip.clone(),
-            speech: speech.filter(|speech| speech.seconds > 0.05),
+            clip: sound.clip,
+            speech,
         });
     }
     out.sort_by_key(|one| one.clip.start);
@@ -266,28 +257,18 @@ pub(crate) fn footage(app: &App, project: &Project) -> Vec<Footage> {
 /// The voice-overs as heard, in LUFS (energy-averaged over their length; `None`: none).
 fn voiceover_level(project: &Project) -> Option<f64> {
     let sources = crate::media::Sources::new(project);
-    let fps = project.fps();
-    let (mut energy, mut seconds) = (0.0, 0.0);
-    for clip in &project.clips {
-        let Some((media, source_in, speed)) = clip.audio_source() else {
-            continue;
-        };
-        if !sources.is_voiceover(clip)
-            || project.track(&clip.track).is_some_and(|track| track.muted)
-        {
-            continue;
+    mix_level(sources.playing().filter_map(|s| {
+        if !sources.is_voiceover(s.clip) || s.media.is_sound_effect() {
+            return None;
         }
-        let Some(media) = sources.file(media).filter(|media| !media.is_sound_effect()) else {
-            continue;
-        };
-        #[allow(clippy::cast_precision_loss)]
-        let length = clip.duration as f64 / fps;
-        if let Ok((lufs, _)) = levels(Path::new(&media.path), source_in, length * speed) {
-            energy += length * 10f64.powf((lufs + f64::from(clip.volume_db())) / 10.0);
-            seconds += length;
-        }
-    }
-    (seconds > 0.0).then(|| 10.0 * (energy / seconds).log10())
+        Some((
+            s.clip,
+            s.length,
+            levels(Path::new(&s.media.path), s.from, s.seconds())
+                .ok()?
+                .0,
+        ))
+    }))
 }
 
 /// A footage clip's gain.
@@ -335,11 +316,11 @@ fn level_footage_of(
         if slot.1.is_some() {
             continue;
         }
-        let own = &one.clip;
+        let own = one.clip;
         let mut best: Option<f64> = None;
         let mut distance = i64::MAX;
         for (other, them) in measured.iter().zip(&clips) {
-            let clip = &them.clip;
+            let clip = them.clip;
             if other.0.is_none() || clip.media_id() != own.media_id() {
                 continue;
             }
@@ -1440,6 +1421,30 @@ pub async fn smooth_slow_motion(call: ToolCall) -> Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speech_uses_the_first_and_last_overlap_even_without_word_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.json");
+        assert!(Speech::read(&path).is_none());
+        for (times, ordered) in [
+            (vec![(0., 1.), (1., 2.), (3., 5.), (5., 6.)], true),
+            (vec![(0., 1.), (5., 6.), (1., 2.), (3., 5.)], false),
+        ] {
+            let words = times
+                .iter()
+                .map(|(a, b)| json!({"start":a,"end":b}))
+                .collect::<Vec<_>>();
+            std::fs::write(&path, json!({"words":words}).to_string()).unwrap();
+            let spoken = Speech::read(&path).unwrap();
+            assert_eq!(spoken.ordered, ordered);
+            assert_eq!(spoken.span(2., 3.), None);
+            assert_eq!(spoken.span(1.5, 4.5), Some((1.5, 4.5)));
+            assert_eq!(spoken.span(2., 5.), Some((3., 5.)));
+        }
+        std::fs::write(&path, r#"{"words":[]}"#).unwrap();
+        assert_eq!(Speech::read(&path).unwrap().span(0., 2.), None);
+    }
 
     #[tokio::test]
     async fn only_a_measured_long_clean_returns_before_its_deadline() {

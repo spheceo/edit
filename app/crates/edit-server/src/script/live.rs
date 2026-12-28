@@ -7,106 +7,41 @@ use crate::fields::{Fields as _, WriteFields as _};
 use serde_json::{json, Map, Value};
 
 use super::store;
-use crate::files::now_ms;
+use crate::team_turn::{Call, Live};
 
 #[derive(Clone, Debug, Default)]
 pub struct Turn {
-    text: String,
-    /// Tools run with no words between them, and where in the answer they happened: `{at, calls}`.
-    trace: Vec<(usize, Vec<Value>)>,
-    started: u64,
+    live: Live,
     thinking: String,
     /// Stays set through a redacted block that sends no text.
     thinking_on: bool,
     thoughts: Vec<(usize, String)>,
 }
 
-fn clipped(text: &str, most: usize) -> String {
-    if text.chars().count() <= most {
-        return text.to_owned();
-    }
-    format!(
-        "{}…",
-        text.chars()
-            .take(most.saturating_sub(3))
-            .collect::<String>()
-    )
-}
-
-/// A tool's own input in one line while it runs: the prompt or the words, not the whole argument object.
-fn input_detail(input: &Value) -> Option<String> {
-    let said = ["prompt", "text", "title"]
-        .iter()
-        .find_map(|field| input.get(*field).and_then(Value::as_str))?;
-    let line = said.trim().lines().next().unwrap_or_default().trim();
-    (!line.is_empty()).then(|| clipped(line, 120))
-}
-
-/// What a tool's answer says of itself, for its row: its first sentence, short; nothing for data.
-fn detail_of(result: &str) -> Option<String> {
-    let line = result.trim().lines().next().unwrap_or_default().trim();
-    if line.is_empty() || line.starts_with(['{', '[']) {
-        return None;
-    }
-    let end = line
-        .char_indices()
-        .zip(line.chars().skip(1))
-        .find(|((_, char), next)| ".!?".contains(*char) && next.is_whitespace())
-        .map_or(line.len(), |((at, char), _)| at + char.len_utf8());
-    let first = line.get(..end).unwrap_or(line);
-    Some(clipped(
-        first.strip_suffix(':').unwrap_or(first).trim(),
-        120,
-    ))
+/// Scripts show calls in the text, while Ideas and Thumbnails keep a flat
+/// list. The live state and the tool summaries are the same.
+fn script_call(call: &Call, finished: Option<bool>) -> Value {
+    let state = match (call.state, finished) {
+        ("running", Some(true)) => "error",
+        ("running", Some(false)) => "done",
+        (state, _) => state,
+    };
+    let mut row = json!({"id":call.id,"tool":call.tool,"label":"","state":state});
+    store::object(&mut row).put_some("detail", call.detail.as_ref());
+    row
 }
 
 impl Turn {
     pub fn begin() -> Self {
         Self {
-            started: now_ms(),
+            live: Live::new(),
             ..Self::default()
         }
     }
 
-    fn said(&mut self, words: &str) {
-        let words = words.trim();
-        if words.is_empty() {
-            return;
-        }
-        if !self.text.is_empty() {
-            self.text.push_str("\n\n");
-        }
-        self.text.push_str(words);
-    }
-
-    fn tool(&mut self, id: &str, name: &str, detail: Option<String>) {
-        let mut call = json!({ "id": id, "tool": name, "label": "", "state": "running" });
-        if let Some(detail) = detail {
-            store::object(&mut call).put("detail", json!(detail));
-        }
-        let at = self.text.len();
-        match self.trace.last_mut() {
-            Some((last, calls)) if *last >= at => calls.push(call),
-            _ => self.trace.push((at, vec![call])),
-        }
-    }
-
-    fn settled(&mut self, id: &str, failed: bool, said: &str) {
-        let known = self
-            .trace
-            .iter_mut()
-            .flat_map(|(_, calls)| calls)
-            .find(|call| call.text("id") == id);
-        if let Some(call) = known {
-            let fields = store::object(call);
-            fields.put("state", json!(if failed { "error" } else { "done" }));
-            fields.put_some("detail", detail_of(said));
-        }
-    }
-
     fn keep_thought(&mut self, words: &str) {
-        let words = clipped(words.trim(), 4_000);
-        let thought = (self.text.len(), words);
+        let words = edit_formats::ellipsize(words.trim(), 4000, 3997);
+        let thought = (self.live.text.len(), words);
         if !thought.1.is_empty() && self.thoughts.last() != Some(&thought) {
             self.thoughts.push(thought);
         }
@@ -114,15 +49,9 @@ impl Turn {
 
     /// One message of Claude Code's stream.
     pub fn hear(&mut self, message: &Value) {
-        let blocks = || {
-            message
-                .pointer("/message/content")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-        };
+        let blocks = message.child("message").items("content");
         match message.text("type") {
-            "stream_event" if message.get("parent_tool_use_id").is_none_or(Value::is_null) => {
+            "stream_event" if message.child("parent_tool_use_id").is_null() => {
                 let event = message.child("event");
                 let kind = event
                     .pointer("/content_block/type")
@@ -145,42 +74,23 @@ impl Turn {
                 // happened. Without it (redacted), what the stream sent is kept, ahead of this reply's words.
                 let streamed = std::mem::take(&mut self.thinking);
                 self.thinking_on = false;
-                let carried = blocks().any(|block| !block.text("thinking").trim().is_empty());
+                let carried = blocks
+                    .iter()
+                    .any(|block| !block.text("thinking").trim().is_empty());
                 if !carried {
                     self.keep_thought(&streamed);
                 }
-                for block in blocks() {
-                    match block.text("type") {
-                        "thinking" => self.keep_thought(block.text("thinking")),
-                        "text" => self.said(block.text("text")),
-                        "tool_use" => {
-                            let name = block.text("name");
-                            self.tool(
-                                block.text("id"),
-                                name.strip_prefix("mcp__script__").unwrap_or(name),
-                                block.get("input").and_then(input_detail),
-                            );
-                        }
-                        _ => {}
+                for block in blocks {
+                    if block.text("type") == "thinking" {
+                        self.keep_thought(block.text("thinking"));
+                    } else {
+                        self.live.assistant(block);
                     }
                 }
             }
-            "user" => {
-                for block in blocks().filter(|one| one.text("type") == "tool_result") {
-                    let said = crate::claude::result_text(block.child("content"));
-                    let failed = block.get("is_error") == Some(&json!(true));
-                    self.settled(block.text("tool_use_id"), failed, &said);
-                }
-            }
+            "user" => self.live.results(blocks, false),
             _ => {}
         }
-    }
-
-    fn groups(&self) -> Vec<Value> {
-        self.trace
-            .iter()
-            .map(|(at, calls)| json!({ "at": at, "calls": calls }))
-            .collect()
     }
 
     /// The turn for the page while it runs: `{text, trace, parts}`, `parts` its words, reasoning and tools in order (a
@@ -191,53 +101,56 @@ impl Turn {
             let part = json!({ "kind": "thinking", "text": text, "active": false });
             marks.push((*at, index * 2, part));
         }
-        for (index, (at, calls)) in self.trace.iter().enumerate() {
-            let part = json!({ "kind": "tools", "calls": calls });
-            marks.push((*at, index * 2 + 1, part));
+        let mut trace = Vec::new();
+        for (index, group) in self.live.calls.chunk_by(|a, b| a.at == b.at).enumerate() {
+            let Some(first) = group.first() else { continue };
+            let calls: Vec<_> = group.iter().map(|call| script_call(call, None)).collect();
+            let part = json!({"kind":"tools","calls":calls});
+            marks.push((first.at, index * 2 + 1, part));
+            trace.push(json!({"at":first.at,"calls":calls}));
         }
         marks.sort_by_key(|(at, order, _)| (*at, *order));
         let mut parts: Vec<Value> = Vec::new();
         let mut from = 0;
         let words = |from: usize, to: usize, parts: &mut Vec<Value>| {
-            let said = self.text.get(from..to).unwrap_or_default().trim();
+            let said = self.live.text.get(from..to).unwrap_or_default().trim();
             if !said.is_empty() {
                 parts.push(json!({ "kind": "text", "text": said }));
             }
         };
         for (at, _, part) in marks {
-            let at = at.clamp(from, self.text.len());
+            let at = at.clamp(from, self.live.text.len());
             words(from, at, &mut parts);
             parts.push(part);
             from = at;
         }
-        words(from, self.text.len(), &mut parts);
+        words(from, self.live.text.len(), &mut parts);
         let pending = self.thinking.trim();
         if self.thinking_on || !pending.is_empty() {
             parts.push(json!({ "kind": "thinking", "text": pending, "active": true }));
         }
-        json!({ "text": self.text, "trace": self.groups(), "parts": parts })
+        json!({ "text": self.live.text, "trace": trace, "parts": parts })
     }
 
     /// An answer's work for the chat: the tools Claude ran in one block (what it said between them isn't kept), how long
     /// it worked, and that it stopped before finishing when it `failed`.
     pub fn worked(&self, failed: bool) -> Map<String, Value> {
-        let mut calls: Vec<Value> = self
-            .trace
+        let calls: Vec<Value> = self
+            .live
+            .calls
             .iter()
-            .flat_map(|(_, calls)| calls)
-            .cloned()
+            .map(|call| script_call(call, Some(failed)))
             .collect();
-        for call in &mut calls {
-            if call.text("state") == "running" {
-                let state = if failed { "error" } else { "done" };
-                store::object(call).put("state", json!(state));
-            }
-        }
         let mut out = Map::new();
         if !calls.is_empty() {
             out.put("trace", json!([{ "at": 0, "calls": calls }]));
         }
-        out.put("workedMs", json!(now_ms().saturating_sub(self.started)));
+        out.put(
+            "workedMs",
+            json!(crate::team_docs::now()
+                .saturating_sub(self.live.started_at)
+                .max(0)),
+        );
         if failed {
             out.put("partial", true);
         }
@@ -248,6 +161,47 @@ impl Turn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_and_tool_statuses_match_the_other_chats_even_with_replays_and_late_replies() {
+        let mut script = Turn::begin();
+        let mut team = Live::new();
+        let call = json!({"type":"tool_use","id":"a","name":"mcp__script__open","input":{"title":"First"}});
+        let messages = [
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":"🎞️"},call]}}),
+            json!({"type":"assistant","message":{"content":[call,{"type":"tool_use","id":"b","name":"mcp__script__list"}]}}),
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":"After."},{"type":"tool_use","id":"c","name":"mcp__script__pending"}]}}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b","is_error":true,"content":"Couldn't open. Try later."},{"type":"tool_result","tool_use_id":"a","content":"[1, 2]"}]}}),
+        ];
+        for message in messages {
+            team.note(&message);
+            script.hear(&message);
+        }
+        let shown = script.shown();
+        assert_eq!(shown["text"], team.text);
+        assert_eq!(shown["trace"][0]["at"], "🎞️".len());
+        let tools = team.tools();
+        assert_eq!(tools.len(), 3);
+        let kept = script.worked(true);
+        for (row, tool) in kept["trace"][0]["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(&tools)
+        {
+            assert_eq!(row["tool"], tool["name"]);
+            assert_eq!(row.get("detail"), tool.get("detail"));
+        }
+        assert_eq!(tools[0]["detail"], "First");
+        assert_eq!(tools[1]["detail"], "Couldn't open.");
+        assert_eq!(tools[1]["state"], "error");
+        assert_eq!(shown["trace"][1]["calls"][0]["state"], "running");
+        assert_eq!(kept["trace"][0]["calls"][2]["state"], "error");
+        assert_eq!(
+            script.worked(false)["trace"][0]["calls"][2]["state"],
+            "done"
+        );
+    }
 
     #[test]
     fn a_turn_shows_its_words_reasoning_and_tools_in_order_and_keeps_its_tools() {

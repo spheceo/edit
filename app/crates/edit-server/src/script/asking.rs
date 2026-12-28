@@ -108,15 +108,12 @@ impl Overthought {
     pub fn hear(&mut self, message: &Value) -> bool {
         match message.text("type") {
             "assistant" => {
-                let id = message.pointer("/message/id").and_then(Value::as_str);
+                let id = message.child("message").string("id");
                 if id.is_none() || id != self.reply.as_deref() {
                     self.reply = id.map(str::to_owned);
                     self.said = id.is_none();
                 }
-                let blocks = message
-                    .pointer("/message/content")
-                    .and_then(Value::as_array)
-                    .map_or(&[][..], Vec::as_slice);
+                let blocks = message.child("message").items("content");
                 self.said |= blocks
                     .iter()
                     .any(|block| !block.text("type").ends_with("thinking"));
@@ -125,13 +122,10 @@ impl Overthought {
             "user" => {
                 let synthetic = message.boolean("isSynthetic") == Some(true);
                 let limit = message
-                    .pointer("/message/content")
-                    .and_then(Value::as_array)
-                    .is_some_and(|blocks| {
-                        blocks
-                            .iter()
-                            .any(|block| block.text("text").starts_with(OUTPUT_LIMIT_HIT))
-                    });
+                    .child("message")
+                    .items("content")
+                    .iter()
+                    .any(|block| block.text("text").starts_with(OUTPUT_LIMIT_HIT));
                 let met = synthetic && limit && self.reply.is_some() && !self.said;
                 self.reply = None;
                 met
@@ -320,22 +314,17 @@ impl Calls {
         if message.text("type") != "assistant" {
             return;
         }
-        if let Some(id) = message.pointer("/message/id").and_then(Value::as_str) {
+        if let Some(id) = message.child("message").string("id") {
             self.replies.insert(id.to_owned());
         }
-        if let Some(blocks) = message
-            .pointer("/message/content")
-            .and_then(Value::as_array)
-        {
-            for block in blocks
+        self.tools.extend(
+            message
+                .child("message")
+                .items("content")
                 .iter()
                 .filter(|block| matches!(block.text("type"), "tool_use" | "server_tool_use"))
-            {
-                if let Some(id) = block.string("id") {
-                    self.tools.insert(id.to_owned());
-                }
-            }
-        }
+                .filter_map(|block| block.owned_string("id")),
+        );
     }
 
     fn summary(&self, result: &Value) -> String {

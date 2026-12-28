@@ -5,6 +5,7 @@
 //! a moment, it's asked twice more (20 s, then 60 s apart) before the run fails; stopped, it ends at once.
 
 use crate::fields::{Fields as _, WriteFields as _};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,6 +19,8 @@ use crate::{claude, diag, App};
 /// A tool as the live turn shows it.
 #[derive(Clone, Debug)]
 pub struct Call {
+    /// Byte offset in the words so far. Scripts interleave calls with those words.
+    pub(crate) at: usize,
     pub id: String,
     pub tool: String,
     /// running, done, error.
@@ -29,7 +32,8 @@ pub struct Call {
 #[derive(Clone, Debug, Default)]
 pub struct Live {
     pub text: String,
-    pub calls: Vec<Call>,
+    pub(crate) calls: Vec<Call>,
+    by_id: HashMap<String, usize>,
     pub started_at: i64,
 }
 
@@ -55,79 +59,91 @@ impl Live {
             .collect()
     }
 
-    fn said(&mut self, text: &str) {
-        let words = text.trim();
-        if words.is_empty() {
-            return;
-        }
-        if self.text.is_empty() {
-            self.text = words.to_owned();
+    /// Keep the order in which tools started, even when replies arrive out
+    /// of order. Replayed starts update the row instead of duplicating it.
+    fn call(&mut self, id: &str, insert: bool) -> Option<&mut Call> {
+        let index = if let Some(&index) = self.by_id.get(id) {
+            index
         } else {
-            self.text = format!("{}\n\n{words}", self.text);
+            if !insert {
+                return None;
+            }
+            let index = self.calls.len();
+            self.calls.push(Call {
+                at: self.text.len(),
+                id: id.to_owned(),
+                tool: String::new(),
+                state: "running",
+                detail: None,
+            });
+            self.by_id.insert(id.to_owned(), index);
+            index
+        };
+        self.calls.get_mut(index)
+    }
+
+    pub(crate) fn assistant(&mut self, block: &Value) {
+        match block.text("type") {
+            "text" => {
+                let words = block.text("text").trim();
+                if !words.is_empty() {
+                    if !self.text.is_empty() {
+                        self.text.push_str("\n\n");
+                    }
+                    self.text.push_str(words);
+                }
+            }
+            "tool_use" => {
+                let Some(id) = block.string("id") else { return };
+                let Some(call) = self.call(id, true) else {
+                    return;
+                };
+                call.state = "running";
+                let name = block.text("name");
+                if !name.is_empty() {
+                    call.tool = tool_name(name);
+                }
+                if let Some(detail) = input_detail(block.child("input")) {
+                    call.detail = Some(detail);
+                }
+            }
+            _ => {}
         }
     }
 
-    fn tool(&mut self, call: Call) {
-        if let Some(known) = self.calls.iter_mut().find(|one| one.id == call.id) {
-            known.state = call.state;
-            if call.detail.is_some() {
-                known.detail = call.detail;
+    /// An unmatched result counts as work for a team run's retry guard.
+    /// A script's trace shows only calls started in this turn.
+    pub(crate) fn results(&mut self, blocks: &[Value], keep_unmatched: bool) {
+        for block in blocks
+            .iter()
+            .filter(|one| one.text("type") == "tool_result")
+        {
+            let Some(id) = block.string("tool_use_id") else {
+                continue;
+            };
+            let Some(call) = self.call(id, keep_unmatched) else {
+                continue;
+            };
+            call.state = if block.boolean("is_error") == Some(true) {
+                "error"
+            } else {
+                "done"
+            };
+            if let Some(detail) = detail_of(&claude::result_text(block.child("content"))) {
+                call.detail = Some(detail);
             }
-            if !call.tool.is_empty() {
-                known.tool = call.tool;
-            }
-            return;
         }
-        self.calls.push(call);
     }
 
-    /// One message of the stream onto the turn: words and tools as they start, each tool's answer settling it.
     pub fn note(&mut self, message: &Value) {
-        let kind = message.string("type");
-        let content = message
-            .pointer("/message/content")
-            .and_then(Value::as_array);
-        match (kind, content) {
-            (Some("assistant"), Some(blocks)) => {
+        let blocks = message.child("message").items("content");
+        match message.text("type") {
+            "assistant" => {
                 for block in blocks {
-                    match block.string("type") {
-                        Some("text") => {
-                            self.said(block.text("text"));
-                        }
-                        Some("tool_use") => {
-                            let Some(id) = block.string("id") else {
-                                continue;
-                            };
-                            let name = block.text("name");
-                            self.tool(Call {
-                                id: id.to_owned(),
-                                tool: tool_name(name),
-                                state: "running",
-                                detail: block.get("input").and_then(input_detail),
-                            });
-                        }
-                        _ => {}
-                    }
+                    self.assistant(block);
                 }
             }
-            (Some("user"), Some(blocks)) => {
-                for block in blocks {
-                    if block.string("type") != Some("tool_result") {
-                        continue;
-                    }
-                    let Some(id) = block.string("tool_use_id") else {
-                        continue;
-                    };
-                    let text = claude::result_text(block.child("content"));
-                    let error = block.boolean("is_error") == Some(true);
-                    self.tool(Call {
-                        id: id.to_owned(),
-                        tool: String::new(),
-                        state: if error { "error" } else { "done" },
-                        detail: detail_of(&text),
-                    });
-                }
-            }
+            "user" => self.results(blocks, true),
             _ => {}
         }
     }
@@ -140,47 +156,32 @@ fn tool_name(name: &str) -> String {
 }
 
 fn clipped(line: &str) -> String {
-    if line.chars().count() > 120 {
-        format!("{}…", line.chars().take(117).collect::<String>())
-    } else {
-        line.to_owned()
-    }
+    edit_formats::ellipsize(line, 120, 117)
 }
 
 /// What a tool was asked, in a line: the words, not the whole argument object.
 pub fn input_detail(input: &Value) -> Option<String> {
-    let object = input.as_object()?;
     let prompt = ["prompt", "text", "title"]
         .iter()
-        .find_map(|key| object.string(key))
-        .unwrap_or("");
-    let line = prompt.trim().lines().next().unwrap_or("").trim();
+        .find_map(|key| input.string(key))?;
+    let line = prompt.trim().lines().next()?.trim();
     (!line.is_empty()).then(|| clipped(line))
 }
 
 /// What a tool's answer says of itself, for its row: its first sentence, short; nothing for data.
 pub fn detail_of(result: &str) -> Option<String> {
-    let line = result.trim().lines().next().unwrap_or("").trim();
-    if line.is_empty() || line.starts_with('{') || line.starts_with('[') {
+    let line = result.trim().lines().next()?.trim();
+    if line.starts_with(['{', '[']) {
         return None;
     }
-    let first = first_sentence(line).trim_end_matches(':').trim().to_owned();
-    Some(clipped(&first))
-}
-
-/// Up to the first `.`, `!` or `?` followed by whitespace.
-fn first_sentence(line: &str) -> &str {
-    let mut chars = line.char_indices().peekable();
-    while let Some((at, char)) = chars.next() {
-        if matches!(char, '.' | '!' | '?') {
-            if let Some((_, next)) = chars.peek() {
-                if next.is_whitespace() {
-                    return line.get(..at + char.len_utf8()).unwrap_or(line);
-                }
-            }
-        }
-    }
-    line
+    let end = line
+        .char_indices()
+        .zip(line.chars().skip(1))
+        .find(|((_, ch), next)| ".!?".contains(*ch) && next.is_whitespace())
+        .map_or(line.len(), |((at, ch), _)| at + ch.len_utf8());
+    Some(clipped(
+        line.get(..end).unwrap_or(line).trim_end_matches(':').trim(),
+    ))
 }
 
 /// One question.

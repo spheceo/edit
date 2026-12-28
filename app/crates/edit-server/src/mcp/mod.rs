@@ -272,11 +272,7 @@ pub struct Who {
 
 /// The client's own name from `initialize` (clientInfo.name), short and plain; "mcp" when it gave none; never "edit".
 pub fn client_name(params: &Value) -> String {
-    let given = params
-        .get("clientInfo")
-        .and_then(|info| info.get("name"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let given = params.child("clientInfo").text("name");
     let kept: String = given
         .chars()
         .filter(|char| {

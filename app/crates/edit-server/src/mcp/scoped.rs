@@ -7,6 +7,7 @@
 //! Every session also has the web's tools (web_tools.rs) and Kanban's (kanban.rs), added here so no chat can be without
 //! them.
 
+use crate::fields::Fields as _;
 use crate::http::Target;
 use std::collections::HashMap;
 use std::future::Future;
@@ -175,9 +176,7 @@ pub async fn answer_scoped(
     let failure = |code: i64, message: &str| json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } });
     match method.and_then(Value::as_str) {
         Some("initialize") => {
-            let requested = params
-                .and_then(|params| params.get("protocolVersion"))
-                .and_then(Value::as_str);
+            let requested = params.and_then(|params| params.string("protocolVersion"));
             let version = requested
                 .filter(|one| PROTOCOL_VERSIONS.contains(one))
                 .unwrap_or(DEFAULT_PROTOCOL_VERSION);
@@ -201,8 +200,7 @@ pub async fn answer_scoped(
                 return id.is_some().then(|| failure(-32001, server.ended()));
             };
             let name = params
-                .and_then(|params| params.get("name"))
-                .and_then(Value::as_str)
+                .and_then(|params| params.string("name"))
                 .unwrap_or("");
             let args = params
                 .and_then(|params| params.get("arguments"))

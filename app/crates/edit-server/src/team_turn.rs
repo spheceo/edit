@@ -118,7 +118,7 @@ impl Live {
                     let Some(id) = block.string("tool_use_id") else {
                         continue;
                     };
-                    let text = claude::result_text(block.get("content").unwrap_or(&Value::Null));
+                    let text = claude::result_text(block.child("content"));
                     let error = block.boolean("is_error") == Some(true);
                     self.tool(Call {
                         id: id.to_owned(),

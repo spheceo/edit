@@ -377,7 +377,7 @@ async fn warm(Target(app, id): Target, request: Request) -> Reply {
         });
     }
     if let Some(playing) = body.boolean("playing") {
-        let holding = body.boolean("holding").unwrap_or(false);
+        let holding = body.is_true("holding");
         let frame = body.number("frame").unwrap_or_default();
         let blocks = Arc::clone(&app.blocks);
         let soon = blocking({

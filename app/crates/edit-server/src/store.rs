@@ -379,14 +379,9 @@ impl Store {
         let kept = crate::files::optional_json::<Value>(self.rev_path(id));
         let rev = kept
             .as_ref()
-            .and_then(|kept| kept.get("rev"))
-            .and_then(Value::as_u64)
+            .and_then(|kept| kept.unsigned("rev"))
             .filter(|rev| *rev > 0);
-        let same = kept
-            .as_ref()
-            .and_then(|kept| kept.get("hash"))
-            .and_then(Value::as_str)
-            == Some(hash.as_str());
+        let same = kept.as_ref().and_then(|kept| kept.string("hash")) == Some(hash.as_str());
         match rev {
             Some(rev) if same => rev,
             _ => {

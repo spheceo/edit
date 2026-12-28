@@ -6,6 +6,7 @@
 //! cloud, and without it the library is empty: a layer already on a design keeps its overlay (run.rs `sources_of`)
 //! and a drawing that can't fetch one says it's missing rather than failing.
 
+use crate::fields::Fields as _;
 use crate::fields::ObjectField as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -177,8 +178,7 @@ pub async fn bytes_of(app: &App, id: &str) -> Result<(Vec<u8>, &'static str), Fa
     let key_in = |list: &[Value]| {
         list.iter()
             .find(|one| one["id"] == id)
-            .and_then(|one| one.get("key"))
-            .and_then(Value::as_str)
+            .and_then(|one| one.string("key"))
             .map(str::to_owned)
     };
     let mut key = key_in(&all(app, false).await?);

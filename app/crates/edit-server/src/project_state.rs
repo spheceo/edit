@@ -195,8 +195,7 @@ pub fn questions_of(app: &App, project: &Project) -> Vec<Value> {
     if state == "waiting" {
         for file in job
             .as_ref()
-            .and_then(|job| job.get("files"))
-            .and_then(Value::as_array)
+            .and_then(|job| job.array("files"))
             .into_iter()
             .flatten()
             .filter(|file| file.string("state") == Some("failed"))
@@ -254,7 +253,7 @@ fn import_of(app: &App, project: &Project) -> Value {
     let Some(job) = app.project_scripts.get(&project.id) else {
         return Value::Null;
     };
-    let state = job.string("state").unwrap_or("").to_owned();
+    let state = job.text("state").to_owned();
     let files = job.items("files").to_vec();
     let done = files
         .iter()
@@ -360,7 +359,7 @@ fn renders_of(app: &App, id: &str, progress: &[Value]) -> Value {
         .filter(|row| row["what"] == "render")
         .collect();
     let rendering = running.first().map(|now| {
-        let name = now.string("name").unwrap_or("");
+        let name = now.text("name");
         let (drawn, frames) = (
             now.unsigned("done").unwrap_or(0),
             now.unsigned("total").unwrap_or(0),
@@ -487,8 +486,7 @@ pub fn state_of(app: &App, id: &str, holders: &Holders, share: Option<String>) -
     if job_state == "waiting" {
         let failed = job
             .as_ref()
-            .and_then(|job| job.get("files"))
-            .and_then(Value::as_array)
+            .and_then(|job| job.array("files"))
             .is_some_and(|files| {
                 files
                     .iter()
@@ -605,8 +603,7 @@ pub fn in_flight(state: &Value) -> bool {
             .is_some_and(|questions| !questions.is_empty())
         || agent.and_then(|agent| agent.get("running")) == Some(&Value::Bool(true))
         || agent
-            .and_then(|agent| agent.get("queued"))
-            .and_then(Value::as_u64)
+            .and_then(|agent| agent.unsigned("queued"))
             .is_some_and(|queued| queued > 0)
         || agent
             .and_then(|agent| agent.get("first"))
@@ -910,7 +907,7 @@ pub async fn review_project(app: &Arc<App>, link: &str) -> ApiResult<Value> {
         }
         return Err(not_found(format!(
             "a script (\"{}\"), no edit yet: edit new {link} starts one",
-            script.string("title").unwrap_or("")
+            script.text("title")
         )));
     }
     Err(not_found(
@@ -993,13 +990,13 @@ pub async fn feedback_of(app: &Arc<App>, id: &str) -> ApiResult<Vec<Value>> {
                 "on": "review",
                 "at": frame.map(|frame| round_tenth(frame / fps)),
                 "clip": clip_at(frame),
-                "author": note.string("author").unwrap_or(""),
-                "text": note.string("text").unwrap_or(""),
+                "author": note.text("author"),
+                "text": note.text("text"),
                 "status": shown,
                 "replies": notes
                     .iter()
                     .filter(|reply| reply.string("reply_to") == Some(id))
-                    .map(|reply| json!({ "author": reply.string("author").unwrap_or(""), "text": reply.string("text").unwrap_or("") }))
+                    .map(|reply| json!({ "author": reply.text("author"), "text": reply.text("text") }))
                     .collect::<Vec<_>>(),
                 "fix": fix.and_then(|fix| fix.get("summary")).cloned().unwrap_or(Value::Null),
                 "earlier": earlier_of(&state, id),
@@ -1012,8 +1009,8 @@ pub async fn feedback_of(app: &Arc<App>, id: &str) -> ApiResult<Vec<Value>> {
                 for note in rows {
                     let now = note.number("now");
                     let key = format!("{APP_PREFIX}{}", note.string("id").unwrap_or_default());
-                    let status = match note.string("status").unwrap_or("") {
-                        "left" => format!("left open: {}", note.string("reason").unwrap_or("")),
+                    let status = match note.text("status") {
+                        "left" => format!("left open: {}", note.text("reason")),
                         "sent" => "with the agent".to_owned(),
                         "queued" => "open".to_owned(),
                         other => other.to_owned(),
@@ -1023,11 +1020,11 @@ pub async fn feedback_of(app: &Arc<App>, id: &str) -> ApiResult<Vec<Value>> {
                         "on": "app",
                         "at": now.map(|frame| round_tenth(frame / fps)),
                         "clip": clip_at(now),
-                        "author": note.get("by").and_then(|by| by.string("name")).unwrap_or(""),
-                        "text": note.string("text").unwrap_or(""),
+                        "author": note.child("by").text("name"),
+                        "text": note.text("text"),
                         "status": status,
                         "replies": [],
-                        "fix": note.get("fix").and_then(|fix| fix.get("summary")).cloned().unwrap_or(Value::Null),
+                        "fix": note.child("fix").get("summary").cloned().unwrap_or(Value::Null),
                         "earlier": earlier_of(&state, &key),
                     }));
                 }
@@ -1057,11 +1054,10 @@ async fn feedback_route(Target(app, id): Target) -> Reply {
 fn script_row(app: &App, data: &Path, script: &Value) -> Option<Value> {
     let id = script.owned_string("id")?;
     let dir = script_store::script_dir(data, &id).ok()?;
-    let title = script.string("title").unwrap_or("").to_owned();
+    let title = script.text("title").to_owned();
     let linked = script
-        .get("edit")
-        .and_then(|edit| edit.string("project"))
-        .map(str::to_owned)
+        .child("edit")
+        .owned_string("project")
         .or_else(|| crate::script_handoff::project_for(app, &id));
     let edit_project = linked.map(|project| {
         let name = app
@@ -1129,8 +1125,8 @@ fn cloud_row(raw: &Value) -> Option<Value> {
     let summary = raw.object("summary").unwrap_or(&empty);
     let from_summary = |key: &str| summary.get(key).cloned().filter(|one| !one.is_null());
     let holder = raw
-        .get("lock")
-        .and_then(|lock| lock.string("holder"))
+        .child("lock")
+        .string("holder")
         .filter(|holder| !holder.trim().is_empty())
         .or_else(|| raw.string("updatedBy").filter(|by| !by.trim().is_empty()));
     let title = raw
@@ -1211,13 +1207,7 @@ pub async fn list_scripts(app: &Arc<App>, cloud: bool) -> ApiResult<Vec<Value>> 
 
 fn names_of(rows: &[&Value]) -> String {
     rows.iter()
-        .map(|row| {
-            format!(
-                "{} ({})",
-                row.string("short").unwrap_or(""),
-                row.string("title").unwrap_or("")
-            )
-        })
+        .map(|row| format!("{} ({})", row.text("short"), row.text("title")))
         .join_text(", ")
 }
 
@@ -1297,12 +1287,7 @@ async fn script_in_cloud(app: &App, query: &str) -> Option<String> {
     let rows: Vec<(String, String)> = cloud_scripts(app)
         .await?
         .iter()
-        .filter_map(|row| {
-            Some((
-                row.owned_string("scriptId")?,
-                row.string("title").unwrap_or("").to_owned(),
-            ))
-        })
+        .filter_map(|row| Some((row.owned_string("scriptId")?, row.text("title").to_owned())))
         .collect();
     let low = query.to_lowercase();
     let exact: Vec<&(String, String)> = rows
@@ -1369,7 +1354,7 @@ async fn script_pull_route(State(app): State<Arc<App>>, request: Request) -> Rep
         .await
         .unwrap_or_default();
     let given: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    let reference = given.string("ref").unwrap_or("").trim().to_owned();
+    let reference = given.text("ref").trim().to_owned();
     if reference.is_empty() {
         return Err(bad(
             "ref (a script id, short id, title, or review link) is required",
@@ -1510,7 +1495,7 @@ fn opening_of(clips: &[Value], applies: bool) -> bool {
 pub fn script_outline(data: &Path, id: &str) -> ApiResult<Value> {
     let dir = script_store::script_dir(data, id)?;
     let script = script_store::read(&dir)?;
-    let title = script.string("title").unwrap_or("");
+    let title = script.text("title");
     let notes_of = |clip: &Value| -> Vec<Value> {
         clip.items("notes")
             .iter()
@@ -1523,7 +1508,7 @@ pub fn script_outline(data: &Path, id: &str) -> ApiResult<Value> {
     let corrections = script.object("corrections");
     let ms = |value: &Value, key: &str| value.number_or_zero(key);
     let shown_word = |word: &Value| -> String {
-        let id = word.string("id").unwrap_or("");
+        let id = word.text("id");
         corrections
             .and_then(|corrections| corrections.get(id))
             .and_then(Value::as_str)
@@ -1550,7 +1535,7 @@ pub fn script_outline(data: &Path, id: &str) -> ApiResult<Value> {
                     "id": id,
                     "kind": "cut-in",
                     "role": role,
-                    "narration": clip.string("narration").unwrap_or("").trim(),
+                    "narration": clip.text("narration").trim(),
                 });
                 if let Some(proposal) = proposals
                     .iter()
@@ -1759,7 +1744,7 @@ async fn script_mark(app: &Arc<App>, reference: &str, given: &Value) -> ApiResul
     if !reviews::is_open(&note) && given.get("replace") != Some(&Value::Bool(true)) {
         return Err(ApiError::conflict(format!(
             "That note is done already: \"{}\" (--replace marks it again).",
-            note.string("fixSummary").unwrap_or("")
+            note.text("fixSummary")
         )));
     }
     if action == "unfixed" {

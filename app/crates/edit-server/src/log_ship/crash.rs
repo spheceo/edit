@@ -140,10 +140,7 @@ pub fn for_team(text: &str) -> Option<String> {
             .iter()
             .map(|thread| {
                 let mut one = picked(thread, &["name", "queue", "triggered"]);
-                one.insert(
-                    "frames".to_owned(),
-                    frames(thread.get("frames").unwrap_or(&Value::Null)),
-                );
+                one.insert("frames".to_owned(), frames(thread.child("frames")));
                 Value::Object(one)
             })
             .collect();

@@ -150,7 +150,7 @@ fn run(app: &Arc<App>, project: &Project, heard: &Heard, live: Option<&Live>) ->
                 continue;
             }
             if let Some(clip) = row.string("clip").and_then(|id| project.clip(id)) {
-                let number = row.get("cut_in").unwrap_or(&Value::Null);
+                let number = row.child("cut_in");
                 found.issues.push(json!({
                     "kind":"voice_mismatch","cut_in":number,"clip":clip.id,
                     "start":clip.start,"end":clip.end(),"voice":row.get("voice"),"channel_voice":wanted.1,

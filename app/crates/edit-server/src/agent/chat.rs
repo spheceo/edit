@@ -292,9 +292,8 @@ impl ToolSchema {
                 continue;
             };
             let mut args: Vec<String> = tool
-                .get("inputSchema")
-                .and_then(|schema| schema.get("properties"))
-                .and_then(Value::as_object)
+                .child("inputSchema")
+                .object("properties")
                 .map(|properties| {
                     properties
                         .keys()
@@ -822,14 +821,13 @@ pub fn edit_tool_missing(message: &Value, succeeded: usize) -> bool {
         return false;
     }
     message
-        .get("message")
-        .and_then(|inner| inner.get("content"))
-        .and_then(Value::as_array)
+        .child("message")
+        .array("content")
         .is_some_and(|blocks| {
             blocks.iter().any(|block| {
                 block.string("type") == Some("tool_result")
                     && block.is_true("is_error")
-                    && crate::claude::result_text(block.get("content").unwrap_or(&Value::Null))
+                    && crate::claude::result_text(block.child("content"))
                         .to_lowercase()
                         .contains("no such tool available")
             })

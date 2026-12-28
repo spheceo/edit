@@ -113,10 +113,7 @@ fn channel_text(app: &App, project: &Project, key: &str) -> String {
             narration.text("id")
         ),
     };
-    let usual = found
-        .as_ref()
-        .and_then(|one| one.get("compilation"))
-        .and_then(Value::as_bool);
+    let usual = found.as_ref().and_then(|one| one.boolean("compilation"));
     let compilation = project.compilation.or(usual).unwrap_or(false);
     let shape = if project.compilation.is_some() && project.compilation != usual {
         format!(

@@ -525,9 +525,8 @@ fn used(home: &Path, cache: &Path, pending: Option<&HashSet<String>>) -> Option<
         let media = value.items("media");
         let local = value.boolean("local_media") == Some(true)
             || media.iter().any(|item| {
-                item.get("cloud")
-                    .and_then(|cloud| cloud.get("proxy"))
-                    .and_then(Value::as_str)
+                item.child("cloud")
+                    .string("proxy")
                     .is_some_and(|key| key.starts_with("edit/proxies/v720/"))
             });
         let playing: HashSet<_> = value
@@ -656,10 +655,7 @@ fn used(home: &Path, cache: &Path, pending: Option<&HashSet<String>>) -> Option<
             out.paths.insert(item_path.to_owned());
             put(&mut out.path_projects, item_path, &id);
             if !exists {
-                let proxy = item
-                    .get("cloud")
-                    .and_then(|cloud| cloud.get("proxy"))
-                    .and_then(Value::as_str);
+                let proxy = item.child("cloud").string("proxy");
                 if !proxy.is_some_and(valid_key) {
                     out.missing += 1;
                 }

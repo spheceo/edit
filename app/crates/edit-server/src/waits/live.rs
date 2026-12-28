@@ -192,11 +192,11 @@ impl Live<'_> {
             at.as_u64()
                 .is_some_and(|at| at >= spec.since.saturating_sub(RECENT_MS))
         };
-        let failure = share.get("shareFailed").unwrap_or(&Value::Null);
+        let failure = share.child("shareFailed");
         if recent(&failure["at"]) {
             return Outcome::failed(format!("share failed: {}", failure.text("error")));
         }
-        let review = body.get("review").unwrap_or(&Value::Null);
+        let review = body.child("review");
         if job.get("finishedAt").is_some_and(recent) {
             let error = job.text("error");
             if !error.is_empty() {

@@ -387,10 +387,7 @@ fn media_of(path: &Path) -> Option<Vec<Media>> {
                     original: of("original").filter(|key| crate::cloud::valid_key(key)),
                     proxy: of("proxy").filter(|key| crate::cloud::valid_key(key)),
                     source: of("source").unwrap_or_default(),
-                    size: cloud
-                        .and_then(|cloud| cloud.get("size"))
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0),
+                    size: cloud.and_then(|cloud| cloud.unsigned("size")).unwrap_or(0),
                     effect: text(one.get("effect")),
                     drawn: text(one.get("effect_key")).is_some(),
                 }

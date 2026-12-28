@@ -620,8 +620,7 @@ impl Support {
         };
         let said = result
             .as_ref()
-            .and_then(|result| result.get("result"))
-            .and_then(Value::as_str)
+            .and_then(|result| result.string("result"))
             .map(|text| text.trim().trim_end_matches(['.', '!']).to_uppercase());
         let ok = code == Some(0) && error.is_none() && said.as_deref() == Some("OK");
         let detail = if ok {

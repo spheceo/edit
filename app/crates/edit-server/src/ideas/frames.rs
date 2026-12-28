@@ -113,8 +113,7 @@ pub fn video_of(id: &str, info: Info) -> Video {
         let fragments = board.items("fragments").to_vec();
         let full = fragments
             .first()
-            .and_then(|one| one.get("duration"))
-            .and_then(Value::as_f64)
+            .and_then(|one| one.number("duration"))
             .unwrap_or(info.duration / fragments.len().max(1) as f64);
         every = full / per;
         let mut start = 0.0;
@@ -160,8 +159,7 @@ pub fn video_of(id: &str, info: Info) -> Video {
         sheets,
         stream: streams
             .first()
-            .and_then(|one| one.get("url"))
-            .and_then(Value::as_str)
+            .and_then(|one| one.string("url"))
             .map(str::to_owned),
         way: info.way,
         proxy: info.proxy,

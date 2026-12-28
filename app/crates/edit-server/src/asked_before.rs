@@ -279,8 +279,7 @@ fn together(app: &App, channel: &str) -> Vec<String> {
         .channels
         .group_of(channel)
         .as_ref()
-        .and_then(|group| group.get("channels"))
-        .and_then(Value::as_array)
+        .and_then(|group| group.array("channels"))
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)

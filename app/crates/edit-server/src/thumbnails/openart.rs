@@ -632,15 +632,12 @@ async fn upload(
         .get("visualReference")
         .filter(|one| one.is_object());
     let (Some(id), Some(url)) = (
-        found.and_then(|one| one.get("id")).and_then(Value::as_str),
-        found.and_then(|one| one.get("url")).and_then(Value::as_str),
+        found.and_then(|one| one.string("id")),
+        found.and_then(|one| one.string("url")),
     ) else {
         return Err("OpenArt didn't take the picture.".to_owned());
     };
-    let label = found
-        .and_then(|one| one.get("label"))
-        .and_then(Value::as_str)
-        .unwrap_or(&label);
+    let label = found.and_then(|one| one.string("label")).unwrap_or(&label);
     Ok(json!({ "type": "image", "id": id, "url": url, "label": label }))
 }
 
@@ -653,9 +650,7 @@ pub fn params_of(
     options: &Map<String, Value>,
 ) -> Result<Map<String, Value>, String> {
     let schema = form.get("jsonSchema").filter(|one| one.is_object());
-    let properties = schema
-        .and_then(|one| one.get("properties"))
-        .and_then(Value::as_object);
+    let properties = schema.and_then(|one| one.object("properties"));
     let properties = properties
         .filter(|one| one.get("prompt").is_some_and(Value::is_object))
         .ok_or("OpenArt's form for this model has no prompt.")?;
@@ -665,8 +660,7 @@ pub fn params_of(
     if let Some(key) = &aspect_key {
         let field = properties.get(key);
         let allowed: Vec<&str> = field
-            .and_then(|one| one.get("enum"))
-            .and_then(Value::as_array)
+            .and_then(|one| one.array("enum"))
             .map(|list| list.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
         let chosen = if allowed.is_empty() || allowed.contains(&aspect) {
@@ -707,8 +701,7 @@ pub fn params_of(
         params.insert("visualReferences".into(), Value::Array(references.to_vec()));
     }
     for key in schema
-        .and_then(|one| one.get("required"))
-        .and_then(Value::as_array)
+        .and_then(|one| one.array("required"))
         .into_iter()
         .flatten()
     {
@@ -741,17 +734,15 @@ pub async fn form_of(
     )
     .await?;
     let properties = form
-        .get("jsonSchema")
-        .and_then(|one| one.get("properties"))
-        .and_then(Value::as_object)
+        .child("jsonSchema")
+        .object("properties")
         .cloned()
         .unwrap_or_default();
     let aspect_key = properties.keys().find(|key| is_aspect(key)).cloned();
     let aspects: Vec<String> = aspect_key
         .as_ref()
         .and_then(|key| properties.get(key))
-        .and_then(|field| field.get("enum"))
-        .and_then(Value::as_array)
+        .and_then(|field| field.array("enum"))
         .map(|list| {
             list.iter()
                 .filter_map(Value::as_str)

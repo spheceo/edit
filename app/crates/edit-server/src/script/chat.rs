@@ -100,11 +100,7 @@ fn failed(turn: &Value) -> bool {
 pub fn asked(dir: &Path, text: &str, resumed: bool, files: &[String]) {
     let turns = if resumed { read(dir) } else { Vec::new() };
     if let Some(at) = turns.iter().rposition(|turn| role_of(turn) == "producer") {
-        let same = turns
-            .get(at)
-            .and_then(|turn| turn.get("text"))
-            .and_then(Value::as_str)
-            == Some(text.trim());
+        let same = turns.get(at).and_then(|turn| turn.string("text")) == Some(text.trim());
         if same && turns.iter().skip(at + 1).all(failed) {
             return;
         }

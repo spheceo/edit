@@ -109,10 +109,7 @@ pub fn masked(channel: &Value) -> bool {
 pub fn style_of(channel: &Value) -> Style {
     let set = channel.string("style").and_then(creation_style);
     set.unwrap_or_else(|| {
-        let recorded = channel
-            .get("narration")
-            .and_then(|narration| narration.string("kind"))
-            == Some("recorded");
+        let recorded = channel.child("narration").string("kind") == Some("recorded");
         if recorded {
             Style::Interrogation
         } else {
@@ -611,7 +608,7 @@ pub async fn create_channel_project(
     }
     let compilation = body.boolean("compilation")?;
     tokio::join!(refresh(app), crate::skills::refresh(app));
-    let channel_compilation = channel.boolean("compilation").unwrap_or(false);
+    let channel_compilation = channel.is_true("compilation");
     let app = Arc::clone(app);
     let name = name.to_owned();
     let live = blocking(move || {
@@ -1004,10 +1001,7 @@ pub(crate) async fn linked_channel(
     args: Value,
 ) -> ApiResult<Option<String>> {
     match app.cloud.query(path, &args).await {
-        Ok(row) => Ok(row
-            .get("summary")
-            .and_then(|summary| summary.string("channel"))
-            .map(str::to_owned)),
+        Ok(row) => Ok(row.child("summary").owned_string("channel")),
         Err(failure) if matches!(failure.status, Some(403 | 404)) => Ok(None),
         Err(failure) => Err(convex_asked(&failure)),
     }

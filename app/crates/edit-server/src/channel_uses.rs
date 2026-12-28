@@ -50,9 +50,7 @@ pub async fn channel_projects(app: &App, channel: &str) -> Option<Vec<(String, S
                 let id = item.string("projectId")?;
                 let name = item.string("name")?;
                 let summary = item.get("summary");
-                let theirs = summary
-                    .and_then(|one| one.get("channel"))
-                    .and_then(Value::as_str);
+                let theirs = summary.and_then(|one| one.string("channel"));
                 let dev = summary.and_then(|one| one.get("dev")) == Some(&Value::Bool(true));
                 (theirs == Some(channel) && !dev).then(|| {
                     (

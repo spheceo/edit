@@ -223,8 +223,7 @@ fn archived_at(state: Option<&Value>) -> Option<f64> {
 fn archived_by(state: Option<&Value>) -> &str {
     state
         .and_then(|one| one.get("archived"))
-        .and_then(|one| one.get("by"))
-        .and_then(Value::as_str)
+        .and_then(|one| one.string("by"))
         .unwrap_or("")
 }
 
@@ -318,9 +317,7 @@ fn free_here(app: &App, data: &Path, id: &str, dir: &Path) {
     };
     let all = read(&local_path(data));
     let local = all.get(id);
-    let purged_for = local
-        .and_then(|one| one.get("purgedFor"))
-        .and_then(Value::as_f64);
+    let purged_for = local.and_then(|one| one.number("purgedFor"));
     // Restored here by a build before `back`: what came back isn't deleted again.
     if purged_for == Some(at) || restored_for(local) == Some(at) {
         return;
@@ -365,12 +362,7 @@ pub fn react(app: &Arc<App>, data: &Path) {
         let local = all.get(&id);
         if restored(Some(&found), local) {
             // Lifted here, and the cloud hasn't heard (the last word didn't get through): said again.
-            if flag(local, "back")
-                && local
-                    .and_then(|one| one.get("told"))
-                    .and_then(Value::as_f64)
-                    != at
-            {
+            if flag(local, "back") && local.and_then(|one| one.number("told")) != at {
                 let (app, data, id) = (Arc::clone(app), data.to_path_buf(), id.clone());
                 tokio::spawn(async move { clear_restore(&app, &data, &id).await });
             }
@@ -509,8 +501,7 @@ fn gone_now(app: &App, data: &Path, id: &str, dir: &Path) -> BTreeMap<String, cl
 pub fn gone(data: &Path, id: &str) -> HashMap<String, String> {
     read(&local_path(data))
         .get(id)
-        .and_then(|one| one.get("gone"))
-        .and_then(Value::as_object)
+        .and_then(|one| one.object("gone"))
         .map(|all| {
             all.iter()
                 .filter_map(|(name, key)| Some((name.clone(), key.as_str()?.to_owned())))
@@ -568,8 +559,7 @@ async fn run(app: &Arc<App>, data: &Path, id: &str, dir: &Path, job: &jobs::Job)
             crate::blocking(move || {
                 let tries = read(&local_path(&data))
                     .get(&id)
-                    .and_then(|one| one.get("tries"))
-                    .and_then(Value::as_u64)
+                    .and_then(|one| one.unsigned("tries"))
                     .unwrap_or(0);
                 (away(&dir), tries)
             })

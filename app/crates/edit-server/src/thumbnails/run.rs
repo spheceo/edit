@@ -951,7 +951,7 @@ async fn call(
         }
         "picture_prompt" => {
             let thumb = get(app, &working.id).await?;
-            let wanted = args.string("image").unwrap_or("");
+            let wanted = args.text("image");
             let Some(image) = thumb.image(wanted) else {
                 return Err(format!(
                     "There's no image {}: give one of the thumbnail's image ids.",
@@ -1085,11 +1085,7 @@ async fn call(
             let (whole, args) = (name == "set_layers", args.clone());
             change(app, &working.id, &working.by, move |thumb| {
                 let next = if whole {
-                    design_of(
-                        args.get("layers").unwrap_or(&Value::Null),
-                        &thumb.design,
-                        &sources,
-                    )?
+                    design_of(args.child("layers"), &thumb.design, &sources)?
                 } else {
                     changed(&thumb.design, &args, &sources)?
                 };
@@ -1804,7 +1800,7 @@ fn subject_cutout(
 
 async fn cut_out(app: &Arc<App>, working: &Working, args: &Value) -> Result<String, String> {
     let thumb = get(app, &working.id).await?;
-    let wanted = args.string("image").unwrap_or("");
+    let wanted = args.text("image");
     let Some(source) = thumb.image(wanted).cloned() else {
         return Err(format!(
             "There's no image {}: give one of the thumbnail's image ids.",

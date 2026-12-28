@@ -179,8 +179,7 @@ fn script_paths(dir: &Path, cache: &Path, parts: &[Value]) -> Vec<PathBuf> {
             } else {
                 manifest
                     .as_ref()
-                    .and_then(|m| m.get("recordings"))
-                    .and_then(Value::as_array)
+                    .and_then(|m| m.array("recordings"))
                     .and_then(|rows| rows.iter().find(|row| row.text("id") == id))
                     .map_or_else(|| format!("{title}.mp4"), |row| row.text("name").to_owned())
             };

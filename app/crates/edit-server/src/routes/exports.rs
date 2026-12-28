@@ -666,8 +666,7 @@ fn stored_exports(app: &App) -> Vec<Stored> {
         let newest = own
             .iter()
             .max_by(|a, b| at(a).total_cmp(&at(b)))
-            .and_then(|record| record.get("path"))
-            .and_then(Value::as_str);
+            .and_then(|record| record.string("path"));
         for record in own {
             let Some(path) = record.string("path") else {
                 continue;

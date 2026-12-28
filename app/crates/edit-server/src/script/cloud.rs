@@ -210,7 +210,7 @@ impl Ledger {
             attempts: keyed(value, "attempts", |attempt| Attempt {
                 base: attempt.number_or_zero("base") as i64,
                 body_key: attempt.text("bodyKey").to_owned(),
-                known: known_of(attempt.get("known").unwrap_or(&Value::Null)),
+                known: known_of(attempt.child("known")),
             }),
         }
     }
@@ -2777,8 +2777,8 @@ fn pull_one<'a>(
             row.string("updatedBy").unwrap_or("another computer")
         );
         let summary = if row
-            .get("summary")
-            .and_then(|summary| summary.get("kind"))
+            .child("summary")
+            .get("kind")
             .is_some_and(Value::is_string)
         {
             SUMMARY_VERSION

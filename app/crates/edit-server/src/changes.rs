@@ -520,7 +520,7 @@ fn clip_span(clip: &Value) -> Option<(i64, i64)> {
 
 /// The clips a change really changed or added (one only moved along isn't), and the stretches they covered.
 fn clips_changed(before: &Value, forward: &Value) -> (Vec<String>, Vec<(i64, i64)>) {
-    let Some(list) = forward.get("lists").and_then(|lists| lists.get("clips")) else {
+    let Some(list) = forward.child("lists").get("clips") else {
         return (Vec::new(), Vec::new());
     };
     let was: HashMap<&str, &Value> = before
@@ -558,10 +558,9 @@ fn tracks_added(before: &Value, forward: &Value) -> Vec<String> {
         .filter_map(|track| track.get("id")?.as_str())
         .collect();
     forward
-        .get("lists")
-        .and_then(|lists| lists.get("tracks"))
-        .and_then(|list| list.get("put"))
-        .and_then(Value::as_array)
+        .child("lists")
+        .get("tracks")
+        .and_then(|list| list.array("put"))
         .into_iter()
         .flatten()
         .filter_map(|track| track.get("id")?.as_str())

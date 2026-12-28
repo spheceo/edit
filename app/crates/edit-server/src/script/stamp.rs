@@ -245,7 +245,7 @@ pub fn text(stamps: &[Value], recordings: usize, unit: &str) -> Option<String> {
             .map(|one| {
                 format!(
                     "{unit} {}: {} (shows \"{}\")",
-                    one.get("recording").unwrap_or(&Value::Null),
+                    one.child("recording"),
                     date(one),
                     one.text("shown")
                 )

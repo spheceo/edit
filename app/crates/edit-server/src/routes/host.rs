@@ -195,10 +195,10 @@ async fn status(State(app): State<Arc<App>>) -> Reply {
             "bundle": crate::update::running_bundle(),
             "signed_in": account.get("signed_in"),
             "sign_in_restoring": account.get("restoring"),
-            "person": account.get("person").and_then(|v| v.get("email")),
+            "person": account.child("person").get("email"),
             "admin": account.get("admin"),
             "sign_in_problem": account.get("problem"),
-            "sign_in_renewal": account.get("renewal").and_then(|v| v.get("words")),
+            "sign_in_renewal": account.child("renewal").get("words"),
             "running": busy(&app),
             "jobs": jobs,
             "heavy": heavy,
@@ -264,16 +264,15 @@ async fn projects(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Rep
                     .cloned()
             };
             let channel = field("channel").or_else(|| {
-                item.get("summary")
-                    .and_then(|summary| summary.get("channel"))
+                item.child("summary")
+                    .get("channel")
                     .filter(|value| value.is_string())
                     .cloned()
             });
             let updated = item.unsigned("updated_ms").unwrap_or(0);
             let modified = local
                 .as_ref()
-                .and_then(|row| row.get("modified_ms"))
-                .and_then(Value::as_u64)
+                .and_then(|row| row.unsigned("modified_ms"))
                 .unwrap_or(0)
                 .max(updated);
             let edited_on = if item.get("updated_here") == Some(&Value::Bool(true)) {

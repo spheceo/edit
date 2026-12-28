@@ -190,11 +190,7 @@ async fn reopen(State(app): State<Arc<App>>, request: axum::extract::Request) ->
             .await
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-        let path = body
-            .as_ref()
-            .and_then(|v| v.get("path"))
-            .and_then(Value::as_str)
-            .unwrap_or("/");
+        let path = body.as_ref().and_then(|v| v.string("path")).unwrap_or("/");
         reopening = matches!(
             tokio::time::timeout(
                 Duration::from_secs(2),

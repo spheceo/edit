@@ -38,9 +38,7 @@ fn sources(script: &Value, research: Option<&Value>) -> Vec<Source> {
             text: title.to_owned(),
         })
         .collect();
-    let articles = research
-        .and_then(|one| one.get("articles"))
-        .and_then(Value::as_array);
+    let articles = research.and_then(|one| one.array("articles"));
     for article in articles.into_iter().flatten() {
         let facts: Vec<&str> = article
             .items("facts")

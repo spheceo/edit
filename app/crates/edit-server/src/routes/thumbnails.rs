@@ -183,11 +183,7 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> Reply {
         });
         let taken: Vec<&str> = rows
             .iter()
-            .filter_map(|row| {
-                row.get("summary")
-                    .and_then(|summary| summary.get("title"))
-                    .and_then(Value::as_str)
-            })
+            .filter_map(|row| row.child("summary").string("title"))
             .collect();
         let mut next = 1;
         while taken.contains(&format!("Thumbnail {next}").as_str()) {
@@ -392,7 +388,7 @@ async fn chat(Target(app, id): Target, request: Request) -> Reply {
     send_chat(
         &app,
         &id,
-        body.string("text").unwrap_or(""),
+        body.text("text"),
         body.get("images"),
         body.owned_string("version"),
     )
@@ -443,7 +439,7 @@ async fn add_comment_route(Target(app, id): Target, request: Request) -> Reply {
         crate::thumbnails::design::js_number_of(body.get(field).unwrap_or(&Value::Null))
     };
     let (x, y) = (number("x"), number("y"));
-    let text = body.string("text").unwrap_or("").to_owned();
+    let text = body.text("text").to_owned();
     let version = body.owned_string("version");
     let (thumb, rev) = change(&app, &id, move |thumb| {
         add_comment(thumb, x, y, &text, &who, version.as_deref()).map(|_| true)

@@ -531,7 +531,7 @@ fn note_project(note: &Value) -> &str {
 }
 
 fn intent(note: &Value) -> Option<&str> {
-    note.get("asks").and_then(|asks| asks.string("intent"))
+    note.child("asks").string("intent")
 }
 
 /// The note an agent means: its id, or a start of it only one of the project's notes has; a reply is its note's.
@@ -640,9 +640,8 @@ pub fn mark_carried(app: &Arc<App>, project: &str, version: i64, taken: u64) {
                     .get("pending")
                     .is_some_and(|pending| pending.get("version") == Some(&Value::Null))
                 && note
-                    .get("fix")
-                    .and_then(|fix| fix.get("at"))
-                    .and_then(Value::as_u64)
+                    .child("fix")
+                    .unsigned("at")
                     .is_some_and(|at| at <= taken);
             if due {
                 note.put_if_object("pending", json!({ "version": version }));
@@ -666,8 +665,8 @@ pub async fn resolve_carried(app: &App, project: Option<&str>) -> Result<(), Str
     let due: Vec<Value> = notes_in(&state)
         .filter(|note| project.is_none_or(|project| note_project(note) == project))
         .filter(|note| {
-            note.get("pending")
-                .and_then(|pending| pending.get("version"))
+            note.child("pending")
+                .get("version")
                 .is_some_and(Value::is_number)
                 && note.get("fix").is_some_and(Value::is_object)
         })
@@ -676,8 +675,8 @@ pub async fn resolve_carried(app: &App, project: Option<&str>) -> Result<(), Str
     for note in due {
         let id = note.string("id").unwrap_or_default().to_owned();
         let version = note
-            .get("pending")
-            .and_then(|pending| pending.get("version"))
+            .child("pending")
+            .get("version")
             .cloned()
             .unwrap_or(Value::Null);
         let fps = app
@@ -714,11 +713,7 @@ pub async fn resolve_carried(app: &App, project: Option<&str>) -> Result<(), Str
                 .and_then(|notes| notes.get_mut(&id))
                 .and_then(Value::as_object_mut)
             {
-                if own
-                    .get("pending")
-                    .and_then(|pending| pending.get("version"))
-                    != Some(&version)
-                {
+                if own.child("pending").get("version") != Some(&version) {
                     return;
                 }
                 own.insert("status".to_owned(), json!("done"));
@@ -991,8 +986,7 @@ pub fn fix_message(
                 .collect();
             let n = note.signed("version").unwrap_or(1);
             let version = shared
-                .and_then(|shared| shared.get("versions"))
-                .and_then(Value::as_array)
+                .and_then(|shared| shared.array("versions"))
                 .and_then(|versions| {
                     versions
                         .iter()
@@ -1145,8 +1139,7 @@ pub async fn box_stills(
         };
         let n = note.signed("version").unwrap_or(1);
         let Some(version) = shared
-            .and_then(|shared| shared.get("versions"))
-            .and_then(Value::as_array)
+            .and_then(|shared| shared.array("versions"))
             .and_then(|versions| versions.iter().find(|one| one.signed("n") == Some(n)))
         else {
             continue;
@@ -1462,10 +1455,7 @@ fn app_lines(project: &Project, notes: &[Value], numbers: &HashMap<String, usize
                     )
                 });
             }
-            let who = note
-                .get("by")
-                .and_then(|by| by.string("name"))
-                .unwrap_or("the team");
+            let who = note.child("by").string("name").unwrap_or("the team");
             let id = note.string("id").unwrap_or_default();
             let label = numbers
                 .get(id)
@@ -1622,8 +1612,7 @@ async fn note_now(app: &App, project: &str, note: &str) -> Result<Option<NoteNow
                     key: id,
                     summary: fix.and_then(|fix| fix.string("summary")).map(str::to_owned),
                     at: fix
-                        .and_then(|fix| fix.get("at"))
-                        .and_then(Value::as_f64)
+                        .and_then(|fix| fix.number("at"))
                         .unwrap_or_else(|| found.number_or_zero("updatedAt")),
                     text: found.string("text").unwrap_or_default().to_owned(),
                 }
@@ -1636,12 +1625,7 @@ async fn note_now(app: &App, project: &str, note: &str) -> Result<Option<NoteNow
             .map(|found| NoteNow {
                 key: format!("{PREFIX}{own}"),
                 summary: (found.string("status") == Some("done"))
-                    .then(|| {
-                        found
-                            .get("fix")
-                            .and_then(|fix| fix.string("summary"))
-                            .map(str::to_owned)
-                    })
+                    .then(|| found.child("fix").owned_string("summary"))
                     .flatten(),
                 at: found.number_or_zero("updatedAt"),
                 text: found.string("text").unwrap_or_default().to_owned(),
@@ -2036,8 +2020,8 @@ pub async fn done_feedback(app: &Arc<App>, project: &str) -> Result<String, Stri
             note.string("author").unwrap_or_default(),
             intent(note).map_or_else(String::new, |intent| format!(" ({intent})")),
             note.string("text").unwrap_or_default().trim(),
-            note.get("fix")
-                .and_then(|fix| fix.string("summary"))
+            note.child("fix")
+                .string("summary")
                 .map_or_else(String::new, |summary| format!("\n  Done: {summary}")),
         )
     };

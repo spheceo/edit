@@ -1545,7 +1545,7 @@ pub async fn set_in_language(call: ToolCall) -> Answer {
             codes()
         )));
     }
-    let clip_id = call.string("clip_id").unwrap_or("").to_owned();
+    let clip_id = call.text("clip_id").to_owned();
     let words = call.owned_string("text");
     let label = call.owned_string("label");
     if words.is_none() && label.is_none() {

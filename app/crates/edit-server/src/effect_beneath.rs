@@ -187,7 +187,7 @@ fn clips_read<'a>(
             if !pure_blur(&json) {
                 return true;
             }
-            let blur = json.get("blur").unwrap_or(&Value::Null);
+            let blur = json.child("blur");
             let number = |key: &str| blur.number_or_zero(key);
             let (width, height) = (number("width"), number("height"));
             if width == 0.0 || height == 0.0 {

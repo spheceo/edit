@@ -160,9 +160,8 @@ async fn sign_in(asked: &Asked) -> Result<Signed, String> {
     }
     if status.get("admin") != Some(&Value::Bool(true)) {
         let who = status
-            .get("person")
-            .and_then(|person| person.get("email"))
-            .and_then(Value::as_str)
+            .child("person")
+            .string("email")
             .unwrap_or("this sign-in");
         return Err(format!("{who} isn't an admin"));
     }
@@ -346,12 +345,8 @@ pub fn crash_summary(text: &str) -> Option<String> {
         serde_json::from_str(text.split_once('\n').map_or("", |(_, rest)| rest)).ok()?;
     let exception = body.get("exception");
     let what = [
-        exception
-            .and_then(|one| one.get("type"))
-            .and_then(Value::as_str),
-        exception
-            .and_then(|one| one.get("signal"))
-            .and_then(Value::as_str),
+        exception.and_then(|one| one.string("type")),
+        exception.and_then(|one| one.string("signal")),
     ]
     .into_iter()
     .flatten()
@@ -371,8 +366,7 @@ pub fn crash_summary(text: &str) -> Option<String> {
     let frames: Vec<Value> = body
         .array("threads")
         .and_then(|threads| threads.get(usize::try_from(faulting).unwrap_or(0)))
-        .and_then(|thread| thread.get("frames"))
-        .and_then(Value::as_array)
+        .and_then(|thread| thread.array("frames"))
         .cloned()
         .unwrap_or_default();
     let handled = frames
@@ -389,8 +383,7 @@ pub fn crash_summary(text: &str) -> Option<String> {
                     images
                         .and_then(|images| images.get(usize::try_from(index).unwrap_or(usize::MAX)))
                 })
-                .and_then(|image| image.get("name"))
-                .and_then(Value::as_str)
+                .and_then(|image| image.string("name"))
                 .map(str::to_owned);
             (frame, image)
         })
@@ -410,9 +403,8 @@ pub fn crash_summary(text: &str) -> Option<String> {
         })
         .collect();
     let terminated = body
-        .get("termination")
-        .and_then(|one| one.get("indicator"))
-        .and_then(Value::as_str)
+        .child("termination")
+        .string("indicator")
         .unwrap_or("crashed");
     let at = edit_formats::list_note!(shown, " < ", "at {}").unwrap_or_default();
     Some(

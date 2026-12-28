@@ -118,7 +118,7 @@ async fn watermark(Target(app, id): Target, request: Request) -> Reply {
         .ok_or_else(|| bad("name one footage item with --media"))?;
     let span = serde_json::from_value(args.get("span").cloned().unwrap_or_default())
         .map_err(|_| bad("span must be [start, end] in seconds"))?;
-    let with_astra = args.boolean("astra").unwrap_or(false);
+    let with_astra = args.is_true("astra");
     let overlays = args
         .get("overlays")
         .map(|v| serde_json::from_value(v.clone()))

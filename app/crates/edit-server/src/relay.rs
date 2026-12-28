@@ -247,10 +247,7 @@ impl Relay {
                 let body = serde_json::from_slice::<Value>(&answer.body).ok();
                 let ok = (200..300).contains(&answer.status)
                     && body.as_ref().and_then(|body| body.get("ok")) != Some(&Value::Bool(false));
-                let maps = body
-                    .as_ref()
-                    .and_then(|body| body.get("maps"))
-                    .and_then(Value::as_bool);
+                let maps = body.as_ref().and_then(|body| body.boolean("maps"));
                 Some(Health { ok, maps })
             }
             Err(error) => {

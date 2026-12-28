@@ -127,9 +127,8 @@ pub fn on_message(
         "assistant" => {
             // The finished call: each tool's whole arguments.
             let blocks = message
-                .get("message")
-                .and_then(|inner| inner.get("content"))
-                .and_then(Value::as_array)
+                .child("message")
+                .array("content")
                 .cloned()
                 .unwrap_or_default();
             for block in blocks {
@@ -161,12 +160,7 @@ pub fn on_message(
         }
         "user" => {
             // Tool results.
-            let Some(blocks) = message
-                .get("message")
-                .and_then(|inner| inner.get("content"))
-                .and_then(Value::as_array)
-                .cloned()
-            else {
+            let Some(blocks) = message.child("message").array("content").cloned() else {
                 return done;
             };
             for block in blocks {
@@ -183,7 +177,7 @@ pub fn on_message(
                 if !failed {
                     turn.succeeded += 1;
                 }
-                let said = claude::result_text(block.get("content").unwrap_or(&Value::Null));
+                let said = claude::result_text(block.child("content"));
                 let text = if failed {
                     let why = failed_text(&tool, &said);
                     take_chars(
@@ -297,12 +291,8 @@ fn system(
         }
         "compact_boundary" => {
             let meta = message.get("compact_metadata");
-            let pre = meta
-                .and_then(|meta| meta.get("pre_tokens"))
-                .and_then(Value::as_u64);
-            let post = meta
-                .and_then(|meta| meta.get("post_tokens"))
-                .and_then(Value::as_u64);
+            let pre = meta.and_then(|meta| meta.unsigned("pre_tokens"));
+            let post = meta.and_then(|meta| meta.unsigned("post_tokens"));
             done.log = Some(format!(
                 "{key}: Claude Code compacted the conversation ({} → {} tokens)",
                 pre.map_or_else(|| "?".to_owned(), |one| one.to_string()),
@@ -356,7 +346,7 @@ fn stream(
             // A compaction that didn't say its size after: the first call after it reads that much.
             if let Some(compaction) = turn.compaction.as_mut() {
                 if !compaction.open && compaction.post.is_none() {
-                    let usage = event.get("message").and_then(|inner| inner.get("usage"));
+                    let usage = event.child("message").get("usage");
                     let read: u64 = [
                         "input_tokens",
                         "cache_creation_input_tokens",

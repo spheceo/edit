@@ -401,8 +401,8 @@ impl Draft {
         let Some((first, last, range)) = range.filter(|(_, _, range)| !range.is_empty()) else {
             return format!(
                 "{id} clip {} to {}",
-                item.get("firstWordId").unwrap_or(&Value::Null),
-                item.get("lastWordId").unwrap_or(&Value::Null)
+                item.child("firstWordId"),
+                item.child("lastWordId")
             );
         };
         let text = |some: &[tidy::Word]| some.iter().map(|word| word.text.as_str()).join_text(" ");

@@ -2979,7 +2979,7 @@ pub async fn list(app: &Arc<App>) -> Value {
         .iter()
         .filter(|item| {
             who.sees_edit(
-                &cloud_shape(item.get("summary").unwrap_or(&Value::Null)),
+                &cloud_shape(item.child("summary")),
                 item.pointer("/createdBy/sub").and_then(Value::as_str),
             )
         })

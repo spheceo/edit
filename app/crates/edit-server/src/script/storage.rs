@@ -1169,8 +1169,7 @@ use crate::files::read_json;
 
 /// A kept list's skips (`skipped`: manifest ids, or a compilation's places).
 fn skips(kept: Option<&Value>) -> HashSet<String> {
-    kept.and_then(|kept| kept.get("skipped"))
-        .and_then(Value::as_array)
+    kept.and_then(|kept| kept.array("skipped"))
         .map(|all| {
             all.iter()
                 .filter_map(|one| one.as_str().map(str::to_owned))
@@ -1244,8 +1243,7 @@ fn plans_of(script: &Value, dir: &Path) -> Vec<Plan> {
                 let out = left_out(manifest.as_ref(), script);
                 let chosen: Option<HashSet<String>> = manifest
                     .as_ref()
-                    .and_then(|kept| kept.get("chosen"))
-                    .and_then(Value::as_array)
+                    .and_then(|kept| kept.array("chosen"))
                     .map(|all| {
                         all.iter()
                             .filter_map(|one| one.as_str().map(str::to_owned))

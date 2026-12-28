@@ -474,7 +474,7 @@ pub fn load(
             .get("typing")
             .and_then(|typing| serde_json::from_value(typing.clone()).ok())
             .unwrap_or_default(),
-        seek: done.boolean("seek").unwrap_or(false),
+        seek: done.is_true("seek"),
         ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         longest: done.number_or_zero("longest"),
     })
@@ -510,14 +510,12 @@ pub fn settle(page: &Page, poll: &str, waits: Waits, said: &Settling<'_>) -> Res
                 .ok();
             let count = metrics
                 .as_ref()
-                .and_then(|metrics| metrics.get("metrics"))
-                .and_then(Value::as_array)
+                .and_then(|metrics| metrics.array("metrics"))
                 .and_then(|all| {
                     all.iter()
                         .find(|one| one.string("name") == Some("TaskDuration"))
                 })
-                .and_then(|one| one.get("value"))
-                .and_then(Value::as_f64);
+                .and_then(|one| one.number("value"));
             if let Some(count) = count {
                 let now = Instant::now();
                 // Its main thread running more than a sliver of the time: still working.

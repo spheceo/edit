@@ -319,8 +319,7 @@ pub fn link_of(app: &App, project: &str) -> Option<String> {
 
 fn versions_of(shared: Option<&Value>) -> Vec<Value> {
     shared
-        .and_then(|one| one.get("versions"))
-        .and_then(Value::as_array)
+        .and_then(|one| one.array("versions"))
         .cloned()
         .unwrap_or_default()
 }
@@ -509,10 +508,7 @@ pub fn share_now(
 /// A note's frame on the timeline now: its moment's clip on that export, wherever the clip is now.
 pub fn frame_now(project: &Project, version: Option<&Value>, ms: f64) -> i64 {
     let fps = project.fps();
-    let version_fps = version
-        .and_then(|one| one.get("fps"))
-        .and_then(Value::as_f64)
-        .unwrap_or(fps);
+    let version_fps = version.and_then(|one| one.number("fps")).unwrap_or(fps);
     let at = (ms / 1000.0 * version_fps).round() as i64;
     let Some(version) = version else {
         return at;
@@ -2592,11 +2588,7 @@ async fn published_before(app: &App, project: &str, id: &str) -> Option<(String,
     let found = review.array("versions")?.iter().find(|one| {
         one.get("n").is_some_and(Value::is_i64)
             && one.get("deleted") != Some(&Value::Bool(true))
-            && one
-                .get("meta")
-                .and_then(|meta| meta.get("share"))
-                .and_then(Value::as_str)
-                == Some(id)
+            && one.child("meta").string("share") == Some(id)
     })?;
     Some((
         review.owned_string("reviewId")?,
@@ -3243,7 +3235,7 @@ async fn describe(
         })
         .collect::<Vec<_>>();
     out.insert("sections".into(), Value::Array(sections));
-    if out.get("review").and_then(|v| v.get("audio")).is_some() {
+    if out.child("review").get("audio").is_some() {
         let (reader, edit) = (Arc::clone(app), project.clone());
         let words = crate::spawn_blocking(move || {
             let heard = crate::word_cuts::cached_transcripts(&reader, &edit, false);

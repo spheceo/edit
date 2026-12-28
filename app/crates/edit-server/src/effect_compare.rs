@@ -174,10 +174,7 @@ pub(super) async fn compare(call: &Call, name: &str) -> Answer {
     } else {
         None
     };
-    let offset = beside
-        .and_then(|v| v.get("start"))
-        .and_then(Value::as_f64)
-        .unwrap_or_default();
+    let offset = beside.and_then(|v| v.number("start")).unwrap_or_default();
     let most = if reference.is_some() {
         24
     } else {
@@ -185,7 +182,7 @@ pub(super) async fn compare(call: &Call, name: &str) -> Answer {
     };
     let mut rest = String::new();
     let times = if call.is_true("every_frame") {
-        let start = call.number("start").unwrap_or(0.0).max(0.);
+        let start = call.number_or_zero("start").max(0.);
         let end = call
             .number("end")
             .filter(|t| *t > start)

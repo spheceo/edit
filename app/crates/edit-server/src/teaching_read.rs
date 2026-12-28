@@ -161,7 +161,7 @@ pub fn entries_of(text: &str) -> Result<Vec<Value>, String> {
 }
 
 fn text_of_entry(entry: &Value) -> &str {
-    entry.string("text").unwrap_or("")
+    entry.text("text")
 }
 
 /// Whether a person's message is Edit's own (a background event's turn, an automatic line).
@@ -196,7 +196,7 @@ pub fn talk(entries: &[Value], since: u64) -> Vec<Value> {
     let mut out = Vec::new();
     let mut tools = 0;
     for one in entries.iter().filter(|one| at_of(one) >= since) {
-        let kind = one.string("kind").unwrap_or("");
+        let kind = one.text("kind");
         if kind == "tool" {
             tools += 1;
         } else if (kind == "user" || kind == "assistant") && !text_of_entry(one).trim().is_empty() {
@@ -419,7 +419,7 @@ pub fn teaching_calls(entries: &[Value], since: u64) -> Vec<Value> {
         if one.string("kind") != Some("tool") || at_of(one) < since {
             continue;
         }
-        let tool = bare(one.string("tool").unwrap_or(""));
+        let tool = bare(one.text("tool"));
         let status = one.string("status").unwrap_or("done");
         let result = one.string("result");
         let call =
@@ -454,7 +454,7 @@ pub fn teaching_calls(entries: &[Value], since: u64) -> Vec<Value> {
         }
         let calls = parsed(one.string("detail")).items("calls").to_vec();
         for (at, inner) in calls.iter().enumerate() {
-            let name = bare(inner.string("tool").unwrap_or(""));
+            let name = bare(inner.text("tool"));
             if !TEACHING_TOOLS.contains(&name) {
                 continue;
             }
@@ -499,8 +499,8 @@ async fn project_row(app: &Arc<App>, id: &str) -> ApiResult<Value> {
             .find(|row| row.string("id") == Some(id))
         {
             let channel = row
-                .get("summary")
-                .and_then(|summary| summary.get("channel"))
+                .child("summary")
+                .get("channel")
                 .filter(|channel| channel.is_string())
                 .cloned()
                 .unwrap_or(Value::Null);
@@ -823,11 +823,7 @@ pub async fn taught_to(app: &Arc<App>, channel_key: &str) -> ApiResult<Value> {
         lane(b)
             .cmp(&lane(a))
             .then(archived(a).cmp(&archived(b)))
-            .then_with(|| {
-                a.string("name")
-                    .unwrap_or("")
-                    .cmp(b.string("name").unwrap_or(""))
-            })
+            .then_with(|| a.text("name").cmp(b.text("name")))
     };
     lessons.sort_by(order);
     let mut effects = effects;
@@ -908,7 +904,7 @@ pub fn draft_items(draft: &Draft, entries: &[Value]) -> Vec<Value> {
         if *asked {
             let marked = calls.iter().rfind(|call| {
                 call.string("tool") == Some("draft_teaching")
-                    && names(call.get("args").and_then(|args| args.get("asked"))).contains(name)
+                    && names(call.child("args").get("asked")).contains(name)
             });
             if let Some(marked) = marked {
                 let from = entries
@@ -1097,15 +1093,11 @@ async fn notes_read(app: &Arc<App>, id: &str, since: u64) -> Vec<String> {
             continue;
         }
         let created = note.unsigned("createdAt").unwrap_or(0);
-        let fixed = note
-            .get("fix")
-            .and_then(|fix| fix.get("at"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+        let fixed = note.child("fix").unsigned("at").unwrap_or(0);
         if created < since && fixed < since {
             continue;
         }
-        let how = if let Some(summary) = note.get("fix").and_then(|fix| fix.string("summary")) {
+        let how = if let Some(summary) = note.child("fix").string("summary") {
             format!("done: \"{}\"", cut(summary, 400))
         } else if let Some(unfixed) = note.string("unfixed") {
             format!("left open: {}", cut(unfixed, 200))
@@ -1119,8 +1111,8 @@ async fn notes_read(app: &Arc<App>, id: &str, since: u64) -> Vec<String> {
             format!(
                 "- [{}] on the review, {}: \"{}\" — {how}",
                 day(created),
-                note.string("author").unwrap_or(""),
-                cut(note.string("text").unwrap_or("").trim(), MESSAGE_MOST)
+                note.text("author"),
+                cut(note.text("text").trim(), MESSAGE_MOST)
             ),
         ));
     }
@@ -1133,18 +1125,17 @@ async fn notes_read(app: &Arc<App>, id: &str, since: u64) -> Vec<String> {
                     if at < since && updated < since {
                         continue;
                     }
-                    let fix = note.get("fix").and_then(|fix| fix.string("summary"));
+                    let fix = note.child("fix").string("summary");
                     let how = match (note.string("status"), fix) {
                         (Some("done"), Some(summary)) => format!("done: \"{}\"", cut(summary, 400)),
-                        (Some("left"), _) => format!(
-                            "left open: {}",
-                            cut(note.string("reason").unwrap_or(""), 200)
-                        ),
+                        (Some("left"), _) => {
+                            format!("left open: {}", cut(note.text("reason"), 200))
+                        }
                         _ => "open".to_owned(),
                     };
                     let by = note
-                        .get("by")
-                        .and_then(|by| by.string("name"))
+                        .child("by")
+                        .string("name")
                         .unwrap_or("the team")
                         .to_owned();
                     lines.push((
@@ -1152,7 +1143,7 @@ async fn notes_read(app: &Arc<App>, id: &str, since: u64) -> Vec<String> {
                         format!(
                             "- [{}] in Edit, {by}: \"{}\" — {how}",
                             day(at),
-                            cut(note.string("text").unwrap_or("").trim(), MESSAGE_MOST)
+                            cut(note.text("text").trim(), MESSAGE_MOST)
                         ),
                     ));
                 }
@@ -1270,15 +1261,15 @@ pub fn check_prompt(
             format!(
                 "- [{}] {} {} ({}{}): {}{refused}",
                 day(at_of(call)),
-                call.string("tool").unwrap_or(""),
-                call.string("name").unwrap_or(""),
-                call.string("status").unwrap_or(""),
+                call.text("tool"),
+                call.text("name"),
+                call.text("status"),
                 if call.get("in_batch") == Some(&Value::Bool(true)) {
                     ", in a batch"
                 } else {
                     ""
                 },
-                cut(call.string("what").unwrap_or(""), 300)
+                cut(call.text("what"), 300)
             )
         })
         .collect();
@@ -1302,14 +1293,14 @@ pub fn check_prompt(
         .map(|one| {
             format!(
                 "- {} {}{}: {}",
-                one.string("kind").unwrap_or(""),
-                one.string("name").unwrap_or(""),
+                one.text("kind"),
+                one.text("name"),
                 if one.get("archived") == Some(&Value::Bool(true)) {
                     " (PUT AWAY)"
                 } else {
                     ""
                 },
-                one.string("note").unwrap_or("")
+                one.text("note")
             )
         })
         .collect();
@@ -1331,9 +1322,9 @@ pub fn check_prompt(
                 .map_or("not recorded".to_owned(), |reason| cut(reason, 600));
             format!(
                 "--- {} ({}{note}{group})\n{}\n(kept from the person's words: {reason})",
-                one.string("name").unwrap_or(""),
-                one.string("kind").unwrap_or(""),
-                cut(one.string("text").unwrap_or(""), LESSON_MOST)
+                one.text("name"),
+                one.text("kind"),
+                cut(one.text("text"), LESSON_MOST)
             )
         })
         .collect();
@@ -1349,7 +1340,7 @@ pub fn check_prompt(
                 Some(question) => format!(
                     " — asked {}: \"{}\"; the person's next message: {}",
                     day(at_of(question)),
-                    cut(question.string("text").unwrap_or(""), 300),
+                    cut(question.text("text"), 300),
                     question
                         .string("answer")
                         .map_or("none yet".to_owned(), |answer| format!(
@@ -1362,10 +1353,10 @@ pub fn check_prompt(
             };
             format!(
                 "- {} {}: {} (said: {}){asked}",
-                one.string("type").unwrap_or(""),
-                one.string("name").unwrap_or(""),
+                one.text("type"),
+                one.text("name"),
                 what.unwrap_or(""),
-                one.string("said").unwrap_or("")
+                one.text("said")
             )
         })
         .collect();
@@ -1443,7 +1434,7 @@ pub fn kept_findings(answer: &Value, lessons: &[&Value]) -> Vec<Value> {
             });
             let line = match (lesson, words(one.get("line"))) {
                 (Some(lesson), Some(line))
-                    if crate::teaching::quotes(lesson.string("text").unwrap_or(""), &line) =>
+                    if crate::teaching::quotes(lesson.text("text"), &line) =>
                 {
                     line
                 }
@@ -1524,7 +1515,7 @@ pub fn missing_effect_findings(taught: &Value) -> Vec<Value> {
         }
         let lower = body.to_lowercase();
         for piece in &pieces {
-            let name = piece.string("name").unwrap_or("");
+            let name = piece.text("name");
             if name.is_empty() {
                 continue;
             }
@@ -1543,7 +1534,7 @@ pub fn missing_effect_findings(taught: &Value) -> Vec<Value> {
                 }
             }
         }
-        let lesson_name = lesson.string("name").unwrap_or("");
+        let lesson_name = lesson.text("name");
         for name in named {
             let found: Vec<&&Value> = pieces
                 .iter()
@@ -1771,7 +1762,7 @@ async fn channel_check_route(Target(app, channel): Target) -> Reply {
 
 async fn add_lesson_route(Target(app, channel): Target, request: Request) -> Reply {
     let given = loose(request).await;
-    let lesson = given.string("text").unwrap_or("").trim().to_owned();
+    let lesson = given.text("text").trim().to_owned();
     bad_if(lesson.is_empty(), "text is required: the lesson")?;
     let explicit = given.trimmed("name");
     let name = match explicit {

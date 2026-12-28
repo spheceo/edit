@@ -452,7 +452,7 @@ pub fn summary(script: &Value, dir: Option<&Path>) -> Value {
     }
     row.insert(
         "compilation".to_owned(),
-        json!(script.boolean("compilation").unwrap_or(false)),
+        json!(script.is_true("compilation")),
     );
     if let Some(dir) = dir {
         row.insert(

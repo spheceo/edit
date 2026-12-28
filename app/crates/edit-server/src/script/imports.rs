@@ -1989,8 +1989,7 @@ async fn compilation_items(app: &App, dir: &Path, script: &Value) -> Result<Vec<
         videos
             .get("videos")
             .and_then(|list| list.get(item.index))
-            .and_then(|v| v.get("after"))
-            .and_then(Value::as_u64)
+            .and_then(|v| v.unsigned("after"))
             .unwrap_or(item.index as u64)
     });
     let one_case = script.get("compilation") != Some(&json!(true));

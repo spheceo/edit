@@ -134,12 +134,7 @@ pub const NAMES: [&str; 5] = [
 
 /// A graphic's code, from the cloud.
 async fn code_of(app: &App, image: &ThumbImage) -> Result<String, String> {
-    let Some(key) = image
-        .graphic
-        .as_ref()
-        .and_then(|one| one.get("code"))
-        .and_then(Value::as_str)
-    else {
+    let Some(key) = image.graphic.as_ref().and_then(|one| one.string("code")) else {
         return Err(format!(
             "{} isn't a graphic: only a graphic made from code has code.",
             image.id

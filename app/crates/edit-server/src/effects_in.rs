@@ -290,7 +290,7 @@ async fn effect_in(
     )
     .with_schema(schema);
     let answer = ask_claude::ask_json(app, question).await?;
-    let edits = changed(&files, answer.get("changes").unwrap_or(&Value::Null));
+    let edits = changed(&files, answer.child("changes"));
     if edits.is_empty() {
         return Ok(None);
     }

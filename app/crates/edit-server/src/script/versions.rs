@@ -341,8 +341,7 @@ fn record(
     if merge {
         let base_id = versions
             .last()
-            .and_then(|last| last.get("base"))
-            .and_then(Value::as_str)
+            .and_then(|last| last.string("base"))
             .map(str::to_owned);
         let base = base_id
             .and_then(|base| read(dir, &base).ok())

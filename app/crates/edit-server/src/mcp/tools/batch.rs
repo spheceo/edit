@@ -110,8 +110,7 @@ pub fn resolve_refs(value: &Value, added: &[Option<String>]) -> Result<Value, St
 fn tool_of(calls: &[Value], index: usize) -> &str {
     let name = calls
         .get(index)
-        .and_then(|call| call.get("tool"))
-        .and_then(Value::as_str)
+        .and_then(|call| call.string("tool"))
         .unwrap_or("");
     name.strip_prefix("mcp__edit__").unwrap_or(name)
 }

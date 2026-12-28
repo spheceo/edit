@@ -46,6 +46,12 @@ pub(crate) fn sequence<T>(
 pub(crate) trait Fields {
     fn field(&self, key: &str) -> Option<&Value>;
 
+    /// Read down into a nested object. A missing parent acts like JSON
+    /// null, so a subsequent lookup still distinguishes null from absent.
+    fn child(&self, key: &str) -> &Value {
+        self.field(key).unwrap_or(&Value::Null)
+    }
+
     fn string(&self, key: &str) -> Option<&str> {
         self.field(key)?.as_str()
     }
@@ -168,6 +174,31 @@ impl ObjectField for Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn nested_reads_keep_the_last_field_strict() {
+        for parent in [
+            json!(null),
+            json!([]),
+            json!("oops"),
+            json!({"a":42}),
+            json!({"a":null}),
+            json!({}),
+            json!({"a":{"b":false,"c":0,"d":"","e":null}}),
+        ] {
+            for key in ["b", "c", "d", "e", "absent"] {
+                let old = parent.get("a").and_then(|a| a.get(key));
+                let nested = parent.child("a");
+                assert_eq!(nested.get(key), old);
+                assert_eq!(nested.boolean(key), old.and_then(Value::as_bool));
+                assert_eq!(nested.number(key), old.and_then(Value::as_f64));
+                assert_eq!(nested.string(key), old.and_then(Value::as_str));
+                if let Some(map) = parent.as_object() {
+                    assert_eq!(map.child("a").get(key), old);
+                }
+            }
+        }
+    }
 
     #[test]
     fn argument_readers_preserve_whitespace_only_where_requested() {

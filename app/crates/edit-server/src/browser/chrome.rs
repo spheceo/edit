@@ -173,8 +173,7 @@ async fn fetch_newest_shell(browsers: &Browsers, root: &Path) -> Result<(), Stri
             all.iter()
                 .find(|one| one.string("platform") == Some(shell_platform()))
         })
-        .and_then(|one| one.get("url"))
-        .and_then(Value::as_str)
+        .and_then(|one| one.string("url"))
         .map(str::to_owned);
     let Some(url) = url.filter(|_| is_version(&version)) else {
         return Err(format!(
@@ -831,8 +830,7 @@ impl ChromePage {
             let target = listed
                 .array("targetInfos")
                 .and_then(|all| all.iter().find(|one| one.string("type") == Some("page")))
-                .and_then(|one| one.get("targetId"))
-                .and_then(Value::as_str)
+                .and_then(|one| one.string("targetId"))
                 .map(str::to_owned);
             if let Some(target) = target {
                 let attached = self

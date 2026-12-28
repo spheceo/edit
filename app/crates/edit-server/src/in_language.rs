@@ -81,11 +81,10 @@ fn says_now(clip: &Map<String, Value>) -> Option<String> {
         "text" => {
             let text = clip.text("text");
             let label = clip
-                .get("style")
-                .and_then(|style| style.get("label"))
+                .child("style")
+                .get("label")
                 .filter(|label| !label.is_null())
-                .and_then(|label| label.get("text"))
-                .and_then(Value::as_str);
+                .and_then(|label| label.string("text"));
             Some(match label {
                 Some(label) => format!("{text}\n— {label}"),
                 None => text.to_owned(),
@@ -103,15 +102,11 @@ fn made_from(clip: &Map<String, Value>, media: Option<&Value>) -> Option<String>
         return said;
     }
     let own = clip.text("media");
-    match media
-        .and_then(|media| media.get("effect"))
-        .and_then(Value::as_str)
-    {
+    match media.and_then(|media| media.string("effect")) {
         Some(_) => Some(format!(
             "{own} {}",
             media
-                .and_then(|media| media.get("effect_key"))
-                .and_then(Value::as_str)
+                .and_then(|media| media.string("effect_key"))
                 .unwrap_or("")
         )),
         None => Some(own.to_owned()),
@@ -134,8 +129,7 @@ pub fn in_language(project: &Project, code: &str) -> Project {
     let entries = value
         .get("languages")
         .and_then(|languages| languages.get(code))
-        .and_then(|language| language.get("clips"))
-        .and_then(Value::as_object)
+        .and_then(|language| language.object("clips"))
         .cloned()
         .unwrap_or_default();
     let Some(Value::Array(clips)) = value.get_mut("clips") else {

@@ -206,8 +206,8 @@ impl Pending {
             user: value.owned_string("user")?,
             model: value.owned_string("model"),
             effort: value.owned_string("effort"),
-            continued: value.boolean("continued").unwrap_or(false),
-            retried: value.boolean("retried").unwrap_or(false),
+            continued: value.is_true("continued"),
+            retried: value.is_true("retried"),
             until: value.unsigned("until"),
         })
     }

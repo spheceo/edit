@@ -164,7 +164,7 @@ pub fn start(app: &Arc<App>, id: &str, recut: bool) {
 // Automatic wakeups retain each file's own deadline. An explicit retry
 // through start() intentionally bypasses those waits.
 pub(crate) fn start_with(app: &Arc<App>, id: &str, recut: bool, prior: Option<&Value>) {
-    let saved = prior.and_then(|v| v.get("files")).and_then(Value::as_array);
+    let saved = prior.and_then(|v| v.array("files"));
     let scripts = &app.project_scripts;
     if !scripts.working.lock().insert(id.to_owned()) {
         return;
@@ -284,8 +284,7 @@ pub fn skip_footage(app: &Arc<App>, id: &str, file: &str) -> Result<(), String> 
     let job = app.project_scripts.get(id);
     let files: Vec<String> = if file == "*" {
         job.as_ref()
-            .and_then(|job| job.get("files"))
-            .and_then(Value::as_array)
+            .and_then(|job| job.array("files"))
             .into_iter()
             .flatten()
             .filter(|one| one.get("state") == Some(&json!("failed")))
@@ -298,8 +297,7 @@ pub fn skip_footage(app: &Arc<App>, id: &str, file: &str) -> Result<(), String> 
     if file != "*" {
         let named = job
             .as_ref()
-            .and_then(|job| job.get("files"))
-            .and_then(Value::as_array)
+            .and_then(|job| job.array("files"))
             .into_iter()
             .flatten()
             .find(|one| one.string("file") == Some(file));
@@ -319,8 +317,7 @@ pub fn skip_footage(app: &Arc<App>, id: &str, file: &str) -> Result<(), String> 
     }
     let name_of = |one: &str| -> String {
         job.as_ref()
-            .and_then(|job| job.get("files"))
-            .and_then(Value::as_array)
+            .and_then(|job| job.array("files"))
             .into_iter()
             .flatten()
             .find(|entry| entry.string("file") == Some(one))
@@ -444,8 +441,7 @@ pub(crate) fn approve_draft(
     }
     let since = holds
         .get(project)
-        .and_then(|found| found.get("since_ms"))
-        .and_then(Value::as_u64)
+        .and_then(|found| found.unsigned("since_ms"))
         .unwrap_or_else(now_ms);
     holds.insert(
         project.to_owned(),

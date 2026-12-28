@@ -255,8 +255,8 @@ impl Running {
                     step.finish(now);
                 }
                 let version = script
-                    .get("review")
-                    .and_then(|link| link.signed("version"))
+                    .child("review")
+                    .signed("version")
                     .or(self.version)
                     .unwrap_or(1);
                 json!({"shared":{"at":now,"version":version,"steps":self.steps(now)}})
@@ -628,10 +628,7 @@ fn scan_links(data: &Path) -> Map<String, Value> {
             continue;
         };
         if let Ok(script) = store::read(&dir) {
-            let review = script
-                .get("review")
-                .and_then(|review| review.get("reviewId"))
-                .and_then(Value::as_str);
+            let review = script.child("review").string("reviewId");
             if let Some(review) = review.filter(|one| !one.is_empty()) {
                 links.insert(review.to_owned(), json!(id));
             }
@@ -812,8 +809,8 @@ pub async fn approve(app: &App, data: &Path, id: &str) -> Result<Value, String> 
     let dir = store::script_dir(data, id)?;
     let script = store::read(&dir)?;
     let version = script
-        .get("review")
-        .and_then(|review| review.get("version"))
+        .child("review")
+        .get("version")
         .cloned()
         .ok_or("Share the script before approving it.")?;
     let value = call(
@@ -1390,12 +1387,7 @@ async fn share_next(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, Stop
     let script = store::read(&dir).map_err(|error| Stopped::Failed(error.message))?;
     let found = shareable(&script)?;
     reviews.halt(id)?;
-    let next = script
-        .get("review")
-        .and_then(|review| review.get("version"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        + 1;
+    let next = script.child("review").signed("version").unwrap_or(0) + 1;
     let snapshot = script.to_string();
     let here = store::proxy_path(&dir).is_file();
     let preview_bytes = if here {

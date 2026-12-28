@@ -175,16 +175,13 @@ async fn places(
     let ids: Vec<String> = rows
         .iter()
         .filter(|row| {
-            let channel = row_card(row)
-                .and_then(|card| card.get("channel"))
-                .and_then(Value::as_str);
+            let channel = row_card(row).and_then(|card| card.string("channel"));
             channel == at.channel.as_deref()
                 && (at.channel.is_some() || row.string("workspace") == Some(at.workspace.as_str()))
         })
         .filter_map(|row| {
             row_card(row)
-                .and_then(|card| card.get("cardId"))
-                .and_then(Value::as_str)
+                .and_then(|card| card.string("cardId"))
                 .map(str::to_owned)
         })
         .collect();
@@ -201,11 +198,7 @@ async fn home(State(app): State<Arc<App>>) -> Reply {
     let rows = app.ideas.docs.list().await.map_err(failed)?;
     let linked: HashSet<String> = rows
         .iter()
-        .filter_map(|row| {
-            row_card(row)
-                .and_then(|card| card.get("cardId"))
-                .and_then(Value::as_str)
-        })
+        .filter_map(|row| row_card(row).and_then(|card| card.string("cardId")))
         .map(str::to_owned)
         .collect();
     // Each workspace's board, and each channel's own one its ideas use (pasted on its page) or went to.
@@ -219,9 +212,7 @@ async fn home(State(app): State<Arc<App>>) -> Reply {
         .collect();
     let mut channel_boards: Vec<String> = Vec::new();
     for row in &rows {
-        let went = row_card(row)
-            .and_then(|card| card.get("channel"))
-            .and_then(Value::as_str);
+        let went = row_card(row).and_then(|card| card.string("channel"));
         let named = row.pointer("/summary/channel").and_then(Value::as_str);
         for key in [went, named].into_iter().flatten() {
             if (own.contains(key) || went == Some(key))
@@ -297,8 +288,7 @@ async fn home(State(app): State<Arc<App>>) -> Reply {
         .into_iter()
         .map(|mut row| {
             let place = row_card(&row)
-                .and_then(|card| card.get("cardId"))
-                .and_then(Value::as_str)
+                .and_then(|card| card.string("cardId"))
                 .and_then(|id| placed.get(id).cloned())
                 .unwrap_or(Value::Null);
             row.put_if_object("place", place);
@@ -340,19 +330,13 @@ async fn create(State(app): State<Arc<App>>, request: Request) -> Reply {
         }
         _ => guard_workspace(&app, &workspace)?,
     }
-    let links = links_in(body.string("links").unwrap_or(""));
+    let links = links_in(body.text("links"));
     if links.is_empty() {
         return Err(bad("Paste a YouTube video or an article's link."));
     }
     bad_if(links.len() > 20, "Twenty links at most at once.")?;
-    let steer: String = body
-        .string("steer")
-        .unwrap_or("")
-        .trim()
-        .chars()
-        .take(600)
-        .collect();
-    let (footage, refused_footage) = footage_in(body.string("footage").unwrap_or(""));
+    let steer: String = body.text("steer").trim().chars().take(600).collect();
+    let (footage, refused_footage) = footage_in(body.text("footage"));
     if let Some(first) = refused_footage.first() {
         return Err(bad(format!(
             "The footage is YouTube or Google Drive links: {first} isn't one."
@@ -476,12 +460,10 @@ async fn idea_from_card(app: &Arc<App>, given: &str, workspace: &str) -> Result<
     let text = |field: &str| card.text(field).to_owned();
     let card_id = text("id");
     let rows = app.ideas.docs.list().await?;
-    if let Some(had) = rows.iter().find(|row| {
-        row_card(row)
-            .and_then(|card| card.get("cardId"))
-            .and_then(Value::as_str)
-            == Some(card_id.as_str())
-    }) {
+    if let Some(had) = rows
+        .iter()
+        .find(|row| row_card(row).and_then(|card| card.string("cardId")) == Some(card_id.as_str()))
+    {
         return Ok(had.text("id").to_owned());
     }
     let parsed = board::parse_card(&text("name"), &text("desc"));
@@ -1181,13 +1163,7 @@ fn chat_images(id: &str, given: Option<&Value>) -> ApiResult<Vec<Image>> {
 async fn chat(Target(app, id): Target, request: Request) -> Reply {
     guard_id(&app, &id).await?;
     let body = read_json(request).await?;
-    send_chat(
-        &app,
-        &id,
-        body.string("text").unwrap_or(""),
-        body.get("images"),
-    )
-    .await?;
+    send_chat(&app, &id, body.text("text"), body.get("images")).await?;
     Ok(Json(json!({ "ok": true })).into_response())
 }
 

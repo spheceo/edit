@@ -142,8 +142,7 @@ pub(crate) async fn record(app: &App, label: &str, elapsed: u64, run: &claude::R
     let total = run
         .result
         .as_ref()
-        .and_then(|result| result.get("total_cost_usd"))
-        .and_then(Value::as_f64);
+        .and_then(|result| result.number("total_cost_usd"));
     if total.is_none() && !limit {
         return;
     }

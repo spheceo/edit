@@ -762,8 +762,7 @@ fn renders_everywhere(app: &App, now: u64) -> Outcome {
                 effects += outcome
                     .data
                     .as_ref()
-                    .and_then(|data| data.get("count"))
-                    .and_then(Value::as_u64)
+                    .and_then(|data| data.unsigned("count"))
                     .unwrap_or(0);
                 pending.push(format!("{name}: {}", outcome.line));
             }
@@ -941,8 +940,7 @@ fn check_review(app: &App, spec: &Spec, project: &str) -> Outcome {
         let published = job.args.get("published");
         let flag = |name: &str| published.and_then(|one| one.get(name)) == Some(&Value::Bool(true));
         let version = published
-            .and_then(|one| one.get("version"))
-            .and_then(Value::as_u64)
+            .and_then(|one| one.unsigned("version"))
             .or(shared.newest);
         let said = share_said(flag("replaced"), flag("unchanged"));
         let mut data = json!({ "url": shared.url, "version": version, "said": said });

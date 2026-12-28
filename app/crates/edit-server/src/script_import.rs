@@ -268,23 +268,17 @@ async fn run(app: Arc<App>, id: String, recut: bool) {
     let voice_only = !recut
         && !inserting
         && (laid_out(&live.project)
-            || saved
-                .and_then(|args| args.get("voice_only"))
-                .and_then(Value::as_bool)
-                == Some(true));
+            || saved.and_then(|args| args.boolean("voice_only")) == Some(true));
     let case = case.as_deref().or_else(|| {
         if voice_only {
-            saved
-                .and_then(|args| args.get("voice_case"))
-                .and_then(Value::as_str)
+            saved.and_then(|args| args.string("voice_case"))
         } else {
             None
         }
     });
     let tries = if voice_only {
         saved
-            .and_then(|args| args.get("voice_tries"))
-            .and_then(Value::as_u64)
+            .and_then(|args| args.unsigned("voice_tries"))
             .unwrap_or(0)
     } else {
         0
@@ -361,11 +355,8 @@ async fn import(
     let mut origins: HashMap<PathBuf, String> = HashMap::new();
     let mut failed: Vec<(String, Failure)> = Vec::new();
     let saved = app.jobs.get(key).map(|job| job.args).unwrap_or_default();
-    let previous = saved.get("file_tries").unwrap_or(&Value::Null);
-    let rows = saved
-        .get("import")
-        .and_then(|job| job.get("files"))
-        .and_then(Value::as_array);
+    let previous = saved.child("file_tries");
+    let rows = saved.child("import").array("files");
     let mut attempts = Map::new();
     let mut all_lost = true;
     let mut retry_at: Option<u64> = None;
@@ -1979,8 +1970,7 @@ pub fn narration_of(app: &App, project: &Project) -> &'static str {
     match channel
         .as_ref()
         .and_then(|channel| channel.get("narration"))
-        .and_then(|narration| narration.get("kind"))
-        .and_then(Value::as_str)
+        .and_then(|narration| narration.string("kind"))
     {
         Some("voice") => return "house",
         Some("recorded") => return "recording",

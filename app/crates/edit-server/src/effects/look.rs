@@ -614,7 +614,7 @@ pub fn look(
                         picture,
                         mime: "image/jpeg",
                         cost,
-                        see_through: shown.boolean("clear").unwrap_or(false),
+                        see_through: shown.is_true("clear"),
                     });
                 }
             }

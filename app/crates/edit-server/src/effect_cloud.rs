@@ -485,8 +485,7 @@ pub fn sweep_renders(home: &Path, now: u64, dry_run: bool) -> (u64, u64) {
             };
         let items: Vec<Value> = saved
             .as_ref()
-            .and_then(|saved| saved.get("media"))
-            .and_then(Value::as_array)
+            .and_then(|saved| saved.array("media"))
             .cloned()
             .unwrap_or_default();
         let playing: BTreeSet<String> = items

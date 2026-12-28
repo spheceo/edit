@@ -454,8 +454,7 @@ fn rounded(layer: &Value, key: &str) -> i64 {
 
 fn words_key(layer: &Value) -> String {
     layer
-        .string("text")
-        .unwrap_or("")
+        .text("text")
         .split_whitespace()
         .join_text(" ")
         .to_lowercase()
@@ -472,7 +471,7 @@ pub fn check_stacked(layers: &[Value]) -> Result<(), String> {
             if other.is_true("hidden") || kind_of(other) != kind_of(one) {
                 continue;
             }
-            let id = one.string("id").unwrap_or("");
+            let id = one.text("id");
             let same_place = rounded(one, "x") == rounded(other, "x")
                 && rounded(one, "y") == rounded(other, "y");
             if kind_of(one) == "image"
@@ -481,10 +480,10 @@ pub fn check_stacked(layers: &[Value]) -> Result<(), String> {
                 && rounded(one, "width") == rounded(other, "width")
                 && rounded(one, "height") == rounded(other, "height")
             {
-                return Err(format!("\"{}\" stacks the same picture in the same place as layer {id}: change that layer instead (its adjustments live on it), or remove it first.", other.string("name").unwrap_or("")));
+                return Err(format!("\"{}\" stacks the same picture in the same place as layer {id}: change that layer instead (its adjustments live on it), or remove it first.", other.text("name")));
             }
             if kind_of(one) == "text" && words_key(one) == words_key(other) && same_place {
-                return Err(format!("\"{}\" is already a caption in that place (layer {id}): change that layer's words, colour or style instead of adding another on top.", other.string("text").unwrap_or("")));
+                return Err(format!("\"{}\" is already a caption in that place (layer {id}): change that layer's words, colour or style instead of adding another on top.", other.text("text")));
             }
         }
     }
@@ -498,7 +497,7 @@ pub fn design_of(
     sources: &HashSet<String>,
 ) -> Result<Design, String> {
     let layers = match given {
-        Value::Object(object) => object.get("layers").unwrap_or(&Value::Null),
+        Value::Object(object) => object.child("layers"),
         other => other,
     };
     let layers = layers.as_array().ok_or("layers is a list, bottom first.")?;
@@ -514,7 +513,7 @@ pub fn design_of(
         let was = one.string("id").and_then(|id| by_id.get(id).copied());
         let kept = was.filter(|was| one.string("kind").unwrap_or(kind_of(was)) == kind_of(was));
         let mut layer = layer_of(one, kept, sources)?;
-        let id = layer.string("id").unwrap_or("").to_owned();
+        let id = layer.text("id").to_owned();
         let id = if seen.contains(&id) {
             let fresh = short_id();
             if let Some(object) = layer.as_object_mut() {
@@ -581,7 +580,7 @@ pub fn changed(design: &Design, args: &Value, sources: &HashSet<String>) -> Resu
     layers.retain(|one| !removed.iter().any(|id| one.string("id") == Some(id)));
     for one in args.items("add") {
         let mut layer = layer_of(one, None, sources)?;
-        let id = layer.string("id").unwrap_or("").to_owned();
+        let id = layer.text("id").to_owned();
         if layers.iter().any(|other| other.string("id") == Some(&id)) {
             if let Some(object) = layer.as_object_mut() {
                 put(object, "id", json!(short_id()));
@@ -591,10 +590,7 @@ pub fn changed(design: &Design, args: &Value, sources: &HashSet<String>) -> Resu
     }
     if let Some(order) = args.array("order") {
         let order: Vec<&str> = order.iter().filter_map(Value::as_str).collect();
-        if order.len() != layers.len()
-            || layers
-                .iter()
-                .any(|one| !order.contains(&one.string("id").unwrap_or("")))
+        if order.len() != layers.len() || layers.iter().any(|one| !order.contains(&one.text("id")))
         {
             return Err(format!(
                 "order names every layer once, bottom first: {}.",
@@ -641,8 +637,8 @@ pub fn describe(design: &Design) -> String {
             let at = format!(
                 "{}. {} \"{}\"{}{}",
                 index + 1,
-                layer.string("id").unwrap_or(""),
-                layer.string("name").unwrap_or(""),
+                layer.text("id"),
+                layer.text("name"),
                 if layer.is_true("hidden") { " (hidden)" } else { "" },
                 if opacity < 100.0 { format!(" at {}%", js_text(&num(opacity))) } else { String::new() }
             );
@@ -674,13 +670,13 @@ pub fn describe(design: &Design) -> String {
                         whole(m("y")),
                         whole(m("width")),
                         whole(m("height")),
-                        js_text(mask.get("feather").unwrap_or(&Value::Null))
+                        js_text(mask.child("feather"))
                     ));
                 }
                 return format!(
                     "{at}: picture {}, {}, box {},{} {}×{}{}",
-                    layer.string("source").unwrap_or(""),
-                    layer.string("fit").unwrap_or(""),
+                    layer.text("source"),
+                    layer.text("fit"),
                     whole(f("x")),
                     whole(f("y")),
                     whole(f("width")),
@@ -695,15 +691,13 @@ pub fn describe(design: &Design) -> String {
                 _ => "",
             };
             let boxed = layer
-                .get("box")
-                .and_then(|one| one.get("color"))
-                .and_then(Value::as_str)
+                .child("box").string("color")
                 .map(|color| format!(", box {color}"))
                 .unwrap_or_default();
             let stroke = layer
                 .get("stroke")
                 .filter(|one| one.is_object())
-                .map(|one| format!(", stroke {}px", js_text(one.get("width").unwrap_or(&Value::Null))))
+                .map(|one| format!(", stroke {}px", js_text(one.child("width"))))
                 .unwrap_or_default();
             let shadow = layer
                 .get("shadow")
@@ -711,18 +705,18 @@ pub fn describe(design: &Design) -> String {
                 .map(|one| {
                     format!(
                         ", shadow spread {} size {}",
-                        js_text(one.get("spread").unwrap_or(&Value::Null)),
-                        js_text(one.get("size").unwrap_or(&Value::Null))
+                        js_text(one.child("spread")),
+                        js_text(one.child("size"))
                     )
                 })
                 .unwrap_or_default();
             format!(
                 "{at}: text “{}”, {} {} {}px {}{casing}, centred at {},{} (wraps at {}){boxed}{stroke}{shadow}",
-                layer.string("text").unwrap_or(""),
-                layer.string("font").unwrap_or(""),
-                js_text(layer.get("weight").unwrap_or(&Value::Null)),
-                js_text(layer.get("size").unwrap_or(&Value::Null)),
-                layer.string("color").unwrap_or(""),
+                layer.text("text"),
+                layer.text("font"),
+                js_text(layer.child("weight")),
+                js_text(layer.child("size")),
+                layer.text("color"),
                 whole(f("x")),
                 whole(f("y")),
                 whole(f("width")),
@@ -765,12 +759,12 @@ pub fn label_of(before: &Design, after: &Design) -> String {
         if kind_of(layer) == "text" {
             let words = crate::patterns::replaced(
                 crate::re!(r#"^["“”']+|["“”']+$"#),
-                layer.string("text").unwrap_or(""),
+                layer.text("text"),
                 "",
             );
             format!("“{}”", words.chars().take(24).collect::<String>())
         } else {
-            layer.string("name").unwrap_or("").to_owned()
+            layer.text("name").to_owned()
         }
     };
     let find = |layers: &[Value], id: &str| {
@@ -781,17 +775,17 @@ pub fn label_of(before: &Design, after: &Design) -> String {
     };
     let mut parts = Vec::new();
     for one in &after.layers {
-        if find(&before.layers, one.string("id").unwrap_or("")).is_none() {
+        if find(&before.layers, one.text("id")).is_none() {
             parts.push(format!("added {}", name(one)));
         }
     }
     for one in &before.layers {
-        if find(&after.layers, one.string("id").unwrap_or("")).is_none() {
+        if find(&after.layers, one.text("id")).is_none() {
             parts.push(format!("removed {}", name(one)));
         }
     }
     for one in &after.layers {
-        if let Some(was) = find(&before.layers, one.string("id").unwrap_or("")) {
+        if let Some(was) = find(&before.layers, one.text("id")) {
             if canonical(&was) != canonical(one) {
                 parts.push(format!("changed {}", name(one)));
             }

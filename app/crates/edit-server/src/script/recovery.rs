@@ -397,8 +397,8 @@ pub(super) fn legacy(app: &Arc<App>, listed: crate::jobs::Job) -> Result<(), Str
         app.script.jobs.hold_legacy(&data, &listed, CHANGED);
         return Err(CHANGED.into());
     }
-    let work = listed.args.get("work").unwrap_or(&Value::Null);
-    let kept = listed.args.get("kept").unwrap_or(&Value::Null);
+    let work = listed.args.child("work");
+    let kept = listed.args.child("kept");
     let task = match from_bun(work, kept, &script) {
         Ok(task) => task,
         Err(error) => {
@@ -428,7 +428,7 @@ pub(super) fn legacy(app: &Arc<App>, listed: crate::jobs::Job) -> Result<(), Str
 
 fn from_bun(work: &Value, kept: &Value, script: &Value) -> Result<Task, String> {
     let kind = work.text("kind");
-    let build = work.boolean("build").unwrap_or(false);
+    let build = work.is_true("build");
     let mut asked = Message::new(work.text(if kind == "build" { "note" } else { "request" }));
     let files = |key: &str| -> Result<Vec<String>, String> {
         work.get(key)

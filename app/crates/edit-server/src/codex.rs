@@ -312,10 +312,8 @@ impl Session {
             self.open_confined(&config).await?
         };
         let thread_id = thread
-            .get("thread")
-            .and_then(|thread| thread.get("id"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
+            .child("thread")
+            .owned_string("id")
             .ok_or("Codex didn't start a thread")?;
         *self.thread_id.lock() = Some(thread_id.clone());
         let mut input = Vec::new();
@@ -340,11 +338,7 @@ impl Session {
                 }),
             )
             .await?;
-        if let Some(turn) = started
-            .get("turn")
-            .and_then(|turn| turn.get("id"))
-            .and_then(Value::as_str)
-        {
+        if let Some(turn) = started.child("turn").string("id") {
             *self.turn_id.lock() = Some(turn.to_owned());
         }
         Ok(())
@@ -527,7 +521,7 @@ async fn read_events(
         };
         if let Some(method) = value.string("method") {
             if let Some(id) = value.get("id").cloned() {
-                let params = value.get("params").unwrap_or(&Value::Null);
+                let params = value.child("params");
                 let response = match &media {
                     Some(tools) => media::respond(tools.as_ref(), method, params).await,
                     None => server_response(method, params),
@@ -545,14 +539,13 @@ async fn read_events(
                 }
             } else {
                 if let Some(tools) = &media {
-                    tools.observe(method, value.get("params").unwrap_or(&Value::Null));
+                    tools.observe(method, value.child("params"));
                 }
                 if method == "thread/started" {
                     if let Some(id) = value
-                        .get("params")
-                        .and_then(|params| params.get("thread"))
-                        .and_then(|thread| thread.get("id"))
-                        .and_then(Value::as_str)
+                        .child("params")
+                        .get("thread")
+                        .and_then(|thread| thread.string("id"))
                     {
                         let mut slot = thread_id.lock();
                         if slot.is_none() {
@@ -562,10 +555,9 @@ async fn read_events(
                 }
                 if method == "turn/started" {
                     if let Some(id) = value
-                        .get("params")
-                        .and_then(|params| params.get("turn"))
-                        .and_then(|turn| turn.get("id"))
-                        .and_then(Value::as_str)
+                        .child("params")
+                        .get("turn")
+                        .and_then(|turn| turn.string("id"))
                     {
                         let mut slot = turn_id.lock();
                         if slot.is_none() {
@@ -573,11 +565,7 @@ async fn read_events(
                         }
                     }
                 }
-                if let Some(id) = value
-                    .get("params")
-                    .and_then(|params| params.get("turnId"))
-                    .and_then(Value::as_str)
-                {
+                if let Some(id) = value.child("params").string("turnId") {
                     let mut slot = turn_id.lock();
                     if slot.is_none() {
                         *slot = Some(id.to_owned());
@@ -632,10 +620,7 @@ fn edit_only(inherited: &Value, edit: Value) -> Value {
 fn server_response(method: &str, params: &Value) -> Result<Value, String> {
     match method {
         "mcpServer/elicitation/request" => {
-            let approval = params
-                .get("_meta")
-                .and_then(|meta| meta.get("codex_approval_kind"))
-                .and_then(Value::as_str);
+            let approval = params.child("_meta").string("codex_approval_kind");
             let edit = params
                 .string("serverName")
                 .is_some_and(|server| server == "edit");
@@ -857,13 +842,9 @@ impl Translator {
             }
             "thread/tokenUsage/updated" => {
                 let usage = params
-                    .get("tokenUsage")
-                    .and_then(|usage| usage.get("last"))
-                    .or_else(|| {
-                        params
-                            .get("tokenUsage")
-                            .and_then(|usage| usage.get("total"))
-                    });
+                    .child("tokenUsage")
+                    .get("last")
+                    .or_else(|| params.child("tokenUsage").get("total"));
                 if let Some(usage) = usage {
                     let input = usage.unsigned("inputTokens").unwrap_or(0);
                     let cached = usage.unsigned("cachedInputTokens").unwrap_or(0);
@@ -878,10 +859,8 @@ impl Translator {
                 let turn = params.get("turn").cloned().unwrap_or_else(|| json!({}));
                 let status = turn.text("status");
                 let said = turn
-                    .get("error")
-                    .and_then(|error| error.get("message"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
+                    .child("error")
+                    .owned_string("message")
                     .or_else(|| self.last_error.clone());
                 let error = match status {
                     "completed" => None,
@@ -897,11 +876,7 @@ impl Translator {
                 out.push(self.result(error, elapsed));
             }
             "error" => {
-                if let Some(message) = params
-                    .get("error")
-                    .and_then(|error| error.get("message"))
-                    .and_then(Value::as_str)
-                {
+                if let Some(message) = params.child("error").string("message") {
                     self.last_error = Some(message.to_owned());
                 }
             }
@@ -1178,35 +1153,27 @@ fn tool_result(item: &Value) -> (bool, String) {
         "mcpToolCall" => {
             let failed = status == "failed" || item.get("error").is_some_and(Value::is_object);
             if failed {
-                if let Some(message) = item
-                    .get("error")
-                    .and_then(|error| error.get("message"))
-                    .and_then(Value::as_str)
-                {
+                if let Some(message) = item.child("error").string("message") {
                     return (true, message.to_owned());
                 }
             }
             let said = item
-                .get("result")
-                .and_then(|result| result.get("content"))
+                .child("result")
+                .get("content")
                 .map(claude::result_text)
                 .unwrap_or_default();
             if !said.is_empty() {
                 return (failed, said);
             }
             if let Some(structured) = item
-                .get("result")
-                .and_then(|result| result.get("structuredContent"))
+                .child("result")
+                .get("structuredContent")
                 .filter(|structured| !structured.is_null())
             {
                 return (failed, structured.to_string());
             }
             if failed {
-                if let Some(message) = item
-                    .get("error")
-                    .and_then(|error| error.get("message"))
-                    .and_then(Value::as_str)
-                {
+                if let Some(message) = item.child("error").string("message") {
                     return (true, message.to_owned());
                 }
                 return (true, "The tool failed".to_owned());

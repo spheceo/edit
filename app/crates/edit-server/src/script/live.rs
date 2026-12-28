@@ -126,7 +126,7 @@ impl Turn {
         };
         match message.text("type") {
             "stream_event" if message.get("parent_tool_use_id").is_none_or(Value::is_null) => {
-                let event = message.get("event").unwrap_or(&Value::Null);
+                let event = message.child("event");
                 let kind = event
                     .pointer("/content_block/type")
                     .and_then(Value::as_str)
@@ -170,8 +170,7 @@ impl Turn {
             }
             "user" => {
                 for block in blocks().filter(|one| one.text("type") == "tool_result") {
-                    let said =
-                        crate::claude::result_text(block.get("content").unwrap_or(&Value::Null));
+                    let said = crate::claude::result_text(block.child("content"));
                     let failed = block.get("is_error") == Some(&json!(true));
                     self.settled(block.text("tool_use_id"), failed, &said);
                 }

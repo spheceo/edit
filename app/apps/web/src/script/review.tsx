@@ -1,5 +1,6 @@
 import { copyText } from "../lib/clipboard";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
+import { poll } from "../lib/poll";
 import { askConfirm } from "./confirm";
 import { approveReview, cancelScriptShare, compressReview, deleteReviewLink, getScript, message, onReviews, reviewNotes, scriptAudit, shareScript } from "./api";
 import { makeDoc } from "./docs-dialog";
@@ -216,72 +217,77 @@ export function ReviewDialog({
   const mayShare = useGrants().shares;
   // What a reviewer would flag, checked before it's shared, as Edit's audit is before an export.
   const [flags, setFlags] = useState<string[]>([]);
-  useEffect(() => {
-    if (!open) return;
+  const [ended, setEnded] = useState<number | null>(null);
+  const shareId = script.id;
+  const started = script.sharing?.startedAt;
+  const opened = useEffectEvent(() => {
     setProblem(null);
     setLanded(false);
     setLandedSteps(null);
-    // Opened again on one that stopped: it still says why, until the next share.
     setFailed(script.shareFailed ?? null);
     said.current = script.review ? `${script.review.url}#${script.review.version}` : "";
     onRefresh();
-  }, [open]);
+  });
+  useEffect(() => {
+    if (open) opened();
+  }, [open, shareId]);
   useEffect(() => {
     if (!open) return;
-    void scriptAudit(script.id).then((found) => setFlags(found.flags), () => setFlags([]));
-  }, [open, script.id, script.revision]);
+    const controller = new AbortController();
+    const { signal } = controller;
+    void scriptAudit(shareId, signal).then(
+      (found) => { if (!signal.aborted) setFlags(found.flags); },
+      () => { if (!signal.aborted) setFlags([]); },
+    );
+    return () => controller.abort();
+  }, [open, shareId, script.revision]);
 
-  // A share runs on its own (JJ, Nov 1: "so we're not freezed on that screen"): this can close, and other scripts share meanwhile.
-  const sharingNow = script.sharing !== undefined;
-  const shareId = script.id;
-  // The share this dialog saw end (by its start): the page's copy of the script can still say it's running until its next look.
-  const [ended, setEnded] = useState<number | null>(null);
-  const followedStart = useRef<number | null>(null);
-  followedStart.current = script.sharing?.startedAt ?? null;
-  useEffect(() => {
-    if (!open || !sharingNow) return;
-    let live = true;
-    const look = () =>
-      void getScript(shareId).then((fresh) => {
-        if (!live) return;
-        if (fresh.sharing) {
-          sawShare.current = true;
-          setLive(fresh.sharing);
-          // One started again elsewhere (Home's row): the last stop no longer stands.
+  // A share can finish immediately or on a later status read. Announce and
+  // copy a new version exactly once, even while the editor still shows the old one.
+  const receive = (fresh: Script, following?: number) => {
+    if (fresh.sharing) {
+      sawShare.current = true;
+      setLive(fresh.sharing);
+      setFailed(null);
+      if (following !== undefined) return;
+    } else {
+      const saw = sawShare.current;
+      sawShare.current = false;
+      setLive(null);
+      if (following !== undefined) setEnded(following);
+      if (fresh.shareFailed) {
+        setLanded(false);
+        setStopped(false);
+        setFailed(fresh.shareFailed);
+      } else {
+        const review = fresh.review;
+        const key = review && `${review.url}#${review.version}`;
+        if (review && key && key !== said.current) {
+          said.current = key;
+          setLanded(true);
+          setLandedSteps(fresh.shared ?? null);
           setFailed(null);
-          return;
-        }
-        const saw = sawShare.current;
-        sawShare.current = false;
-        setLive(null);
-        setEnded(followedStart.current);
-        if (fresh.shareFailed) {
-          setLanded(false);
           setStopped(false);
-          setFailed(fresh.shareFailed);
-        } else if (fresh.review) {
-          const key = `${fresh.review.url}#${fresh.review.version}`;
-          if (key !== said.current) {
-            said.current = key;
-            setLanded(true);
-            setLandedSteps(fresh.shared ?? null);
-            setFailed(null);
-            setStopped(false);
-            void copyText(fresh.review.url);
-          } else if (saw) setStopped(true);
+          void copyText(review.url);
         } else if (saw) setStopped(true);
-        change.current(fresh);
-      }, () => {});
-    look();
-    const timer = window.setInterval(look, 1500);
-    return () => {
-      live = false;
-      window.clearInterval(timer);
-    };
-  }, [open, sharingNow, shareId]);
+      }
+    }
+    change.current(fresh);
+  };
+
+  // Closing leaves the share running on the server. Restarting it, even for
+  // the same script, invalidates every outstanding read for the previous run.
+  const following = started === ended ? undefined : started;
+  const status = useEffectEvent(receive);
   useEffect(() => {
-    if (script.shareFailed) setFailed(script.shareFailed);
-  }, [script.shareFailed?.at]);
+    if (!open || following === undefined) return;
+    setLive(null);
+    sawShare.current = false;
+    return poll(1500, (signal) => getScript(shareId, signal), (fresh) => status(fresh, following), { whileHidden: true });
+  }, [open, following, shareId]);
+  useEffect(() => {
+    if (script.shareFailed && started === undefined) setFailed(script.shareFailed);
+  }, [script.shareFailed, started]);
 
   const link = script.review;
   const share = async () => {
@@ -293,18 +299,7 @@ export function ReviewDialog({
     setStopped(false);
     setLive(null);
     try {
-      const fresh = await shareScript(script.id);
-      if (fresh.sharing) setLive(fresh.sharing);
-      else if (fresh.review && !fresh.shareFailed) {
-        const key = `${fresh.review.url}#${fresh.review.version}`;
-        if (key !== said.current) {
-          said.current = key;
-          setLanded(true);
-          setLandedSteps(fresh.shared ?? null);
-          void copyText(fresh.review.url);
-        }
-      }
-      change.current(fresh);
+      receive(await shareScript(script.id));
     } catch (cause) {
       // Refused before it began (Claude is on it, it's still importing): in its own words alone (Nov 22).
       setFailed({ error: message(cause), at: Date.now(), why: "refused" });
@@ -381,8 +376,7 @@ export function ReviewDialog({
   };
   const behind = link && link.revision !== script.revision;
   // What the dialog shows of a share under way: the server's last word, else the script's (opened mid-share), else its start.
-  const stale = script.sharing !== undefined && script.sharing.startedAt === ended;
-  const running: Sharing | null = sharing ? (live ?? { startedAt: Date.now() }) : sharingNow && !stale ? (live ?? script.sharing ?? null) : null;
+  const running: Sharing | null = sharing ? (live ?? { startedAt: Date.now() }) : following !== undefined ? (live ?? script.sharing ?? null) : null;
   const cancelling = stopping || running?.stage === "cancelling";
   const stopShare = async () => {
     setStopping(true);

@@ -104,8 +104,8 @@ export const stopJob = (id: string) =>
   http<void>(`/api/script/scripts/${id}/build/stop`, json({}));
 
 /** What a reviewer would flag that a count can find (claude::team_flags), shown before sharing. */
-export const scriptAudit = (id: string) =>
-  http<{ flags: string[] }>(`/api/script/scripts/${id}/audit`);
+export const scriptAudit = (id: string, signal?: AbortSignal) =>
+  http<{ flags: string[] }>(`/api/script/scripts/${id}/audit`, { signal });
 
 /** The producer's answer to Claude asking to start over: accepted, the built script goes (the transcript and research stay). */
 export const resetScript = (id: string, accept: boolean) =>

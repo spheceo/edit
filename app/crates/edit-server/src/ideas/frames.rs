@@ -217,6 +217,56 @@ pub fn within(found: &Video, from: f64, to: f64) -> Vec<(usize, &Sheet)> {
         .collect()
 }
 
+/// Both tools accept a range in the video. Ideas also explains a sparse scan
+/// to the writer, whose next step is checking a case against its transcript.
+pub(crate) async fn scan_video(
+    app: &Arc<App>,
+    found: &Video,
+    dir: &Path,
+    args: &Value,
+    stop: &Stop,
+    explain_spread: bool,
+) -> Result<String, String> {
+    let at = |key: &str, fallback: f64| match args.get(key).filter(|v| !v.is_null()) {
+        None => Some(fallback),
+        Some(v) => seconds_of(v),
+    };
+    let (from, to) = at("from", 0.0)
+        .zip(at("to", found.duration))
+        .filter(|(from, to)| from < to)
+        .ok_or("from and to are times in the video (\"m:ss\"), from before to.")?;
+    let sheets = tokio::select! {
+        biased;
+        () = stop.wait() => return Err("Stopped.".to_owned()),
+        result = scan(app, found, dir, from, to.min(found.duration)) => result?,
+    };
+    if sheets.is_empty() {
+        return Err(format!(
+            "The video is {} long: nothing there.",
+            clock(found.duration)
+        ));
+    }
+    let inside = within(found, from, to).len();
+    let spread = explain_spread && sheets.len() == MAX_SHEETS && inside > MAX_SHEETS;
+    let mut lines = vec![format!(
+        "The video ({}) as {} storyboard {}{}. Read each:",
+        clock(found.duration),
+        sheets.len(),
+        if sheets.len() == 1 { "sheet" } else { "sheets" },
+        if spread {
+            format!(", spread over the stretch: you see {} of its {inside}. Before you grab frames or say something isn't in the video, scan the stretches the transcript points to (the find, the arrest, the confrontation) with from and to", sheets.len())
+        } else {
+            String::new()
+        }
+    )];
+    lines.extend(
+        sheets
+            .iter()
+            .map(|one| format!("- {}", sheet_text(found, one))),
+    );
+    Ok(lines.join("\n"))
+}
+
 /// The storyboard's sheets from `from` to `to` (seconds), at most MAX_SHEETS: every one when they fit, else spread
 /// evenly over the stretch. Each saved in `dir`, with the times it covers.
 pub async fn scan(
@@ -344,6 +394,26 @@ async fn fetch(
 
 /// Frames at most in one grab.
 pub const MAX_FRAMES: usize = 6;
+
+pub(crate) fn frame_times(args: &Value, allow_thumbnail: bool) -> Result<Vec<f64>, String> {
+    let times = args.items("times");
+    let empty_ok = allow_thumbnail && args.is_true("thumbnail");
+    let invalid = || {
+        if allow_thumbnail {
+            format!("times are 1–{MAX_FRAMES} times in the video, as \"m:ss\"; or thumbnail: true for its thumbnail.")
+        } else {
+            format!("times are 1–{MAX_FRAMES} times in the video, as \"m:ss\".")
+        }
+    };
+    if (times.is_empty() && !empty_ok) || times.len() > MAX_FRAMES {
+        return Err(invalid());
+    }
+    times
+        .iter()
+        .map(seconds_of)
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(invalid)
+}
 
 pub(crate) fn times_schema() -> Value {
     serde_json::json!({ "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": MAX_FRAMES })
@@ -637,6 +707,18 @@ mod tests {
         assert_eq!(seconds_of(&json!("12.5")), Some(12.5));
         assert_eq!(seconds_of(&json!(7)), Some(7.0));
         assert_eq!(seconds_of(&json!("soon")), None);
+    }
+
+    #[test]
+    fn only_thumbnails_accept_a_thumbnail_in_place_of_a_frame() {
+        for thumbnail in [true, false] {
+            let ask = |args| frame_times(&args, thumbnail);
+            assert_eq!(ask(json!({"times":["1:15",5,5]})).unwrap(), [75., 5., 5.]);
+            assert!(ask(json!({})).is_err());
+            assert_eq!(ask(json!({"thumbnail":true})).is_ok(), thumbnail);
+            assert!(ask(json!({"thumbnail":true,"times":[2,"bad"]})).is_err());
+            assert!(ask(json!({"times":vec![0;MAX_FRAMES+1]})).is_err());
+        }
     }
 
     #[test]

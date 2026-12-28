@@ -1067,40 +1067,7 @@ async fn call(
         }
         "scan_video" => {
             let found = video_of(app, working, args.get("video")).await?;
-            let at = |key: &str, fallback: f64| match args.get(key).filter(|one| !one.is_null()) {
-                None => Some(fallback),
-                Some(value) => frames::seconds_of(value),
-            };
-            let (Some(from), Some(to)) = (at("from", 0.0), at("to", found.duration)) else {
-                return Err(
-                    "from and to are times in the video (\"m:ss\"), from before to.".to_owned(),
-                );
-            };
-            if to <= from {
-                return Err(
-                    "from and to are times in the video (\"m:ss\"), from before to.".to_owned(),
-                );
-            }
-            let sheets =
-                frames::scan(app, &found, &working.folder, from, to.min(found.duration)).await?;
-            if sheets.is_empty() {
-                return Err(format!(
-                    "The video is {} long: nothing there.",
-                    clock(found.duration)
-                ));
-            }
-            let mut lines = vec![format!(
-                "The video ({}) as {} storyboard {}. Read each:",
-                clock(found.duration),
-                sheets.len(),
-                if sheets.len() == 1 { "sheet" } else { "sheets" }
-            )];
-            lines.extend(
-                sheets
-                    .iter()
-                    .map(|one| format!("- {}", frames::sheet_text(&found, one))),
-            );
-            Ok(lines.join("\n"))
+            frames::scan_video(app, &found, &working.folder, args, &working.stop, false).await
         }
         "grab_frames" => grab_frames(app, working, args).await,
         "cut_out" => cut_out(app, working, args).await,
@@ -1330,21 +1297,8 @@ async fn video_of(
 }
 
 async fn grab_frames(app: &Arc<App>, working: &Working, args: &Value) -> Result<String, String> {
-    let refused = || {
-        format!(
-            "times are 1–{} times in the video, as \"m:ss\"; or thumbnail: true for its thumbnail.",
-            frames::MAX_FRAMES
-        )
-    };
-    let asked: Vec<Option<f64>> = args.items("times").iter().map(frames::seconds_of).collect();
-    let wants_thumbnail = args.get("thumbnail") == Some(&json!(true));
-    if (asked.is_empty() && !wants_thumbnail) || asked.len() > frames::MAX_FRAMES {
-        return Err(refused());
-    }
-    let asked: Vec<f64> = asked
-        .into_iter()
-        .collect::<Option<Vec<f64>>>()
-        .ok_or_else(refused)?;
+    let asked = frames::frame_times(args, true)?;
+    let wants_thumbnail = args.is_true("thumbnail");
     // Each picture: its name, what's said of it, and its file.
     let mut got: Vec<(String, String, PathBuf)> = Vec::new();
     if wants_thumbnail {

@@ -436,63 +436,11 @@ async fn video_of(app: &Arc<App>, working: &Working) -> Result<frames::Video, St
 
 async fn scan_video(app: &Arc<App>, working: &Working, args: &Value) -> Result<String, String> {
     let found = video_of(app, working).await?;
-    let from = match args.get("from").filter(|value| !value.is_null()) {
-        None => Some(0.0),
-        Some(value) => frames::seconds_of(value),
-    };
-    let to = match args.get("to").filter(|value| !value.is_null()) {
-        None => Some(found.duration),
-        Some(value) => frames::seconds_of(value),
-    };
-    let (Some(from), Some(to)) = (from, to) else {
-        return Err("from and to are times in the video (\"m:ss\"), from before to.".to_owned());
-    };
-    if to <= from {
-        return Err("from and to are times in the video (\"m:ss\"), from before to.".to_owned());
-    }
-    let sheets = frames::scan(app, &found, &working.folder, from, to.min(found.duration)).await?;
-    if sheets.is_empty() {
-        return Err(format!(
-            "The video is {} long: nothing there.",
-            clock(found.duration)
-        ));
-    }
-    let inside = frames::within(&found, from, to).len();
-    let spread = sheets.len() == frames::MAX_SHEETS && inside > frames::MAX_SHEETS;
-    let mut lines = vec![format!(
-        "The video ({}) as {} storyboard {}{}. Read each:",
-        clock(found.duration),
-        sheets.len(),
-        if sheets.len() == 1 { "sheet" } else { "sheets" },
-        if spread {
-            format!(", spread over the stretch: you see {} of its {inside}. Before you grab frames or say something isn't in the video, scan the stretches the transcript points to (the find, the arrest, the confrontation) with from and to", sheets.len())
-        } else {
-            String::new()
-        }
-    )];
-    lines.extend(
-        sheets
-            .iter()
-            .map(|one| format!("- {}", frames::sheet_text(&found, one))),
-    );
-    Ok(lines.join("\n"))
+    frames::scan_video(app, &found, &working.folder, args, &working.stop, true).await
 }
 
 async fn grab_frames(app: &Arc<App>, working: &Working, args: &Value) -> Result<String, String> {
-    let asked: Vec<Option<f64>> = args.items("times").iter().map(frames::seconds_of).collect();
-    let refused = || {
-        format!(
-            "times are 1–{} times in the video, as \"m:ss\".",
-            frames::MAX_FRAMES
-        )
-    };
-    if asked.is_empty() || asked.len() > frames::MAX_FRAMES {
-        return Err(refused());
-    }
-    let asked: Vec<f64> = asked
-        .into_iter()
-        .collect::<Option<Vec<f64>>>()
-        .ok_or_else(refused)?;
+    let asked = frames::frame_times(args, false)?;
     let found = video_of(app, working).await?;
     let got = frames::grab(app, &found, &asked, &working.folder, &working.stop).await?;
     let mut lines = vec!["Read each frame:".to_owned()];

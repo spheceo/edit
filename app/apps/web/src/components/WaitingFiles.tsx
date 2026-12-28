@@ -53,6 +53,29 @@ export function WaitingFiles({ project, job }: { project: Project; job: ScriptJo
   );
 }
 
+/** An import that stopped for good: carried on from what it has, at a press. */
+export function FailedImport({ project }: { project: Project }) {
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState<unknown>(null);
+  const again = () => {
+    setBusy(true);
+    setFailed(null);
+    void api
+      .resumeScript(project.id)
+      .then(({ job }) => useEditor.setState({ scriptJob: job }))
+      .catch(setFailed)
+      .finally(() => setBusy(false));
+  };
+  return (
+    <>
+      <Button size="sm" disabled={busy} onClick={again}>
+        Try again
+      </Button>
+      {failed !== null && <ProblemView error={failed} doing="finish the import" />}
+    </>
+  );
+}
+
 /**
  * Footage Edit couldn't fetch, even tried again: why, in plain words, and the
  * person's two answers (the team: "Do we just proceed without it? Do you have

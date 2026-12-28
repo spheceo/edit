@@ -21,7 +21,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::{stream, StreamExt, TryStreamExt};
 use serde_json::Value;
-use tokio::io::AsyncReadExt;
 
 use super::sources::clock;
 use super::youtube::{self, Way};
@@ -431,6 +430,15 @@ pub struct Forwarding {
     pub proxy: String,
 }
 
+/// Expire the temporary playback URL even if the turn is interrupted.
+struct Forwarded<'a>(&'a App, &'a str);
+
+impl Drop for Forwarded<'_> {
+    fn drop(&mut self) {
+        self.0.ideas.forwarding.lock().remove(self.1);
+    }
+}
+
 /// A frame grabbed: the second asked, the second it shows, its file.
 pub struct Grabbed {
     pub asked: f64,
@@ -488,35 +496,17 @@ pub async fn grab(
             proxy: found.proxy.clone(),
         },
     );
+    let _forwarding = Forwarded(app, &token);
     let source = format!(
         "http://127.0.0.1:{port}{}",
         FORWARD_ROUTE.replace("{token}", &token)
     );
-    let mut out = Vec::new();
-    let mut failed = None;
-    // Three at a time: each is its own reads of the video.
-    for chunk in times.chunks(3) {
-        let done = futures_util::future::join_all(
-            chunk
-                .iter()
-                .map(|at| sharpest(&source, *at, found.duration, dir, stop)),
-        )
-        .await;
-        for one in done {
-            match one {
-                Ok(one) => out.push(one),
-                Err(error) => failed = Some(error),
-            }
-        }
-        if failed.is_some() {
-            break;
-        }
-    }
-    app.ideas.forwarding.lock().remove(&token);
-    match failed {
-        Some(error) => Err(error),
-        None => Ok(out),
-    }
+    // At most three FFmpeg processes. A failure drops the remaining reads.
+    let work: Vec<_> = times
+        .iter()
+        .map(|at| sharpest(&source, *at, found.duration, dir, stop))
+        .collect();
+    stream::iter(work).buffered(3).try_collect().await
 }
 
 /// The forwarder's route on Edit's port: a grab's video, a range at a time.
@@ -575,9 +565,14 @@ async fn sharpest(
     let start = (asked - WINDOW / 2.0)
         .min((duration - WINDOW).max(0.0))
         .max(0.0);
-    let tag = format!("frame-{}", (asked * 10.0).round() as i64);
-    let stem = dir.join(&tag);
-    let mut child = tokio::process::Command::from(edit_engine::util::quiet_ffmpeg())
+    stop.check()?;
+    // Requests can overlap even within one grab. Never let a nearby timestamp
+    // or another video overwrite the frames this process is choosing between.
+    let folder = dir.to_owned();
+    let scratch = crate::blocking(move || crate::files::Scratch::new(&folder, "grab-"))
+        .await?
+        .or_message()?;
+    let child = tokio::process::Command::from(edit_engine::util::quiet_ffmpeg())
         .args(["-y", "-ss"])
         .arg(format!("{start:.3}"))
         .args(["-t", &WINDOW.to_string(), "-i", source, "-filter_complex"])
@@ -585,7 +580,8 @@ async fn sharpest(
             "[0:v]fps={RATE},split[a][b];[b]scale={W}:{H},format=gray[g]"
         ))
         .args(["-map", "[a]", "-q:v", "2"])
-        .arg(format!("{}-%02d.jpg", stem.display()))
+        .current_dir(scratch.path())
+        .arg("%02d.jpg")
         .args(["-map", "[g]", "-f", "rawvideo", "pipe:1"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -593,79 +589,57 @@ async fn sharpest(
         .kill_on_drop(true)
         .spawn()
         .map_err(|error| format!("FFmpeg didn't start: {error}"))?;
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let read = async {
-        let mut grey = Vec::new();
-        let mut said = String::new();
-        if let Some(out) = stdout.as_mut() {
-            let _ = out.read_to_end(&mut grey).await;
-        }
-        if let Some(err) = stderr.as_mut() {
-            let _ = err.read_to_string(&mut said).await;
-        }
-        let status = child.wait().await.ok();
-        (grey, said, status)
-    };
-    let (grey, said, status) = tokio::select! {
-        done = tokio::time::timeout(Duration::from_secs(90), read) => done.map_err(|_| format!("no frame at {}: FFmpeg took too long", clock(asked)))?,
+    // Drain both pipes at once. Waiting for all the pixels before reading a long
+    // decoder warning can fill stderr and block FFmpeg until the timeout.
+    let output = tokio::select! {
+        biased;
         () = stop.wait() => return Err("Stopped.".to_owned()),
+        result = tokio::time::timeout(Duration::from_secs(90), child.wait_with_output()) =>
+            result.map_err(|_| format!("no frame at {}: FFmpeg took too long", clock(asked)))?.or_message()?,
     };
-    let mut made: Vec<String> = std::fs::read_dir(dir)
-        .or_message()?
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with(&format!("{tag}-")) && name.ends_with(".jpg"))
-        .collect();
-    made.sort();
-    if made.is_empty() {
-        let why = if status.is_some_and(|status| status.success()) {
-            String::new()
-        } else {
-            format!(
-                " ({})",
-                said.trim()
-                    .lines()
-                    .last()
-                    .unwrap_or("FFmpeg failed")
-                    .chars()
-                    .take(160)
-                    .collect::<String>()
-            )
+    let path = dir.join(format!(
+        "frame-{}-{}.jpg",
+        (asked * 10.).round() as i64,
+        crate::ids::uuid()
+    ));
+    crate::blocking(move || {
+        let mut made: Vec<PathBuf> = std::fs::read_dir(scratch.path())
+            .or_message()?
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        made.sort();
+        let score = |n: usize| {
+            output
+                .stdout
+                .get(n * W * H..(n + 1) * W * H)
+                .map_or(0., |pixels| sharpness(pixels, W, H))
         };
-        return Err(format!("no frame at {}{why}", clock(asked)));
-    }
-    let scores: Vec<f64> = (0..made.len())
-        .map(|n| {
-            grey.get(n * W * H..(n + 1) * W * H)
-                .map_or(0.0, |pixels| sharpness(pixels, W, H))
-        })
-        .collect();
-    let best = scores
-        .iter()
-        .enumerate()
-        .fold((0, f64::MIN), |kept, (index, score)| {
-            if *score > kept.1 {
-                (index, *score)
+        // The first of equally sharp frames wins, including a still picture.
+        let Some((best, _, source)) = made
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(n, file)| (n, score(n), file))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+        else {
+            let why = if output.status.success() {
+                String::new()
             } else {
-                kept
-            }
+                let said = String::from_utf8_lossy(&output.stderr);
+                let last = said.trim().lines().last().unwrap_or("FFmpeg failed");
+                format!(" ({})", last.chars().take(160).collect::<String>())
+            };
+            return Err(format!("no frame at {}{why}", clock(asked)));
+        };
+        std::fs::rename(source, &path).or_message()?;
+        Ok(Grabbed {
+            asked,
+            at: start + best as f64 / RATE,
+            path,
         })
-        .0;
-    let path = PathBuf::from(format!("{}.jpg", stem.display()));
-    if let Some(name) = made.get(best) {
-        std::fs::rename(dir.join(name), &path).or_message()?;
-    }
-    for (n, name) in made.iter().enumerate() {
-        if n != best {
-            let _ = std::fs::remove_file(dir.join(name));
-        }
-    }
-    Ok(Grabbed {
-        asked,
-        at: start + best as f64 / RATE,
-        path,
     })
+    .await?
 }
 
 /// How sharp a grey picture is: the variance of its Laplacian (a blur has little edge left).
@@ -699,6 +673,44 @@ pub fn sharpness(pixels: &[u8], width: usize, height: usize) -> f64 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn nearby_frame_requests_have_separate_inputs_and_results() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let source = dir.join("source.mp4");
+        let Ok(made) = edit_engine::util::quiet_ffmpeg()
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=128x72:d=2:r=30",
+                "-c:v",
+                "libx264",
+            ])
+            .arg(&source)
+            .status()
+        else {
+            return;
+        };
+        assert!(made.success());
+        let stop = Stop::default();
+        let grab = |at| sharpest(source.to_str().unwrap(), at, 2., dir, &stop);
+        let first = grab(1.).await.unwrap();
+        let bytes = std::fs::read(&first.path).unwrap();
+        let (same, near) = tokio::join!(grab(1.), grab(1.01));
+        let same = same.unwrap();
+        let near = near.unwrap();
+        assert!(!bytes.is_empty());
+        assert_ne!(first.path, same.path);
+        assert_ne!(same.path, near.path);
+        assert_eq!(first.at, same.at);
+        assert_eq!(bytes, std::fs::read(&same.path).unwrap());
+        assert_eq!(bytes, std::fs::read(&first.path).unwrap());
+        stop.stop();
+        assert!(grab(1.).await.is_err());
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 4);
+    }
 
     #[test]
     fn times_are_read() {

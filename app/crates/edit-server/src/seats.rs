@@ -582,15 +582,7 @@ async fn scan(app: &App, source: &str) -> Result<(Vec<Scene>, usize), String> {
         if whole && keyframes_close(input) {
             argv.extend(["-skip_frame", "nokey"].map(str::to_owned));
         }
-        if edit_engine::util::is_url(input) {
-            argv.push("-protocol_whitelist".into());
-            argv.push(edit_engine::util::protocols(input).into());
-            argv.extend(
-                edit_engine::util::url_args(input)
-                    .iter()
-                    .map(|one| (*one).to_owned()),
-            );
-        }
+        argv.extend(crate::process::remote_options(input));
         argv.extend(["-i".to_owned(), input.to_string_lossy().into_owned()]);
         argv.extend(["-map", "0:v:0", "-vf"].map(str::to_owned));
         argv.push(format!("fps={FPS},scale={WIDE}:{HIGH},format=gray"));

@@ -60,23 +60,8 @@ fn picks(gray: &[u8], start: f64, most: usize) -> Vec<f64> {
 }
 pub(super) fn scan(source: &str, start: f64, end: f64, count: usize) -> Result<Vec<f64>, String> {
     let path = Path::new(source);
-    let mut argv = vec![
-        edit_engine::util::ffmpeg().to_string_lossy().into_owned(),
-        "-hide_banner".into(),
-        "-loglevel".into(),
-        "error".into(),
-    ];
-    if edit_engine::util::is_url(path) {
-        argv.extend([
-            "-protocol_whitelist".into(),
-            edit_engine::util::protocols(path).into(),
-        ]);
-        argv.extend(
-            edit_engine::util::url_args(path)
-                .iter()
-                .map(|s| (*s).to_owned()),
-        );
-    }
+    let mut argv = crate::process::ffmpeg_argv(&["-hide_banner", "-loglevel", "error"]);
+    argv.extend(crate::process::remote_options(path));
     argv.extend(
         [
             "-ss",

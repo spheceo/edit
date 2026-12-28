@@ -335,6 +335,34 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Ve
     })
 }
 
+/// Arguments for Edit's engine-selected FFmpeg, including the executable.
+pub(crate) fn ffmpeg_argv(rest: &[&str]) -> Vec<String> {
+    let mut argv = Vec::with_capacity(1 + rest.len());
+    argv.push(edit_engine::util::ffmpeg().to_string_lossy().into_owned());
+    argv.extend(rest.iter().copied().map(str::to_owned));
+    argv
+}
+
+/// Input options belong to one source. In particular a local file never
+/// inherits permission to use network protocols from the preceding URL.
+pub(crate) fn input_options(path: &Path) -> Vec<String> {
+    use edit_engine::util::{protocols, url_args};
+    ["-protocol_whitelist", protocols(path)]
+        .into_iter()
+        .chain(url_args(path).iter().copied())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// For reads that leave local inputs on the demuxer's default protocols.
+pub(crate) fn remote_options(path: &Path) -> Vec<String> {
+    if edit_engine::util::is_url(path) {
+        input_options(path)
+    } else {
+        Vec::new()
+    }
+}
+
 /// Runs `argv` to its end within `time` (blocking: the blocking pool's), stdin
 /// closed; its group ended when the time runs out (a `TimedOut` error).
 pub fn run(argv: &[String], time: Duration) -> std::io::Result<Output> {

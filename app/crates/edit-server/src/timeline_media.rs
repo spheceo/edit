@@ -202,28 +202,14 @@ fn run(input: &str, times: &[f64], outs: &[PathBuf], h: u32, media: &Media) -> b
             PathBuf::from(name)
         })
         .collect();
-    let mut argv: Vec<String> = vec![
-        edit_engine::util::ffmpeg().to_string_lossy().into_owned(),
-        "-hide_banner".into(),
-        "-loglevel".into(),
-        "error".into(),
-        "-nostdin".into(),
-        "-y".into(),
-    ];
+    let mut argv =
+        crate::process::ffmpeg_argv(&["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
     for t in times {
         argv.extend(["-threads".to_owned(), "1".to_owned()]);
         if !image {
             argv.extend(["-ss".to_owned(), format!("{t:.3}")]);
         }
-        argv.extend([
-            "-protocol_whitelist".to_owned(),
-            edit_engine::util::protocols(path).to_owned(),
-        ]);
-        argv.extend(
-            edit_engine::util::url_args(path)
-                .iter()
-                .map(|arg| (*arg).to_owned()),
-        );
+        argv.extend(crate::process::input_options(path));
         argv.extend(["-i".to_owned(), input.to_owned()]);
     }
     let graph = (0..times.len())

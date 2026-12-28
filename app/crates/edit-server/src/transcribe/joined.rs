@@ -31,16 +31,7 @@ async fn run(args: &[String], out: &Path) -> Result<(), String> {
 }
 
 async fn cut(source: &str, [from, to]: [f64; 2], out: &Path) -> Result<(), String> {
-    let path = Path::new(source);
-    let mut args = vec![
-        "-protocol_whitelist".into(),
-        edit_engine::util::protocols(path).into(),
-    ];
-    args.extend(
-        edit_engine::util::url_args(path)
-            .iter()
-            .map(|x| (*x).to_owned()),
-    );
+    let mut args = crate::process::input_options(Path::new(source));
     args.extend(
         [
             "-ss",
@@ -101,28 +92,20 @@ async fn audio_of(
     let dir = tempfile::tempdir_in(work).or_message()?;
     let lengths = recording(source, spans, dir.path()).await?;
     let raw = dir.path().join("joined.raw");
-    let rate = format!("{KBPS}k");
-    let args = [
-        "-f",
-        "s16le",
-        "-ar",
-        "16000",
-        "-ac",
-        "1",
-        "-i",
-        &raw.to_string_lossy(),
-        "-ac",
-        "1",
-        "-ar",
-        "16000",
-        "-c:a",
-        "libopus",
-        "-b:a",
-        &rate,
-        "-application",
-        "voip",
-    ]
-    .map(String::from);
+    let mut args = Vec::from(
+        [
+            "-f",
+            "s16le",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-i",
+            &raw.to_string_lossy(),
+        ]
+        .map(String::from),
+    );
+    args.extend(opus(KBPS));
     run(&args, &dir.path().join("joined.ogg")).await?;
     Ok((dir, lengths))
 }

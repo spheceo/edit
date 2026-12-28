@@ -656,35 +656,19 @@ pub async fn cut(
     .iter()
     .map(|one| (*one).to_owned())
     .collect();
-    let remote = |input: &Path| -> Vec<String> {
-        if edit_engine::util::is_url(input) {
-            let mut out = vec![
-                "-protocol_whitelist".to_owned(),
-                edit_engine::util::protocols(input).to_owned(),
-            ];
-            out.extend(
-                edit_engine::util::url_args(input)
-                    .iter()
-                    .map(|one| (*one).to_owned()),
-            );
-            out
-        } else {
-            Vec::new()
-        }
-    };
     let audio: Vec<&str> = match &preview {
         Some((light, sound)) => {
             argv.extend(["-skip_frame", "nokey", "-ss", &start, "-t", &length].map(str::to_owned));
-            argv.extend(remote(light));
+            argv.extend(crate::process::remote_options(light));
             argv.extend(["-i".to_owned(), light.to_string_lossy().into_owned()]);
             argv.extend(["-ss", &start, "-t", &length].map(str::to_owned));
-            argv.extend(remote(sound));
+            argv.extend(crate::process::remote_options(sound));
             argv.extend(["-i".to_owned(), sound.to_string_lossy().into_owned()]);
             argv.extend(["-map", "0:v:0", "-map", "1:a:0"].map(str::to_owned));
             vec!["-c:a", "copy"]
         }
         None => {
-            argv.extend(remote(Path::new(source)));
+            argv.extend(crate::process::remote_options(Path::new(source)));
             argv.extend(["-ss", &start, "-t", &length, "-i", source].map(str::to_owned));
             argv.extend(["-map", "0:v:0", "-map", "0:a:0?"].map(str::to_owned));
             vec!["-c:a", "aac", "-b:a", "48k", "-ac", "1", "-ar", "48000"]

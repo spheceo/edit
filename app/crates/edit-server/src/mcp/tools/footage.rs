@@ -990,23 +990,8 @@ fn display(value: f64) -> String {
 pub(super) async fn exact_cut(source: &str, rough: f64) -> Option<f64> {
     let from = (rough - 0.6).max(0.);
     let path = Path::new(source);
-    let mut argv = vec![
-        edit_engine::util::ffmpeg().to_string_lossy().into_owned(),
-        "-hide_banner".into(),
-        "-loglevel".into(),
-        "info".into(),
-    ];
-    if edit_engine::util::is_url(path) {
-        argv.extend([
-            "-protocol_whitelist".into(),
-            edit_engine::util::protocols(path).into(),
-        ]);
-        argv.extend(
-            edit_engine::util::url_args(path)
-                .iter()
-                .map(|s| (*s).to_owned()),
-        );
-    }
+    let mut argv = crate::process::ffmpeg_argv(&["-hide_banner", "-loglevel", "info"]);
+    argv.extend(crate::process::remote_options(path));
     argv.extend(
         [
             "-ss",
@@ -1066,23 +1051,8 @@ fn smooth_stretch(
     if stop >= length && !edit_engine::util::is_url(input) {
         return None;
     }
-    let mut argv = vec![edit_engine::util::ffmpeg().to_string_lossy().into_owned()];
-    argv.extend(
-        [
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-protocol_whitelist",
-            edit_engine::util::protocols(input),
-        ]
-        .map(str::to_owned),
-    );
-    argv.extend(
-        edit_engine::util::url_args(input)
-            .iter()
-            .map(|s| (*s).to_owned()),
-    );
+    let mut argv = crate::process::ffmpeg_argv(&["-hide_banner", "-loglevel", "error", "-y"]);
+    argv.extend(crate::process::input_options(input));
     argv.extend([
         "-ss".to_owned(),
         fixed(source_in, 4),

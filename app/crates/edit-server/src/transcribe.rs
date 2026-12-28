@@ -1156,34 +1156,40 @@ where
     Ok(transcript)
 }
 
-/// Mono 16 kHz Opus at `kbps` of what `input` (FFmpeg's input arguments) names, into `out`; nothing left at `out`
-/// when it fails (blocking).
-fn encode(input: &[String], out: &Path, failure: &str, kbps: u32) -> Result<(), AskError> {
-    let mut argv: Vec<String> = vec![
-        edit_engine::util::ffmpeg().to_string_lossy().into_owned(),
-        "-hide_banner".into(),
-        "-loglevel".into(),
-        "error".into(),
-        "-y".into(),
-    ];
-    argv.extend(input.iter().cloned());
-    argv.extend(
-        [
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-c:a",
-            "libopus",
-            "-b:a",
-            &format!("{kbps}k"),
-            "-application",
-            "voip",
-        ]
-        .iter()
-        .map(|one| (*one).to_owned()),
-    );
+pub(crate) fn speech_input(source: &str) -> Vec<String> {
+    let mut input = crate::process::input_options(Path::new(source));
+    input.extend(["-i", source, "-map", "0:a:0"].map(str::to_owned));
+    input
+}
+
+/// Mono 16 kHz Opus for both transcription and speaker recognition.
+fn opus(kbps: u32) -> [String; 10] {
+    [
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "libopus",
+        "-b:a",
+        &format!("{kbps}k"),
+        "-application",
+        "voip",
+    ]
+    .map(str::to_owned)
+}
+
+pub(crate) fn speech_command(input: Vec<String>, out: &Path, kbps: u32) -> Vec<String> {
+    let mut argv = crate::process::ffmpeg_argv(&["-hide_banner", "-loglevel", "error", "-y"]);
+    argv.extend(input);
+    argv.extend(opus(kbps));
     argv.push(out.to_string_lossy().into_owned());
+    argv
+}
+
+/// Remove an incomplete recording on failure.
+fn encode(input: Vec<String>, out: &Path, failure: &str, kbps: u32) -> Result<(), AskError> {
+    let argv = speech_command(input, out, kbps);
     let done = crate::process::run(&argv, Duration::from_secs(6 * 3600));
     let failed = match done {
         Ok(done) if done.status.success() => return Ok(()),
@@ -1203,7 +1209,7 @@ async fn encode_async(
     failure: &'static str,
     kbps: u32,
 ) -> Result<(), AskError> {
-    crate::spawn_blocking(move || encode(&input, &out, failure, kbps))
+    crate::spawn_blocking(move || encode(input, &out, failure, kbps))
         .await
         .map_err(|error| AskError::Audio(error.to_string()))?
 }
@@ -1722,21 +1728,7 @@ pub async fn transcribe_file(
     let audio = with_extension(target, "ogg");
     let transcript = {
         let _gone = Temporary(audio.clone());
-        let path = Path::new(source);
-        let mut input: Vec<String> = vec![
-            "-protocol_whitelist".to_owned(),
-            edit_engine::util::protocols(path).to_owned(),
-        ];
-        input.extend(
-            edit_engine::util::url_args(path)
-                .iter()
-                .map(|one| (*one).to_owned()),
-        );
-        input.extend(
-            ["-i", source, "-map", "0:a:0"]
-                .iter()
-                .map(|one| (*one).to_owned()),
-        );
+        let input = speech_input(source);
         encode_async(input, audio.clone(), "could not extract audio", KBPS).await?;
         let seconds = seconds(&audio).await;
         let heard = hear_file(
@@ -1827,6 +1819,54 @@ mod tests {
         let back =
             Transcript::from_json(&serde_json::from_str(&transcript.serialize()).unwrap()).unwrap();
         assert_eq!(back, transcript);
+    }
+
+    #[test]
+    fn speech_inputs_keep_network_options_scoped_to_the_requested_source() {
+        let url = "https://example.test/part.mp4?key=mock";
+        let net = speech_input(url);
+        assert!(net.starts_with(&[
+            "-protocol_whitelist".to_owned(),
+            "file,pipe,http,https,tcp,tls,crypto".to_owned()
+        ]));
+        assert!(net.windows(2).any(|pair| pair == ["-reconnect", "1"]));
+        assert!(net
+            .windows(2)
+            .any(|pair| pair == ["-rw_timeout", "30000000"]));
+        assert!(net.ends_with(&["-i", url, "-map", "0:a:0"].map(str::to_owned)));
+        let file = "a clip 🎞.mp4";
+        let input = speech_input(file);
+        assert_eq!(
+            input,
+            [
+                "-protocol_whitelist",
+                "file,pipe",
+                "-i",
+                file,
+                "-map",
+                "0:a:0"
+            ]
+        );
+        assert!(crate::process::remote_options(Path::new(file)).is_empty());
+        for rate in [17, 32] {
+            let argv = speech_command(input.clone(), Path::new("out.ogg"), rate);
+            assert!(argv.ends_with(
+                &[
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    "-c:a",
+                    "libopus",
+                    "-b:a",
+                    &format!("{rate}k"),
+                    "-application",
+                    "voip",
+                    "out.ogg"
+                ]
+                .map(str::to_owned)
+            ));
+        }
     }
 
     #[test]

@@ -341,42 +341,11 @@ pub async fn of_file(app: &Arc<App>, source: &str, keep: &Path) -> Result<Vec<Tu
         let _ = crate::files::ensure_parent(keep);
         let (input, out) = (source.to_owned(), audio.clone());
         let made = crate::blocking(move || {
-            let path = Path::new(&input);
-            let mut argv: Vec<String> = vec![
-                edit_engine::util::ffmpeg().to_string_lossy().into_owned(),
-                "-hide_banner".into(),
-                "-loglevel".into(),
-                "error".into(),
-                "-y".into(),
-                "-protocol_whitelist".into(),
-                edit_engine::util::protocols(path).to_owned(),
-            ];
-            argv.extend(
-                edit_engine::util::url_args(path)
-                    .iter()
-                    .map(|one| (*one).to_owned()),
+            let argv = crate::transcribe::speech_command(
+                crate::transcribe::speech_input(&input),
+                &out,
+                32,
             );
-            argv.extend(
-                [
-                    "-i",
-                    &input,
-                    "-map",
-                    "0:a:0",
-                    "-ac",
-                    "1",
-                    "-ar",
-                    "16000",
-                    "-c:a",
-                    "libopus",
-                    "-b:a",
-                    "32k",
-                    "-application",
-                    "voip",
-                ]
-                .iter()
-                .map(|one| (*one).to_owned()),
-            );
-            argv.push(out.to_string_lossy().into_owned());
             match crate::process::run(&argv, Duration::from_secs(6 * 3600)) {
                 Ok(done) if done.status.success() => Ok(()),
                 Ok(done) => Err(format!(

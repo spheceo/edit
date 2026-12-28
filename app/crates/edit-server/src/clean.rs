@@ -1078,12 +1078,6 @@ fn sheet_size(width: u32, height: u32, side: u32) -> (u32, u32) {
     }
 }
 
-fn ffmpeg_argv(rest: &[&str]) -> Vec<String> {
-    let mut argv = vec![edit_engine::util::ffmpeg().to_string_lossy().into_owned()];
-    argv.extend(rest.iter().map(|one| (*one).to_owned()));
-    argv
-}
-
 /// One frame of `path` at `time`, scaled for a sheet.
 pub(crate) fn raw_frame(
     path: &str,
@@ -1113,7 +1107,7 @@ fn sheet_frame(path: &str, time: f64, (w, h): (u32, u32)) -> Result<RgbaImage, S
         "rawvideo",
         "-",
     ]);
-    let argv = ffmpeg_argv(&args);
+    let argv = crate::process::ffmpeg_argv(&args);
     let out = crate::process::run(&argv, Duration::from_secs(60))
         .map_err(|error| format!("couldn't read a frame at {} ({error})", clock(time)))?;
     if out.stdout.len() != (w * h * 4) as usize {
@@ -2259,7 +2253,7 @@ fn removed_detections<'a>(options: &Options, detections: &'a [Det]) -> Vec<&'a D
 /// One RGB24 frame of `path` at `time`, read by FFmpeg at low priority; `None` when it can't be read.
 fn rgb_frame(path: &str, width: usize, height: usize, time: f64) -> Option<Vec<u8>> {
     let at = format!("{time:.3}");
-    let argv = ffmpeg_argv(&[
+    let argv = crate::process::ffmpeg_argv(&[
         "-hide_banner",
         "-loglevel",
         "error",

@@ -4614,6 +4614,48 @@ pub async fn review_target(app: &App, input: &str) -> Result<String, String> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn cancel_beats_a_late_export_waiter_and_a_ready_next_stage() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        app.reviews.say("stopped", "exporting");
+        let flag = app.reviews.stop_of("stopped").flag();
+        assert!(cancel_share(&app, "stopped"));
+        assert!(flag.load(Ordering::Acquire));
+        let mut events = app.store.events.subscribe();
+        let end = tokio::time::timeout(
+            Duration::from_secs(1),
+            export_end(&app, "stopped", &mut events),
+        )
+        .await;
+        assert!(matches!(end, Ok(Ended::Failed(message)) if message == CANCELLED));
+        assert_eq!(
+            until_cancelled(&app, "stopped", async { true }).await,
+            Err(CANCELLED.to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn another_projects_progress_cannot_keep_a_missing_export_alive() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        app.reviews.set_timing(|timing| timing.export_look_ms = 50);
+        let mut events = app.store.events.subscribe();
+        let traffic = async {
+            loop {
+                app.store
+                    .events
+                    .emit_value(&json!({"type":"export","id":"other","state":"running"}));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            ended = export_end(&app, "missing", &mut events) => assert!(matches!(ended, Ended::Silent)),
+            () = traffic => unreachable!(),
+            () = tokio::time::sleep(Duration::from_secs(2)) => panic!("status check was starved"),
+        }
+    }
+
     #[test]
     fn only_a_finished_export_with_a_path_can_be_shared() {
         assert!(export_outcome("running", Some("temp"), None).is_none());

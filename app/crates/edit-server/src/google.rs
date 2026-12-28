@@ -2,8 +2,9 @@
 //! Edit's relay. The developer home can use its owner's Google OAuth keys.
 //! A test stand-in is isolated from both sign-ins and from live traffic.
 
-use crate::App;
+use crate::{fields::Fields as _, http::uri::query_value as encode, App};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
+use serde_json::Value;
 use std::{
     path::Path,
     time::{Duration, Instant},
@@ -277,9 +278,211 @@ pub(crate) async fn signed(app: &App) -> Result<HeaderMap, String> {
     headers(app, "Google Drive needs you signed in to Edit.").await
 }
 
+pub(crate) const DRIVE: &str = "https://www.googleapis.com/drive/v3";
+pub(crate) const LIBRARY_SIGN_IN: &str =
+    "The sound library and Google Drive need you signed in to Edit.";
+
+pub(crate) fn drive_message(body: &str) -> String {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|answer| answer.child("error").owned_string("message"))
+        .unwrap_or_else(|| "request failed".to_owned())
+}
+
+async fn get(
+    app: &App,
+    url: &str,
+    timeout: Duration,
+    sign_in: HeaderMap,
+) -> Result<crate::service::Answer, String> {
+    Ok(crate::service::request(
+        &app.google.http(),
+        "Google Drive",
+        reqwest::Method::GET,
+        &through(app, url),
+        sign_in,
+        None,
+        timeout,
+    )
+    .await?)
+}
+
+/// Upload checks need to distinguish missing from inaccessible files.
+pub(crate) async fn file(
+    app: &App,
+    id: &str,
+    fields: &str,
+    timeout: Duration,
+) -> Result<crate::service::Answer, String> {
+    let url = format!(
+        "{DRIVE}/files/{}?fields={fields}&supportsAllDrives=true",
+        encode(id)
+    );
+    get(app, &url, timeout, signed(app).await?).await
+}
+
+pub(crate) async fn library_get(
+    app: &App,
+    url: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let answer = get(app, url, timeout, headers(app, LIBRARY_SIGN_IN).await?).await?;
+    if answer.status != 200 {
+        return Err(library_error(answer.status, &answer.text()));
+    }
+    Ok(answer.body)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Folder {
+    Import(&'static str),
+    Sounds,
+    Watermarks,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Page {
+    files: Vec<Value>,
+    next_page_token: Option<String>,
+    #[serde(default)]
+    incomplete_search: bool,
+}
+
+/// Never publish half a folder as a complete import or cached library.
+/// An empty intermediate page is valid. Only the token decides when to stop.
+pub(crate) async fn files(app: &App, folder: &str, which: Folder) -> Result<Vec<Value>, String> {
+    let (filter, fields, limit, seconds) = match which {
+        Folder::Import(filter) => (
+            filter,
+            "id,name,mimeType,size,md5Checksum,shortcutDetails(targetId,targetMimeType)",
+            1000,
+            60,
+        ),
+        Folder::Sounds => ("", "id,name,mimeType,size,md5Checksum", 1000, 60),
+        Folder::Watermarks => ("", "id,name,mimeType,md5Checksum", 200, 30),
+    };
+    let query = encode(&format!(
+        "'{folder}' in parents and trashed = false{filter}"
+    ));
+    let base=format!("{DRIVE}/files?q={query}&pageSize={limit}&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=nextPageToken,incompleteSearch,files({fields})");
+    let mut url = base.clone();
+    let mut seen = std::collections::HashSet::new();
+    let mut files = Vec::new();
+    loop {
+        let timeout = Duration::from_secs(seconds);
+        let body = match which {
+            Folder::Import(_) => import_body(get(app, &url, timeout, signed(app).await?).await?)?,
+            _ => library_get(app, &url, timeout).await?,
+        };
+        let page: Page = serde_json::from_slice(&body)
+            .map_err(|error| format!("Google Drive's folder listing: {error}"))?;
+        if page.incomplete_search {
+            return Err("Google Drive returned an incomplete folder. Try again.".into());
+        }
+        files.extend(page.files);
+        let Some(token) = page.next_page_token.filter(|token| !token.is_empty()) else {
+            return Ok(files);
+        };
+        url = format!("{base}&pageToken={}", encode(&token));
+        if !seen.insert(token) {
+            return Err("Google Drive repeated a page. Try reading the folder again.".into());
+        }
+    }
+}
+
+fn import_body(answer: crate::service::Answer) -> Result<Vec<u8>, String> {
+    if answer.status != 200 {
+        return Err(import_error(answer.status, &answer.text()));
+    }
+    Ok(answer.body)
+}
+
+pub(crate) async fn metadata(
+    app: &App,
+    id: &str,
+    fields: &str,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let body = import_body(file(app, id, fields, timeout).await?)?;
+    serde_json::from_slice(&body).map_err(|error| format!("Google Drive's file details: {error}"))
+}
+
+pub fn library_error(code: u16, body: &str) -> String {
+    let message = drive_message(body);
+    match code {
+        401 | 403 => format!("Google Drive refused the sound library ({code}): {message}"),
+        404 => "Google Drive can't find the sound library folder (or that file).".to_owned(),
+        _ => format!("Google Drive answered {code}: {message}"),
+    }
+}
+pub(crate) fn import_error(code: u16, body: &str) -> String {
+    let message = drive_message(body);
+    match code {
+        403 if message.contains("download quota") || message.contains("downloadQuota") => {
+            format!("Google Drive's download limit is used up for this file (403): {message}")
+        }
+        401 | 403 => format!("Google Drive refused it ({code}): {message}. Is it shared with you?"),
+        404 => "Google Drive can't find that file or folder: is it shared with you?".to_owned(),
+        429 | 500..=599 => format!("Google Drive is busy ({code}): {message}"),
+        _ => format!("Google Drive answered {code}: {message}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn all_folder_readers_follow_empty_pages_and_reject_partial_listings() {
+        use axum::{extract::Query, routing::get, Router};
+        use std::collections::HashMap;
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        app.accounts.hold_token_for_tests("test-access");
+        let route = Router::new().route(
+            "/v1/google/www.googleapis.com/drive/v3/files",
+            get(|Query(params): Query<HashMap<String, String>>| async move {
+                assert!(params["fields"].contains("incompleteSearch"));
+                let folder = params["q"].split('\'').nth(1).unwrap();
+                let next = params.get("pageToken").map(String::as_str);
+                match (folder, next) {
+                    ("bad", _) => "{",
+                    ("missing", _) => "{}",
+                    ("partial", Some(_)) => r#"{"incompleteSearch":true,"files":[]}"#,
+                    ("repeat", _) | ("partial", None) => {
+                        r#"{"nextPageToken":"same","files":[{"id":"part"}]}"#
+                    }
+                    ("empty", None) => r#"{"nextPageToken":"a+b/&","files":[]}"#,
+                    ("empty", Some("a+b/&")) => r#"{"files":[{"id":"last"}]}"#,
+                    _ => panic!("unexpected listing"),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        app.relay
+            .set_url(&format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, route).await.unwrap() });
+        for read in [Folder::Sounds, Folder::Watermarks, Folder::Import("")] {
+            assert_eq!(
+                files(&app, "empty", read).await.unwrap(),
+                [serde_json::json!({"id":"last"})]
+            );
+            for (bad, why) in [
+                ("bad", "folder listing"),
+                ("missing", "folder listing"),
+                ("partial", "incomplete"),
+                ("repeat", "repeated"),
+            ] {
+                let result = tokio::time::timeout(Duration::from_secs(3), files(&app, bad, read))
+                    .await
+                    .unwrap();
+                assert!(result.unwrap_err().contains(why));
+            }
+        }
+        server.abort();
+    }
+
     #[test]
     fn only_an_isolated_loopback_mock_is_accepted() {
         for bad in [

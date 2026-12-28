@@ -25,7 +25,7 @@ use crate::import::Imported;
 use crate::jobs::{self, Resume, Resumers};
 use crate::{App, ResultMessage};
 
-const API: &str = "https://www.googleapis.com/drive/v3";
+use crate::google::{self, import_error as drive_error, DRIVE as API};
 /// How long one file's download may take.
 const DOWNLOAD_MOST: Duration = Duration::from_secs(6 * 60 * 60);
 
@@ -76,28 +76,6 @@ pub fn import_key(id: &str, url: &str) -> String {
 }
 
 use crate::google::{signed, through};
-
-fn drive_error(code: u16, body: &str) -> String {
-    let message = serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("error")?
-                .get("message")?
-                .as_str()
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "request failed".to_owned());
-    match code {
-        403 if message.contains("download quota") || message.contains("downloadQuota") => {
-            format!("Google Drive's download limit is used up for this file (403): {message}")
-        }
-        401 | 403 => format!("Google Drive refused it ({code}): {message}. Is it shared with you?"),
-        404 => "Google Drive can't find that file or folder: is it shared with you?".to_owned(),
-        429 | 500..=599 => format!("Google Drive is busy ({code}): {message}"),
-        _ => format!("Google Drive answered {code}: {message}"),
-    }
-}
 
 /// One file of a folder: its id, name and bytes when Drive says.
 #[derive(Clone, Debug, PartialEq)]
@@ -172,50 +150,6 @@ fn listed(found: Vec<Found>) -> Vec<Listed> {
     found.into_iter().map(|one| one.file).collect()
 }
 
-async fn folder_entries(app: &App, folder: &str, want: Want) -> Result<Vec<Value>, String> {
-    let mut files: Vec<Value> = Vec::new();
-    let mut page = String::new();
-    loop {
-        let query = format!(
-            "'{folder}' in parents and trashed = false{}",
-            want.narrowed()
-        );
-        let mut url = format!(
-            "{API}/files?q={}&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=nextPageToken,files(id,name,mimeType,size,md5Checksum,shortcutDetails(targetId,targetMimeType))",
-            crate::library::encode(&query)
-        );
-        if !page.is_empty() {
-            url.push_str(&format!("&pageToken={}", crate::library::encode(&page)));
-        }
-        let answer = app
-            .google
-            .http()
-            .get(through(app, &url))
-            .headers(signed(app).await?)
-            .timeout(Duration::from_secs(60))
-            .send()
-            .await
-            .map_err(|error| {
-                format!(
-                    "Google Drive didn't answer: {}",
-                    crate::service::words(&error)
-                )
-            })?;
-        let code = answer.status().as_u16();
-        let text = answer.text().await.unwrap_or_default();
-        if code != 200 {
-            return Err(drive_error(code, &text));
-        }
-        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        files.extend(value.items("files").to_vec());
-        match value.string("nextPageToken") {
-            Some(next) => page = next.to_owned(),
-            None => break,
-        }
-    }
-    Ok(files)
-}
-
 // Dec 18. The Rust port dropped nested case recordings, audio and Drive shortcuts.
 // Dec 23. Only what's wanted counts towards a case being too big: one with 18 videos and 91 radio calls was refused
 // for its 987 evidence photos.
@@ -235,21 +169,23 @@ async fn collect_folder(app: &App, folder: &str, want: Want) -> Result<Vec<Found
         if folders.len() > MOST_FOLDERS {
             return Err("That folder has more than 500 folders in it. Link the case's own.".into());
         }
-        let files = folder_entries(app, &folder, want).await?;
+        let files = google::files(app, &folder, google::Folder::Import(want.narrowed())).await?;
         count += files.len();
         if whole && count > MOST_LOOKED_AT {
             return Err("That folder holds more than 20,000 files. Link the case's own.".into());
         }
         for file in files {
-            let shortcut = at(&file, "shortcutDetails");
-            let (id, kind) = if whole && at(shortcut, "targetId").is_string() {
-                (at(shortcut, "targetId"), at(shortcut, "targetMimeType"))
-            } else {
-                (at(&file, "id"), at(&file, "mimeType"))
+            let shortcut = file.child("shortcutDetails");
+            let (id, kind) = match shortcut.string("targetId").filter(|_| whole) {
+                Some(id) => (id, shortcut.text("targetMimeType")),
+                None => {
+                    let Some(id) = file.string("id") else {
+                        continue;
+                    };
+                    (id, file.text("mimeType"))
+                }
             };
-            let Some(id) = id.as_str() else { continue };
-            let kind = kind.as_str().unwrap_or_default();
-            let name = at(&file, "name").as_str();
+            let name = file.string("name");
             if whole && kind == "application/vnd.google-apps.folder" {
                 let name = name.unwrap_or("folder").trim();
                 let path = if within.is_empty() {
@@ -264,14 +200,14 @@ async fn collect_folder(app: &App, folder: &str, want: Want) -> Result<Vec<Found
             if !case_file(want, name, kind) {
                 continue;
             }
-            let size = at(&file, "size")
-                .as_u64()
-                .or_else(|| at(&file, "size").as_str()?.parse().ok())
+            let size = file
+                .unsigned("size")
+                .or_else(|| file.string("size")?.parse().ok())
                 .filter(|size| *size > 0);
             if whole
                 && (!ids.insert(id.to_owned())
-                    || at(&file, "md5Checksum")
-                        .as_str()
+                    || file
+                        .string("md5Checksum")
                         .is_some_and(|md5| !copies.insert((md5.to_owned(), size))))
             {
                 continue;
@@ -595,33 +531,8 @@ async fn public_drive_uses_confirmation_for_name_and_download() {
 }
 
 async fn signed_name(app: &App, id: &str) -> Result<String, String> {
-    let url = format!(
-        "{API}/files/{}?fields=name&supportsAllDrives=true",
-        crate::library::encode(id)
-    );
-    let answer = app
-        .google
-        .http()
-        .get(through(app, &url))
-        .headers(signed(app).await?)
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-        .map_err(|error| {
-            format!(
-                "Google Drive didn't answer: {}",
-                crate::service::words(&error)
-            )
-        })?;
-    let code = answer.status().as_u16();
-    let text = answer.text().await.unwrap_or_default();
-    if code != 200 {
-        return Err(drive_error(code, &text));
-    }
-    Ok(serde_json::from_str::<Value>(&text)
-        .ok()
-        .and_then(|value| value.get("name")?.as_str().map(str::to_owned))
-        .unwrap_or_else(|| id.to_owned()))
+    let value = google::metadata(app, id, "name", Duration::from_secs(30)).await?;
+    Ok(value.string("name").unwrap_or(id).to_owned())
 }
 
 /// A name safe as a file's (no folders, no leading dots).
@@ -871,10 +782,6 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
     )])
 }
 
-/// A field of a Drive answer, or null when it's missing.
-fn at<'a>(value: &'a Value, key: &str) -> &'a Value {
-    value.get(key).unwrap_or(&Value::Null)
-}
 #[cfg(test)]
 mod tests {
     use super::*;

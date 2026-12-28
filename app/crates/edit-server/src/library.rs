@@ -22,14 +22,13 @@ use std::time::{Duration, Instant};
 use edit_core::LibraryKind;
 use parking_lot::Mutex;
 use serde::Serialize;
-use serde_json::Value;
 
-use crate::channel_marks::drive_error;
+use crate::google::library_error as drive_error;
 use crate::{App, ResultMessage};
 
 /// "Music & SFX Library" in the team's Drive.
 const DEFAULT_FOLDER: &str = "1GngDWLQUNOYEnI068QsEkoAfHPAuZAyM";
-const API: &str = "https://www.googleapis.com/drive/v3";
+use crate::google::{self, DRIVE as API};
 const FOLDER: &str = "application/vnd.google-apps.folder";
 const DOC: &str = "application/vnd.google-apps.document";
 /// Drive is read again after this, so a sound added there shows up without a restart.
@@ -142,31 +141,8 @@ fn root_folder() -> String {
 
 /// A Drive API answer as text.
 async fn text(app: &App, url: &str) -> Result<String, String> {
-    let body = crate::channel_marks::drive_get(app, url, Duration::from_secs(60)).await?;
+    let body = google::library_get(app, url, Duration::from_secs(60)).await?;
     Ok(String::from_utf8_lossy(&body).into_owned())
-}
-
-async fn children(app: &App, folder: &str) -> Result<Vec<Value>, String> {
-    let mut files = Vec::new();
-    let mut page = String::new();
-    loop {
-        let query = format!("'{folder}' in parents and trashed = false");
-        let mut url = format!(
-            "{API}/files?q={}&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=nextPageToken,files(id,name,mimeType,size,md5Checksum)",
-            encode(&query)
-        );
-        if !page.is_empty() {
-            url.push_str(&format!("&pageToken={}", encode(&page)));
-        }
-        let value: Value = serde_json::from_str(&text(app, &url).await?).or_message()?;
-        if let Some(listed) = value.array("files") {
-            files.extend(listed.iter().cloned());
-        }
-        match value.string("nextPageToken") {
-            Some(next) => next.clone_into(&mut page),
-            None => return Ok(files),
-        }
-    }
 }
 
 async fn read(app: &App) -> Result<Listing, String> {
@@ -176,9 +152,12 @@ async fn read(app: &App) -> Result<Listing, String> {
     let mut level: Vec<(String, Vec<String>)> = vec![(root_folder(), Vec::new())];
     while !level.is_empty() {
         // Each folder is a request: a level of them read at once.
-        let read =
-            futures_util::future::join_all(level.iter().map(|(folder, _)| children(app, folder)))
-                .await;
+        let read = futures_util::future::join_all(
+            level
+                .iter()
+                .map(|(folder, _)| google::files(app, folder, google::Folder::Sounds)),
+        )
+        .await;
         let mut next = Vec::new();
         for ((_, path), result) in level.iter().zip(read) {
             for entry in result? {
@@ -391,11 +370,7 @@ pub async fn file(app: &App, sound: &Sound) -> Result<PathBuf, String> {
 /// Downloads Drive file `id` to `to` through the relay's Google gateway, streamed to disk.
 async fn download(app: &App, id: &str, to: &Path) -> Result<(), String> {
     use futures_util::StreamExt;
-    let headers = crate::google::headers(
-        app,
-        "The sound library and Google Drive need you signed in to Edit.",
-    )
-    .await?;
+    let headers = google::headers(app, google::LIBRARY_SIGN_IN).await?;
     let url = format!("{API}/files/{id}?alt=media&supportsAllDrives=true");
     let answer = app
         .google

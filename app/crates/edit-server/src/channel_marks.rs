@@ -42,7 +42,7 @@ use crate::{diag, App, ResultMessage};
 
 /// The team's Watermarks folder (Drive): one picture per channel.
 pub const FOLDER: &str = "1E1I0ykeqXFqrjIcU8P6fQEXgNBwdS6OU";
-const DRIVE: &str = "https://www.googleapis.com/drive/v3";
+use crate::google::{self, DRIVE};
 /// The biggest picture a channel's page takes as its watermark.
 pub const UPLOAD_LIMIT: usize = 10 << 20;
 /// Kept off the frame's edge, a share of its height.
@@ -522,46 +522,7 @@ pub fn picture_of(id: &str, file: &str, md5: Option<&str>) -> DrivePicture {
     }
 }
 
-/// A Drive failure in words (library.ts `driveError`).
-pub fn drive_error(code: u16, body: &str) -> String {
-    let message = serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|value| {
-            value
-                .pointer("/error/message")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "request failed".to_owned());
-    match code {
-        401 | 403 => format!("Google Drive refused the sound library ({code}): {message}"),
-        404 => "Google Drive can't find the sound library folder (or that file).".to_owned(),
-        _ => format!("Google Drive answered {code}: {message}"),
-    }
-}
-
-/// One Google API read via the same route and credentials as library downloads.
-pub(crate) async fn drive_get(app: &App, url: &str, timeout: Duration) -> Result<Vec<u8>, String> {
-    let headers = crate::google::headers(
-        app,
-        "The sound library and Google Drive need you signed in to Edit.",
-    )
-    .await?;
-    let answer = crate::service::request(
-        &app.google.http(),
-        "Google Drive",
-        reqwest::Method::GET,
-        &crate::google::through(app, url),
-        headers,
-        None,
-        timeout,
-    )
-    .await?;
-    if answer.status != 200 {
-        return Err(drive_error(answer.status, &answer.text()));
-    }
-    Ok(answer.body)
-}
+pub use crate::google::library_error as drive_error;
 
 /// The folder's pictures, by name; looked up again after five minutes.
 pub async fn pictures(app: &App, fresh: bool) -> Result<Vec<DrivePicture>, String> {
@@ -573,30 +534,11 @@ pub async fn pictures(app: &App, fresh: bool) -> Result<Vec<DrivePicture>, Strin
         }
     }
     let mut found = Vec::new();
-    let mut page = String::new();
-    loop {
-        let query = format!("'{FOLDER}' in parents and trashed = false");
-        let mut url = format!(
-            "{DRIVE}/files?q={}&pageSize=200&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=nextPageToken,files(id,name,mimeType,md5Checksum)",
-            encode(&query)
-        );
-        if !page.is_empty() {
-            url.push_str(&format!("&pageToken={}", encode(&page)));
-        }
-        let body = drive_get(app, &url, Duration::from_secs(30)).await?;
-        let value: Value = serde_json::from_slice(&body)
-            .map_err(|error| format!("Google Drive's answer: {error}"))?;
-        for file in value.items("files") {
-            let text = |name: &str| file.string(name);
-            if text("mimeType").is_some_and(|kind| kind.starts_with("image/")) {
-                if let (Some(id), Some(name)) = (text("id"), text("name")) {
-                    found.push(picture_of(id, name, text("md5Checksum")));
-                }
+    for file in google::files(app, FOLDER, google::Folder::Watermarks).await? {
+        if file.text("mimeType").starts_with("image/") {
+            if let (Some(id), Some(name)) = (file.string("id"), file.string("name")) {
+                found.push(picture_of(id, name, file.string("md5Checksum")));
             }
-        }
-        match value.string("nextPageToken") {
-            Some(next) => page = next.to_owned(),
-            None => break,
         }
     }
     found.sort_by_key(|one| one.name.to_lowercase());
@@ -620,7 +562,7 @@ async fn logo_file(app: &App, picture: &DrivePicture) -> Result<PathBuf, String>
         "{DRIVE}/files/{}?alt=media&supportsAllDrives=true",
         encode(&picture.id)
     );
-    let bytes = drive_get(app, &url, Duration::from_secs(60))
+    let bytes = google::library_get(app, &url, Duration::from_secs(60))
         .await
         .map_err(|error| format!("couldn't fetch {}'s watermark: {error}", picture.name))?;
     let writing = path.clone();

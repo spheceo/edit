@@ -8,7 +8,6 @@ use crate::ResultMessage;
 use futures_util::{stream, StreamExt};
 use reqwest::header::{CONTENT_RANGE, RANGE};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -156,25 +155,7 @@ pub(crate) async fn size_of(app: &App, id: &str) -> Option<u64> {
 }
 
 async fn metadata(app: &App, id: &str) -> Result<Remote, String> {
-    let address = format!(
-        "{API}/files/{}?fields=size,md5Checksum,version&supportsAllDrives=true",
-        crate::library::encode(id)
-    );
-    let answer = app
-        .google
-        .http()
-        .get(through(app, &address))
-        .headers(signed(app).await?)
-        .timeout(IDLE)
-        .send()
-        .await
-        .map_err(crate::service::request_error)?;
-    let status = answer.status().as_u16();
-    let body = answer.text().await.map_err(crate::service::request_error)?;
-    if status != 200 {
-        return Err(drive_error(status, &body));
-    }
-    let meta = serde_json::from_str::<Value>(&body).or_message()?;
+    let meta = crate::google::metadata(app, id, "size,md5Checksum,version", IDLE).await?;
     let size = meta
         .get("size")
         .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));

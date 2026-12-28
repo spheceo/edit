@@ -28,7 +28,7 @@ use crate::{App, ResultMessage};
 const SUBTITLES_FOLDER: &str = "12q4jbYhXI53BYZtTwOxzFEOJV2d1wJTk";
 /// "Render": every other edit.
 const RENDER_FOLDER: &str = "15Fp5Zq_RKwYRohpE5t_uEho8T2Q1RwwL";
-const API: &str = "https://www.googleapis.com/drive/v3";
+use crate::google::DRIVE as API;
 const UPLOAD: &str = "https://www.googleapis.com/upload/drive/v3/files";
 /// A link checked this recently isn't checked again.
 const CHECKED_FOR_MS: u64 = 5 * 60 * 1000;
@@ -145,16 +145,7 @@ pub fn mime(path: &Path) -> &'static str {
 use crate::google::{signed, through};
 
 fn drive_error(code: u16, body: &str) -> String {
-    let message = serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("error")?
-                .get("message")?
-                .as_str()
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "request failed".to_owned());
+    let message = crate::google::drive_message(body);
     match code {
         401 | 403 => format!("Google Drive refused the upload ({code}): {message}"),
         404 => "Google Drive can't find the Subtitles folder.".to_owned(),
@@ -752,21 +743,8 @@ pub fn answer_exists(code: u16, body: &str) -> Result<bool, String> {
 }
 
 async fn exists(app: &App, file_id: &str) -> Result<bool, String> {
-    let url = format!(
-        "{API}/files/{}?fields=trashed&supportsAllDrives=true",
-        crate::library::encode(file_id)
-    );
-    let answer = app
-        .google
-        .http()
-        .get(through(app, &url))
-        .headers(signed(app).await?)
-        .timeout(Duration::from_secs(20))
-        .send()
-        .await
-        .map_err(crate::service::request_error)?;
-    let code = answer.status().as_u16();
-    answer_exists(code, &answer.text().await.unwrap_or_default())
+    let answer = crate::google::file(app, file_id, "trashed", Duration::from_secs(20)).await?;
+    answer_exists(answer.status, &answer.text())
 }
 
 /// The project's Drive link, after checking (at most every few minutes) that the file is still there; a link to a

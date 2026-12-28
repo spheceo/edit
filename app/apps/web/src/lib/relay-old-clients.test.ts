@@ -18,7 +18,7 @@
 import { execFileSync } from "node:child_process";
 
 import { exportJWK, generateKeyPair, SignJWT, createLocalJWKSet, type JWK } from "jose";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, type TestContext, vi } from "vitest";
 
 import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
 import { EDIT_CALLS, READ_ONLY, WRITABLE } from "../../../relay/src/authz";
@@ -76,6 +76,19 @@ function nightlies(): { tags: string[] } | { why: string } {
   }
 }
 
+// Both checks must cover the same releases, even when a tag lands during the run.
+// Discover them lazily so running only the parser tests works offline.
+let recent: ReturnType<typeof nightlies> | undefined;
+function recentTags(context: TestContext): string[] {
+  recent ??= nightlies();
+  if ("why" in recent) {
+    console.warn(`SKIPPED: older builds weren't checked against today's relay: ${recent.why}`);
+    context.skip();
+    return [];
+  }
+  return recent.tags;
+}
+
 /** Each source file of the server at `tag` (`SERVERS`), read in one go. */
 function sources(tag: string): { path: string; text: string }[] {
   const paths = SERVERS.flatMap(({ dir, ext }) =>
@@ -124,7 +137,19 @@ export function asks(files: { path: string; text: string }[]): { routes: Route[]
   };
   for (const { path, text } of files) {
     for (const found of text.matchAll(/"(GET|POST|PUT|DELETE)"\s*,\s*[`"'](\/v1\/[^`"']*)/gu)) route(found[1]!, found[2]!);
-    for (const found of text.matchAll(/[`"'](\/v1\/[A-Za-z0-9/_.${}-]*)/gu)) route(null, found[1]!);
+    for (const found of text.matchAll(/[`"'](\/v1\/[A-Za-z0-9/_.${}-]*)/gu)) {
+      // An operation selected by the old client's match is a real endpoint, unlike a card id.
+      // Read the old arms so removing an operation from today's relay is caught here too.
+      if (found[1] === "/v1/kanban/{does}") {
+        const arms = /\blet does\s*=\s*match\s+\w+\s*\{([\s\S]*?)\n\s*\};/u.exec(text)?.[1] ?? "";
+        const operations = [...arms.matchAll(/=>\s*"([a-z0-9_-]+)"/gu)];
+        if (operations.length) {
+          for (const [, operation] of operations) route("POST", "/v1/kanban/" + operation);
+          continue;
+        }
+      }
+      route(null, found[1]!);
+    }
     // cloud.ts `relayJson(path)` (cloud.rs `relay_json`): POST /v1/cloud/<path>; Script mode's cloud `call(route)`
     // (script/cloud.rs `call(app, route, …)`): POST /v1/cloud/scripts/<route>, and in builds before the rename (their
     // writer/cloud.ts and writer/cloud.rs) /v1/cloud/writer/<route>.
@@ -218,19 +243,14 @@ async function routes(route: Route, bearer: string): Promise<boolean> {
 
 describe("the last nightlies against today's relay", () => {
   it("still routes every relay call they make, allows every cloud function they call, and lets a teammate write every edit/ prefix they write", async (context) => {
-    const found = nightlies();
-    if ("why" in found) {
-      console.warn(`SKIPPED: older builds weren't checked against today's relay: ${found.why}`);
-      context.skip();
-      return;
-    }
+    const tags = recentTags(context);
     useKeys(createLocalJWKSet({ keys: [jwk] }));
     vi.spyOn(console, "log").mockImplementation(() => {});
     // Nothing behind the relay answers: a route that's there says so its own way (502, 503, 400…).
     vi.stubGlobal("fetch", async () => new Response("no stand-in", { status: 599 }));
     const bearer = await token();
     const problems: string[] = [];
-    for (const tag of found.tags) {
+    for (const tag of tags) {
       const { routes: wanted, calls, prefixes } = asks(sources(tag));
       for (const route of wanted) if (!(await routes(route, bearer))) problems.push(`${tag} calls ${route.method ?? "GET/POST"} ${route.path}: today's relay doesn't route it`);
       for (const call of calls) if (!allowed(call)) problems.push(`${tag} calls ${call.kind ?? "the function"} ${call.name}: today's relay doesn't allow it`);
@@ -257,16 +277,11 @@ const recorded = fixtures.cases as Fixture[];
 
 describe("what older builds get back: error keywords", () => {
   it("the last nightlies still key on the words today's relay answers with", (context) => {
-    const found = nightlies();
-    if ("why" in found) {
-      console.warn(`SKIPPED: older builds' words weren't checked: ${found.why}`);
-      context.skip();
-      return;
-    }
+    const tags = recentTags(context);
     const keyed = recorded.filter((one) => one.keyOn !== undefined);
     expect(keyed.length).toBeGreaterThan(0);
     const problems: string[] = [];
-    for (const tag of found.tags) {
+    for (const tag of tags) {
       const source = sources(tag)
         .map((one) => one.text)
         .join("\n");
@@ -286,6 +301,23 @@ it("tells older clients to fall back to local removal", async () => {
 });
 
 describe("the comb", () => {
+  it("probes each Kanban operation chosen by that build, including one the relay might have lost", () => {
+    const text = [
+      "let does = match name {",
+      '  READ => "read",',
+      '  "change_card" => "change",',
+      '  "add_card" => "add",',
+      '  "old_tool" => "retired",',
+      '  _ => return Err(format!("No {name}")),',
+      "};",
+      'trello(app, Method::POST, &format!("/v1/kanban/{does}"), body)',
+    ].join("\n");
+    expect(asks([{ path: "kanban.rs", text }]).routes).toEqual(
+      ["read", "change", "add", "retired"].map((verb) => ({ method: "POST", path: "/v1/kanban/" + verb })),
+    );
+  });
+
+
   it("finds routes with their methods, built paths, cloud functions with their kinds, and edit/ prefixes", () => {
     const found = asks([
       { path: `${SERVERS[0]!.dir}a.ts`, text: 'relay.json("GET", `/v1/ideas/lanes?${on}`); relay.call("POST", "/v1/speech", body); fetch(`/v1/remover/jobs/${id}`); relayJson("r2/presign", {}); cloud.mutation("edit:commitProject", {}); const key = `edit/exports/${id}`; const x = "https://api.elevenlabs.io/v1/speech-to-text";' },

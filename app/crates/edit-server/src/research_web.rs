@@ -48,12 +48,11 @@ pub struct Page {
     pub images: Vec<String>,
 }
 
-fn regex(pattern: &str) -> Option<regex::Regex> {
-    regex::Regex::new(pattern).ok()
-}
-
 /// Entities a page's words carry, decoded.
 pub fn decode(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_owned();
+    }
     let mut out = text
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
@@ -62,7 +61,7 @@ pub fn decode(text: &str) -> String {
         .replace("&nbsp;", " ")
         .replace("&lt;", "<")
         .replace("&gt;", ">");
-    if let Some(numeric) = regex(r"&#(\d+);") {
+    if let Some(numeric) = crate::re!(r"&#(\d+);") {
         out = numeric
             .replace_all(&out, |found: &regex::Captures<'_>| {
                 found
@@ -79,10 +78,7 @@ pub fn decode(text: &str) -> String {
 
 /// Markup's words, tags dropped and space collapsed.
 pub fn text_of(markup: &str) -> String {
-    let bare = regex(r"(?s)<[^>]*>").map_or_else(
-        || markup.to_owned(),
-        |tags| tags.replace_all(markup, " ").into_owned(),
-    );
+    let bare = crate::patterns::replaced(crate::re!(r"(?s)<[^>]*>"), markup, " ");
     decode(&bare)
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -91,26 +87,25 @@ pub fn text_of(markup: &str) -> String {
 
 /// DuckDuckGo's HTML results page, read.
 pub fn results(page: &str) -> Vec<Found> {
+    use crate::patterns::PatternExt as _;
+    crate::re!(LINK, r#"href="([^"]*)""#);
+    let words = |link: &str| {
+        link.split_once('>')
+            .map(|(_, rest)| text_of(rest.split("</a>").next().unwrap_or("")))
+            .unwrap_or_default()
+    };
     let mut found = Vec::new();
     for block in page.split("class=\"result__a\"").skip(1) {
-        let href = regex(r#"href="([^"]*)""#)
-            .and_then(|re| re.captures(block))
-            .and_then(|found| found.get(1))
-            .map(|one| decode(one.as_str()))
-            .unwrap_or_default();
+        let href = LINK.group(block).map(decode).unwrap_or_default();
         let url = match href.split("uddg=").nth(1) {
             Some(redirect) => percent_decode(redirect.split('&').next().unwrap_or("")),
             None => href,
         };
-        let title = block
-            .split_once('>')
-            .map(|(_, rest)| text_of(rest.split("</a>").next().unwrap_or("")))
-            .unwrap_or_default();
+        let title = words(block);
         let snippet = block
             .split("class=\"result__snippet\"")
             .nth(1)
-            .and_then(|after| after.split_once('>'))
-            .map(|(_, rest)| text_of(rest.split("</a>").next().unwrap_or("")))
+            .map(words)
             .unwrap_or_default();
         if url.starts_with("http") && !title.is_empty() {
             found.push(Found {
@@ -257,38 +252,48 @@ fn bot_check(lower: &str) -> bool {
     .any(|sign| lower.contains(sign))
 }
 
-/// A page's own words about itself (`<meta property|name=… content=…>`).
+/// Keep the name priority and the two possible attribute orders. The same
+/// patterns apply to every page, including when a field is absent.
 fn meta(html: &str, names: &[&str]) -> Option<String> {
+    let patterns = [
+        crate::re!(
+            r#"(?is)<meta[^>]+(?:property|name|itemprop)=["'](?P<name>[^"']+)["'][^>]*content=["'](?P<value>[^"']*)["']"#
+        ),
+        crate::re!(
+            r#"(?is)<meta[^>]+content=["'](?P<value>[^"']*)["'][^>]*(?:property|name|itemprop)=["'](?P<name>[^"']+)["']"#
+        ),
+    ];
     names.iter().find_map(|name| {
-        let escaped = regex::escape(name);
-        [
-            format!(r#"(?is)<meta[^>]+(?:property|name|itemprop)=["']{escaped}["'][^>]*content=["']([^"']*)["']"#),
-            format!(r#"(?is)<meta[^>]+content=["']([^"']*)["'][^>]*(?:property|name|itemprop)=["']{escaped}["']"#),
-        ]
-        .iter()
-        .find_map(|pattern| {
-            regex(pattern)
-                .and_then(|re| re.captures(html))
-                .and_then(|found| found.get(1))
-                .map(|one| decode(one.as_str().trim()))
-                .filter(|value| !value.is_empty())
+        patterns.iter().flatten().find_map(|pattern| {
+            let tag = pattern.captures_iter(html).find(|tag| {
+                tag.name("name")
+                    .is_some_and(|key| key.as_str().eq_ignore_ascii_case(name))
+            })?;
+            let value = decode(tag.name("value")?.as_str().trim());
+            (!value.is_empty()).then_some(value)
         })
     })
 }
 
 /// A page's markup read as a page.
 pub fn page_of(url: &str, html: &str) -> Result<Page, String> {
-    let mut body = html.to_owned();
-    for tag in [
-        "script", "style", "noscript", "svg", "template", "nav", "footer", "header",
-    ] {
-        if let Some(re) = regex(&format!(r"(?is)<{tag}[\s>].*?</{tag}>")) {
-            body = re.replace_all(&body, " ").into_owned();
+    static SKIP: LazyLock<Vec<regex::Regex>> = LazyLock::new(|| {
+        [
+            "script", "style", "noscript", "svg", "template", "nav", "footer", "header",
+        ]
+        .iter()
+        .filter_map(|tag| regex::Regex::new(&format!(r"(?is)<{tag}[\s>].*?</{tag}>")).ok())
+        .collect()
+    });
+    let mut body = std::borrow::Cow::Borrowed(html);
+    for re in SKIP.iter() {
+        if let std::borrow::Cow::Owned(clean) = re.replace_all(&body, " ") {
+            body = std::borrow::Cow::Owned(clean);
         }
     }
     let mut lines = Vec::new();
     if let Some(re) =
-        regex(r"(?is)<(p|h[1-4]|li|blockquote)[^>]*>(.*?)</(?:p|h[1-4]|li|blockquote)>")
+        crate::re!(r"(?is)<(p|h[1-4]|li|blockquote)[^>]*>(.*?)</(?:p|h[1-4]|li|blockquote)>")
     {
         for found in re.captures_iter(&body) {
             let words = text_of(found.get(2).map_or("", |one| one.as_str()));
@@ -304,7 +309,7 @@ pub fn page_of(url: &str, html: &str) -> Result<Page, String> {
     crate::reject_if(text.is_empty(), "the page has nothing to read")?;
     let title = meta(html, &["og:title", "twitter:title"])
         .or_else(|| {
-            regex(r"(?is)<title[^>]*>(.*?)</title>")
+            crate::re!(r"(?is)<title[^>]*>(.*?)</title>")
                 .and_then(|re| re.captures(html))
                 .and_then(|found| found.get(1))
                 .map(|one| text_of(one.as_str()))
@@ -313,7 +318,7 @@ pub fn page_of(url: &str, html: &str) -> Result<Page, String> {
     let mut images: Vec<String> = meta(html, &["og:image", "twitter:image"])
         .into_iter()
         .collect();
-    if let Some(re) = regex(r#"(?is)<img[^>]+src=["']([^"']+)["']"#) {
+    if let Some(re) = crate::re!(r#"(?is)<img[^>]+src=["']([^"']+)["']"#) {
         let base = reqwest::Url::parse(url).ok();
         for found in re.captures_iter(&body) {
             let Some(source) = found.get(1).map(|one| decode(one.as_str())) else {
@@ -590,25 +595,23 @@ pub fn case_words(names: &[String]) -> Vec<String> {
 
 /// What in `text` names the case: the first of `words` found, or `None`.
 pub fn names_case(text: &str, words: &[String]) -> Option<String> {
-    let said = percent_decode(&decode(text)).to_lowercase();
-    let said: String = said
-        .chars()
-        .map(|char| {
-            if matches!(char, '-' | '_' | '+') {
-                ' '
-            } else {
-                char
-            }
-        })
-        .collect();
+    // The original test used Unicode Letter on either side of each literal.
+    // Test that boundary without building a new regex for every person and hit.
+    let said = percent_decode(&decode(text))
+        .to_lowercase()
+        .replace(['-', '_', '+'], " ");
+    let left = crate::re!(r"\p{L}\z")?;
+    let right = crate::re!(r"\A\p{L}")?;
     words
         .iter()
         .find(|word| {
-            regex(&format!(
-                r"(^|[^\p{{L}}]){}([^\p{{L}}]|$)",
-                regex::escape(word)
-            ))
-            .is_some_and(|re| re.is_match(&said))
+            // Search by the initial so names with an internal apostrophe can overlap.
+            let initial = word.get(..word.ceil_char_boundary(1)).unwrap_or("");
+            said.match_indices(initial).any(|(at, _)| {
+                let (before, rest) = said.split_at(at);
+                rest.strip_prefix(word.as_str())
+                    .is_some_and(|after| !left.is_match(before) && !right.is_match(after))
+            })
         })
         .cloned()
 }
@@ -669,6 +672,37 @@ mod tests {
                 snippet: "Officers found them at night.".to_owned(),
             }]
         );
+    }
+
+    #[test]
+    fn case_words_keep_unicode_boundaries_and_caller_priority() {
+        let words = ["ruth".to_owned(), "josé".to_owned(), "o'neil".to_owned()];
+        assert_eq!(
+            names_case("José and rUth-smith", &words).as_deref(),
+            Some("ruth")
+        );
+        assert_eq!(names_case("bruth, ruthα, λjosé and o'neill", &words), None);
+        assert_eq!(
+            names_case("Jos%C3%A9+speaks", &words).as_deref(),
+            Some("josé")
+        );
+        assert_eq!(
+            names_case("O&#39;NEIL_10", &words).as_deref(),
+            Some("o'neil")
+        );
+    }
+
+    #[test]
+    fn page_metadata_prefers_the_original_source_and_preserves_paragraphs() {
+        let markup = r#"<title>Fallback</title><meta name='twitter:title' content='Tweet'>
+        <meta content='News &amp; pictures' property='OG:TITLE'><meta itemprop='datePublished' content='2026'>
+        <script><p>ignored</p></script><p>One &amp; two.</p><p>Three.</p>
+        <img src='/photo.jpg'><img src='/photo.jpg'>"#;
+        let page = page_of("https://example.org/page", markup).unwrap();
+        assert_eq!(page.title, "News & pictures");
+        assert_eq!(page.published.as_deref(), Some("2026"));
+        assert_eq!(page.text, "One & two.\nThree.");
+        assert_eq!(page.images, ["https://example.org/photo.jpg"]);
     }
 
     #[test]

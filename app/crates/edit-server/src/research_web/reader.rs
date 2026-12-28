@@ -1,6 +1,6 @@
 //! Firecrawl Local is an optional, separately shipped executable. It runs with
 //! cloud services disabled and its own public-only check on every request.
-use super::{host_of, regex, Page};
+use super::{host_of, Page};
 use crate::fields::Fields as _;
 use crate::{browser, config, process, research};
 use parking_lot::Mutex;
@@ -33,15 +33,10 @@ fn binary() -> Option<PathBuf> {
 }
 
 fn plain(markdown: &str) -> String {
-    let mut text = markdown.to_owned();
-    for (pattern, replace) in [
-        (r"!\[[^\]]*\]\((?:[^()]|\([^()]*\))*\)", ""),
-        (r"\[([^\]]*)\]\((?:[^()]|\([^()]*\))*\)", "$1"),
-    ] {
-        if let Some(re) = regex(pattern) {
-            text = re.replace_all(&text, replace).into_owned();
-        }
-    }
+    use crate::patterns::PatternExt as _;
+    crate::re!(IMAGES, r"!\[[^\]]*\]\((?:[^()]|\([^()]*\))*\)");
+    crate::re!(LINKS, r"\[([^\]]*)\]\((?:[^()]|\([^()]*\))*\)");
+    let text = LINKS.replace(&IMAGES.replace(markdown, ""), "$1");
     let mut lines = Vec::new();
     for line in text.lines().map(str::trim_end) {
         let trimmed = line.trim();
@@ -58,17 +53,16 @@ fn plain(markdown: &str) -> String {
 }
 
 fn page(url: &str, value: &Value) -> Result<Page, String> {
-    if value["success"] != true || !value["data"].is_object() {
-        let why: String = value["error"]
-            .as_str()
-            .unwrap_or_default()
+    if !value.is_true("success") || !value["data"].is_object() {
+        let why: String = value
+            .text("error")
             .lines()
             .next()
             .unwrap_or_default()
             .chars()
             .take(200)
             .collect();
-        return Err(match value["code"].as_str() {
+        return Err(match value.string("code") {
             Some("BLOCKED_TARGET") => "only a public web address can be read".into(),
             Some("SCRAPE_TIMEOUT") => "the page took too long to load".into(),
             Some("FETCH_FAILED") => format!("couldn't reach the page ({why})"),
@@ -77,27 +71,24 @@ fn page(url: &str, value: &Value) -> Result<Page, String> {
         });
     }
     let data = &value["data"];
-    if data["blocked"] == true {
+    if data.is_true("blocked") {
         return Err("the site blocks readers with a bot check; use another source".into());
     }
     let metadata = &data["metadata"];
-    match metadata["statusCode"].as_u64() {
+    match metadata.unsigned("statusCode") {
         Some(451) => return Err("the site doesn't serve this country; use another source".into()),
         Some(code) if code >= 400 => {
             return Err(format!("the site answered {code}; use another source"))
         }
         _ => {}
     }
-    let markdown = data["markdown"].as_str().unwrap_or_default();
+    let markdown = data.text("markdown");
     let text = plain(markdown);
     if text.is_empty() {
-        return Err(data["warning"]
-            .as_str()
-            .filter(|w| !w.is_empty())
-            .map_or_else(
-                || "the page has nothing to read".into(),
-                |why| format!("nothing to read: {why}"),
-            ));
+        return Err(data.nonempty("warning").map_or_else(
+            || "the page has nothing to read".into(),
+            |why| format!("nothing to read: {why}"),
+        ));
     }
     let said = |keys: &[&str]| {
         keys.iter().find_map(|key| {
@@ -122,7 +113,7 @@ fn page(url: &str, value: &Value) -> Result<Page, String> {
     if let Some(lead) = said(&["og:image", "ogImage", "twitter:image"]) {
         add(&lead);
     }
-    if let Some(re) = regex(r#"!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)"#) {
+    if let Some(re) = crate::re!(r#"!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)"#) {
         for image in re.captures_iter(markdown).filter_map(|c| c.get(1)) {
             add(image.as_str());
         }

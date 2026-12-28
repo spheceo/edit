@@ -916,7 +916,9 @@ fn a_short_word_ending_before_a_cut_cannot_extend_it() {
         edit.set("c25", json!({"speed":speed}));
         let project = edit.project();
         let view = crate::checks::view::View::new(&project);
-        assert!(crate::word_cuts::reports(&view, &edit.heard).is_empty());
+        assert!(
+            crate::word_cuts::reports(&view, &super::speech::word_times(&edit.heard)).is_empty()
+        );
     }
     edit.set("c25", json!({"speed":1.0}))
         .says("m7", &[("Unintentionally,", 1.01, 1.09)]);

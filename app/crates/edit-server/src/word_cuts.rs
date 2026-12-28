@@ -10,12 +10,12 @@
 
 use crate::fields::{Fields as _, ObjectField as _};
 use edit_formats::JoinText as _;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use edit_core::{Clip, MediaKind, Project};
 use serde_json::{json, Map, Value};
 
-use crate::checks::speech::Heard;
+use crate::checks::speech::{word_times, Times};
 use crate::checks::view::{is_narration, two, View};
 use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::mcp::tools::project::linked_with;
@@ -96,15 +96,39 @@ impl Side {
     }
 }
 
+/// Clip boundaries in timeline order. A neighbouring cut may be on any
+/// track, including the frame immediately before or after this one.
+struct Edges<'a>(Vec<(i64, &'a Clip)>);
+impl<'a> Edges<'a> {
+    fn new(clips: &[&'a Clip], at: impl Fn(&Clip) -> i64) -> Self {
+        let mut points: Vec<_> = clips.iter().map(|&clip| (at(clip), clip)).collect();
+        points.sort_unstable_by_key(|p| p.0);
+        Self(points)
+    }
+
+    fn between(&self, from: i64, to: i64) -> &[(i64, &'a Clip)] {
+        let first = self.0.partition_point(|p| p.0 < from);
+        let last = self.0.partition_point(|p| p.0 <= to);
+        self.0.get(first..last).unwrap_or_default()
+    }
+}
+
 /// Footage cut inside a word that goes on past the cut, unless the next clip carries the same moment on.
-fn cut_mid_word<'a>(view: &View<'a>, heard: &'a Heard) -> Vec<WordCut<'a>> {
+fn cut_mid_word<'a>(view: &View<'a>, heard: &Times<'a>) -> Vec<WordCut<'a>> {
     const MARGIN: f64 = 0.06;
     let sounds: Vec<&Clip> = view
         .footage_sound()
         .filter(|clip| clip.volume_db() > -40.0)
         .collect();
+    if sounds.is_empty() {
+        return vec![];
+    }
     let narrations: Vec<&Clip> = view.clips().filter(|clip| is_narration(clip)).collect();
     let second = view.frames(1.0);
+    let starts = Edges::new(&sounds, |c| c.start);
+    let ends = Edges::new(&sounds, Clip::end);
+    let after = Edges::new(&narrations, |c| c.start);
+    let before = Edges::new(&narrations, Clip::end);
     let mut issues = Vec::new();
     for clip in &sounds {
         let Some(transcript) = clip.media_id().and_then(|id| heard.get(id)) else {
@@ -113,40 +137,37 @@ fn cut_mid_word<'a>(view: &View<'a>, heard: &'a Heard) -> Vec<WordCut<'a>> {
         let own = view.source(clip).map(|media| &media.id);
         let (from, to, _) = view.played(clip);
         let carried = |at: f64, frame: i64, into: bool| {
-            sounds.iter().any(|other| {
-                let (starts, stops, _) = view.played(other);
-                let (meets, picks) = if into {
-                    (other.end(), stops)
-                } else {
-                    (other.start, starts)
-                };
-                other.id != clip.id
-                    && view.source(other).map(|media| &media.id) == own
-                    && (meets - frame).abs() <= 1
-                    && (picks - at).abs() <= 0.1
-            })
+            let edges = if into { &ends } else { &starts };
+            edges
+                .between(frame.saturating_sub(1), frame.saturating_add(1))
+                .iter()
+                .any(|(_, other)| {
+                    let (from, to, _) = view.played(other);
+                    let picks = if into { to } else { from };
+                    other.id != clip.id
+                        && view.source(other).map(|media| &media.id) == own
+                        && (picks - at).abs() <= 0.1
+                })
         };
-        // Beside a cut-in, even the start of a word at the cut is heard in the narration's room.
-        let out_margin = if narrations
-            .iter()
-            .any(|voice| (0..=second).contains(&(voice.start - clip.end())))
+        // Beside a cut-in even the start of a word is heard.
+        let out_margin = if after
+            .between(clip.end(), clip.end().saturating_add(second))
+            .is_empty()
         {
-            0.0
-        } else {
             MARGIN
+        } else {
+            0.0
         };
-        let in_margin = if narrations
-            .iter()
-            .any(|voice| (0..=second).contains(&(clip.start - voice.end())))
+        let in_margin = if before
+            .between(clip.start.saturating_sub(second), clip.start)
+            .is_empty()
         {
-            0.0
-        } else {
             MARGIN
+        } else {
+            0.0
         };
-        for word in &transcript.words {
-            // Most of a long transcript belongs to other clips. Reject those
-            // before measuring the letters of a squeezed word at a cut.
-            if word.end <= from || word.start >= to || word.end - word.start > LONGEST_WORD {
+        for word in transcript.between(from, to) {
+            if word.end - word.start > LONGEST_WORD {
                 continue;
             }
             let over = word.spoken_end();
@@ -189,7 +210,7 @@ fn cut_mid_word<'a>(view: &View<'a>, heard: &'a Heard) -> Vec<WordCut<'a>> {
 
 /// Words of a narrator's recording just before a voice-over's in point or after its out point that no clip plays,
 /// running on into it without a pause.
-fn narration_cut_off<'a>(view: &View<'a>, heard: &'a Heard) -> Vec<WordCut<'a>> {
+fn narration_cut_off<'a>(view: &View<'a>, heard: &Times<'a>) -> Vec<WordCut<'a>> {
     struct Missing<'a> {
         phrase: (usize, usize),
         pause: f64,
@@ -203,30 +224,44 @@ fn narration_cut_off<'a>(view: &View<'a>, heard: &'a Heard) -> Vec<WordCut<'a>> 
                 && view.is_voiceover(clip)
         })
         .collect();
+    // Each word must fit in a single clip. The furthest end among
+    // clips starting before it answers that even for overlapping takes.
+    let mut coverage: HashMap<_, Vec<_>> = HashMap::new();
+    for clip in &voices {
+        let (from, to, _) = view.played(clip);
+        coverage
+            .entry(clip.audio_id())
+            .or_default()
+            .push((from, to));
+    }
+    for ranges in coverage.values_mut() {
+        ranges.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut end = f64::NEG_INFINITY;
+        for range in ranges {
+            end = end.max(range.1);
+            range.1 = end;
+        }
+    }
     let mut found: Vec<Missing> = Vec::new();
     for clip in &voices {
         let Some(transcript) = clip.media_id().and_then(|id| heard.get(id)) else {
             continue;
         };
-        let words = &transcript.words;
+        let words = transcript.words;
         let (from, to, _) = view.played(clip);
+        let ranges = coverage
+            .get(&clip.audio_id())
+            .map_or(&[][..], Vec::as_slice);
         let played = |word: &Word| {
-            voices.iter().any(|other| {
-                let (a, b, _) = view.played(other);
-                other.media_id() == clip.media_id()
-                    && a <= word.start + 0.02
-                    && b >= word.end - 0.02
-            })
+            let count = ranges.partition_point(|range| range.0 <= word.start + 0.02);
+            ranges
+                .get(..count)
+                .and_then(|ranges| ranges.last())
+                .is_some_and(|range| range.1 >= word.end - 0.02)
         };
-        let (Some(first), Some(last)) = (
-            words.iter().position(|word| word.start >= from - 0.02),
-            words.iter().rposition(|word| word.end <= to + 0.02),
-        ) else {
+        let Some((first, last)) = transcript.inside(from - 0.02, to + 0.02) else {
             continue;
         };
-        if last < first {
-            continue;
-        }
         let gap = |before: usize, after: usize| match (words.get(before), words.get(after)) {
             (Some(before), Some(after)) => after.start - before.end,
             _ => f64::MAX,
@@ -298,13 +333,13 @@ fn narration_cut_off<'a>(view: &View<'a>, heard: &'a Heard) -> Vec<WordCut<'a>> 
 
 pub use crate::timeline_insert::{extend_edges as insert_time, Inserted};
 
-fn word_cuts<'a>(view: &View<'a>, heard: &'a Heard) -> Vec<WordCut<'a>> {
+fn word_cuts<'a>(view: &View<'a>, heard: &Times<'a>) -> Vec<WordCut<'a>> {
     let mut all = cut_mid_word(view, heard);
     all.extend(narration_cut_off(view, heard));
     all
 }
 
-pub(crate) fn reports(view: &View, heard: &Heard) -> Vec<Value> {
+pub(crate) fn reports(view: &View, heard: &Times) -> Vec<Value> {
     word_cuts(view, heard)
         .into_iter()
         .map(WordCut::report)
@@ -340,7 +375,8 @@ fn extend(call: &ToolCall, found: &crate::store::Live) -> Answer {
     if seconds.is_some_and(|seconds| !(seconds > 0.0 && seconds <= MOST_ADDED)) {
         return Err(format!("seconds: more than 0, at most {MOST_ADDED}").into());
     }
-    let heard = crate::checks::heard(app, &found.project);
+    let transcripts = crate::checks::heard(app, &found.project);
+    let heard = word_times(&transcripts);
     let flagged = word_cuts(&View::new(&found.project), &heard);
     let narration: HashSet<(String, Side)> = flagged
         .iter()
@@ -448,7 +484,7 @@ fn extend(call: &ToolCall, found: &crate::store::Live) -> Answer {
 fn repair(
     project: &mut Project,
     checked: &Project,
-    heard: &Heard,
+    heard: &Times,
     wanted: &BTreeMap<(String, Side), Option<f64>>,
     narration: &HashSet<(String, Side)>,
     seconds: Option<f64>,
@@ -592,7 +628,7 @@ mod tests {
         let result = repair(
             &mut project,
             &checked,
-            &Heard::new(),
+            &Times::new(),
             &wanted,
             &HashSet::new(),
             None,

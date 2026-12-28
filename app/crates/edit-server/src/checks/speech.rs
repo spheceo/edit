@@ -18,10 +18,18 @@ use super::view::{
 };
 use crate::script_import::{pads_of, CutAudio};
 use crate::subtitles::{role_of, tokens};
-use crate::transcribe::{Transcript, Word};
+use crate::transcribe::{Transcript, Word, WordTimes};
 
 /// Transcripts by media id; a cleaned sound's are its footage's.
 pub type Heard = HashMap<String, Arc<Transcript>>;
+
+pub(crate) type Times<'a> = HashMap<&'a str, WordTimes<'a>>;
+pub(crate) fn word_times(heard: &Heard) -> Times<'_> {
+    heard
+        .iter()
+        .map(|(id, t)| (id.as_str(), WordTimes::new(&t.words)))
+        .collect()
+}
 
 /// How long before its words a subtitle comes up (ms).
 const LEAD_MS: f64 = 250.0;
@@ -180,7 +188,7 @@ fn frame_at(view: &View, clip: &Clip, at: f64) -> i64 {
 
 /// Every word heard on the timeline, by frame: its stem. `footage`: the footage's own only; `begun`: by when each
 /// starts, not its middle.
-fn words_heard(view: &View, heard: &Heard, footage: bool, begun: bool) -> Vec<(i64, String)> {
+fn words_heard(view: &View, heard: &Times, footage: bool, begun: bool) -> Vec<(i64, String)> {
     let mut out: Vec<(i64, String)> = Vec::new();
     for clip in view
         .clips()
@@ -197,7 +205,7 @@ fn words_heard(view: &View, heard: &Heard, footage: bool, begun: bool) -> Vec<(i
             continue;
         };
         let (from, to, _) = view.played(clip);
-        for word in &transcript.words {
+        for word in transcript.candidates(|w| middle(w) < from, |w| middle(w) < to) {
             let at = middle(word);
             if at >= from && at < to {
                 let time = if begun { word.start.max(from) } else { at };
@@ -218,7 +226,8 @@ fn within(words: &[(i64, String)], from: i64, to: i64) -> &[(i64, String)] {
 
 /// Every check that needs only the transcripts. `teasers`: the intro's footage stretches; `intro_end`: where it ends.
 pub fn issues(view: &View, heard: &Heard, teasers: &[(i64, i64)], arrest: bool) -> Vec<Value> {
-    let all = words_heard(view, heard, false, false);
+    let times = word_times(heard);
+    let all = words_heard(view, &times, false, false);
     let intro_end = teasers.iter().map(|teaser| teaser.1).max().unwrap_or(0);
     let mut issues = callouts_off(view, &all);
     issues.extend(off_script(view, heard));
@@ -227,10 +236,10 @@ pub fn issues(view: &View, heard: &Heard, teasers: &[(i64, i64)], arrest: bool) 
         issues.extend(narration_in_footage(view, heard));
     }
     issues.extend(footage_ahead(view, intro_end));
-    issues.extend(text_not_said(view, heard));
+    issues.extend(text_not_said(view, &times));
     issues.extend(text_late(view, &all));
-    issues.extend(unsubtitled(view, heard));
-    issues.extend(crate::word_cuts::reports(view, heard));
+    issues.extend(unsubtitled(view, heard, &times));
+    issues.extend(crate::word_cuts::reports(view, &times));
     issues.extend(dead_air(view, heard, teasers));
     if arrest {
         issues.extend(no_arrest(view, heard, teasers));
@@ -378,7 +387,7 @@ struct Coverage<'a> {
 }
 
 /// Footage speech under no subtitle or caption, in runs.
-fn uncaptioned<'a>(view: &View<'a>, heard: &'a Heard) -> Coverage<'a> {
+fn uncaptioned<'a>(view: &View<'a>, heard: &'a Heard, times: &Times<'a>) -> Coverage<'a> {
     let mut unavailable = BTreeSet::new();
     let mut checked = 0;
     // Stacked lines (people talking over each other) sit on tracks of their own.
@@ -404,7 +413,7 @@ fn uncaptioned<'a>(view: &View<'a>, heard: &'a Heard) -> Coverage<'a> {
         let Some(media) = clip.media_id() else {
             continue;
         };
-        let Some(transcript) = heard.get(media) else {
+        let (Some(transcript), Some(words)) = (heard.get(media), times.get(media)) else {
             unavailable.insert(media.to_owned());
             continue;
         };
@@ -413,7 +422,7 @@ fn uncaptioned<'a>(view: &View<'a>, heard: &'a Heard) -> Coverage<'a> {
         let calls = calls
             .entry(media)
             .or_insert_with(|| crate::calls::Calls::of(transcript));
-        for word in &transcript.words {
+        for word in words.candidates(|w| middle(w) < from, |w| middle(w) < to) {
             let at = middle(word);
             if at < from || at >= to || tokens(&word.text).is_empty() {
                 continue;
@@ -487,7 +496,7 @@ fn uncaptioned<'a>(view: &View<'a>, heard: &'a Heard) -> Coverage<'a> {
 /// Report every uncovered word, including a one-word gap too short for an
 /// audit issue. Times refer to the edit, not the original recording.
 pub fn subtitle_coverage(project: &edit_core::Project, heard: &Heard) -> Value {
-    let coverage = uncaptioned(&View::new(project), heard);
+    let coverage = uncaptioned(&View::new(project), heard, &word_times(heard));
     let examples: Vec<_> = coverage
         .gaps
         .iter()
@@ -514,9 +523,9 @@ pub fn subtitle_coverage(project: &edit_core::Project, heard: &Heard) -> Value {
 }
 
 /// Footage speech heard with nothing on screen: runs of at least two real words.
-fn unsubtitled(view: &View, heard: &Heard) -> Vec<Value> {
+fn unsubtitled(view: &View, heard: &Heard, times: &Times) -> Vec<Value> {
     let mut issues = Vec::new();
-    for gap in uncaptioned(view, heard).gaps {
+    for gap in uncaptioned(view, heard, times).gaps {
         let real = gap
             .words
             .iter()
@@ -607,7 +616,7 @@ fn unsubtitled(view: &View, heard: &Heard) -> Vec<Value> {
 }
 
 /// Captions and subtitles whose words aren't what's said while they're up, that nobody hears, or that come late.
-fn text_not_said(view: &View, heard: &Heard) -> Vec<Value> {
+fn text_not_said(view: &View, heard: &Times) -> Vec<Value> {
     let said = words_heard(view, heard, true, false);
     let begun = words_heard(view, heard, true, true);
     // A subtitle up this long after its first word is said reads as late; their own lead is shorter.

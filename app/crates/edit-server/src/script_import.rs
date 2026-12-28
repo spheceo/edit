@@ -43,7 +43,7 @@ use crate::jobs::{Resume, Resumers, Settled, State, Until};
 use crate::project_script::{laid_out, missing_files};
 use crate::script::preview;
 use crate::script_layout::{needs_footage, pending_case, source_ranges};
-use crate::transcribe::Word;
+use crate::transcribe::{Word, WordTimes};
 use crate::{diag, App, ResultMessage};
 
 /// The durable job kind of a script's import (Bun's `keyOf("case", id)`).
@@ -1286,7 +1286,7 @@ impl<'a> CutAudio<'a> {
 
     pub(crate) fn new(words: impl Into<Cow<'a, [Word]>>, peaks: Vec<u8>) -> Self {
         let words = words.into();
-        let ordered = words.is_sorted_by(|a, b| a.start <= b.start && a.end <= b.end);
+        let ordered = WordTimes::new(&words).ordered;
         Self {
             words,
             peaks,
@@ -1383,16 +1383,11 @@ impl<'a> CutAudio<'a> {
     }
 
     pub(crate) fn between(&self, from: f64, to: f64) -> impl DoubleEndedIterator<Item = &Word> {
-        let words = if self.ordered {
-            let start = self.words.partition_point(|w| w.end <= from);
-            let stop = self.words.partition_point(|w| w.start < to);
-            self.words.get(start..stop).unwrap_or_default()
-        } else {
-            &self.words
-        };
-        words
-            .iter()
-            .filter(move |word| word.start < to && word.end > from)
+        WordTimes {
+            words: &self.words,
+            ordered: self.ordered,
+        }
+        .between(from, to)
     }
 
     fn spoken_cue(&self, from: f64, to: f64) -> Option<[String; 2]> {

@@ -82,6 +82,55 @@ pub struct Word {
     pub confidence: Option<f64>,
 }
 
+/// Check ordering once per transcript. Some older transcripts contain
+/// overlapping words with out-of-order ends. Those use the original scan.
+#[derive(Clone, Copy)]
+pub(crate) struct WordTimes<'a> {
+    pub words: &'a [Word],
+    pub ordered: bool,
+}
+impl<'a> WordTimes<'a> {
+    pub fn new(words: &'a [Word]) -> Self {
+        Self {
+            words,
+            ordered: words.is_sorted_by(|a, b| a.start <= b.start && a.end <= b.end),
+        }
+    }
+    /// Narrow only on monotone bounds. Keep the final predicate for both paths.
+    pub fn candidates(
+        self,
+        before: impl Fn(&Word) -> bool,
+        through: impl Fn(&Word) -> bool,
+    ) -> &'a [Word] {
+        if !self.ordered {
+            return self.words;
+        }
+        let first = self.words.partition_point(before);
+        let stop = self.words.partition_point(through);
+        self.words.get(first..stop).unwrap_or_default()
+    }
+    pub fn between(self, from: f64, to: f64) -> impl DoubleEndedIterator<Item = &'a Word> {
+        self.candidates(|w| w.end <= from, |w| w.start < to)
+            .iter()
+            .filter(move |w| w.start < to && w.end > from)
+    }
+    /// Outer bounds of the words entirely inside a voice-over.
+    pub fn inside(self, from: f64, to: f64) -> Option<(usize, usize)> {
+        let (first, stop) = if self.ordered {
+            (
+                self.words.partition_point(|w| w.start < from),
+                self.words.partition_point(|w| w.end <= to),
+            )
+        } else {
+            (
+                self.words.iter().position(|w| w.start >= from)?,
+                self.words.iter().rposition(|w| w.end <= to)? + 1,
+            )
+        };
+        (first < stop).then(|| (first, stop - 1))
+    }
+}
+
 /// One non-speech sound Scribe heard. Times are seconds into the source.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SoundEvent {
@@ -1795,6 +1844,39 @@ mod tests {
 
     fn word(text: &str, start: f64, end: f64) -> Word {
         Word::new(text, start, end)
+    }
+
+    #[test]
+    fn timed_searches_match_a_scan_across_gaps_and_overlapping_words() {
+        let mut words = vec![
+            word("one", 0., 0.25),
+            word("two", 0.3, 0.5),
+            word("three", 0.5, 1.2),
+            word("four", 1., 1.4),
+        ];
+        for pass in 0..3 {
+            if pass == 1 {
+                words[2].end = 2.;
+            }
+            if pass == 2 {
+                words.swap(1, 2);
+            }
+            let times = WordTimes::new(&words);
+            assert_eq!(times.ordered, pass == 0);
+            for a in -2..=25 {
+                for b in -2..=25 {
+                    let (from, to) = (f64::from(a) / 10., f64::from(b) / 10.);
+                    let expected = words.iter().filter(|w| w.end > from && w.start < to);
+                    assert!(times.between(from, to).eq(expected));
+                    let bounds = words
+                        .iter()
+                        .position(|w| w.start >= from)
+                        .zip(words.iter().rposition(|w| w.end <= to))
+                        .filter(|(first, last)| first <= last);
+                    assert_eq!(times.inside(from, to), bounds);
+                }
+            }
+        }
     }
 
     #[test]

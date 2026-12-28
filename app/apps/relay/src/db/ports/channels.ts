@@ -1,8 +1,8 @@
-import { forbidden } from "../access";
+import { forbidden, needTeacher } from "../access";
 import { channelGrant } from "../channel-grants";
 import { PortError, type Port, type PortCaller, type PortCtx } from "../port-kit";
 import { mutationPort, queryPort, type Doc, type Tx } from "../tx";
-import { creatorFields, keptCreator, shownCreator, type Creator } from "../creator";
+import { byOf, creatorFields, shownCreator, type Creator } from "../creator";
 import { callerArg, v, type Caller, type Decoded } from "../validate";
 import { SCRIPTS_TABLE } from "../../script_names";
 
@@ -66,13 +66,9 @@ export const trello = v.object({ boardId: v.string(), name: v.string(), url: v.s
 export const lanesArg = v.object({ ideas: v.optional(v.string()), thumbnails: v.optional(v.string()), script: v.optional(v.string()), edit: v.optional(v.string()) });
 
 type YouTube = Decoded<typeof youtube>;
-type Lanes = Partial<Record<Lane, string>>;
+export type Lanes = Partial<Record<Lane, string>>;
 
 // ---------------------------------------------------------------- who sees what
-
-function needTeacher(caller: Caller) {
-  if (caller && !(caller.admin || caller.perms.includes("agent.teach"))) throw forbidden("Only a teacher adds a channel or changes one: an admin can make you one at accounts.spheceo.com.");
-}
 
 function labelOf(row: Doc, order: Doc[]): string {
   const label = row.label as string | undefined;
@@ -167,7 +163,11 @@ function already(row: Doc, caller: Caller) {
   return fail(`That YouTube channel is in Edit already, as ${row.title as string}${row.archived === true ? " (put away): add it again to bring it back" : ""}.`);
 }
 
-const lanesOf = (row: Doc) => (row.lanes ?? {}) as Lanes;
+export const lanesOf = (row: Doc) => (row.lanes ?? {}) as Lanes;
+export function shownLanes(row: Doc) {
+  const lanes = lanesOf(row);
+  return { ideas: lanes.ideas ?? "", thumbnails: lanes.thumbnails ?? "", script: lanes.script ?? "", edit: lanes.edit ?? "" };
+}
 
 const shown = (row: Doc) => ({
   key: row.key,
@@ -192,7 +192,7 @@ const shown = (row: Doc) => ({
   watermarkLook: row.watermarkLook ?? null,
   trello: row.trello ?? null,
   competitors: row.competitors ?? null,
-  lanes: { ideas: lanesOf(row).ideas ?? "", thumbnails: lanesOf(row).thumbnails ?? "", script: lanesOf(row).script ?? "", edit: lanesOf(row).edit ?? "" },
+  lanes: shownLanes(row),
   archived: row.archived === true,
   group: row.group ?? null,
   addedBy: shownCreator(row.addedBy as Creator),
@@ -253,8 +253,6 @@ export function uuidHex(ctx: PortCtx): string {
   return Array.from(ctx.random(16), (byte) => byte.toString(16).padStart(2, "0")).join("").slice(0, 10);
 }
 
-const byOf = (actor: Creator | undefined) => keptCreator(actor ?? { sub: "", name: "Edit" });
-
 async function added(tx: Tx, fields: Record<string, unknown>, caller: Caller) {
   const id = await tx.insert("channels", fields);
   if (caller !== undefined && !caller.admin) await grantAdder(tx, caller.sub, fields.key as string, fields.title as string);
@@ -282,7 +280,7 @@ const getChannel = queryPort({ key: v.string(), caller: callerArg }, async (tx, 
 });
 
 const saveChannel = mutationPort({ youtube, actor: v.optional(creatorFields), caller: callerArg }, async (tx, args) => {
-  needTeacher(args.caller);
+  needTeacher(args.caller, "channels");
   const given = args.youtube;
   if (!YOUTUBE_ID.test(given.youtubeId)) throw fail("youtubeId is a channel's id (UC and 22 more).");
   if (given.title.trim() === "") throw fail("a channel has a title.");
@@ -300,7 +298,7 @@ const saveChannel = mutationPort({ youtube, actor: v.optional(creatorFields), ca
 });
 
 const addPlaceholder = mutationPort({ title: v.string(), actor: v.optional(creatorFields), caller: callerArg }, async (tx, args) => {
-  needTeacher(args.caller);
+  needTeacher(args.caller, "channels");
   const title = args.title.trim().slice(0, 200);
   if (title === "") throw fail("a placeholder has a name.");
   const by = byOf(args.actor);
@@ -309,7 +307,7 @@ const addPlaceholder = mutationPort({ title: v.string(), actor: v.optional(creat
 });
 
 const linkChannel = mutationPort({ key: v.string(), youtube, actor: v.optional(creatorFields), caller: callerArg }, async (tx, args) => {
-  needTeacher(args.caller);
+  needTeacher(args.caller, "channels");
   const given = args.youtube;
   if (!YOUTUBE_ID.test(given.youtubeId)) throw fail("youtubeId is a channel's id (UC and 22 more).");
   if (given.title.trim() === "") throw fail("a channel has a title.");
@@ -339,7 +337,7 @@ const setChannel = mutationPort({
   actor: v.optional(creatorFields),
   caller: callerArg,
 }, async (tx, args) => {
-  needTeacher(args.caller);
+  needTeacher(args.caller, "channels");
   const row = await channelByKey(tx, args.key);
   if (row === null) throw fail(`no channel ${args.key}.`);
   const caller = await withHeldGrants(tx, args.caller);
@@ -383,7 +381,7 @@ const setChannel = mutationPort({
 });
 
 const archiveChannel = mutationPort({ key: v.string(), archived: v.boolean(), actor: v.optional(creatorFields), caller: callerArg }, async (tx, args) => {
-  if (args.archived) needTeacher(args.caller);
+  if (args.archived) needTeacher(args.caller, "channels");
   const row = await channelByKey(tx, args.key);
   if (row === null) throw fail(`no channel ${args.key}.`);
   const access = accessOf(await withHeldGrants(tx, args.caller), row.key as string);

@@ -47,6 +47,17 @@ async function uniqueOf(source: Source, table: string, field: string, value: str
 /** Refused: not this person's. `data.code` is "forbidden" (access.ts `forbidden`). */
 export const forbidden = (message: string) => new PortError({ code: "forbidden", message });
 
+const teacherActions = {
+  groups: "groups channels",
+  channels: "adds a channel or changes one",
+  library: "changes the templates, the sounds, the fonts, the agent's skills and the niches",
+};
+
+/** Service calls have no caller. A signed-in teacher still needs access to the place being changed. */
+export function needTeacher(caller: PortCaller | undefined, area: keyof typeof teacherActions) {
+  if (caller && !caller.admin && !caller.perms.includes("agent.teach")) throw forbidden(`Only a teacher ${teacherActions[area]}: an admin can make you one at accounts.spheceo.com.`);
+}
+
 export const has = (caller: Caller, id: string) => caller.admin || caller.perms.includes(id);
 const any = (caller: Caller, prefix: string) => caller.admin || caller.perms.some((perm) => perm.startsWith(prefix));
 

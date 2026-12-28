@@ -1,9 +1,9 @@
-import { forbidden } from "../access";
+import { forbidden, needTeacher } from "../access";
 import { PortError, type Port } from "../port-kit";
 import { mutationPort, queryPort, type Doc, type Tx } from "../tx";
-import { creatorFields, keptCreator, shownCreator, type Creator } from "../creator";
+import { byOf, creatorFields, shownCreator, type Creator } from "../creator";
 import { callerArg, v, type Caller } from "../validate";
-import { accessOf, channelByKey, LANES, lanesArg, uuidHex, withHeldGrants, type Lane } from "./channels";
+import { accessOf, channelByKey, LANES, lanesArg, lanesOf, shownLanes, uuidHex, withHeldGrants, type Lane, type Lanes } from "./channels";
 import { libraryRow, LIBRARY_LIMIT } from "./library";
 
 /**
@@ -25,12 +25,6 @@ const PLACE_KINDS = ["skill", "template", "sound", "font"] as const;
 const fail = (message: string) => new PortError({ code: "invalid", message });
 
 const laneKey = (place: string, lane: Lane) => `${place}--${lane}`;
-const byOf = (actor: Creator | undefined) => keptCreator(actor ?? { sub: "", name: "Edit" });
-type Lanes = Partial<Record<Lane, string>>;
-
-function needTeacher(caller: Caller) {
-  if (caller && !(caller.admin || caller.perms.includes("agent.teach"))) throw forbidden("Only a teacher groups channels: an admin can make you one at accounts.spheceo.com.");
-}
 
 function needFull(caller: Caller, rows: Doc[]) {
   if (rows.some((row) => accessOf(caller, row.key as string) !== "full")) throw forbidden("Only someone who sees every channel of a group in full changes it.");
@@ -54,11 +48,9 @@ async function membersOf(tx: Tx, group: string): Promise<Doc[]> {
   return (await tx.query("channels", { take: LIMIT })).filter((row) => row.group === group).sort((a, b) => a._creationTime - b._creationTime);
 }
 
-const lanesOf = (row: Doc) => (row.lanes ?? {}) as Lanes;
-
 const shown = (row: Doc, channels: string[]) => ({
   key: row.key,
-  lanes: { ideas: lanesOf(row).ideas ?? "", thumbnails: lanesOf(row).thumbnails ?? "", script: lanesOf(row).script ?? "", edit: lanesOf(row).edit ?? "" },
+  lanes: shownLanes(row),
   channels,
   at: row.at,
   by: shownCreator(row.by as Creator),
@@ -153,7 +145,7 @@ const listGroups = queryPort({ archived: v.optional(v.boolean()), caller: caller
 });
 
 const makeGroup = mutationPort({ channels: v.array(v.string()), from: v.string(), actor: v.optional(creatorFields), caller: callerArg }, async (tx, args) => {
-  needTeacher(args.caller);
+  needTeacher(args.caller, "groups");
   const keys = [...new Set(args.channels)];
   if (keys.length < 2 || keys.length > 50) throw fail("a group is 2 to 50 channels.");
   if (!keys.includes(args.from)) throw fail("its style starts from one of its channels.");
@@ -174,7 +166,7 @@ const makeGroup = mutationPort({ channels: v.array(v.string()), from: v.string()
 });
 
 const setGroup = mutationPort({ key: v.string(), lanes: v.optional(lanesArg), actor: v.optional(creatorFields), caller: callerArg }, async (tx, args) => {
-  needTeacher(args.caller);
+  needTeacher(args.caller, "groups");
   const group = await groupOf(tx, args.key);
   const members = await membersOf(tx, group.key as string);
   needFull(await withHeldGrants(tx, args.caller), members);
@@ -187,7 +179,7 @@ const setGroup = mutationPort({ key: v.string(), lanes: v.optional(lanesArg), ac
 });
 
 const addChannel = mutationPort({ key: v.string(), channel: v.string(), actor: v.optional(creatorFields), caller: callerArg }, async (tx, args) => {
-  needTeacher(args.caller);
+  needTeacher(args.caller, "groups");
   const group = await groupOf(tx, args.key);
   const channel = await channelOf(tx, args.channel);
   const members = await membersOf(tx, group.key as string);
@@ -199,7 +191,7 @@ const addChannel = mutationPort({ key: v.string(), channel: v.string(), actor: v
 });
 
 const removeChannel = mutationPort({ key: v.string(), channel: v.string(), actor: v.optional(creatorFields), caller: callerArg }, async (tx, args) => {
-  needTeacher(args.caller);
+  needTeacher(args.caller, "groups");
   const group = await groupOf(tx, args.key);
   const members = await membersOf(tx, group.key as string);
   needFull(await withHeldGrants(tx, args.caller), members);
@@ -215,7 +207,7 @@ const removeChannel = mutationPort({ key: v.string(), channel: v.string(), actor
 });
 
 const archiveGroup = mutationPort({ key: v.string(), actor: v.optional(creatorFields), caller: callerArg }, async (tx, args) => {
-  needTeacher(args.caller);
+  needTeacher(args.caller, "groups");
   const group = await groupOf(tx, args.key);
   const members = await membersOf(tx, group.key as string);
   needFull(await withHeldGrants(tx, args.caller), members);
@@ -226,7 +218,7 @@ const archiveGroup = mutationPort({ key: v.string(), actor: v.optional(creatorFi
 });
 
 const moveIntoGroup = mutationPort({ item: v.string(), actor: v.optional(creatorFields), caller: callerArg }, async (tx, args) => {
-  needTeacher(args.caller);
+  needTeacher(args.caller, "groups");
   const place = /^[a-z]+:@([a-z0-9-]+)--([a-z]+)\//.exec(args.item);
   const lane = place?.[2] as Lane | undefined;
   if (place === null || lane === undefined || !LANES.includes(lane)) throw fail("item is a channel lane's own (<kind>:@<channel>--<lane>/<name>).");

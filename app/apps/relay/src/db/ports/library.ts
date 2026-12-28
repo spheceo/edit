@@ -1,7 +1,7 @@
-import { forbidden, needProject } from "../access";
+import { forbidden, needTeacher, needProject } from "../access";
 import { fail, type Port } from "../port-kit";
 import { mutationPort, queryPort, type Doc, type Tx } from "../tx";
-import { creatorFields, keptCreator, shownCreator, type Creator } from "../creator";
+import { byOf, creatorFields, shownCreator, type Creator } from "../creator";
 import { callerArg, v, type Caller, type Decoded } from "../validate";
 import { placeAccess } from "./channels";
 
@@ -52,7 +52,7 @@ async function needLibraryWrite(tx: Tx, caller: Caller, key: string) {
   if (!caller) return;
   const project = projectOfKey(key);
   if (project !== undefined) return needProject(tx, caller, project);
-  if (!(caller.admin || caller.perms.includes("agent.teach"))) throw forbidden("Only a teacher changes the templates, the sounds, the fonts, the agent's skills and the niches: an admin can make you one at accounts.spheceo.com.");
+  needTeacher(caller, "library");
   await needPlace(tx, caller, key);
 }
 
@@ -96,7 +96,6 @@ const shownVersion = (row: Doc, withText: boolean) => ({
 });
 
 const ownedKey = (key: string) => /^[a-z]+:@/.test(key);
-const edit = (): Creator => ({ sub: "", name: "Edit" });
 
 // ---------------------------------------------------------------- the reads
 
@@ -167,7 +166,7 @@ const saveLibraryVersion = mutationPort({
   if (textual ? args.text === undefined : args.files === undefined) throw fail("invalid", textual ? "a skill's or a niche's version is its text." : "an effect's or a template's version is its files.");
   if (args.niches !== undefined && (args.niches.length > 40 || args.niches.some((niche) => !NICHE.test(niche)))) throw fail("invalid", "niches are niche keys (lower-case letters, digits and hyphens), at most 40.");
   if (args.niches !== undefined && (kind === "effect" || kind === "niche") && args.niches.length > 0) throw fail("invalid", "a project's effect and a niche aren't kept by niche.");
-  const by = keptCreator(args.actor ?? edit());
+  const by = byOf(args.actor);
   const at = tx.ctx.now();
   const item = await libraryRow(tx, key);
   if (item !== null && args.latest !== undefined && args.latest !== item.latest) throw fail("conflict", `${key} has a newer version (${item.latest as number}) than ${args.latest}.`);
@@ -212,7 +211,7 @@ const setLibraryCurrent = mutationPort({ key: v.string(), n: v.number(), actor: 
   const item = await libraryRow(tx, key);
   if (item === null) throw fail("invalid", `no ${key}.`);
   if ((await libraryVersionRow(tx, key, args.n)) === null) throw fail("invalid", `${key} has no version ${args.n}.`);
-  await tx.patch("editLibrary", item._id, { current: args.n, at: tx.ctx.now(), by: keptCreator(args.actor ?? edit()) });
+  await tx.patch("editLibrary", item._id, { current: args.n, at: tx.ctx.now(), by: byOf(args.actor) });
   return { key, current: args.n };
 });
 
@@ -222,7 +221,7 @@ const archiveLibrary = mutationPort({ key: v.string(), archived: v.boolean(), ac
   await needLibraryWrite(tx, args.caller, key);
   const item = await libraryRow(tx, key);
   if (item === null) throw fail("invalid", `no ${key}.`);
-  await tx.patch("editLibrary", item._id, { archived: args.archived ? true : undefined, at: tx.ctx.now(), by: keptCreator(args.actor ?? edit()) });
+  await tx.patch("editLibrary", item._id, { archived: args.archived ? true : undefined, at: tx.ctx.now(), by: byOf(args.actor) });
   return { key, archived: args.archived };
 });
 
@@ -231,7 +230,7 @@ const archiveLibrary = mutationPort({ key: v.string(), archived: v.boolean(), ac
 const setGlobalSkill = mutationPort({ text: v.string() }, async (tx, args) => {
   const item = await libraryRow(tx, GLOBAL_SKILL);
   const n = ((item?.latest as number | undefined) ?? 0) + 1;
-  const by = edit();
+  const by = byOf();
   const at = tx.ctx.now();
   await tx.insert("editLibraryVersions", { key: GLOBAL_SKILL, n, text: args.text, reason: "Edit's global skill", at, by });
   const fields = { key: GLOBAL_SKILL, kind: "skill", name: "global", current: n, latest: n, at, by };
@@ -245,7 +244,7 @@ const setSkill = mutationPort({ name: v.string(), text: v.string(), note: v.opti
   if (key === GLOBAL_SKILL) throw forbidden("The global skill is set with setGlobalSkill.");
   const item = await libraryRow(tx, key);
   const n = ((item?.latest as number | undefined) ?? 0) + 1;
-  const by = edit();
+  const by = byOf();
   const at = tx.ctx.now();
   await tx.insert("editLibraryVersions", { key, n, text: args.text, reason: args.reason, at, by });
   const fields = { key, kind: "skill", name: args.name, current: n, latest: n, ...(args.note !== undefined ? { note: args.note } : {}), at, by };

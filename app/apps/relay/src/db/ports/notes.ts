@@ -1,7 +1,7 @@
 import { needProject } from "../access";
 import { decode } from "../ids";
 import { fail, newRowId, type Port, type PortCtx } from "../port-kit";
-import { creatorFields, keptCreator, shownCreator, type Creator } from "../creator";
+import { byOf, creatorFields, shownCreator, type Creator } from "../creator";
 import { callerArg, v } from "../validate";
 import { docOf, docsOf, guard, insertDoc, retried, setOf, rowPort, type Doc } from "./rows";
 
@@ -158,7 +158,7 @@ const addNote = rowPort("mutation", {
     status: "queued",
     at: now,
     updatedAt: now,
-    by: keptCreator(args.actor ?? { sub: "", name: "Edit" }),
+    by: byOf(args.actor),
   };
   await insertDoc(ctx.db, "editNotes", note).run();
   return shownNote(note);

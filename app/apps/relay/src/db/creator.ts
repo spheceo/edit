@@ -34,5 +34,8 @@ export const keptCreator = (actor: Creator): Creator => ({
   ...(actor.picture ? { picture: actor.picture.slice(0, 2000) } : {}),
 });
 
+/** Changes made by the app itself are credited to Edit. */
+export const byOf = (actor?: Creator) => keptCreator(actor ?? { sub: "", name: "Edit" });
+
 /** A creator as every client's list may see it: no email. */
 export const shownCreator = (creator: Creator | null | undefined) => (creator ? { sub: creator.sub, name: creator.name, picture: creator.picture ?? null } : null);

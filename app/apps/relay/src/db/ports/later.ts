@@ -1,6 +1,6 @@
 import { forbidden, laterJudge, mayLater } from "../access";
 import { fail, newRowId, type Port, type PortCaller } from "../port-kit";
-import { creatorFields, keptCreator, shownCreator, type Creator } from "../creator";
+import { byOf, creatorFields, shownCreator, type Creator } from "../creator";
 import { callerArg, v } from "../validate";
 import { docsOf, insertDoc, setOf, rowPort, type Doc } from "./rows";
 
@@ -53,7 +53,7 @@ const setLater = rowPort("mutation", { key: v.string(), until: v.optional(v.numb
   if (done === true && until !== undefined) throw fail("invalid", "Something done has no time to come back.");
   const now = ctx.now();
   if (until !== undefined && (!Number.isFinite(until) || until <= now)) throw fail("invalid", "until must be in the future.");
-  const by = keptCreator((args.actor) ?? { sub: "", name: "Edit" });
+  const by = byOf(args.actor);
   const fields = { until, done: done === true ? true : undefined, at: now, by };
   const id = await newRowId(ctx, "editLater");
   const set = setOf("editLater", fields);

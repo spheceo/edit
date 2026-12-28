@@ -585,22 +585,14 @@ pub async fn find_in_footage(call: ToolCall) -> Answer {
 
 /// How serde_json names a value it didn't expect.
 pub fn unexpected(value: Option<&Value>) -> String {
+    let value = value.unwrap_or(&Value::Null);
     match value {
-        None | Some(Value::Null) => "null".to_owned(),
-        Some(Value::Bool(flag)) => format!("boolean `{flag}`"),
-        Some(Value::Number(number)) => {
-            if number.is_i64() || number.is_u64() {
-                format!("integer `{number}`")
-            } else {
-                format!(
-                    "floating point `{}`",
-                    display(number.as_f64().unwrap_or(0.0))
-                )
-            }
-        }
-        Some(Value::String(text)) => format!("string {}", Value::String(text.clone())),
-        Some(Value::Array(_)) => "sequence".to_owned(),
-        Some(Value::Object(_)) => "map".to_owned(),
+        Value::Number(n) if n.is_u64() => format!("integer `{n}`"),
+        Value::Number(n) if n.is_f64() => format!(
+            "floating point `{}`",
+            display(n.as_f64().unwrap_or_default())
+        ),
+        _ => crate::fields::unexpected(value),
     }
 }
 

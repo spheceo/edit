@@ -4,6 +4,45 @@
 
 use serde_json::{Map, Value};
 
+pub(crate) fn unexpected(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_owned(),
+        Value::Bool(one) => format!("boolean `{one}`"),
+        Value::Number(number) => match number.as_i64() {
+            Some(whole) => format!("integer `{whole}`"),
+            None => format!("floating point `{}`", number.as_f64().unwrap_or(0.0)),
+        },
+        Value::String(_) => format!("string {value}"),
+        Value::Array(_) => "sequence".to_owned(),
+        Value::Object(_) => "map".to_owned(),
+    }
+}
+
+pub(crate) fn invalid_type(value: &Value, expected: &str) -> String {
+    format!("invalid type: {}, expected {expected}", unexpected(value))
+}
+
+pub(crate) fn string_of(value: &Value) -> Result<String, String> {
+    value
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| invalid_type(value, "a string"))
+}
+
+/// Unlike Fields::items and strings, this refuses a malformed list or any bad entry.
+pub(crate) fn sequence<T>(
+    read: impl Fn(&Value) -> Result<T, String>,
+) -> impl Fn(&Value) -> Result<Vec<T>, String> {
+    move |value| {
+        value
+            .as_array()
+            .ok_or_else(|| invalid_type(value, "a sequence"))?
+            .iter()
+            .map(&read)
+            .collect()
+    }
+}
+
 pub(crate) trait Fields {
     fn field(&self, key: &str) -> Option<&Value>;
 

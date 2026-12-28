@@ -266,7 +266,7 @@ pub fn windows(lines: &[(f64, f64)], from: f64, to: f64) -> Vec<Window> {
 
 // ── One window's answer ──
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct Answer {
     pub people: Vec<Person>,
     pub lines: Vec<Said>,
@@ -275,18 +275,18 @@ pub struct Answer {
     pub background: Vec<i64>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct Person {
     pub id: String,
     pub look: String,
-    /// `where` in the JSON.
+    #[serde(rename = "where")]
     pub place: String,
     pub on_screen: bool,
     pub name: String,
     pub role: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct Said {
     pub n: i64,
     pub who: String,
@@ -294,7 +294,7 @@ pub struct Said {
     pub or: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct Stretch {
     pub start: f64,
     pub end: f64,
@@ -302,41 +302,10 @@ pub struct Stretch {
     pub note: String,
 }
 
-/// How serde_json names a value it didn't expect.
-fn unexpected(value: &Value) -> String {
-    match value {
-        Value::Null => "null".to_owned(),
-        Value::Bool(one) => format!("boolean `{one}`"),
-        Value::Number(number) => match number.as_i64() {
-            Some(whole) => format!("integer `{whole}`"),
-            None => format!("floating point `{}`", number.as_f64().unwrap_or(0.0)),
-        },
-        Value::String(text) => format!("string {}", Value::String(text.clone())),
-        Value::Array(_) => "sequence".to_owned(),
-        Value::Object(_) => "map".to_owned(),
-    }
-}
-
 fn struct_of<'a>(name: &str, value: &'a Value) -> Result<&'a Map<String, Value>, String> {
-    value.as_object().ok_or_else(|| {
-        format!(
-            "invalid type: {}, expected struct {name}",
-            unexpected(value)
-        )
-    })
-}
-
-fn seq_of(value: &Value) -> Result<&Vec<Value>, String> {
     value
-        .as_array()
-        .ok_or_else(|| format!("invalid type: {}, expected a sequence", unexpected(value)))
-}
-
-fn string_of(value: &Value) -> Result<String, String> {
-    value
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| format!("invalid type: {}, expected a string", unexpected(value)))
+        .as_object()
+        .ok_or_else(|| crate::fields::invalid_type(value, &format!("struct {name}")))
 }
 
 fn field<T>(
@@ -351,129 +320,54 @@ fn field<T>(
     }
 }
 
-/// An answer as serde reads an `Answer` (defaults filled, extra fields ignored); fails in serde's words.
+/// The model only returns objects. Read fields in schema order, distinguishing a
+/// missing optional field from explicit null and ignoring unknown extensions.
 pub fn read_answer(value: &Value) -> Result<Answer, String> {
-    let answer = struct_of("Answer", value)?;
-    let people = field(
-        answer,
-        "people",
-        |value| {
-            seq_of(value)?
-                .iter()
-                .map(|item| {
-                    let one = struct_of("Person", item)?;
-                    Ok(Person {
-                        id: field(one, "id", string_of, None)?,
-                        look: field(one, "look", string_of, Some(String::new()))?,
-                        place: field(one, "where", string_of, Some(String::new()))?,
-                        on_screen: field(
-                            one,
-                            "on_screen",
-                            |value| {
-                                value.as_bool().ok_or_else(|| {
-                                    format!(
-                                        "invalid type: {}, expected a boolean",
-                                        unexpected(value)
-                                    )
-                                })
-                            },
-                            Some(false),
-                        )?,
-                        name: field(one, "name", string_of, Some(String::new()))?,
-                        role: field(one, "role", string_of, Some(String::new()))?,
-                    })
-                })
-                .collect()
-        },
-        None,
-    )?;
-    let int = |value: &Value| {
+    use crate::fields::{invalid_type, sequence, string_of};
+    let int = |value: &Value| value.as_i64().ok_or_else(|| invalid_type(value, "i64"));
+    let float = |value: &Value| value.as_f64().ok_or_else(|| invalid_type(value, "f64"));
+    let boolean = |value: &Value| {
         value
-            .as_i64()
-            .ok_or_else(|| format!("invalid type: {}, expected i64", unexpected(value)))
+            .as_bool()
+            .ok_or_else(|| invalid_type(value, "a boolean"))
     };
-    let float = |value: &Value| {
-        value
-            .as_f64()
-            .ok_or_else(|| format!("invalid type: {}, expected f64", unexpected(value)))
+    let nullable = |value: &Value| (!value.is_null()).then(|| string_of(value)).transpose();
+    let person = |item: &Value| {
+        let row = struct_of("Person", item)?;
+        let text = |key: &str| field(row, key, string_of, Some(String::new()));
+        Ok(Person {
+            id: field(row, "id", string_of, None)?,
+            look: text("look")?,
+            place: text("where")?,
+            on_screen: field(row, "on_screen", boolean, Some(false))?,
+            name: text("name")?,
+            role: text("role")?,
+        })
     };
-    let lines = field(
-        answer,
-        "lines",
-        |value| {
-            seq_of(value)?
-                .iter()
-                .map(|item| {
-                    let one = struct_of("Said", item)?;
-                    Ok(Said {
-                        n: field(one, "n", int, None)?,
-                        who: field(one, "who", string_of, None)?,
-                        sure: field(one, "sure", string_of, None)?,
-                        or: field(
-                            one,
-                            "or",
-                            |value| {
-                                if value.is_null() {
-                                    Ok(None)
-                                } else {
-                                    string_of(value).map(Some)
-                                }
-                            },
-                            Some(None),
-                        )?,
-                    })
-                })
-                .collect()
-        },
-        None,
-    )?;
-    let segments = field(
-        answer,
-        "segments",
-        |value| {
-            seq_of(value)?
-                .iter()
-                .map(|item| {
-                    let one = struct_of("Stretch", item)?;
-                    Ok(Stretch {
-                        start: field(one, "start", float, None)?,
-                        end: field(one, "end", float, None)?,
-                        kind: field(one, "kind", string_of, None)?,
-                        note: field(one, "note", string_of, Some(String::new()))?,
-                    })
-                })
-                .collect()
-        },
-        Some(Vec::new()),
-    )?;
-    let background = field(
-        answer,
-        "background",
-        |value| seq_of(value)?.iter().map(int).collect(),
-        Some(Vec::new()),
-    )?;
+    let said = |item: &Value| {
+        let row = struct_of("Said", item)?;
+        Ok(Said {
+            n: field(row, "n", int, None)?,
+            who: field(row, "who", string_of, None)?,
+            sure: field(row, "sure", string_of, None)?,
+            or: field(row, "or", nullable, Some(None))?,
+        })
+    };
+    let stretch = |item: &Value| {
+        let row = struct_of("Stretch", item)?;
+        Ok(Stretch {
+            start: field(row, "start", float, None)?,
+            end: field(row, "end", float, None)?,
+            kind: field(row, "kind", string_of, None)?,
+            note: field(row, "note", string_of, Some(String::new()))?,
+        })
+    };
+    let row = struct_of("Answer", value)?;
     Ok(Answer {
-        people,
-        lines,
-        segments,
-        background,
-    })
-}
-
-/// An answer as it's kept (`where` for `place`).
-fn written(answer: &Answer) -> Value {
-    json!({
-        "people": answer.people.iter().map(|person| json!({
-            "id": person.id, "look": person.look, "where": person.place,
-            "on_screen": person.on_screen, "name": person.name, "role": person.role,
-        })).collect::<Vec<_>>(),
-        "lines": answer.lines.iter().map(|line| json!({
-            "n": line.n, "who": line.who, "sure": line.sure, "or": line.or,
-        })).collect::<Vec<_>>(),
-        "segments": answer.segments.iter().map(|stretch| json!({
-            "start": stretch.start, "end": stretch.end, "kind": stretch.kind, "note": stretch.note,
-        })).collect::<Vec<_>>(),
-        "background": answer.background,
+        people: field(row, "people", sequence(person), None)?,
+        lines: field(row, "lines", sequence(said), None)?,
+        segments: field(row, "segments", sequence(stretch), Some(Vec::new()))?,
+        background: field(row, "background", sequence(int), Some(Vec::new()))?,
     })
 }
 
@@ -917,7 +811,7 @@ pub async fn watch_window(
                     "start": window.start,
                     "end": window.end,
                     "cost": 0.0,
-                    "answer": written(&answer),
+                    "answer": answer,
                 });
                 let file = cached.clone();
                 let _ = crate::spawn_blocking(move || {
@@ -2782,6 +2676,17 @@ mod tests {
         assert_eq!(read.people[0].place, "left");
         assert_eq!(read.lines[0].or, None);
         assert!(read.segments.is_empty());
+        let saved = json!(&read);
+        assert_eq!(saved["people"][0]["where"], "left");
+        assert_eq!(read_answer(&saved).unwrap(), read);
+        for invalid in [
+            json!([[], []]),
+            json!({"people":[["A"]],"lines":[]}),
+            json!({"people":[{"id":"A","look":null}],"lines":[]}),
+            json!({"people":[],"lines":[],"background":null}),
+        ] {
+            assert!(read_answer(&invalid).is_err(), "{invalid}");
+        }
         assert_eq!(
             read_answer(&json!({ "people": [] })).unwrap_err(),
             "missing field `lines`"

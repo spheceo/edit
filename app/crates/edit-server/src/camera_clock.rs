@@ -1416,39 +1416,9 @@ pub fn footage_of(project: &Project, ids: Option<&[String]>) -> Result<Vec<Media
         .collect())
 }
 
-/// How serde_json names a value it didn't expect.
-fn unexpected(value: &Value) -> String {
-    match value {
-        Value::Null => "null".to_owned(),
-        Value::Bool(one) => format!("boolean `{one}`"),
-        Value::Number(number) => match number.as_i64() {
-            Some(whole) => format!("integer `{whole}`"),
-            None => format!("floating point `{}`", number.as_f64().unwrap_or(0.0)),
-        },
-        Value::String(text) => format!("string {}", Value::String(text.clone())),
-        Value::Array(_) => "sequence".to_owned(),
-        Value::Object(_) => "map".to_owned(),
-    }
-}
-
 fn strings(name: &str, value: Option<&Value>) -> Result<Vec<String>, String> {
-    let value = value.unwrap_or(&Value::Null);
-    let list = value.as_array().ok_or_else(|| {
-        format!(
-            "{name}: invalid type: {}, expected a sequence",
-            unexpected(value)
-        )
-    })?;
-    list.iter()
-        .map(|one| {
-            one.as_str().map(str::to_owned).ok_or_else(|| {
-                format!(
-                    "{name}: invalid type: {}, expected a string",
-                    unexpected(one)
-                )
-            })
-        })
-        .collect()
+    use crate::fields::{sequence, string_of};
+    sequence(string_of)(value.unwrap_or(&Value::Null)).map_err(|error| format!("{name}: {error}"))
 }
 
 /// `find_camera_time {times, media_ids?}`.

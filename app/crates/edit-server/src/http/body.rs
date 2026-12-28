@@ -54,15 +54,9 @@ impl Expected {
 /// How serde names a JSON value's kind in its errors.
 pub fn kind_of(value: &Value) -> String {
     match value {
-        Value::Null => "null".to_owned(),
-        Value::Array(_) => "sequence".to_owned(),
-        Value::String(text) => format!("string {}", Value::String(text.clone())),
-        Value::Number(number) if number.is_i64() || number.is_u64() => {
-            format!("integer `{number}`")
-        }
-        Value::Number(number) => format!("floating point `{number}`"),
-        Value::Bool(flag) => format!("boolean `{flag}`"),
-        Value::Object(_) => "map".to_owned(),
+        Value::Number(n) if n.is_u64() => format!("integer `{n}`"),
+        Value::Number(n) if n.is_f64() => format!("floating point `{n}`"),
+        _ => crate::fields::unexpected(value),
     }
 }
 

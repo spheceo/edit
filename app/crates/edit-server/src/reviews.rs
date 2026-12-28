@@ -118,7 +118,7 @@ pub struct Reviews {
     sharing: Mutex<HashMap<String, String>>,
     stops: Mutex<HashMap<String, Arc<Stop>>>,
     dropped: Mutex<HashSet<String>>,
-    removing: Mutex<HashSet<String>>,
+    changing: crate::keyed_locks::KeyedLocks<String>,
     /// What a share makes and sends while its exports render (ahead.rs), by project and language.
     ahead: Mutex<HashMap<(String, String), ahead::Ahead>>,
     /// The full-quality files partly up already, by key, for the upload behind the link to end.
@@ -707,41 +707,19 @@ pub fn shareable(
         .cloned()
 }
 
-/// Refused before a share is listed: no cloud, one under way, its link being deleted.
-fn can_share(app: &App, project: &str) -> Result<(), String> {
+/// Reserve the transition to a live share. On return its job and progress take over
+/// exclusion. Checking first and then starting outside the lock could race a delete.
+fn reserve_share(app: &App, project: &str) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
     crate::reject_if(!app.cloud.enabled(), "sharing needs Edit's cloud (sign in)")?;
+    let changing =
+        app.reviews.changing.try_lock(project).ok_or(
+            "this project's review link is being changed: share it again once that's done",
+        )?;
     crate::reject_if(
         share_going(app, project),
         "this project is already being shared",
     )?;
-    if app.reviews.removing.lock().contains(project) {
-        return Err(
-            "this project's review link is being deleted: share it again once that's done"
-                .to_owned(),
-        );
-    }
-    Ok(())
-}
-
-fn new_id() -> String {
-    let mut bytes = [0u8; 16];
-    let _ = getrandom::fill(&mut bytes);
-    if let Some(version) = bytes.get_mut(6) {
-        *version = (*version & 0x0f) | 0x40;
-    }
-    if let Some(variant) = bytes.get_mut(8) {
-        *variant = (*variant & 0x3f) | 0x80;
-    }
-    let hex = crate::ids::hex(&bytes);
-    let part = |from: usize, to: usize| hex.get(from..to).unwrap_or_default().to_owned();
-    format!(
-        "{}-{}-{}-{}-{}",
-        part(0, 8),
-        part(8, 12),
-        part(12, 16),
-        part(16, 20),
-        part(20, 32)
-    )
+    Ok(changing)
 }
 
 /// What a share ended as.
@@ -780,7 +758,7 @@ fn start_share(
     project: &str,
     mut given: Map<String, Value>,
 ) -> tokio::task::JoinHandle<Result<Published, String>> {
-    given.insert("id".to_owned(), json!(new_id()));
+    given.insert("id".to_owned(), json!(crate::ids::uuid()));
     let step = if given.contains_key("export") {
         "waiting"
     } else {
@@ -916,7 +894,7 @@ pub async fn share(
     if matches!(source, Share::Existing(_)) && !app.cloud.enabled() {
         return Err("sharing needs Edit's cloud (the relay token)".into());
     }
-    can_share(app, project)?;
+    drop(reserve_share(app, project)?);
     let live = app.store.get(project).ok_or("no such project")?;
     let chosen = if let Share::Existing(path) = &source {
         let listed = app.exports.list(app.store.home(), project);
@@ -948,7 +926,7 @@ pub async fn share(
         }
     };
     // Never apply approval to a newer cut, even if the person was still watching the first one.
-    can_share(app, project)?;
+    let _changing = reserve_share(app, project)?;
     if !app
         .store
         .get(project)
@@ -4048,14 +4026,14 @@ pub async fn poll(app: &Arc<App>) -> Result<(), String> {
     if let Some(alive) = listed.alive {
         for (project, was) in before.object("shared").into_iter().flatten() {
             let review = was.string("reviewId").unwrap_or_default();
-            if alive.contains(review)
-                || share_going(app, project)
-                || shared_of(&read(app), project) != Some(was)
-            {
+            if alive.contains(review) {
                 continue;
             }
-            // Dec 18: links deleted elsewhere left local exports pointing to review downloads.
-            if app.reviews.removing.lock().contains(project) {
+            // Links deleted elsewhere can leave local exports pointing to review downloads.
+            let Some(_changing) = app.reviews.changing.try_lock(project) else {
+                continue;
+            };
+            if share_going(app, project) || shared_of(&read(app), project) != Some(was) {
                 continue;
             }
             forget(app, project);
@@ -4492,6 +4470,11 @@ async fn rescue_exports(
 /// Deletes the project's review link for good: the review, every version, note and reply, its files under
 /// `edit/reviews/<project>/`, and what this computer kept of it. The exports here stay.
 pub async fn remove_link(app: &Arc<App>, project: &str) -> Result<Value, String> {
+    let _changing = app
+        .reviews
+        .changing
+        .try_lock(project)
+        .ok_or("this project's review link is already being changed")?;
     if share_going(app, project) {
         return Err(
             "this project is being shared now: delete the link once that's done".to_owned(),
@@ -4500,62 +4483,68 @@ pub async fn remove_link(app: &Arc<App>, project: &str) -> Result<Value, String>
     let shared = shared_of(&read(app), project)
         .cloned()
         .ok_or("this project has no review link to delete")?;
-    if !app.reviews.removing.lock().insert(project.to_owned()) {
-        return Err("this project's review link is already being deleted".to_owned());
-    }
-    struct Removing<'a>(&'a App, &'a str);
-    impl Drop for Removing<'_> {
-        fn drop(&mut self) {
-            self.0.reviews.removing.lock().remove(self.1);
-        }
-    }
-    let _guard = Removing(app, project);
-    async {
-        let prefix = format!("edit/reviews/{project}/");
-        rescue_exports(app, project, &prefix, Some(&shared)).await?;
-        let answer = app
-            .cloud
-            .mutation("reviews:remove", &json!({ "sourceId": project }))
-            .await
-            .map_err(|error| error.message())?;
-        let mut keys: Vec<String> = answer.items("keys").iter()
-            .filter_map(Value::as_str)
-            .filter(|key| key.starts_with(&prefix))
-            .map(str::to_owned)
-            .collect();
-        let mut files = 0;
-        match app.cloud.list(&prefix).await {
-            Ok(listed) => {
-                for object in listed {
-                    if !keys.contains(&object.key) {
-                        keys.push(object.key);
-                    }
-                }
-                match app.cloud.remove(&keys).await {
-                    Ok(()) => files = keys.len(),
-                    Err(error) => crate::diag::info!("review", "{project}: the deleted review's {} files: {error}; the cleanup deletes them", keys.len()),
+    let prefix = format!("edit/reviews/{project}/");
+    rescue_exports(app, project, &prefix, Some(&shared)).await?;
+    let answer = app
+        .cloud
+        .mutation("reviews:remove", &json!({ "sourceId": project }))
+        .await
+        .map_err(|error| error.message())?;
+    let mut keys: Vec<String> = answer
+        .items("keys")
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|key| key.starts_with(&prefix))
+        .map(str::to_owned)
+        .collect();
+    let mut files = 0;
+    match app.cloud.list(&prefix).await {
+        Ok(listed) => {
+            for object in listed {
+                if !keys.contains(&object.key) {
+                    keys.push(object.key);
                 }
             }
-            Err(error) => crate::diag::info!("review", "{project}: the deleted review's {} files: {error}; the cleanup deletes them", keys.len()),
+            match app.cloud.remove(&keys).await {
+                Ok(()) => files = keys.len(),
+                Err(error) => crate::diag::info!(
+                    "review",
+                    "{project}: the deleted review's {} files: {error}; the cleanup deletes them",
+                    keys.len()
+                ),
+            }
         }
-        forget(app, project);
-        let _ = std::fs::remove_dir_all(app.store.home().join("cache").join("reviews").join(project));
-        let removed = answer.get("removed") == Some(&Value::Bool(true));
-        let count = |name: &str| answer.unsigned(name).unwrap_or(0);
-        let name = app.store.get(project).map_or_else(|| project.to_owned(), |live| live.project.name.clone());
-        crate::diag::info!(
+        Err(error) => crate::diag::info!(
             "review",
-            "{name}: review link deleted ({}, {}; {files} files deleted)",
-            shared.string("url").unwrap_or_default(),
-            if removed {
-                format!("{} versions, {} notes and replies", count("versions"), count("notes"))
-            } else {
-                "already gone from the cloud".to_owned()
-            }
-        );
-        Ok(json!({ "removed": removed, "versions": count("versions"), "notes": count("notes"), "files": files }))
+            "{project}: the deleted review's {} files: {error}; the cleanup deletes them",
+            keys.len()
+        ),
     }
-    .await
+    forget(app, project);
+    let _ = std::fs::remove_dir_all(app.store.home().join("cache").join("reviews").join(project));
+    let removed = answer.get("removed") == Some(&Value::Bool(true));
+    let count = |name: &str| answer.unsigned(name).unwrap_or(0);
+    let name = app
+        .store
+        .get(project)
+        .map_or_else(|| project.to_owned(), |live| live.project.name.clone());
+    crate::diag::info!(
+        "review",
+        "{name}: review link deleted ({}, {}; {files} files deleted)",
+        shared.string("url").unwrap_or_default(),
+        if removed {
+            format!(
+                "{} versions, {} notes and replies",
+                count("versions"),
+                count("notes")
+            )
+        } else {
+            "already gone from the cloud".to_owned()
+        }
+    );
+    Ok(
+        json!({ "removed": removed, "versions": count("versions"), "notes": count("notes"), "files": files }),
+    )
 }
 
 fn file_name(path: &str) -> Option<String> {

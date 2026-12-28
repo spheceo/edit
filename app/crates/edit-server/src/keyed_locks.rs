@@ -30,6 +30,11 @@ impl<K: Eq + Hash> KeyedLocks<K> {
         self.get(key).lock_owned().await
     }
 
+    /// A conflicting action should be refused now, not queued for later.
+    pub(crate) fn try_lock(&self, key: impl Into<K>) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.get(key).try_lock_owned().ok()
+    }
+
     pub(crate) fn current(&self, key: &K) -> Option<Arc<Async>> {
         self.0.lock().get(key).and_then(Weak::upgrade)
     }

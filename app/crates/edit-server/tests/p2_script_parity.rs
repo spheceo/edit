@@ -2229,6 +2229,19 @@ async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
     })
     .await;
     assert_eq!(on_disk(&client, id)["review"]["version"], 2);
+    // A disconnected client drops the delete request while the cloud is answering.
+    // Until then no other operation may change this link. Afterwards v1 and delete both work.
+    {
+        use edit_server::script::reviews::{compress, remove_link, start_share};
+        use futures_util::FutureExt;
+        let data = data_of(&client);
+        let mut deleting = Box::pin(remove_link(&client.app, &data, id));
+        assert!(deleting.as_mut().now_or_never().is_none());
+        assert!(start_share(&client.app, &data, id).is_err());
+        let concurrent = compress(&client.app, &data, id).now_or_never();
+        assert!(matches!(concurrent,Some(Err(message)) if message.contains("review link")));
+        drop(deleting);
+    }
     let compressed = client
         .post(
             &format!("/api/script/scripts/{id}/review/compress"),
@@ -2237,6 +2250,7 @@ async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
         .await;
     assert_eq!(compressed.status, StatusCode::OK, "{}", compressed.text());
     assert_eq!(compressed.json()["review"]["version"], 1);
+    assert_eq!(client.app.script.share_state(id)["shared"]["version"], 1);
 
     // The link deleted for good: the script keeps its words.
     let removed = client
@@ -2244,6 +2258,7 @@ async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
         .await;
     assert_eq!(removed.status, StatusCode::OK, "{}", removed.text());
     assert!(removed.json().get("review").is_none());
+    assert_eq!(client.app.script.share_state(id), json!({}));
     assert!(on_disk(&client, id).get("review").is_none());
     let gone = client
         .delete(&format!("/api/script/scripts/{id}/review"))

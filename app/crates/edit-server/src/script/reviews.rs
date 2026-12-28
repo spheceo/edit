@@ -16,7 +16,7 @@
 //!
 //! Team feed notices and a 45-second fallback refresh notes while the page is closed.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -98,7 +98,7 @@ struct Step {
 struct Running {
     started_at: u64,
     stage: String,
-    name: Option<String>,
+    cancelled: bool,
     version: Option<i64>,
     steps: Vec<Step>,
 }
@@ -113,15 +113,22 @@ fn stage_of(kind: &str) -> &'static str {
     }
 }
 
-/// Script mode's shares here: those running, and the last of each that failed or landed.
+struct Ended {
+    status: Value,
+    preview: Option<PathBuf>,
+}
+
+enum Share {
+    Running(Running),
+    Ended(Arc<Ended>),
+}
+
+/// One share state per script. Link changes reserve only that script, and
+/// release on every return, including a dropped request during cloud I/O.
 #[derive(Default)]
 pub struct Reviews {
-    sharing: Mutex<HashMap<String, Running>>,
-    failed: Mutex<HashMap<String, Value>>,
-    landed: Mutex<HashMap<String, Value>>,
-    dropped: Mutex<HashSet<String>>,
-    waiting_preview: Mutex<HashMap<String, PathBuf>>,
-    removing: Mutex<HashSet<String>>,
+    shares: Mutex<HashMap<String, Share>>,
+    changing: crate::keyed_locks::KeyedLocks<String>,
     polled: Mutex<u64>,
     polling: tokio::sync::Mutex<()>,
 }
@@ -206,65 +213,148 @@ fn overall(steps: &[Value]) -> (Value, Value) {
     (progress, left)
 }
 
-impl Reviews {
-    /// A script's share as it stands now: under way with its steps, or the last that failed or landed (`{}`: none).
-    pub fn state(&self, sync: &cloud::Sync, id: &str) -> Value {
-        let now = now_ms();
-        if let Some(running) = self.sharing.lock().get(id) {
-            let steps: Vec<Value> = running.steps.iter().map(|step| shown(step, now)).collect();
-            let (progress, left) = overall(&steps);
-            let mut sharing = json!({"startedAt": running.started_at, "stage": running.stage, "steps": steps, "progress": progress, "leftS": left});
-            if let Some(version) = running.version {
-                store::object(&mut sharing).insert("version".to_owned(), json!(version));
-            }
-            return json!({"sharing": sharing});
+impl Step {
+    fn finish(&mut self, now: u64) {
+        if self.state != "done" {
+            self.state = "done";
+            self.ended_at = Some(now);
+            self.started_at = self.started_at.or(Some(now));
         }
-        let failed = self.failed.lock().get(id).cloned();
-        if let Some(failed) = &failed {
-            if failed.text("why") == "refused" {
-                let data = self.waiting_preview.lock().get(id).cloned();
-                let up = data.is_some_and(|data| {
-                    sync.file_key(&data, id, "proxy.mp4")
-                        .is_some_and(|kept| !kept.key.is_empty())
-                        && sync.same_as_here(&data, id, "proxy.mp4")
-                });
-                let at = failed.unsigned("at").unwrap_or(0);
-                if up || now.saturating_sub(at) > REFUSAL_FOR_MS {
-                    self.failed.lock().remove(id);
-                    self.waiting_preview.lock().remove(id);
-                    return self
-                        .landed
-                        .lock()
-                        .get(id)
-                        .map_or_else(|| json!({}), |done| json!({"shared": done}));
-                }
-            }
-            return json!({"shareFailed": failed});
-        }
-        self.landed
-            .lock()
-            .get(id)
-            .map_or_else(|| json!({}), |done| json!({"shared": done}))
+    }
+}
+
+impl Running {
+    fn steps(&self, now: u64) -> Vec<Value> {
+        self.steps.iter().map(|step| shown(step, now)).collect()
     }
 
-    /// Stops a running share: false when none runs.
+    fn state(&self) -> Value {
+        let steps = self.steps(now_ms());
+        let (progress, left) = overall(&steps);
+        let stage = if self.cancelled {
+            "cancelling"
+        } else {
+            &self.stage
+        };
+        let mut sharing = json!({"startedAt": self.started_at, "stage": stage, "steps": steps, "progress": progress, "leftS": left});
+        if let Some(version) = self.version {
+            store::object(&mut sharing).insert("version".to_owned(), json!(version));
+        }
+        json!({"sharing":sharing})
+    }
+
+    fn end(&mut self, id: &str, data: &Path, result: &mut Result<Value, Stopped>) -> Ended {
+        let now = now_ms();
+        if self.cancelled {
+            *result = Err(Stopped::Cancelled);
+        }
+        let mut preview = None;
+        let status = match result {
+            Ok(script) => {
+                for step in &mut self.steps {
+                    step.finish(now);
+                }
+                let version = script
+                    .get("review")
+                    .and_then(|link| link.signed("version"))
+                    .or(self.version)
+                    .unwrap_or(1);
+                json!({"shared":{"at":now,"version":version,"steps":self.steps(now)}})
+            }
+            Err(error) => {
+                let mut failed = json!({"error":error.message(),"at":now});
+                match error {
+                    Stopped::Cancelled => failed.put_if_object("why", json!("cancelled")),
+                    Stopped::Refused(_) | Stopped::PreviewNotUp(_) => {
+                        if matches!(error, Stopped::PreviewNotUp(_)) {
+                            preview = Some(data.to_owned());
+                        }
+                        failed.put_if_object("why", json!("refused"));
+                    }
+                    Stopped::Failed(message) => {
+                        if let Some(step) = self.steps.iter().find(|step| step.state == "current") {
+                            failed.put_if_object("step", json!(step.kind));
+                        }
+                        diag::warn!("script", "sharing {id}: {message}");
+                    }
+                }
+                json!({"shareFailed":failed})
+            }
+        };
+        Ended { status, preview }
+    }
+}
+
+impl Reviews {
+    fn running(&self, id: &str) -> Option<parking_lot::MappedMutexGuard<'_, Running>> {
+        parking_lot::MutexGuard::try_map(self.shares.lock(), |all| match all.get_mut(id)? {
+            Share::Running(running) => Some(running),
+            Share::Ended(_) => None,
+        })
+        .ok()
+    }
+
+    fn change_link(
+        &self,
+        id: &str,
+        busy: &str,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+        let change = self
+            .changing
+            .try_lock(id)
+            .ok_or("This script's review link is being changed. Try again when that finishes.")?;
+        if self.sharing_now(id) {
+            return Err(busy.to_owned());
+        }
+        Ok(change)
+    }
+
+    /// A script's share as it stands now: under way with its steps, or the last that failed or landed (`{}`: none).
+    pub fn state(&self, sync: &cloud::Sync, id: &str) -> Value {
+        let last = match self.shares.lock().get(id) {
+            None => return json!({}),
+            Some(Share::Running(running)) => return running.state(),
+            Some(Share::Ended(last)) => Arc::clone(last),
+        };
+        if let Some(failed) = last
+            .status
+            .get("shareFailed")
+            .filter(|f| f.text("why") == "refused")
+        {
+            let elapsed = now_ms().saturating_sub(failed.unsigned("at").unwrap_or(0));
+            if elapsed > REFUSAL_FOR_MS
+                || last.preview.as_ref().is_some_and(|data| {
+                    sync.file_key(data, id, "proxy.mp4")
+                        .is_some_and(|kept| !kept.key.is_empty())
+                        && sync.same_as_here(data, id, "proxy.mp4")
+                })
+            {
+                // The preview check reads files. A new share may already have replaced this refusal.
+                let mut shares = self.shares.lock();
+                if matches!(shares.get(id), Some(Share::Ended(current)) if Arc::ptr_eq(current, &last))
+                {
+                    shares.remove(id);
+                }
+                return json!({});
+            }
+        }
+        last.status.clone()
+    }
+
     pub fn cancel(&self, id: &str) -> bool {
-        let mut sharing = self.sharing.lock();
-        let Some(running) = sharing.get_mut(id) else {
+        let Some(mut running) = self.running(id) else {
             return false;
         };
-        running.stage = "cancelling".to_owned();
-        self.dropped.lock().insert(id.to_owned());
+        running.cancelled = true;
         true
     }
 
-    /// Whether a share of `id` runs now.
     pub fn sharing_now(&self, id: &str) -> bool {
-        self.sharing.lock().contains_key(id)
+        self.running(id).is_some()
     }
 
     fn halt(&self, id: &str) -> Result<(), Stopped> {
-        if self.dropped.lock().contains(id) {
+        if self.running(id).is_some_and(|running| running.cancelled) {
             Err(Stopped::Cancelled)
         } else {
             Ok(())
@@ -272,15 +362,13 @@ impl Reviews {
     }
 
     fn mark(&self, id: &str, stage: &str) {
-        if let Some(running) = self.sharing.lock().get_mut(id) {
-            if running.stage != "cancelling" {
-                running.stage = stage.to_owned();
-            }
+        if let Some(mut running) = self.running(id) {
+            running.stage = stage.to_owned();
         }
     }
 
     fn plan(&self, id: &str, version: i64, steps: Vec<(&'static str, Option<u64>)>) {
-        if let Some(running) = self.sharing.lock().get_mut(id) {
+        if let Some(mut running) = self.running(id) {
             running.version = Some(version);
             running.steps = steps
                 .into_iter()
@@ -295,21 +383,16 @@ impl Reviews {
     }
 
     fn begin(&self, id: &str, kind: &str) {
-        self.mark(id, stage_of(kind));
-        let mut sharing = self.sharing.lock();
-        let Some(running) = sharing.get_mut(id) else {
+        let Some(mut running) = self.running(id) else {
             return;
         };
+        running.stage = stage_of(kind).to_owned();
         let Some(at) = running.steps.iter().position(|one| one.kind == kind) else {
             return;
         };
         let now = now_ms();
         for one in running.steps.iter_mut().take(at) {
-            if one.state != "done" {
-                one.state = "done";
-                one.ended_at = Some(now);
-                one.started_at = one.started_at.or(Some(now));
-            }
+            one.finish(now);
         }
         if let Some(step) = running.steps.get_mut(at) {
             if step.state == "waiting" {
@@ -320,13 +403,10 @@ impl Reviews {
     }
 
     fn moved(&self, id: &str, kind: &str, done: u64, total: u64) {
-        let mut stage = None;
-        if let Some(step) = self
-            .sharing
-            .lock()
-            .get_mut(id)
-            .and_then(|running| running.steps.iter_mut().find(|one| one.kind == kind))
-        {
+        let Some(mut running) = self.running(id) else {
+            return;
+        };
+        if let Some(step) = running.steps.iter_mut().find(|one| one.kind == kind) {
             if total > 0 {
                 step.total = Some(total);
             }
@@ -334,24 +414,20 @@ impl Reviews {
             step.done = Some(done);
             step.first = step.first.or(Some((now_ms(), done)));
             if kind == "footage" && total > 0 {
-                stage = Some(format!(
+                running.stage = format!(
                     "{} {}%",
                     stage_of("footage"),
                     (done as f64 / total as f64 * 100.0).round()
-                ));
+                );
             }
-        }
-        if let Some(stage) = stage {
-            self.mark(id, &stage);
         }
     }
 
     fn skip(&self, id: &str, kind: &str) {
         self.begin(id, kind);
         if let Some(step) = self
-            .sharing
-            .lock()
-            .get_mut(id)
+            .running(id)
+            .as_mut()
             .and_then(|running| running.steps.iter_mut().find(|one| one.kind == kind))
         {
             step.state = "done";
@@ -362,9 +438,8 @@ impl Reviews {
 
     fn waits(&self, id: &str) {
         if let Some(step) = self
-            .sharing
-            .lock()
-            .get_mut(id)
+            .running(id)
+            .as_mut()
             .and_then(|running| running.steps.iter_mut().find(|one| one.kind == "check"))
         {
             step.waits = true;
@@ -1313,14 +1388,6 @@ async fn share_next(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, Stop
     let reviews = &app.script.reviews;
     let dir = store::script_dir(data, id).map_err(|error| Stopped::Failed(error.message))?;
     let script = store::read(&dir).map_err(|error| Stopped::Failed(error.message))?;
-    if let Some(running) = reviews.sharing.lock().get_mut(id) {
-        let title = script.text("title").trim();
-        running.name = Some(if title.is_empty() {
-            "Script".to_owned()
-        } else {
-            title.to_owned()
-        });
-    }
     let found = shareable(&script)?;
     reviews.halt(id)?;
     let next = script
@@ -1413,107 +1480,43 @@ pub fn start_share(
     id: &str,
 ) -> Result<tokio::sync::oneshot::Receiver<Result<Value, Stopped>>, String> {
     let reviews = &app.script.reviews;
-    if reviews.sharing.lock().contains_key(id) {
-        return Err(
-            "This script is already being shared: it carries on if you close this.".to_owned(),
-        );
-    }
-    if reviews.removing.lock().contains(id) {
-        return Err(
-            "This script's review link is being deleted: share it again once that's done."
-                .to_owned(),
-        );
-    }
+    let _changing = reviews.change_link(
+        id,
+        "This script is already being shared: it carries on if you close this.",
+    )?;
     if app.script.jobs.running(id) {
         return Err(
             "Claude is still working on this script. Share it when that's done.".to_owned(),
         );
     }
-    reviews.sharing.lock().insert(
+    reviews.shares.lock().insert(
         id.to_owned(),
-        Running {
+        Share::Running(Running {
             started_at: now_ms(),
             stage: stage_of("check").to_owned(),
             ..Running::default()
-        },
+        }),
     );
-    reviews.dropped.lock().remove(id);
-    reviews.failed.lock().remove(id);
-    reviews.waiting_preview.lock().remove(id);
-    reviews.landed.lock().remove(id);
     let (tell, done) = tokio::sync::oneshot::channel();
     let (app, data, id) = (Arc::clone(app), data.to_path_buf(), id.to_owned());
     tokio::spawn(async move {
-        let mut shared = share_next(&app, &data, &id).await;
-        let reviews = &app.script.reviews;
-        if reviews.dropped.lock().contains(&id) {
-            shared = Err(Stopped::Cancelled);
-        }
-        let now = now_ms();
-        match &shared {
-            Ok(script) => {
-                if let Some(running) = reviews.sharing.lock().get_mut(&id) {
-                    for step in &mut running.steps {
-                        if step.state != "done" {
-                            step.state = "done";
-                            step.ended_at = Some(now);
-                            step.started_at = step.started_at.or(Some(now));
-                        }
-                    }
-                    let version = script
-                        .get("review")
-                        .and_then(|review| review.get("version"))
-                        .and_then(Value::as_i64)
-                        .or(running.version)
-                        .unwrap_or(1);
-                    let steps: Vec<Value> =
-                        running.steps.iter().map(|step| shown(step, now)).collect();
-                    reviews.landed.lock().insert(
-                        id.clone(),
-                        json!({"at": now, "version": version, "steps": steps}),
-                    );
-                }
-            }
-            Err(Stopped::Cancelled) => {
-                reviews.failed.lock().insert(
-                    id.clone(),
-                    json!({"error": "Cancelled.", "at": now, "why": "cancelled"}),
-                );
-            }
-            Err(Stopped::Refused(message)) => {
-                reviews.failed.lock().insert(
-                    id.clone(),
-                    json!({"error": message, "at": now, "why": "refused"}),
-                );
-            }
-            Err(Stopped::PreviewNotUp(message)) => {
-                reviews.failed.lock().insert(
-                    id.clone(),
-                    json!({"error": message, "at": now, "why": "refused"}),
-                );
-                reviews
-                    .waiting_preview
-                    .lock()
-                    .insert(id.clone(), data.clone());
-            }
-            Err(Stopped::Failed(message)) => {
-                let step = reviews.sharing.lock().get(&id).and_then(|running| {
-                    running
-                        .steps
-                        .iter()
-                        .find(|one| one.state == "current")
-                        .map(|one| one.kind)
-                });
-                let mut failed = json!({"error": message, "at": now});
-                if let Some(step) = step {
-                    store::object(&mut failed).insert("step".to_owned(), json!(step));
-                }
-                reviews.failed.lock().insert(id.clone(), failed);
-                diag::warn!("script", "sharing {id}: {message}");
+        use futures_util::FutureExt;
+        let mut shared = std::panic::AssertUnwindSafe(share_next(&app, &data, &id))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|error| {
+                Err(Stopped::Failed(edit_engine::util::crashed(
+                    "script share",
+                    &*error,
+                )))
+            });
+        {
+            let mut states = app.script.reviews.shares.lock();
+            if let Some(Share::Running(running)) = states.get_mut(&id) {
+                let last = running.end(&id, &data, &mut shared);
+                states.insert(id, Share::Ended(Arc::new(last)));
             }
         }
-        reviews.sharing.lock().remove(&id);
-        reviews.dropped.lock().remove(&id);
         let _ = tell.send(shared);
     });
     Ok(done)
@@ -1522,6 +1525,10 @@ pub fn start_share(
 /// Makes the script as it is now the review's only version, v1, on the same link: later versions go, every note moves
 /// onto v1.
 pub async fn compress(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, String> {
+    let _changing = app.script.reviews.change_link(
+        id,
+        "This script is being shared now. Make it v1 when that finishes.",
+    )?;
     if app.script.jobs.running(id) {
         return Err(
             "Claude is still working on this script. Make it v1 when that's done.".to_owned(),
@@ -1565,14 +1572,11 @@ pub async fn compress(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, St
         }
     })?;
     let removed: Vec<String> = answer
-        .array("removed")
-        .map(|all| {
-            all.iter()
-                .filter_map(Value::as_i64)
-                .map(|one| one.to_string())
-                .collect()
-        })
-        .unwrap_or_default();
+        .items("removed")
+        .iter()
+        .filter_map(Value::as_i64)
+        .map(|one| one.to_string())
+        .collect();
     diag::info!(
         "script",
         "{}: made v1 on the same link ({} blocks), removing v{} at {}",
@@ -1597,6 +1601,13 @@ pub async fn compress(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, St
             true,
         )
         .map_err(|error| error.message)?;
+    app.script.reviews.shares.lock().insert(
+        id.to_owned(),
+        Share::Ended(Arc::new(Ended {
+            status: json!({"shared":{"at":now_ms(),"version":1,"steps":[]}}),
+            preview: None,
+        })),
+    );
     keep_shared(&dir, 1, &found);
     change(data, |known| {
         field(known, "approved").remove(id);
@@ -1608,11 +1619,10 @@ pub async fn compress(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, St
 /// `SCRIPT_KEYS` + `reviews/<id>/`, and what this Mac kept of it. Refused while it's being shared or Claude is on it.
 pub async fn remove_link(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, String> {
     let reviews = &app.script.reviews;
-    if reviews.sharing.lock().contains_key(id) {
-        return Err(
-            "This script is being shared now: delete the link once that's done.".to_owned(),
-        );
-    }
+    let _changing = reviews.change_link(
+        id,
+        "This script is being shared now: delete the link once that's done.",
+    )?;
     if app.script.jobs.running(id) {
         return Err(
             "Claude is still working on this script. Delete the link when that's done.".to_owned(),
@@ -1625,75 +1635,60 @@ pub async fn remove_link(app: &Arc<App>, data: &Path, id: &str) -> Result<Value,
         .filter(|one| one.is_object())
         .cloned()
         .ok_or("This script has no review link to delete.")?;
-    if !reviews.removing.lock().insert(id.to_owned()) {
-        return Err("This script's review link is already being deleted.".to_owned());
-    }
-    let done = async {
-        let answer = call(app, "mutation", "reviews:remove", json!({"sourceId": id}))
-            .await
-            .map_err(|error| {
-                if error.contains("Could not find public function") {
-                    "Deleting a review link needs the cloud's latest update.".to_owned()
-                } else {
-                    error
-                }
-            })?;
-        let keys: Vec<String> = answer
-            .array("keys")
-            .map(|all| {
-                all.iter()
-                    .filter_map(|one| one.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let deleted = cloud::remove_under(app, &format!("{SCRIPT_KEYS}reviews/{id}/"), &keys)
-            .await
-            .unwrap_or(0);
-        let now = app
-            .script
-            .update(
-                &dir,
-                |kept| {
-                    store::object(kept).remove("review");
-                },
-                true,
-            )
-            .map_err(|error| error.message)?;
-        let _ = std::fs::remove_file(dir.join(SHARED_TEXT));
-        let review = link.text("reviewId").to_owned();
-        change(data, |known| {
-            let links = known.get("links").cloned().unwrap_or_else(|| json!({}));
-            let gone: Vec<String> = field(known, "notes")
-                .iter()
-                .filter(|(_, kept)| {
-                    kept.text("reviewId") == review
-                        || kept
-                            .string("scriptId")
-                            .or_else(|| links.get(kept.text("reviewId")).and_then(Value::as_str))
-                            == Some(id)
-                })
-                .map(|(note, _)| note.clone())
-                .collect();
-            for note in &gone {
-                field(known, "notes").remove(note);
-                field(known, "tried").remove(note);
-                field(known, "attempts").remove(note);
+    let answer = call(app, "mutation", "reviews:remove", json!({"sourceId": id}))
+        .await
+        .map_err(|error| {
+            if error.contains("Could not find public function") {
+                "Deleting a review link needs the cloud's latest update.".to_owned()
+            } else {
+                error
             }
-            field(known, "links").remove(&review);
-            field(known, "approved").remove(id);
-        });
-        reviews.failed.lock().remove(id);
-        diag::info!(
-            "script",
-            "{}: review link deleted ({}; {deleted} files deleted)",
-            cloud::named(id, now.text("title")),
-            link.text("url")
-        );
-        Ok(now)
-    }
-    .await;
-    reviews.removing.lock().remove(id);
-    done
+        })?;
+    let keys = answer.strings("keys");
+    let deleted = cloud::remove_under(app, &format!("{SCRIPT_KEYS}reviews/{id}/"), &keys)
+        .await
+        .unwrap_or(0);
+    let now = app
+        .script
+        .update(
+            &dir,
+            |kept| {
+                store::object(kept).remove("review");
+            },
+            true,
+        )
+        .map_err(|error| error.message)?;
+    let _ = std::fs::remove_file(dir.join(SHARED_TEXT));
+    let review = link.text("reviewId").to_owned();
+    change(data, |known| {
+        let links = known.get("links").cloned().unwrap_or_else(|| json!({}));
+        let gone: Vec<String> = field(known, "notes")
+            .iter()
+            .filter(|(_, kept)| {
+                kept.text("reviewId") == review
+                    || kept
+                        .string("scriptId")
+                        .or_else(|| links.get(kept.text("reviewId")).and_then(Value::as_str))
+                        == Some(id)
+            })
+            .map(|(note, _)| note.clone())
+            .collect();
+        for note in &gone {
+            field(known, "notes").remove(note);
+            field(known, "tried").remove(note);
+            field(known, "attempts").remove(note);
+        }
+        field(known, "links").remove(&review);
+        field(known, "approved").remove(id);
+    });
+    reviews.shares.lock().remove(id);
+    diag::info!(
+        "script",
+        "{}: review link deleted ({}; {deleted} files deleted)",
+        cloud::named(id, now.text("title")),
+        link.text("url")
+    );
+    Ok(now)
 }
 
 #[cfg(test)]
@@ -1711,6 +1706,28 @@ mod tests {
         assert_eq!(note["intent"], "cut");
         assert_eq!(note["author"], "Reviewer");
         assert!(note_of(&json!({"text": "no ids"})).is_none());
+    }
+
+    #[test]
+    fn a_link_change_excludes_only_its_script_and_ends_on_drop() {
+        let reviews = Reviews::default();
+        let first = reviews.change_link("first", "busy").unwrap();
+        assert!(reviews.change_link("first", "busy").is_err());
+        assert!(reviews.change_link("other", "busy").is_ok());
+        drop(first);
+        assert!(reviews.change_link("first", "busy").is_ok());
+        reviews
+            .shares
+            .lock()
+            .insert("first".to_owned(), Share::Running(Running::default()));
+        assert_eq!(reviews.change_link("first", "busy").unwrap_err(), "busy");
+        assert!(reviews.cancel("first"));
+        reviews.begin("first", "script");
+        assert_eq!(reviews.halt("first"), Err(Stopped::Cancelled));
+        assert_eq!(
+            reviews.running("first").unwrap().state()["sharing"]["stage"],
+            "cancelling"
+        );
     }
 
     #[test]

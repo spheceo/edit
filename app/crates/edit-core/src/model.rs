@@ -2466,16 +2466,8 @@ impl Project {
 
     /// Checks references and ranges. Agents write projects, so this runs on every save.
     pub fn validate(&self) -> Result<(), String> {
-        if self
-            .segments
-            .iter()
-            .any(|segment| segment.start < 0 || segment.end <= segment.start)
-            || self
-                .segments
-                .iter()
-                .zip(self.segments.iter().skip(1))
-                .any(|(before, after)| after.start < before.end)
-        {
+        use std::collections::{HashMap, HashSet};
+        if !ordered_spans(self.segments.iter().map(|span| (span.start, span.end))) {
             return Err(
                 "segments must be sorted, from frame 0, non-empty and never overlap".to_owned(),
             );
@@ -2483,16 +2475,7 @@ impl Project {
         if self.markers.iter().any(|marker| marker.frame < 0) {
             return Err("timeline markers must be frames from 0".to_owned());
         }
-        if self
-            .ranges
-            .iter()
-            .any(|range| range.start < 0 || range.end <= range.start)
-            || self
-                .ranges
-                .iter()
-                .zip(self.ranges.iter().skip(1))
-                .any(|(before, after)| after.start < before.end)
-        {
+        if !ordered_spans(self.ranges.iter().map(|span| (span.start, span.end))) {
             return Err(
                 "ranges must be in order, from frame 0, non-empty and never overlap".to_owned(),
             );
@@ -2523,53 +2506,20 @@ impl Project {
         if self.settings.width > 8192 || self.settings.height > 8192 {
             return Err("settings width and height must be at most 8192".to_owned());
         }
-        let mut tracks = std::collections::HashSet::new();
+        let nonnegative = |n: f64| n.is_finite() && n >= 0.0;
         if let Some(script) = &self.script {
             for block in &script.blocks {
                 if let ScriptBlock::Footage {
                     file, start, end, ..
                 } = block
                 {
-                    // A Drive file id, or `youtube:<video id>`.
-                    let id_chars = |id: &str| {
-                        id.chars()
-                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
-                    };
-                    let drive = !file.is_empty() && file.len() <= 200 && id_chars(file);
-                    let youtube = file
-                        .strip_prefix("youtube:")
-                        .is_some_and(|id| id.len() == 11 && id_chars(id));
-                    let shared = file.strip_prefix("sha256:").is_some_and(|hash| {
-                        hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    });
-                    // A finished video of ours by its review link: `feedback:<code>`
-                    // until it's looked up, then `review:<project id>/<version>`
-                    // (apps/server/src/finished.ts; card 1's reused case, Oct 29).
-                    let feedback = file
-                        .strip_prefix("feedback:")
-                        .is_some_and(|code| (16..=64).contains(&code.len()) && id_chars(code));
-                    let review = file.strip_prefix("review:").is_some_and(|rest| {
-                        rest.split_once('/').is_some_and(|(project, version)| {
-                            project.len() <= 64
-                                && project.starts_with('p')
-                                && id_chars(project)
-                                && !version.is_empty()
-                                && version.len() <= 6
-                                && version.bytes().all(|byte| byte.is_ascii_digit())
-                        })
-                    });
-                    // A post (an Instagram reel, an X video): `post:<its link, base64url>`
-                    // (apps/server/src/posts.ts).
-                    let post = file
-                        .strip_prefix("post:")
-                        .is_some_and(|id| !id.is_empty() && id.len() <= 800 && id_chars(id));
-                    if !drive && !youtube && !shared && !feedback && !review && !post {
+                    if !script_file(file) {
                         return Err(
                             "script file must be a Google Drive ID, youtube:<video id>, post:<link> or sha256:<hash>, without path separators"
                                 .to_owned(),
                         );
                     }
-                    if !start.is_finite() || !end.is_finite() || *start < 0.0 || end <= start {
+                    if !nonnegative(*start) || !end.is_finite() || end <= start {
                         return Err(
                             "script footage needs a finite, positive source range".to_owned()
                         );
@@ -2577,32 +2527,29 @@ impl Project {
                 }
             }
         }
+        let mut tracks = HashMap::with_capacity(self.tracks.len());
         for track in &self.tracks {
-            if track.id.is_empty() || !tracks.insert(&track.id) {
+            if track.id.is_empty() || tracks.insert(track.id.as_str(), track).is_some() {
                 return Err(format!("empty or duplicate track id {}", track.id));
             }
         }
-        let subtitles: Vec<&Track> = self.tracks.iter().filter(|track| track.subtitles).collect();
-        if subtitles.len() > 1 || subtitles.iter().any(|track| track.kind != TrackKind::Video) {
+        let mut subtitles = self.tracks.iter().filter(|track| track.subtitles);
+        if subtitles
+            .next()
+            .is_some_and(|track| track.kind != TrackKind::Video)
+            || subtitles.next().is_some()
+        {
             return Err("there can be one subtitles track, a video track".to_owned());
         }
-        let mut media_ids = std::collections::HashSet::new();
+        let mut media_ids = HashSet::with_capacity(self.media.len());
         for media in &self.media {
-            if media.id.is_empty() || !media_ids.insert(&media.id) {
+            if media.id.is_empty() || !media_ids.insert(media.id.as_str()) {
                 return Err(format!("empty or duplicate media id {}", media.id));
             }
-            if !media.duration.is_finite()
-                || media.duration < 0.0
-                || !media.fps.is_finite()
-                || media.fps < 0.0
-            {
+            if !nonnegative(media.duration) || !nonnegative(media.fps) {
                 return Err(format!("media {} has invalid duration or fps", media.id));
             }
-            if media
-                .markers
-                .iter()
-                .any(|marker| !marker.time.is_finite() || marker.time < 0.0)
-            {
+            if media.markers.iter().any(|marker| !nonnegative(marker.time)) {
                 return Err(format!("media {} has an invalid marker", media.id));
             }
             for mask in &media.masks {
@@ -2614,110 +2561,92 @@ impl Project {
                     || mask.height <= 0.0
                     || mask.x + mask.width > 1.0
                     || mask.y + mask.height > 1.0;
-                let invalid = !mask.radius.is_finite()
-                    || mask.radius < 0.0
-                    || !mask.feather.is_finite()
-                    || mask.feather < 0.0
-                    || !mask.mosaic.is_finite()
-                    || mask.mosaic < 0.0
-                    || mask
-                        .from
-                        .is_some_and(|from| !from.is_finite() || from < 0.0)
-                    || mask.to.is_some_and(|to| !to.is_finite() || to < 0.0)
+                let invalid = [mask.radius, mask.feather, mask.mosaic]
+                    .into_iter()
+                    .any(|n| !nonnegative(n.into()))
+                    || mask.from.is_some_and(|time| !nonnegative(time))
+                    || mask.to.is_some_and(|time| !nonnegative(time))
                     || mask.from.zip(mask.to).is_some_and(|(from, to)| to <= from);
                 if outside || invalid {
                     return Err(format!("media {} has an invalid mask", media.id));
                 }
             }
         }
-        let mut ids = std::collections::HashSet::new();
-        for clip in &self.clips {
-            if clip.id.is_empty() || !ids.insert(clip.id.as_str()) {
-                return Err(format!("duplicate clip id {}", clip.id));
+        // Parents may come later in the file. Preserve the first occurrence so
+        // a malformed project still reports errors in timeline storage order.
+        let mut clips = HashMap::with_capacity(self.clips.len());
+        for (index, clip) in self.clips.iter().enumerate() {
+            clips.entry(clip.id.as_str()).or_insert(index);
+        }
+        let lookup = |id: &str| clips.get(id).and_then(|&index| self.clips.get(index));
+        let mut checked_from = HashMap::new();
+        for (index, clip) in self.clips.iter().enumerate() {
+            let id = clip.id.as_str();
+            if id.is_empty() || clips.get(id) != Some(&index) {
+                return Err(format!("duplicate clip id {id}"));
             }
-            let track = self
-                .track(&clip.track)
-                .ok_or_else(|| format!("clip {} is on unknown track {}", clip.id, clip.track))?;
+            let track = tracks
+                .get(clip.track.as_str())
+                .ok_or_else(|| format!("clip {id} is on unknown track {}", clip.track))?;
             if clip.duration <= 0 {
-                return Err(format!("clip {} must have a positive duration", clip.id));
+                return Err(format!("clip {id} must have a positive duration"));
             }
             if clip.start < 0 {
-                return Err(format!("clip {} starts before frame 0", clip.id));
+                return Err(format!("clip {id} starts before frame 0"));
             }
             if clip
                 .start
                 .checked_add(clip.duration)
                 .is_none_or(|end| end > 9_007_199_254_740_991)
             {
-                return Err(format!(
-                    "clip {} exceeds the timeline's integer range",
-                    clip.id
-                ));
+                return Err(format!("clip {id} exceeds the timeline's integer range"));
             }
-            if let Some(parent) = &clip.parent {
-                // A parent that's gone is no parent (a deleted card leaves
-                // its blur where it was); one that's there must move.
-                if let Some(found) = self.clips.iter().find(|one| &one.id == parent) {
-                    if found.transform().is_none() {
-                        return Err(format!(
-                            "clip {} can't move with {parent}: only a video, text or waveform clip has a transform to follow",
-                            clip.id
-                        ));
-                    }
+            // Deleted parents leave their children in place.
+            if let Some(parent) = clip.parent.as_deref().and_then(lookup) {
+                if parent.transform().is_none() {
+                    return Err(format!("clip {id} can't move with {}: only a video, text or waveform clip has a transform to follow", parent.id));
                 }
-                let mut seen = vec![clip.id.as_str()];
-                let mut at = Some(parent.as_str());
-                while let Some(id) = at {
-                    if seen.contains(&id) {
-                        return Err(format!("clip {}'s parents go round in a circle", clip.id));
+                // Reaching the same clip on this walk is a cycle. A previous
+                // walk already checked the entire path from that clip.
+                let mut at = Some(clip);
+                while let Some(child) = at {
+                    if let Some(from) = checked_from.insert(child.id.as_str(), id) {
+                        if from == id {
+                            return Err(format!("clip {id}'s parents go round in a circle"));
+                        }
+                        break;
                     }
-                    seen.push(id);
-                    at = self
-                        .clips
-                        .iter()
-                        .find(|one| one.id == id)
-                        .and_then(|one| one.parent.as_deref());
+                    at = child.parent.as_deref().and_then(lookup);
                 }
             }
             if clip.fade_in < 0
                 || clip.fade_out < 0
                 || matches!(clip.content, ClipContent::Audio { crossfade, .. } if crossfade < 0)
             {
-                return Err(format!("clip {} fades must be nonnegative", clip.id));
+                return Err(format!("clip {id} fades must be nonnegative"));
             }
             let audio_clip = matches!(clip.content, ClipContent::Audio { .. });
             if audio_clip != (track.kind == TrackKind::Audio) {
-                return Err(format!(
-                    "clip {} is on a {} track",
-                    clip.id,
-                    if track.kind == TrackKind::Audio {
-                        "audio"
-                    } else {
-                        "video"
-                    }
-                ));
+                let kind = if audio_clip { "video" } else { "audio" };
+                return Err(format!("clip {id} is on a {kind} track"));
             }
-            if let Some(media) = clip.media_id() {
-                if self.media(media).is_none() {
-                    return Err(format!("clip {} references unknown media {media}", clip.id));
-                }
+            let source = match &clip.content {
+                ClipContent::Waveform { media, .. } => media.as_deref(),
+                _ => clip.media_id(),
+            };
+            if let Some(media) = source.filter(|id| !media_ids.contains(*id)) {
+                return Err(format!("clip {id} references unknown media {media}"));
             }
-            if let ClipContent::Waveform { media, style, .. } = &clip.content {
-                if let Some(media) = media {
-                    if self.media(media).is_none() {
-                        return Err(format!("clip {} references unknown media {media}", clip.id));
-                    }
-                }
+            if let ClipContent::Waveform { style, .. } = &clip.content {
                 if !(1..=512).contains(&style.bars) {
-                    return Err(format!("clip {} waveform bars must be 1 to 512", clip.id));
+                    return Err(format!("clip {id} waveform bars must be 1 to 512"));
                 }
                 if !(1..=8).contains(&style.strands) {
-                    return Err(format!("clip {} waveform strands must be 1 to 8", clip.id));
+                    return Err(format!("clip {id} waveform strands must be 1 to 8"));
                 }
                 if style.width <= 0.0 || style.height <= 0.0 || style.window <= 0.0 {
                     return Err(format!(
-                        "clip {} waveform width, height and window must be positive",
-                        clip.id
+                        "clip {id} waveform width, height and window must be positive"
                     ));
                 }
             }
@@ -2728,8 +2657,7 @@ impl Project {
                     || crop.top + crop.bottom >= 0.99
                 {
                     return Err(format!(
-                        "clip {} crop sides must be 0 to 1 and leave some of the picture",
-                        clip.id
+                        "clip {id} crop sides must be 0 to 1 and leave some of the picture"
                     ));
                 }
             }
@@ -2739,8 +2667,7 @@ impl Project {
                     .any(|value| *value < 0.0)
                 {
                     return Err(format!(
-                        "clip {} blur radius, width, height and feather can't be negative",
-                        clip.id
+                        "clip {id} blur radius, width, height and feather can't be negative"
                     ));
                 }
             }
@@ -2750,7 +2677,7 @@ impl Project {
             } = &clip.content
             {
                 if (gradient.from - gradient.to).abs() < 1e-3 {
-                    return Err(format!("clip {} gradient from and to must differ", clip.id));
+                    return Err(format!("clip {id} gradient from and to must differ"));
                 }
             }
             if let ClipContent::Audio { mutes, lowered, .. } = &clip.content {
@@ -2758,8 +2685,7 @@ impl Project {
                     !(mute.from.is_finite() && mute.to.is_finite() && mute.from < mute.to)
                 }) {
                     return Err(format!(
-                        "clip {} mutes must be finite with from before to",
-                        clip.id
+                        "clip {id} mutes must be finite with from before to"
                     ));
                 }
                 if lowered.iter().any(|part| {
@@ -2769,48 +2695,33 @@ impl Project {
                         && (-60.0..0.0).contains(&part.db))
                 }) {
                     return Err(format!(
-                        "clip {} lowered stretches must run from before to, by -60 to 0 dB",
-                        clip.id
+                        "clip {id} lowered stretches must run from before to, by -60 to 0 dB"
                     ));
                 }
             }
-            if let ClipContent::Video {
-                speed, source_in, ..
-            }
-            | ClipContent::Audio {
-                speed, source_in, ..
-            } = clip.content
-            {
-                if !source_in.is_finite() || source_in < 0.0 {
+            if let Some((source_in, speed)) = clip.source_timing() {
+                if !nonnegative(source_in) {
                     return Err(format!(
-                        "clip {} source_in must be finite and nonnegative",
-                        clip.id
+                        "clip {id} source_in must be finite and nonnegative"
                     ));
                 }
                 if !(0.05..=20.0).contains(&speed) {
-                    return Err(format!(
-                        "clip {} speed must be between 0.05 and 20",
-                        clip.id
-                    ));
+                    return Err(format!("clip {id} speed must be between 0.05 and 20"));
                 }
             }
             let allowed = animatable_params(&clip.content);
             if !content_finite(&clip.content) {
-                return Err(format!("clip {} parameters must be finite", clip.id));
+                return Err(format!("clip {id} parameters must be finite"));
             }
             for (param, keys) in &clip.keyframes {
                 if !allowed.contains(&param.as_str()) {
                     return Err(format!(
-                        "clip {} cannot animate {param}; animatable: {}",
-                        clip.id,
+                        "clip {id} cannot animate {param}; animatable: {}",
                         allowed.join(", ")
                     ));
                 }
                 if keys.is_empty() {
-                    return Err(format!(
-                        "clip {} has an empty keyframe list for {param}",
-                        clip.id
-                    ));
+                    return Err(format!("clip {id} has an empty keyframe list for {param}"));
                 }
                 if keys
                     .iter()
@@ -2820,8 +2731,7 @@ impl Project {
                         .any(|pair| matches!(pair, [a, b] if a.frame >= b.frame))
                 {
                     return Err(format!(
-                        "clip {} {param}: keys must be finite and in strictly increasing order",
-                        clip.id
+                        "clip {id} {param}: keys must be finite and in strictly increasing order"
                     ));
                 }
                 for handle in keys
@@ -2833,8 +2743,7 @@ impl Project {
                         || !(handle.influence > 0.0 && handle.influence <= 1.0)
                     {
                         return Err(format!(
-                            "clip {} {param}: handle influence must be in (0, 1] and speed finite",
-                            clip.id
+                            "clip {id} {param}: handle influence must be in (0, 1] and speed finite"
                         ));
                     }
                 }
@@ -2927,19 +2836,44 @@ impl Project {
     }
 }
 
-fn content_finite(content: &ClipContent) -> bool {
-    let transform_finite = |transform: &Transform| {
-        [
-            transform.x,
-            transform.y,
-            transform.scale,
-            transform.rotation,
-            transform.shake,
-        ]
-        .iter()
-        .all(|value| value.is_finite())
+fn ordered_spans(bounds: impl Iterator<Item = (i64, i64)>) -> bool {
+    let mut previous_end = 0;
+    for (start, end) in bounds {
+        if start < previous_end || end <= start {
+            return false;
+        }
+        previous_end = end;
+    }
+    true
+}
+
+// Bare IDs are Drive files. Finished videos start as feedback codes
+// and resolve to a project and version. Posts carry a base64url link.
+fn script_file(file: &str) -> bool {
+    let valid_id = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     };
+    match file.split_once(':') {
+        None => (1..=200).contains(&file.len()) && valid_id(file),
+        Some(("youtube", id)) => id.len() == 11 && valid_id(id),
+        Some(("sha256", hash)) => hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+        Some(("feedback", id)) => (16..=64).contains(&id.len()) && valid_id(id),
+        Some(("post", id)) => (1..=800).contains(&id.len()) && valid_id(id),
+        Some(("review", key)) => key.split_once('/').is_some_and(|(id, v)| {
+            id.starts_with('p')
+                && id.len() <= 64
+                && valid_id(id)
+                && (1..=6).contains(&v.len())
+                && v.bytes().all(|b| b.is_ascii_digit())
+        }),
+        _ => false,
+    }
+}
+
+fn content_finite(content: &ClipContent) -> bool {
     let finite = |values: &[f32]| values.iter().all(|value| value.is_finite());
+    let transform_finite = |t: &Transform| finite(&[t.x, t.y, t.scale, t.rotation, t.shake]);
     match content {
         ClipContent::Video {
             transform,
@@ -2959,20 +2893,11 @@ fn content_finite(content: &ClipContent) -> bool {
                         && f.glow >= 0.0
                 })
         }
+        // The mute and lowered ranges are checked with their bounds in validate.
         ClipContent::Audio {
-            volume_db,
-            mutes,
-            lowered,
-            room,
-            ..
+            volume_db, room, ..
         } => {
             volume_db.is_finite()
-                && mutes
-                    .iter()
-                    .all(|mute| mute.from.is_finite() && mute.to.is_finite())
-                && lowered
-                    .iter()
-                    .all(|part| [part.from, part.to, part.db].iter().all(|v| v.is_finite()))
                 && room.is_none_or(|room| {
                     [room.from, room.to, room.words_from, room.words_to]
                         .iter()
@@ -3576,6 +3501,60 @@ mod validation_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn parents_can_come_later_share_an_ancestor_or_disappear() {
+        let mut p = project();
+        let base = p.clips.remove(0);
+        let child = |id: &str, parent: &str, start| Clip {
+            id: id.into(),
+            parent: Some(parent.into()),
+            start,
+            content: ClipContent::Waveform {
+                media: None,
+                style: Default::default(),
+                transform: Default::default(),
+                opacity: 1.0,
+            },
+            ..base.clone()
+        };
+        p.clips = vec![
+            child("a", "b", 0),
+            child("b", "c", 30),
+            child("c", "deleted", 60),
+            child("d", "b", 90),
+        ];
+        p.validate().unwrap();
+        p.clips[2].parent = Some("b".into());
+        assert_eq!(
+            p.validate().unwrap_err(),
+            "clip a's parents go round in a circle"
+        );
+        p.clips[2].parent = None;
+        p.clips[2].content = base.content;
+        assert!(p
+            .validate()
+            .unwrap_err()
+            .starts_with("clip b can't move with c"));
+        p.clips[2].id = "b".into();
+        assert_eq!(p.validate().unwrap_err(), "duplicate clip id b");
+        p.clips[2].id = "other".into();
+        if let ClipContent::Waveform { media, .. } = &mut p.clips[0].content {
+            *media = Some("gone".into());
+        }
+        assert_eq!(
+            p.validate().unwrap_err(),
+            "clip a references unknown media gone"
+        );
+    }
+
+    #[test]
+    fn spans_can_touch_or_skip_frames_without_overlapping() {
+        assert!(ordered_spans([(0, 1), (1, 2), (4, 10)].into_iter()));
+        for bad in [(-1, 1), (0, 0), (4, 2), (1, 3)] {
+            assert!(!ordered_spans([(0, 2), bad].into_iter()));
+        }
     }
 
     #[test]

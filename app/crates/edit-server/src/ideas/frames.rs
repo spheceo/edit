@@ -19,6 +19,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use futures_util::{stream, StreamExt, TryStreamExt};
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 
@@ -240,31 +241,49 @@ pub async fn scan(
             })
             .collect()
     };
-    let _ = std::fs::create_dir_all(dir);
-    let mut out = Vec::new();
-    for (index, sheet) in picked {
-        let path = dir.join(format!("storyboard-{:02}.jpg", index + 1));
-        if !path.exists() {
-            let answer = fetch(app, &sheet.url, found.way, &found.proxy, None).await?;
-            crate::service::check_status(&answer, |code| {
-                format!("YouTube refused a storyboard sheet ({code})")
-            })?;
-            let bytes = answer
-                .bytes()
-                .await
-                .map_err(crate::service::request_error)?;
-            std::fs::write(&path, &bytes).or_message()?;
-        }
-        out.push(Scanned {
-            path,
-            start: sheet.start,
-            end: found
-                .duration
-                .min(sheet.start + sheet.tiles as f64 * found.every),
-            tiles: sheet.tiles,
-        });
-    }
-    Ok(out)
+    tokio::fs::create_dir_all(dir).await.or_message()?;
+    // A turn can inspect several videos. Encode the ID so even case-insensitive
+    // filesystems keep their sheets apart, and publish only complete downloads.
+    let video = crate::ids::hex(found.id.as_bytes());
+    let work: Vec<_> = picked
+        .into_iter()
+        .map(|(index, sheet)| {
+            let path = dir.join(format!("storyboard-{video}-{:02}.jpg", index + 1));
+            async move {
+                if !tokio::fs::metadata(&path)
+                    .await
+                    .is_ok_and(|file| file.is_file() && file.len() > 0)
+                {
+                    let answer = fetch(app, &sheet.url, found.way, &found.proxy, None).await?;
+                    crate::service::check_status(&answer, |code| {
+                        format!("YouTube refused a storyboard sheet ({code})")
+                    })?;
+                    let bytes = answer
+                        .bytes()
+                        .await
+                        .map_err(crate::service::request_error)?;
+                    crate::reject_if(
+                        bytes.is_empty(),
+                        "YouTube returned an empty storyboard sheet.",
+                    )?;
+                    let target = path.clone();
+                    crate::blocking(move || crate::files::write_cache(&target, &bytes))
+                        .await?
+                        .or_message()?;
+                }
+                Ok(Scanned {
+                    path,
+                    start: sheet.start,
+                    end: found
+                        .duration
+                        .min(sheet.start + sheet.tiles as f64 * found.every),
+                    tiles: sheet.tiles,
+                })
+            }
+        })
+        .collect();
+    // Keep the storyboard in time order. Stop scheduling sheets on failure.
+    stream::iter(work).buffered(4).try_collect().await
 }
 
 /// How a sheet is read, for Claude: which second each tile shows.

@@ -1171,6 +1171,60 @@ async fn an_ideas_frames_forwarder_needs_no_api_token_but_its_own() {
     assert_eq!(refused.status().as_u16(), 403);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn storyboards_in_one_turn_never_reuse_a_different_videos_sheets() {
+    use edit_server::ideas::{
+        frames::{scan, Sheet, Video},
+        youtube::Way,
+    };
+    let home = Home::new();
+    let (relay, world) = mock().await;
+    let edit = Edit::start(&home, &relay).await;
+    let work = home.path().join("turn");
+    let video = |id: &str| Video {
+        id: id.to_owned(),
+        duration: 90.,
+        every: 5.,
+        columns: 3,
+        rows: 3,
+        sheets: (0..2)
+            .map(|n| Sheet {
+                url: format!("{relay}/r2/{id}-{n}"),
+                start: 45. * n as f64,
+                tiles: 9,
+            })
+            .collect(),
+        stream: None,
+        way: Way::Straight,
+        proxy: String::new(),
+    };
+    let (first, second) = (video("Abcdefghijk"), video("abcdefghijk"));
+    for (name, bytes) in [
+        ("Abcdefghijk-0", vec![1]),
+        ("Abcdefghijk-1", vec![2]),
+        ("abcdefghijk-0", vec![3]),
+    ] {
+        world.lock().unwrap().objects.insert(name.into(), bytes);
+    }
+    let a = scan(&edit.app, &first, &work, 0., 90.).await.unwrap();
+    assert_eq!(std::fs::read(&a[0].path).unwrap(), [1]);
+    assert!(scan(&edit.app, &second, &work, 0., 90.).await.is_err());
+    world
+        .lock()
+        .unwrap()
+        .objects
+        .insert("abcdefghijk-1".into(), vec![4]);
+    let b = scan(&edit.app, &second, &work, 0., 90.).await.unwrap();
+    assert_ne!(a[1].path, b[1].path);
+    assert_eq!(std::fs::read(&b[0].path).unwrap(), [3]);
+    assert_eq!(std::fs::read(&b[1].path).unwrap(), [4]);
+    world.lock().unwrap().objects.clear();
+    let again = scan(&edit.app, &first, &work, 45., 90.).await.unwrap();
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].path, a[1].path);
+    assert_eq!(std::fs::read(&again[0].path).unwrap(), [2]);
+}
+
 // ── Thumbnails ──
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

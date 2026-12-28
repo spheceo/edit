@@ -27,12 +27,13 @@
 //!   POST   /api/scripts/preview                        {url}: a Doc's (or card's) script as it would import
 
 use crate::fields::{Fields as _, WriteFields as _};
+use crate::http::host::QueryParams as _;
 use crate::http::Target;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{RawQuery, Request, State};
+use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, Method};
 use axum::response::Response;
 use axum::routing::{delete, get, post, put};
@@ -883,11 +884,10 @@ async fn stop(Target(app, id): Target) -> Reply {
 }
 
 /// A file attached to a message in the script's chat, streamed here until the message adds it to the footage.
-async fn upload(Target(app, id): Target, RawQuery(query): RawQuery, request: Request) -> Reply {
-    let query = query.unwrap_or_default();
-    let name = crate::http::host::query_param(&query, "name").unwrap_or_default();
-    let size = crate::http::host::query_param(&query, "size");
-    let transfer = crate::http::host::query_param(&query, "transfer");
+async fn upload(Target(app, id): Target, request: Request) -> Reply {
+    let name = request.uri().param("name").unwrap_or_default();
+    let size = request.uri().param("size");
+    let transfer = request.uri().param("transfer");
     let staged = transfer.is_some();
     let prepared = {
         let id = id.clone();

@@ -43,6 +43,7 @@
 //! the edit's revision (`rev`).
 
 use crate::fields::{Fields as _, ObjectField as _, WriteFields as _};
+use crate::http::host::QueryParams as _;
 use crate::http::{Reply, Target};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -50,8 +51,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use axum::extract::{RawQuery, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -701,14 +702,8 @@ async fn change_computer(State(app): State<Arc<App>>, body: Body) -> Reply {
 /// The most a frame's longest side is, in pixels.
 const FRAME_MOST: u32 = 1920;
 
-async fn frame(Target(app, id): Target, RawQuery(query): RawQuery) -> Reply {
-    let asked = |name: &str| {
-        query
-            .as_deref()
-            .and_then(|query| crate::http::host::query_param(query, name))
-            .and_then(|value| value.parse::<f64>().ok())
-            .filter(|value| value.is_finite() && *value >= 0.0)
-    };
+async fn frame(Target(app, id): Target, uri: Uri) -> Reply {
+    let asked = |name| uri.finite_param(name).filter(|&value| value >= 0.0);
     let at = asked("at").ok_or_else(|| bad("at is a time in seconds"))?;
     let max = asked("max").map_or(1024, |max| (max as u32).clamp(160, FRAME_MOST));
     let live = load_or_404(&app, &id).await?;

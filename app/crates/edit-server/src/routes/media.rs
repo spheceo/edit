@@ -13,12 +13,13 @@
 //!   POST /api/projects/{id}/library                    {sound, origin} → {media, project, rev}
 
 use crate::fields::Fields as _;
+use crate::http::host::QueryParams as _;
 use crate::http::{Reply, Target};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::{RawQuery, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -29,7 +30,6 @@ use crate::files::is_file;
 use crate::http::body::{bad_shape, json_bytes, kind_of, Body};
 use crate::http::error::{bad, bad_if, bad_query, failed, not_found, ApiError, ApiResult};
 use crate::http::files::serve_file;
-use crate::http::host::query_param;
 use crate::media::{file_stamp, statuses_of, stream_key};
 use crate::routes::{blocking, live_or_404, raw_json};
 use crate::uploads::{self, Plan, Uploaded, LIMIT};
@@ -114,22 +114,22 @@ fn u64_query(value: &str) -> ApiResult<u64> {
 
 /// Streams a file from the browser's device to disk, then imports it. The body is never buffered (no body limit), so
 /// multi-GB footage is fine; anything that isn't media is kept as one of the project's files.
-async fn upload_media(
-    Target(app, id): Target,
-    RawQuery(query): RawQuery,
-    request: Request,
-) -> Reply {
-    let query = query.unwrap_or_default();
-    let given = query_param(&query, "name").ok_or_else(|| bad_query("missing field `name`"))?;
-    let size = query_param(&query, "size")
+async fn upload_media(Target(app, id): Target, request: Request) -> Reply {
+    let given = request
+        .uri()
+        .param("name")
+        .ok_or_else(|| bad_query("missing field `name`"))?;
+    let size = request
+        .uri()
+        .param("size")
         .map(|value| u64_query(&value))
         .transpose()?;
-    let origin = query_param(&query, "origin").unwrap_or_default();
-    let chat = query_param(&query, "chat").as_deref() == Some("true");
-    let transfer = query_param(&query, "transfer");
-    let place = query_param(&query, "place").as_deref() == Some("true");
+    let origin = request.uri().param("origin").unwrap_or_default();
+    let chat = request.uri().param("chat").as_deref() == Some("true");
+    let transfer = request.uri().param("transfer");
+    let place = request.uri().param("place").as_deref() == Some("true");
     let background =
-        transfer.is_some() && query_param(&query, "background").as_deref() == Some("true");
+        transfer.is_some() && request.uri().param("background").as_deref() == Some("true");
     crate::routes::load_or_404(&app, &id).await?;
 
     let name = std::path::Path::new(&given)
@@ -512,8 +512,8 @@ async fn missing_retry(Target(app, id): Target) -> Reply {
 
 pub(crate) mod readiness;
 
-async fn footage_ready(Target(app, id): Target, RawQuery(query): RawQuery) -> Reply {
-    let waiting = query_param(&query.unwrap_or_default(), "waiting").as_deref() == Some("1");
+async fn footage_ready(Target(app, id): Target, uri: Uri) -> Reply {
+    let waiting = uri.param("waiting").as_deref() == Some("1");
     let result = readiness::readiness(&app, &id, waiting).await?;
     app.blocks
         .wait_for_footage(&id, waiting && result.boolean("done") == Some(false));

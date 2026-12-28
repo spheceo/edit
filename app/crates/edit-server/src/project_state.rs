@@ -23,6 +23,7 @@
 //! `/api/host/agents` is the agent's (routes/agent.rs).
 
 use crate::fields::{Fields as _, ObjectField as _, WriteFields as _};
+use crate::http::host::QueryParams as _;
 use crate::http::{Reply, Target};
 use edit_formats::{one_line, JoinText as _};
 use std::collections::{HashMap, HashSet};
@@ -30,7 +31,8 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use axum::extract::{RawQuery, Request, State};
+use axum::extract::{Request, State};
+use axum::http::Uri;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -41,7 +43,6 @@ use serde_json::{json, Map, Value};
 use crate::files::now_ms;
 use crate::http::body::Body;
 use crate::http::error::{bad, not_found, ApiError, ApiResult};
-use crate::http::host::query_param;
 use crate::project_script::GONE_WITHOUT_NOTE;
 use crate::routes::{blocking, short_id};
 use crate::script::preview::review_code;
@@ -875,8 +876,8 @@ fn named_notes<'a>(notes: impl Iterator<Item = &'a Value>, id: &str) -> Vec<Stri
         .collect()
 }
 
-async fn note_project_route(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Reply {
-    let note = query_param(query.as_deref().unwrap_or(""), "note").unwrap_or_default();
+async fn note_project_route(State(app): State<Arc<App>>, uri: Uri) -> Reply {
+    let note = uri.param("note").unwrap_or_default();
     Ok(Json(note_project(&app, &note)?).into_response())
 }
 
@@ -922,8 +923,8 @@ pub async fn review_project(app: &Arc<App>, link: &str) -> ApiResult<Value> {
     ))
 }
 
-async fn review_project_route(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Reply {
-    let link = query_param(query.as_deref().unwrap_or(""), "link").unwrap_or_default();
+async fn review_project_route(State(app): State<Arc<App>>, uri: Uri) -> Reply {
+    let link = uri.param("link").unwrap_or_default();
     Ok(Json(review_project(&app, &link).await?).into_response())
 }
 
@@ -1331,8 +1332,8 @@ pub async fn resolve_script(app: &Arc<App>, query: &str) -> ApiResult<Option<Val
         .find(|row| row.string("id") == Some(id.as_str())))
 }
 
-async fn scripts_route(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Reply {
-    let all = query_param(query.as_deref().unwrap_or(""), "all").as_deref() == Some("1");
+async fn scripts_route(State(app): State<Arc<App>>, uri: Uri) -> Reply {
+    let all = uri.param("all").as_deref() == Some("1");
     Ok(Json(json!({ "scripts": list_scripts(&app, all).await? })).into_response())
 }
 
@@ -1355,8 +1356,8 @@ async fn script_pull_route(State(app): State<Arc<App>>, request: Request) -> Rep
     Ok(Json(found).into_response())
 }
 
-async fn script_resolve_route(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Reply {
-    let reference = query_param(query.as_deref().unwrap_or(""), "ref").unwrap_or_default();
+async fn script_resolve_route(State(app): State<Arc<App>>, uri: Uri) -> Reply {
+    let reference = uri.param("ref").unwrap_or_default();
     let found = resolve_script(&app, &reference).await?.ok_or_else(|| {
         not_found(format!(
             "no script matches \"{reference}\" (edit scripts lists them)"

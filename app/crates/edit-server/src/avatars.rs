@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use axum::extract::{RawQuery, State};
-use axum::http::{header, StatusCode};
+use axum::extract::State;
+use axum::http::{header, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::sync::OnceCell;
 
-use crate::http::host::query_param;
+use crate::http::host::QueryParams as _;
 use crate::{diag, App};
 
 /// The size asked of Google: twice the largest avatar shown.
@@ -162,11 +162,8 @@ async fn photo(app: &App, url: &str) -> Option<Vec<u8>> {
     crate::blocking_default(move || std::fs::read(&out).ok()).await
 }
 
-async fn avatar(State(app): State<Arc<App>>, RawQuery(raw): RawQuery) -> Response {
-    let given = raw
-        .as_deref()
-        .and_then(|query| query_param(query, "url"))
-        .unwrap_or_default();
+async fn avatar(State(app): State<Arc<App>>, uri: Uri) -> Response {
+    let given = uri.param("url").unwrap_or_default();
     let Some(url) = source(&given) else {
         return none();
     };

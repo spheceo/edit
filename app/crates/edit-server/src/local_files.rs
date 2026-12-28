@@ -10,6 +10,7 @@
 //!
 //! Exports copied to a folder (`/api/exports/copy`, routes/exports.rs) are remembered here too, so they can be shown.
 
+use crate::http::host::QueryParams as _;
 use crate::http::uri::component as uri_part;
 use crate::http::Reply;
 use edit_formats::JoinText as _;
@@ -17,7 +18,7 @@ use std::collections::HashSet;
 use std::path::{Path as FilePath, PathBuf};
 use std::sync::{Arc, LazyLock};
 
-use axum::extract::{RawQuery, Request, State};
+use axum::extract::{Request, State};
 use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
@@ -29,7 +30,6 @@ use crate::files::user_home;
 use crate::http::body::bounded;
 use crate::http::body::Body;
 use crate::http::error::{bad, bad_if, not_found};
-use crate::http::host::query_param;
 use crate::routes::blocking;
 use crate::App;
 
@@ -169,8 +169,8 @@ pub async fn reveal(path: &FilePath) -> Result<(), String> {
     Err("couldn't open a file browser on this machine".to_owned())
 }
 
-async fn save(RawQuery(query): RawQuery, request: Request) -> Reply {
-    let name = query_param(query.as_deref().unwrap_or(""), "name").unwrap_or_default();
+async fn save(request: Request) -> Reply {
+    let name = request.uri().param("name").unwrap_or_default();
     bad_if(name.trim().is_empty(), "name is required")?;
     let bytes = bounded(request, SAVE_LIMIT).await?;
     let path = blocking(move || save_to_downloads(&name, &bytes))

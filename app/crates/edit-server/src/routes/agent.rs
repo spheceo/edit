@@ -17,12 +17,13 @@
 //! second message.
 
 use crate::fields::WriteFields as _;
+use crate::http::host::QueryParams as _;
 use crate::http::{Reply, Target};
 use std::sync::Arc;
 
 use axum::body::Body as AxumBody;
-use axum::extract::{RawQuery, Request, State};
-use axum::http::{header, StatusCode};
+use axum::extract::{Request, State};
+use axum::http::{header, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -31,7 +32,6 @@ use serde_json::{json, Map, Value};
 use crate::agent::{self, chat, models::ModelChoice, pictures, slots};
 use crate::http::body::Body;
 use crate::http::error::{bad, bad_if, failed, not_found, ApiError, ApiResult};
-use crate::http::host::query_param;
 use crate::App;
 
 pub fn routes() -> Router<Arc<App>> {
@@ -62,11 +62,8 @@ fn here(app: &App, id: &str) -> ApiResult<()> {
 }
 
 /// The chat a request names: the project's own, or one of its sub-agents' (`?chat=review`).
-fn chat_key(id: &str, query: Option<&str>) -> ApiResult<String> {
-    match query
-        .and_then(|query| query_param(query, "chat"))
-        .filter(|sub| !sub.is_empty())
-    {
+fn chat_key(id: &str, query: &Uri) -> ApiResult<String> {
+    match query.param("chat").filter(|sub| !sub.is_empty()) {
         Some(sub) => agent::sub_key(id, &sub).map_err(bad),
         None => Ok(id.to_owned()),
     }
@@ -93,10 +90,9 @@ async fn claude_action(State(app): State<Arc<App>>, body: Body) -> Reply {
     Ok(Json(agent::setup(&app, Some(&action))).into_response())
 }
 
-async fn models(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Reply {
-    let refresh = query
-        .as_deref()
-        .and_then(|query| query_param(query, "refresh"))
+async fn models(State(app): State<Arc<App>>, uri: Uri) -> Reply {
+    let refresh = uri
+        .param("refresh")
         .is_some_and(|given| given == "true" || given == "1");
     agent::models(&app, refresh)
         .await
@@ -149,9 +145,9 @@ async fn pick_model(State(app): State<Arc<App>>, request: Request) -> Reply {
     Ok(Json(answer).into_response())
 }
 
-async fn chat_route(Target(app, id): Target, RawQuery(query): RawQuery) -> Reply {
+async fn chat_route(Target(app, id): Target, uri: Uri) -> Reply {
     here(&app, &id)?;
-    let key = chat_key(&id, query.as_deref())?;
+    let key = chat_key(&id, &uri)?;
     Ok(Json(agent::chat_json(&app, &key).await).into_response())
 }
 
@@ -295,8 +291,8 @@ async fn picture(Target(app, (id, name)): Target<(String, String)>) -> Reply {
         .into_response())
 }
 
-async fn stop(Target(app, id): Target, RawQuery(query): RawQuery) -> Reply {
-    let key = chat_key(&id, query.as_deref())?;
+async fn stop(Target(app, id): Target, uri: Uri) -> Reply {
+    let key = chat_key(&id, &uri)?;
     let dropped = agent::stop(&app, &key, true, true).await;
     Ok(Json(json!({ "ok": true, "dropped": dropped })).into_response())
 }

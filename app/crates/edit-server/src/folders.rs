@@ -17,8 +17,8 @@
 use std::path::{Path as FilePath, PathBuf};
 use std::sync::Arc;
 
-use axum::extract::RawQuery;
 use axum::http::StatusCode;
+use axum::http::Uri;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 use crate::files::expand_home;
 use crate::http::body::Body;
 use crate::http::error::{bad, not_found, ApiError};
-use crate::http::host::query_param;
+use crate::http::host::QueryParams as _;
 use crate::media::is_media_path;
 use crate::routes::blocking;
 use crate::App;
@@ -276,11 +276,10 @@ fn listing(dir: &FilePath, wanted: Option<&[String]>) -> Result<Vec<Value>, Fail
     Ok(entries.into_iter().map(|(_, _, value)| value).collect())
 }
 
-async fn browse(RawQuery(query): RawQuery) -> Response {
-    let query = query.unwrap_or_default();
-    let asked = query_param(&query, "path").filter(|path| !path.is_empty());
+async fn browse(uri: Uri) -> Response {
+    let asked = uri.param("path").filter(|path| !path.is_empty());
     // `ext=txt,md`: files with these extensions instead of media.
-    let wanted: Option<Vec<String>> = query_param(&query, "ext").map(|ext| {
+    let wanted: Option<Vec<String>> = uri.param("ext").map(|ext| {
         ext.split(',')
             .map(|one| one.trim().to_lowercase())
             .filter(|one| !one.is_empty())

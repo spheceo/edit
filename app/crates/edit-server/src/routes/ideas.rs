@@ -22,13 +22,14 @@
 //! Claude's tools are served at /mcp/ideas/<token> (mcp/scoped.rs), for the runs on this Mac only.
 
 use crate::fields::{Fields as _, ObjectField as _, WriteFields as _};
+use crate::http::host::QueryParams as _;
 use crate::http::{Reply, Target};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{RawQuery, Request, State};
-use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Redirect};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -36,7 +37,6 @@ use serde_json::{json, Map, Value};
 
 use crate::http::body::{bounded, read_json};
 use crate::http::error::{bad, bad_if, not_found, ApiError, ApiResult};
-use crate::http::host::query_param;
 use crate::ideas::policy::{
     clean_guide, clean_title, guide_problem, js_len, length_style, title_problem,
 };
@@ -1313,11 +1313,10 @@ async fn picture_bytes(request: Request) -> ApiResult<(HeaderMap, Vec<u8>)> {
     Ok((headers, bytes.to_vec()))
 }
 
-async fn add_image(Target(app, id): Target, RawQuery(query): RawQuery, request: Request) -> Reply {
+async fn add_image(Target(app, id): Target, uri: Uri, request: Request) -> Reply {
     guard_id(&app, &id).await?;
     let (headers, bytes) = picture_bytes(request).await?;
-    let name =
-        query_param(query.as_deref().unwrap_or(""), "name").unwrap_or_else(|| "picture".to_owned());
+    let name = uri.param("name").unwrap_or_else(|| "picture".to_owned());
     let image = upload(&app, &id, &headers, bytes, &name).await?;
     let (idea, _) = change_checked(&app, &id, &by(&app), move |idea| {
         crate::reject_if(idea.images.len() >= 8, "Eight pictures at most.")?;
@@ -1329,15 +1328,10 @@ async fn add_image(Target(app, id): Target, RawQuery(query): RawQuery, request: 
 }
 
 /// A picture attached to a chat message: stored as the idea's are, but not one of its eight.
-async fn add_chat_image(
-    Target(app, id): Target,
-    RawQuery(query): RawQuery,
-    request: Request,
-) -> Reply {
+async fn add_chat_image(Target(app, id): Target, uri: Uri, request: Request) -> Reply {
     guard_id(&app, &id).await?;
     let (headers, bytes) = picture_bytes(request).await?;
-    let name =
-        query_param(query.as_deref().unwrap_or(""), "name").unwrap_or_else(|| "picture".to_owned());
+    let name = uri.param("name").unwrap_or_else(|| "picture".to_owned());
     let image = upload(&app, &id, &headers, bytes, &name).await?;
     Ok(Json(json!({ "image": image })).into_response())
 }

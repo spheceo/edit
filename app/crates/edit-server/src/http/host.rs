@@ -395,11 +395,33 @@ fn cookie<'a>(header: Option<&'a str>, name: &str) -> Option<&'a str> {
     })
 }
 
+/// Read the first matching parameter from the request URI. Leave the
+/// remaining values (often file paths or long links) encoded and borrowed.
+pub(crate) trait QueryParams {
+    fn param(&self, name: &str) -> Option<String>;
+    fn finite_param(&self, name: &str) -> Option<f64> {
+        self.param(name)?
+            .parse()
+            .ok()
+            .filter(|value: &f64| value.is_finite())
+    }
+}
+impl QueryParams for axum::http::Uri {
+    fn param(&self, name: &str) -> Option<String> {
+        query_param(self.query()?, name)
+    }
+}
+
 /// One query parameter, percent-decoded.
 pub fn query_param(query: &str, name: &str) -> Option<String> {
     query.split('&').find_map(|pair| {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        (decode(key) == name).then(|| decode(value))
+        let matches = if key.contains(['%', '+']) {
+            decode(key) == name
+        } else {
+            key == name
+        };
+        matches.then(|| decode(value))
     })
 }
 
@@ -618,5 +640,16 @@ mod tests {
             query_param("a=1&token=ab%20c+d", "token").as_deref(),
             Some("ab c d")
         );
+        let uri: axum::http::Uri =
+            "/?first+name=one%2Btwo&%76=first&v=second&empty&bad=%FF&frame=inf&rev=0"
+                .parse()
+                .unwrap();
+        assert_eq!(uri.param("first name").as_deref(), Some("one+two"));
+        assert_eq!(uri.param("v").as_deref(), Some("first"));
+        assert_eq!(uri.param("bad").as_deref(), Some("�"));
+        assert_eq!(uri.param("empty").as_deref(), Some(""));
+        assert_eq!(uri.param("absent"), None);
+        assert_eq!(uri.finite_param("frame"), None);
+        assert_eq!(uri.finite_param("rev"), Some(0.0));
     }
 }

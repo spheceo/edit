@@ -12,12 +12,13 @@
 //!   GET  /api/memory/record          the memory record: now, peak, snapshot, isolation, estimates
 
 use crate::fields::{Fields as _, WriteFields as _};
+use crate::http::host::QueryParams as _;
 use crate::http::Reply;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Extension, Path, RawQuery, State};
-use axum::http::{header, StatusCode};
+use axum::extract::{Extension, Path, State};
+use axum::http::{header, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -25,7 +26,6 @@ use serde_json::{json, Value};
 
 use crate::config::current_build;
 use crate::http::error::not_found;
-use crate::http::host::query_param;
 use crate::routes::blocking;
 use crate::tunnel::ThroughDoor;
 use crate::window::Asking;
@@ -126,13 +126,12 @@ async fn access(State(app): State<Arc<App>>) -> Response {
     Json(json!({ "waiting": app.platform.access.waiting() })).into_response()
 }
 
-async fn window_next(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Response {
-    let query = query.unwrap_or_default();
+async fn window_next(State(app): State<Arc<App>>, uri: Uri) -> Response {
     let asking = Asking {
-        build: query_param(&query, "build").filter(|build| !build.is_empty()),
-        badge: query_param(&query, "badge").and_then(|badge| badge.parse().ok()),
-        icon: query_param(&query, "icon"),
-        show: query_param(&query, "show"),
+        build: uri.param("build").filter(|build| !build.is_empty()),
+        badge: uri.param("badge").and_then(|badge| badge.parse().ok()),
+        icon: uri.param("icon"),
+        show: uri.param("show"),
         busy: !app.exports.running().is_empty(),
     };
     // Answered at once when the server stops, so the stop doesn't wait out the poll.

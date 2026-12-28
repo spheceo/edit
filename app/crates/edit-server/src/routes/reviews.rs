@@ -19,12 +19,14 @@
 //! Share button, 1.5 s for an export already made); else `{started: true}` and it runs on, its job saying how.
 
 use crate::fields::Fields as _;
+use crate::http::host::QueryParams as _;
 use crate::http::{Reply, Target};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{RawQuery, Request, State};
+use axum::extract::{Request, State};
 use axum::http::StatusCode;
+use axum::http::Uri;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -32,7 +34,6 @@ use serde_json::{json, Map, Value};
 
 use crate::http::body::Body;
 use crate::http::error::{bad, bad_query, not_found, ApiResult};
-use crate::http::host::query_param;
 use crate::reviews::{self, Share, Sharing};
 use crate::App;
 
@@ -166,9 +167,8 @@ async fn fetch_export(Target(app, id): Target) -> Reply {
 
 /// An export's cloud copy, by its path (the key its record names) or its file name (where an export of that name
 /// goes): a signed link and its bytes, 404 while it isn't up.
-async fn export_in_cloud(Target(app, id): Target, RawQuery(query): RawQuery) -> Reply {
-    let query = query.unwrap_or_default();
-    let path = query_param(&query, "path");
+async fn export_in_cloud(Target(app, id): Target, uri: Uri) -> Reply {
+    let path = uri.param("path");
     let record = path.as_deref().and_then(|path| {
         app.exports
             .list(app.store.home(), &id)
@@ -178,7 +178,9 @@ async fn export_in_cloud(Target(app, id): Target, RawQuery(query): RawQuery) -> 
     });
     let given = match &path {
         Some(path) => path.clone(),
-        None => query_param(&query, "name").ok_or_else(|| bad_query("missing field `name`"))?,
+        None => uri
+            .param("name")
+            .ok_or_else(|| bad_query("missing field `name`"))?,
     };
     let name = std::path::Path::new(&given)
         .file_name()
@@ -295,14 +297,10 @@ async fn update_status(State(app): State<Arc<App>>) -> Response {
 
 /// Installs the newest release. Edit starts again on it once no agent turn or script build runs (#195), or at once
 /// with `?now=1` (or `{now: true}`).
-async fn update_install(
-    State(app): State<Arc<App>>,
-    RawQuery(query): RawQuery,
-    request: Request,
-) -> Reply {
-    let asked = query
-        .as_deref()
-        .and_then(|query| crate::http::host::query_param(query, "now"))
+async fn update_install(State(app): State<Arc<App>>, request: Request) -> Reply {
+    let asked = request
+        .uri()
+        .param("now")
         .is_some_and(|now| now == "1" || now == "true");
     let bytes = axum::body::to_bytes(request.into_body(), crate::http::body::BODY_LIMIT)
         .await

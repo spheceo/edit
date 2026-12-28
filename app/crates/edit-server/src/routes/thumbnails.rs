@@ -28,11 +28,12 @@
 //! Claude's tools are served at /mcp/thumbnails/<token> (mcp/scoped.rs), for the turns on this Mac only.
 
 use crate::fields::{Fields as _, ObjectField as _};
+use crate::http::host::QueryParams as _;
 use crate::http::{Reply, Target};
 use std::sync::Arc;
 
 use axum::extract::{Path, RawQuery, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -40,7 +41,6 @@ use serde_json::{json, Value};
 
 use crate::http::body::{bounded, read_json};
 use crate::http::error::{bad, bad_if, not_found, ApiError, ApiResult};
-use crate::http::host::query_param;
 use crate::ideas::{by, may_ideas, workspaces_of};
 use crate::team_docs::{now, Failure};
 use crate::thumbnails::design::{
@@ -272,16 +272,11 @@ async fn openart_state(State(app): State<Arc<App>>) -> Reply {
     Ok(Json(json!({ "credits": credits, "picture": picture })).into_response())
 }
 
-async fn add_asset(
-    State(app): State<Arc<App>>,
-    RawQuery(query): RawQuery,
-    request: Request,
-) -> Reply {
+async fn add_asset(State(app): State<Arc<App>>, request: Request) -> Reply {
     guard(&app)?;
-    let query = query.unwrap_or_default();
-    let name = clean_name(&query_param(&query, "name").unwrap_or_default(), "");
+    let name = clean_name(&request.uri().param("name").unwrap_or_default(), "");
     bad_if(name.is_empty(), "Name the overlay.")?;
-    let id = query_param(&query, "id").unwrap_or_else(|| {
+    let id = request.uri().param("id").unwrap_or_else(|| {
         crate::patterns::replaced(crate::re!(r"[^a-z0-9]+"), &name.to_lowercase(), "-")
             .trim_matches('-')
             .to_owned()
@@ -290,11 +285,14 @@ async fn add_asset(
     if !(4..=80).contains(&id.len()) || !id.chars().all(fair) {
         return Err(bad("An asset's id is 4 to 80 letters, digits, - or _."));
     }
-    let kind = query_param(&query, "kind").unwrap_or_else(|| "overlay".to_owned());
+    let kind = request
+        .uri()
+        .param("kind")
+        .unwrap_or_else(|| "overlay".to_owned());
     if kind != "overlay" && kind != "sticker" {
         return Err(bad("An asset is an overlay or a sticker."));
     }
-    let note = query_param(&query, "note").unwrap_or_default();
+    let note = request.uri().param("note").unwrap_or_default();
     let (bytes, content_type, extension) = picture_body(request).await?;
     if size::size_of(&bytes).is_none() {
         return Err(bad("That picture can't be read."));
@@ -558,7 +556,7 @@ async fn picture_body(request: Request) -> ApiResult<(Vec<u8>, String, &'static 
     Ok((bytes, kind, extension))
 }
 
-async fn add_image(Target(app, id): Target, RawQuery(query): RawQuery, request: Request) -> Reply {
+async fn add_image(Target(app, id): Target, uri: Uri, request: Request) -> Reply {
     guard_id(&app, &id).await?;
     let (bytes, kind, extension) = picture_body(request).await?;
     let (width, height) =
@@ -567,7 +565,7 @@ async fn add_image(Target(app, id): Target, RawQuery(query): RawQuery, request: 
     let key = assets::upload(&app, &id, bytes, &kind, extension)
         .await
         .map_err(ApiError::gateway)?;
-    let name = query_param(query.as_deref().unwrap_or(""), "name").unwrap_or_default();
+    let name = uri.param("name").unwrap_or_default();
     let image = ThumbImage::new(
         "upload",
         clean_name(&name, "picture"),

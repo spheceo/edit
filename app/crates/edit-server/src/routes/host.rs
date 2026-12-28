@@ -9,10 +9,12 @@
 //!   POST /api/host/jobs/cancel   {key} → {cancelled, ended, kept?}: the work stopped, not only its row crossed off
 
 use crate::fields::{Fields as _, ObjectField as _, WriteFields as _};
+use crate::http::host::QueryParams as _;
 use crate::http::Reply;
 use std::sync::Arc;
 
-use axum::extract::{RawQuery, State};
+use axum::extract::State;
+use axum::http::Uri;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -21,7 +23,6 @@ use serde_json::{json, Value};
 use crate::config::current_build;
 use crate::http::body::Body;
 use crate::http::error::bad;
-use crate::http::host::query_param;
 use crate::routes::{blocking, short_id};
 use crate::App;
 
@@ -213,12 +214,8 @@ async fn status(State(app): State<Arc<App>>) -> Reply {
     .await
 }
 
-async fn projects(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Reply {
-    let machines = query
-        .as_deref()
-        .and_then(|query| query_param(query, "machines"))
-        .as_deref()
-        == Some("1");
+async fn projects(State(app): State<Arc<App>>, uri: Uri) -> Reply {
+    let machines = uri.param("machines").as_deref() == Some("1");
     let worker = Arc::clone(&app);
     let mut rows = blocking(move || {
         let app = worker;

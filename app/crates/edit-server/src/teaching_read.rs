@@ -20,12 +20,14 @@
 //! the cloud is said to be on the machine that edits it. Nothing here opens a project, takes its lock or starts work.
 
 use crate::fields::{Fields as _, ObjectField as _, WriteFields as _};
+use crate::http::host::QueryParams as _;
 use crate::http::{Reply, Target};
 use edit_formats::JoinText as _;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use axum::extract::{RawQuery, Request};
+use axum::extract::Request;
+use axum::http::Uri;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -36,7 +38,6 @@ use serde_json::{json, Map, Value};
 use crate::agent_library::{self as library, Item};
 use crate::files::now_ms;
 use crate::http::error::{bad, bad_if, failed, not_found, ApiError, ApiResult};
-use crate::http::host::query_param;
 use crate::routes::short_id;
 use crate::teaching::{read_draft, Draft, TEACHING_TOOLS};
 use crate::{diag, App, ResultMessage};
@@ -1587,14 +1588,15 @@ pub fn lesson_name_of(text: &str) -> Result<String, String> {
 
 // ------------------------------------------------------------------------------------------------ routes
 
-async fn chat_route(Target(app, id): Target, RawQuery(query): RawQuery) -> Reply {
-    let query = query.unwrap_or_default();
+async fn chat_route(Target(app, id): Target, uri: Uri) -> Reply {
     let (project, from, saved, entries) = read_chat(&app, &id, false).await?;
-    let since = query_param(&query, "since")
+    let since = uri
+        .param("since")
         .and_then(|since| since.parse::<f64>().ok())
         .filter(|since| since.is_finite() && *since > 0.0)
         .map_or(0, |since| since as u64);
-    let views: HashSet<String> = query_param(&query, "view")
+    let views: HashSet<String> = uri
+        .param("view")
         .unwrap_or_else(|| "talk".to_owned())
         .split(',')
         .map(str::to_owned)
@@ -1632,10 +1634,9 @@ async fn chat_route(Target(app, id): Target, RawQuery(query): RawQuery) -> Reply
     Ok(Json(answer).into_response())
 }
 
-async fn lessons_route(Target(app, channel): Target, RawQuery(query): RawQuery) -> Reply {
+async fn lessons_route(Target(app, channel): Target, uri: Uri) -> Reply {
     let mut taught = taught_to(&app, &channel).await?;
-    let project = query_param(query.as_deref().unwrap_or(""), "project")
-        .filter(|project| !project.is_empty());
+    let project = uri.param("project").filter(|project| !project.is_empty());
     let draft = match project {
         None => Value::Null,
         Some(project) => {

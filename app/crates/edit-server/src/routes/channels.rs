@@ -30,12 +30,13 @@
 
 use crate::fields::number_text as js_number;
 use crate::fields::{Fields as _, ObjectField as _};
+use crate::http::host::QueryParams as _;
 use crate::http::uri::component as url_encode;
 use crate::http::{Reply, Target};
 use std::sync::Arc;
 
-use axum::extract::{RawQuery, Request, State};
-use axum::http::{header, HeaderName, HeaderValue};
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderName, HeaderValue, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -47,7 +48,6 @@ use crate::channels::{
 };
 use crate::http::body::{bounded, Body};
 use crate::http::error::{bad, bad_if, failed, not_found, ApiError, ApiResult};
-use crate::http::host::query_param;
 use crate::routes::blocking;
 use crate::{diag, App, ResultMessage};
 
@@ -108,10 +108,6 @@ fn ok(value: Value) -> Response {
     Json(value).into_response()
 }
 
-fn param(query: Option<&str>, name: &str) -> Option<String> {
-    query.and_then(|query| query_param(query, name))
-}
-
 async fn list(State(app): State<Arc<App>>) -> Reply {
     if !channels::enabled(&app) {
         return Ok(ok(
@@ -154,11 +150,8 @@ async fn voices(State(app): State<Arc<App>>) -> Reply {
     })))
 }
 
-async fn board(State(app): State<Arc<App>>, RawQuery(raw): RawQuery, _: Teacher) -> Reply {
-    let link = param(raw.as_deref(), "url")
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
+async fn board(State(app): State<Arc<App>>, uri: Uri, _: Teacher) -> Reply {
+    let link = uri.param("url").unwrap_or_default().trim().to_owned();
     bad_if(link.is_empty(), "url: a link to the Trello board.")?;
     let mut route = reqwest::Url::parse("http://relay/v1/ideas/trello/board")
         .map_err(|error| bad(error.to_string()))?;
@@ -175,9 +168,9 @@ async fn board(State(app): State<Arc<App>>, RawQuery(raw): RawQuery, _: Teacher)
     })))
 }
 
-async fn resolve(State(app): State<Arc<App>>, RawQuery(raw): RawQuery) -> Reply {
+async fn resolve(State(app): State<Arc<App>>, uri: Uri) -> Reply {
     need_cloud(&app)?;
-    let url = param(raw.as_deref(), "url").unwrap_or_default();
+    let url = uri.param("url").unwrap_or_default();
     Ok(ok(
         json!({ "channel": channels::resolve(&app, &url).await? }),
     ))
@@ -239,7 +232,7 @@ async fn link(Target(app, key): Target, _: Teacher, body: Body) -> Reply {
     Ok(ok(json!({ "channel": channel })))
 }
 
-async fn videos(Target(app, key): Target, RawQuery(raw): RawQuery) -> Reply {
+async fn videos(Target(app, key): Target, uri: Uri) -> Reply {
     need_cloud(&app)?;
     let Some(channel) = channels::get(&app, &key).await? else {
         return Err(not_found(format!("no channel {key}")));
@@ -255,7 +248,7 @@ async fn videos(Target(app, key): Target, RawQuery(raw): RawQuery) -> Reply {
         };
         return Err(bad(why));
     };
-    let order = if param(raw.as_deref(), "order").as_deref() == Some("recent") {
+    let order = if uri.param("order").as_deref() == Some("recent") {
         "recent"
     } else {
         "top"
@@ -624,8 +617,8 @@ async fn move_into_group(Target(app, _key): Target, _: Teacher, body: Body) -> R
 
 // ── Watermarks ──
 
-async fn watermarks(State(app): State<Arc<App>>, RawQuery(raw): RawQuery) -> Reply {
-    let id = param(raw.as_deref(), "project").filter(|id| !id.is_empty());
+async fn watermarks(State(app): State<Arc<App>>, uri: Uri) -> Reply {
+    let id = uri.param("project").filter(|id| !id.is_empty());
     let channel = match id {
         Some(id) => super::read_project(&app, &id)
             .await?
@@ -681,9 +674,9 @@ async fn upload_watermark(Target(app, key): Target, _: Teacher, request: Request
 }
 
 /// The preview's options from its query: numbers checked, `motion` true or false.
-fn preview_ask(raw: Option<&str>) -> ApiResult<PreviewAsk> {
+fn preview_ask(uri: &Uri) -> ApiResult<PreviewAsk> {
     let number = |name: &str| -> ApiResult<Option<f64>> {
-        match param(raw, name).filter(|value| !value.is_empty()) {
+        match uri.param(name).filter(|value| !value.is_empty()) {
             None => Ok(None),
             Some(value) => value
                 .trim()
@@ -694,7 +687,7 @@ fn preview_ask(raw: Option<&str>) -> ApiResult<PreviewAsk> {
                 .ok_or_else(|| bad(format!("{name} must be a number"))),
         }
     };
-    let motion = match param(raw, "motion").as_deref() {
+    let motion = match uri.param("motion").as_deref() {
         None | Some("") => None,
         Some("true" | "1") => Some(true),
         Some("false" | "0") => Some(false),
@@ -706,7 +699,7 @@ fn preview_ask(raw: Option<&str>) -> ApiResult<PreviewAsk> {
         size: number("size")?,
         speed: number("speed")?,
         motion,
-        project: param(raw, "project").filter(|id| !id.is_empty()),
+        project: uri.param("project").filter(|id| !id.is_empty()),
         time: number("time")?,
         frame: number("frame")?,
         max_side: number("max_size")?,
@@ -742,26 +735,22 @@ fn preview_response(preview: channel_marks::Preview) -> Response {
     response
 }
 
-async fn preview_saved(Target(app, key): Target, RawQuery(raw): RawQuery) -> Reply {
+async fn preview_saved(Target(app, key): Target, uri: Uri) -> Reply {
     let channel = channels::read(&app, &key).await?;
-    let ask = preview_ask(raw.as_deref())?;
+    let ask = preview_ask(&uri)?;
     Ok(preview_response(
         channel_marks::preview(&app, &channel, ask).await?,
     ))
 }
 
-async fn preview_given(
-    Target(app, key): Target,
-    RawQuery(raw): RawQuery,
-    request: Request,
-) -> Reply {
+async fn preview_given(Target(app, key): Target, uri: Uri, request: Request) -> Reply {
     let channel = channels::read(&app, &key).await?;
     let bytes = bounded(request, channel_marks::UPLOAD_LIMIT)
         .await?
         .to_vec();
     let ask = PreviewAsk {
         bytes: Some(bytes),
-        ..preview_ask(raw.as_deref())?
+        ..preview_ask(&uri)?
     };
     Ok(preview_response(
         channel_marks::preview(&app, &channel, ask).await?,

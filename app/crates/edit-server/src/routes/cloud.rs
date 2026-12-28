@@ -24,12 +24,13 @@
 //!   POST /api/projects/{id}/footage/evict     its footage here let go
 
 use crate::fields::{Fields as _, WriteFields as _};
+use crate::http::host::QueryParams as _;
 use crate::http::{Reply, Target};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use axum::extract::{RawQuery, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -38,7 +39,6 @@ use serde_json::{json, Map, Value};
 use crate::cloud_projects::{self, Refused};
 use crate::http::body::Body;
 use crate::http::error::{bad, bad_if, not_found, ApiError, ApiResult};
-use crate::http::host::query_param;
 use crate::routes::blocking;
 use crate::{archive, cloud_media, footage_map, App};
 
@@ -164,14 +164,11 @@ async fn take(Target(app, id): Target) -> Reply {
 /// `GET /api/cloud/preview?key=…`: FFmpeg seeks by reopening the loopback input, so each answer closes its connection.
 async fn preview(
     State(app): State<Arc<App>>,
-    RawQuery(query): RawQuery,
+    uri: Uri,
     method: Method,
     headers: HeaderMap,
 ) -> Reply {
-    let key = query
-        .as_deref()
-        .and_then(|query| query_param(query, "key"))
-        .unwrap_or_default();
+    let key = uri.param("key").unwrap_or_default();
     bad_if(!crate::cloud::valid_key(&key), "invalid cloud preview key")?;
     if !cloud_media::previewable(&key) {
         if key.starts_with("edit/exports/") || key.starts_with("edit/reviews/") {
@@ -194,10 +191,10 @@ async fn preview(
 
 async fn reader(
     Target(app, (id, _name)): Target<(String, String)>,
-    RawQuery(query): RawQuery,
+    uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    let value = |field| query_param(query.as_deref()?, field)?.parse::<f64>().ok();
+    let value = |field| uri.param(field)?.parse::<f64>().ok();
     cloud_media::answer_window(&app, &id, &headers, value("from").zip(value("to"))).await
 }
 
@@ -397,12 +394,8 @@ async fn footage_held(State(app): State<Arc<App>>) -> Response {
     json_of(footage_map::footage_held(&app).await)
 }
 
-async fn footage_idle(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Reply {
-    let fresh = query
-        .as_deref()
-        .and_then(|query| query_param(query, "fresh"))
-        .as_deref()
-        == Some("1");
+async fn footage_idle(State(app): State<Arc<App>>, uri: Uri) -> Reply {
+    let fresh = uri.param("fresh").as_deref() == Some("1");
     footage_map::idle_report(&app, fresh)
         .await
         .map(json_of)
@@ -428,12 +421,8 @@ async fn footage_where(Target(app, id): Target) -> Response {
     }))
 }
 
-async fn footage_pull(Target(app, id): Target, RawQuery(query): RawQuery) -> Reply {
-    let force = query
-        .as_deref()
-        .and_then(|query| query_param(query, "force"))
-        .as_deref()
-        == Some("1");
+async fn footage_pull(Target(app, id): Target, uri: Uri) -> Reply {
+    let force = uri.param("force").as_deref() == Some("1");
     let here = {
         let (app, id) = (Arc::clone(&app), id.clone());
         blocking(move || app.store.get(&id).is_some()).await?

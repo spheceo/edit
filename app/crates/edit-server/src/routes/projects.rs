@@ -15,11 +15,12 @@
 //!   DELETE /api/projects/{id}                 {ok: true}
 //!   GET    /api/projects/{id}/frame/{frame}   PNG (`?max=` longest side, `?v=` cacheable)
 
+use crate::http::host::QueryParams as _;
 use crate::http::{Reply, Target};
 use std::sync::Arc;
 
-use axum::extract::{RawQuery, Request, State};
-use axum::http::{header, StatusCode};
+use axum::extract::{Request, State};
+use axum::http::{header, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -29,7 +30,6 @@ use serde_json::{json, Value};
 use crate::changes::{Undo, REDO_ORIGIN, UNDO_CHOSEN_ORIGIN, UNDO_ORIGIN};
 use crate::http::body::{bad_shape, kind_of, Body};
 use crate::http::error::{bad, bad_query, failed, not_found, ApiError, ApiResult};
-use crate::http::host::query_param;
 use crate::routes::{blocking, live_json, live_or_404, raw_json};
 use crate::store::UpdateError;
 use crate::App;
@@ -294,8 +294,8 @@ async fn remove(Target(app, id): Target) -> Reply {
 }
 
 /// A `u32` query value, refused as axum's `Query` refused it.
-fn u32_query(query: Option<&str>, name: &str) -> ApiResult<Option<u32>> {
-    let Some(value) = query.and_then(|query| query_param(query, name)) else {
+fn u32_query(query: &Uri, name: &str) -> ApiResult<Option<u32>> {
+    let Some(value) = query.param(name) else {
         return Ok(None);
     };
     value
@@ -304,10 +304,7 @@ fn u32_query(query: Option<&str>, name: &str) -> ApiResult<Option<u32>> {
         .map_err(|error| bad_query(&error.to_string()))
 }
 
-async fn frame(
-    Target(app, (id, frame)): Target<(String, String)>,
-    RawQuery(query): RawQuery,
-) -> Reply {
+async fn frame(Target(app, (id, frame)): Target<(String, String)>, uri: Uri) -> Reply {
     let text = frame.trim_end_matches(".png");
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -318,10 +315,8 @@ async fn frame(
         .unwrap_or(text)
         .parse::<i64>()
         .map_err(|_| bad("frame must be a number"))?;
-    let max = u32_query(query.as_deref(), "max")?;
-    let keep = query
-        .as_deref()
-        .is_some_and(|query| query_param(query, "v").is_some());
+    let max = u32_query(&uri, "max")?;
+    let keep = uri.param("v").is_some();
     let live = crate::routes::load_or_404(&app, &id).await?;
     // A coded effect whose render isn't of its code yet is drawn live from its code (effects/live.rs).
     let (images, drawn_live) =

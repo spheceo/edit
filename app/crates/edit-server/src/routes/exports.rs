@@ -24,13 +24,14 @@
 //! Only listed exports may redirect to their own signed cloud copy.
 
 use crate::fields::{Fields as _, WriteFields as _};
+use crate::http::host::QueryParams as _;
 use crate::http::{Reply, Target};
 use std::collections::HashSet;
 use std::path::{Path as FilePath, PathBuf};
 use std::sync::Arc;
 
-use axum::extract::{RawQuery, Request, State};
-use axum::http::{header, HeaderValue, Method};
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderValue, Method, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -42,7 +43,6 @@ use crate::exports::{self, Extra};
 use crate::files::{expand_home, is_file, now_ms, write_compact_json};
 use crate::http::body::{bad_shape, kind_of, Body};
 use crate::http::error::{bad, bad_if, bad_query, not_found, ApiError, ApiResult};
-use crate::http::host::query_param;
 use crate::ranges::{self, Mode};
 use crate::routes::{blocking, load_or_404};
 use crate::App;
@@ -209,9 +209,9 @@ async fn project_exports(Target(app, id): Target) -> Reply {
     Ok(Json(Value::Array(rows)).into_response())
 }
 
-fn required_query(query: Option<&str>, name: &str) -> ApiResult<String> {
+fn required_query(query: &Uri, name: &str) -> ApiResult<String> {
     query
-        .and_then(|query| query_param(query, name))
+        .param(name)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| bad_query(&format!("missing field `{name}`")))
 }
@@ -277,12 +277,8 @@ async fn file_response(
     Ok(response)
 }
 
-async fn project_export_file(
-    Target(app, id): Target,
-    RawQuery(query): RawQuery,
-    request: Request,
-) -> Reply {
-    let path = required_query(query.as_deref(), "path")?;
+async fn project_export_file(Target(app, id): Target, request: Request) -> Reply {
+    let path = required_query(request.uri(), "path")?;
     let listed = {
         let app = Arc::clone(&app);
         let path = path.clone();
@@ -436,12 +432,8 @@ async fn set_export_folder(State(app): State<Arc<App>>, body: Body) -> Reply {
 }
 
 /// A finished export, downloaded to the device the editor is open on: one of this session's, or any project lists.
-async fn exported_file(
-    State(app): State<Arc<App>>,
-    RawQuery(query): RawQuery,
-    request: Request,
-) -> Reply {
-    let path = required_query(query.as_deref(), "path")?;
+async fn exported_file(State(app): State<Arc<App>>, request: Request) -> Reply {
+    let path = required_query(request.uri(), "path")?;
     let (known, archive) = {
         let app = Arc::clone(&app);
         let path = path.clone();

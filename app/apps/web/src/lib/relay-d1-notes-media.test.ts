@@ -83,6 +83,24 @@ const valueOf = async (ctx: PortCtx, kind: string, path: string, args: Record<st
 };
 
 describe("D1's ports, as Convex runs them", () => {
+  it("rejects extra fields in callers and arguments before a note can be written", async () => {
+    const d1 = await fresh();
+    try {
+      const ctx = ctxOn(d1.db);
+      const note = { projectId: "p-invalid", text: "Cut here", frame: 1, fps: 30, caller: EDITOR };
+      for (const extra of [{ toString: true }, { caller: { ...EDITOR, constructor: {} } }, { token: "unused" }, { caller: { ...EDITOR, perms: [true] } }]) {
+        const args = { ...note, ...extra };
+        expect(await call(ctx, "mutation", "edit:addNote", args)).toEqual({
+          status: "error",
+          errorMessage: `ArgumentValidationError: Value does not match validator: ${JSON.stringify(Object.keys(args).sort())}`,
+        });
+      }
+      expect(await valueOf(ctx, "query", "edit:listNotes", { projectId: note.projectId, caller: EDITOR })).toEqual([]);
+    } finally {
+      await d1.dispose();
+    }
+  }, 60_000);
+
   it("protects references on later review pages and beyond the old 8,000 library row limit", async () => {
     const d1 = await fresh();
     try {

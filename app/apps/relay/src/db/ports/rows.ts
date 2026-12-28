@@ -1,6 +1,6 @@
 import { stringify } from "../cjson";
 import type { D1, D1Statement } from "../d1";
-import { ArgsError } from "../port-kit";
+import { checkArgs, type Shape } from "../validate";
 import { columnsOf, insertOf, lineOf, rowOf, tableOf } from "../rows";
 
 /**
@@ -23,60 +23,10 @@ import { columnsOf, insertOf, lineOf, rowOf, tableOf } from "../rows";
  *   Convex would (a retry may then refuse, as Convex's retry would).
  */
 
-// ---------------------------------------------------------------- arguments
-
-export type Validator = { optional?: true; check(value: unknown): boolean };
-
-const of = (check: (value: unknown) => boolean): Validator => ({ check });
-const plain = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
-
-/** Convex's `v`, as far as these functions use it. */
-export const v = {
-  string: () => of((value) => typeof value === "string"),
-  number: () => of((value) => typeof value === "number"),
-  boolean: () => of((value) => typeof value === "boolean"),
-  null: () => of((value) => value === null),
-  literal: (literal: string | number | boolean) => of((value) => value === literal),
-  union: (...members: Validator[]) => of((value) => members.some((member) => member.check(value))),
-  array: (item: Validator) => of((value) => Array.isArray(value) && value.every((one) => item.check(one))),
-  object: (fields: Record<string, Validator>) => of((value) => plain(value) && fits(value, fields)),
-  optional: (inner: Validator): Validator => ({ optional: true, check: inner.check }),
-};
-
-function fits(value: Record<string, unknown>, fields: Record<string, Validator>): boolean {
-  for (const key of Object.keys(value)) if (value[key] !== undefined && fields[key] === undefined) return false;
-  for (const [key, field] of Object.entries(fields)) {
-    const given = value[key];
-    if (given === undefined ? field.optional !== true : !field.check(given)) return false;
-  }
-  return true;
+/** These ports include the submitted field names in their validation errors. */
+export function validate<S extends Shape>(args: Record<string, unknown>, fields: S) {
+  return checkArgs(args, fields, () => `Value does not match validator: ${JSON.stringify(Object.keys(args))}`);
 }
-
-/** Convex's `callerArg` (access.ts): who the relay verified, when it says. */
-export const callerArg = v.optional(v.object({ sub: v.string(), admin: v.boolean(), perms: v.array(v.string()) }));
-
-/** Convex's `creatorFields` (creator.ts): the signed-in person the relay stamps a row with. */
-export const creatorFields = v.object({ sub: v.string(), name: v.string(), email: v.optional(v.string()), picture: v.optional(v.string()) });
-
-/** The arguments, checked against the function's validator (Convex's `token` aside: the relay adds it, a port never sees it). */
-export function validate(args: Record<string, unknown>, fields: Record<string, Validator>): void {
-  if (!fits(args, fields)) throw new ArgsError(`Value does not match validator: ${JSON.stringify(Object.keys(args))}`);
-}
-
-// ---------------------------------------------------------------- creators (convex/creator.ts)
-
-export type Creator = { sub: string; name: string; email?: string; picture?: string };
-
-/** A creator as stored: each part within reason, absent parts left out. */
-export const keptCreator = (actor: Creator): Creator => ({
-  sub: actor.sub.slice(0, 200),
-  name: actor.name.slice(0, 200),
-  ...(actor.email ? { email: actor.email.slice(0, 254) } : {}),
-  ...(actor.picture ? { picture: actor.picture.slice(0, 2000) } : {}),
-});
-
-/** A creator as every client's list may see it: no email. */
-export const shownCreator = (creator: Creator | undefined | null) => (creator ? { sub: creator.sub, name: creator.name, picture: creator.picture ?? null } : null);
 
 // ---------------------------------------------------------------- rows as documents
 

@@ -1,6 +1,9 @@
 import type { D1 } from "./d1";
 import { decode, encode } from "./ids";
 import { docOf } from "./rows";
+import { ArgsError, type Caller } from "./validate";
+
+export { ArgsError };
 
 /**
  * What a port (ports.ts) is made of: its context, its typed refusals, and the
@@ -94,7 +97,7 @@ export type Effect = { name: string; args: Record<string, unknown> };
 export type Port = { kind: "query" | "mutation" | "action"; internal?: boolean; run(ctx: PortCtx, args: Record<string, unknown>): Promise<unknown> };
 
 /** The person the relay verified, as Convex's `callerArg` (access.ts). */
-export type PortCaller = { sub: string; admin: boolean; perms: string[] };
+export type PortCaller = NonNullable<Caller>;
 
 /**
  * A port's typed refusal: Convex's `ConvexError` with its `data` (`{code,
@@ -112,9 +115,6 @@ export class PortError<D extends Refusal | string = Refusal> extends Error {
 
 /** Convex's `fail(code, message, extra)` in edit.ts. */
 export const fail = (code: string, message: string, extra: Record<string, string | number | null> = {}) => new PortError({ code, message, ...extra });
-
-/** Arguments that don't fit the function's validator: Convex's ArgumentValidationError (no `errorData`). */
-export class ArgsError extends Error {}
 
 /** Checks an argument's type as Convex's validator would (`optional`: may be absent). */
 export function arg(args: Record<string, unknown>, name: string, type: "string"): string;
@@ -188,41 +188,6 @@ export async function newRowId(ctx: PortCtx, table: string): Promise<string> {
 export async function normalizeId(ctx: PortCtx, table: string, id: string): Promise<string | null> {
   const decoded = decode(id);
   return decoded !== null && decoded.table === (await tableNumber(ctx, table)) ? id : null;
-}
-
-/**
- * A Convex argument validator (`v.string()`, `v.object({…})`…), as the
- * function's `args` declares it: `checkArgs` refuses what Convex refuses
- * before the handler runs (a missing field, a wrong type, a field it doesn't
- * take), with an `ArgsError`, so a port answers bad arguments as Convex does
- * whatever its handler would have said. `token` is the relay's to Convex and
- * never reaches a port, so a port's shape leaves it out.
- */
-export type Validator = { optional: boolean; ok(value: unknown): boolean };
-
-const plain = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
-const fits = (given: Record<string, unknown>, shape: Record<string, Validator>) =>
-  Object.keys(given).every((key) => given[key] === undefined || Object.hasOwn(shape, key)) &&
-  Object.entries(shape).every(([key, check]) => (given[key] === undefined ? check.optional : check.ok(given[key])));
-const required = (ok: (value: unknown) => boolean): Validator => ({ optional: false, ok });
-
-export const v = {
-  string: required((value) => typeof value === "string"),
-  number: required((value) => typeof value === "number"),
-  boolean: required((value) => typeof value === "boolean"),
-  any: required(() => true),
-  literal: (...values: string[]) => required((value) => typeof value === "string" && values.includes(value)),
-  array: (item: Validator) => required((value) => Array.isArray(value) && value.every((one) => one !== undefined && item.ok(one))),
-  object: (shape: Record<string, Validator>) => required((value) => plain(value) && fits(value, shape)),
-  optional: (inner: Validator): Validator => ({ optional: true, ok: inner.ok }),
-};
-
-/** Convex's `callerArg` (access.ts): who the relay verified, or absent. */
-export const CALLER = v.optional(v.object({ sub: v.string, admin: v.boolean, perms: v.array(v.string) }));
-
-/** Refuses arguments that don't fit `shape`, as Convex's validator does before its handler runs. */
-export function checkArgs(args: Record<string, unknown>, shape: Record<string, Validator>): void {
-  if (!fits(args, shape)) throw new ArgsError("Value does not match validator.");
 }
 
 /** A write that found its row changed under it (Convex would have retried the whole mutation): `retried` runs it again. */

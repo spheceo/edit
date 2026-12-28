@@ -8,7 +8,7 @@ import { FARM, kicked, unkicked } from "./farm";
 import { Deferred, Refusal, type Denial, type MachinePort, type MachinesCtx, type Who } from "./kit";
 import { migrateMachines, type MachinesSql } from "./sql";
 import { SUPPORT } from "./support";
-import { checkArgs } from "./values";
+import { checkArgs } from "../validate";
 
 /**
  * The farm and remote support on the Machines object's own SQLite (D1_REWRITE.md, "One `Machines` Durable Object per
@@ -154,7 +154,7 @@ export class MachinesStore {
       const port = Object.hasOwn(PORTS[area] ?? {}, name) ? PORTS[area][name] : undefined;
       if (port === undefined || port.kind !== kind) return { status: "error", errorMessage: `Could not find public function for '${area === "farm" ? "editFarm" : "editSupport"}:${name}'.` };
       try {
-        checkArgs(port.args, args);
+        checkArgs(args, port.args);
         if (kind === "query") return { status: "success", value: port.run(this.ctx(), who, args) ?? null };
         return { status: "success", value: (await this.mutate(port, who, args)) ?? null };
       } catch (error) {
@@ -337,7 +337,7 @@ export class MachinesStore {
     if (port === undefined || port.kind !== "query") return this.fail(listener, `Could not find public function for '${listener.name}'.`);
     let value: unknown;
     try {
-      checkArgs(port.args, listener.args);
+      checkArgs(listener.args, port.args);
       const run = this.db.tracked(() => port.run(this.ctx(), listener.who(), listener.args));
       listener.reads = run.reads;
       value = run.value ?? null;

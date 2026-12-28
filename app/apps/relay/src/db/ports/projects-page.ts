@@ -1,6 +1,7 @@
 import type { D1Statement } from "../d1";
 import { fail, newRowId, type Port, type PortCtx } from "../port-kit";
-import { docOf, docsOf, guard, insertDoc, retried, setOf, v, validate, versionSql, type Doc } from "./rows";
+import { v } from "../validate";
+import { docOf, docsOf, guard, insertDoc, retried, setOf, validate, versionSql, type Doc } from "./rows";
 import { SCRIPT_APP, SCRIPTS_TABLE } from "../../script_names";
 
 /**

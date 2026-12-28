@@ -3,7 +3,8 @@ import { stringify } from "../cjson";
 import type { Port, PortCtx } from "../port-kit";
 import { queueCleanup } from "./cleanup";
 import { CLEANUP_KIND, DAY, INACTIVE_DAYS, baseOf, clearedIds, clearedMedia, due, dueForKeptSource, footageOf, identities, isMasterKey, keptSourcePrefix, lastActive, plan, refetchable, registrySources, rotated, type RegistryRow, type SweepProject, type SweepScript, type Unit } from "./footage-plan";
-import { docsOf, guard, isStale, retried, v, validate, type Doc } from "./rows";
+import { v } from "../validate";
+import { docsOf, guard, isStale, retried, validate, type Doc } from "./rows";
 import { activityColumns, activityOf, activityValues, idleOwners, referenceStamp, sameActivity, sameReferences } from "./activity";
 import { SCRIPT_LOCK_PREFIX, SCRIPTS_TABLE } from "../../script_names";
 

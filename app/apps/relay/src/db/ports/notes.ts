@@ -1,7 +1,9 @@
 import { needProject } from "../access";
 import { decode } from "../ids";
 import { callerOf, fail, newRowId, type Port, type PortCtx } from "../port-kit";
-import { callerArg, creatorFields, docOf, docsOf, guard, insertDoc, keptCreator, retried, setOf, shownCreator, v, validate, type Creator, type Doc } from "./rows";
+import { creatorFields, keptCreator, shownCreator, type Creator } from "../creator";
+import { callerArg, v } from "../validate";
+import { docOf, docsOf, guard, insertDoc, retried, setOf, validate, type Doc } from "./rows";
 
 /**
  * An edit's notes on D1 (convex/edit.ts, "Notes"): `edit:listNotes`,
@@ -230,7 +232,7 @@ const resolveNote: Port = {
     validate(args, {
       projectId: v.string(),
       id: v.string(),
-      status: v.union(v.literal("done"), v.literal("left"), v.literal("queued")),
+      status: v.literal("done", "left", "queued"),
       summary: v.optional(v.string()),
       clips: v.optional(v.array(v.string())),
       ranges: v.optional(v.array(v.array(v.number()))),

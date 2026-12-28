@@ -2,7 +2,8 @@ import { forbidden, NO_FOOTAGE, usesFootage } from "../access";
 import type { D1, D1Statement } from "../d1";
 import { callerOf, fail, newRowId, type Port } from "../port-kit";
 import { CLEANUP_KIND, SWEEP_KIND, targetsOf } from "./footage-plan";
-import { callerArg, docOf, docsOf, guard, insertDoc, retried, rowVersionSql, setOf, v, validate, type Doc } from "./rows";
+import { callerArg, v } from "../validate";
+import { docOf, docsOf, guard, insertDoc, retried, rowVersionSql, setOf, validate, type Doc } from "./rows";
 
 /**
  * Edit's footage registry on D1 (convex/edit.ts, "media"): `edit:getMedia`,

@@ -1,5 +1,5 @@
 import { admin, person, Refusal, validId, type MachinePort, type MachinesCtx } from "./kit";
-import { v } from "./values";
+import { v } from "../validate";
 
 /**
  * Edit's remote support in the Machines object (D1_REWRITE.md, step 3, `Machines`): every function of accounts'
@@ -91,7 +91,7 @@ const claimed: MachinePort = {
   },
 };
 
-const kind = v.union(v.literal("update"), v.literal("diagnostics"), v.literal("resume"), v.literal("run"));
+const kind = v.literal("update", "diagnostics", "resume", "run");
 /** A run's request: at most this long (its answer goes to R2, not here). */
 const PAYLOAD_MAX = 64_000;
 
@@ -131,7 +131,7 @@ const requestUpdate: MachinePort = {
 /** Diagnostics or a resume, for the next ten minutes (the device must be on). */
 const requestAction: MachinePort = {
   kind: "mutation",
-  args: { deviceId: v.string(), commandId: v.string(), kind: v.union(v.literal("diagnostics"), v.literal("resume")), projectId: v.optional(v.string()) },
+  args: { deviceId: v.string(), commandId: v.string(), kind: v.literal("diagnostics", "resume"), projectId: v.optional(v.string()) },
   run(ctx, caller, args) {
     const who = admin(caller);
     const a = args as { deviceId: string; commandId: string; kind: string; projectId?: string };
@@ -204,7 +204,7 @@ const claim: MachinePort = {
 
 const finish: MachinePort = {
   kind: "mutation",
-  args: { deviceId: v.string(), commandId: v.string(), state: v.union(v.literal("complete"), v.literal("failed")), detail: v.string(), build: v.string() },
+  args: { deviceId: v.string(), commandId: v.string(), state: v.literal("complete", "failed"), detail: v.string(), build: v.string() },
   run(ctx, caller, args) {
     const who = person(caller);
     const a = args as { deviceId: string; commandId: string; state: string; detail: string; build: string };

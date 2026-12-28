@@ -1,5 +1,3 @@
-import { ArgsError } from "./port-kit";
-
 /**
  * Convex's argument validators (`v` in convex/values) for the D1 ports, so a
  * port refuses exactly the arguments its Convex function refused, before
@@ -11,6 +9,9 @@ import { ArgsError } from "./port-kit";
  * `token` is never a port's argument: on Convex it's the relay's service token,
  * which a port has no use for, so `parse` leaves it out before checking.
  */
+
+/** Arguments that don't fit the function's validator: Convex's ArgumentValidationError (no `errorData`). */
+export class ArgsError extends Error {}
 
 export type Validator<T = unknown> = { check(value: unknown, path: string): asserts value is T; optional?: true };
 export type Shape = Record<string, Validator>;
@@ -72,6 +73,17 @@ function checkObject(shape: Record<string, Validator>, value: unknown, path: str
   for (const [name, field] of Object.entries(value)) if (field !== undefined && !Object.hasOwn(shape, name)) refuse(`${path}.${name}`, "an extra field");
 }
 
+/** Strict ports get no service token. Keep their public errors independent of the failing field. */
+export function checkArgs<S extends Shape>(args: Record<string, unknown>, shape: S, errorMessage?: () => string): Parsed<S> {
+  try {
+    checkObject(shape, args, "");
+  } catch (error) {
+    if (!(error instanceof ArgsError)) throw error;
+    throw new ArgsError(errorMessage?.() ?? "Value does not match validator.");
+  }
+  return args as Parsed<S>;
+}
+
 /** A port's arguments checked against its validators (Convex's `args`), the relay's `token` left out. */
 export function parse<T = Record<string, unknown>>(shape: Record<string, Validator>, args: Record<string, unknown>): T {
   const { token: _token, ...rest } = args;
@@ -92,18 +104,3 @@ export function validate<T = Record<string, unknown>>(args: Record<string, unkno
 /** Who's asking (access.ts `callerArg`): optional. */
 export const callerArg = v.optional(v.object({ sub: v.string(), admin: v.boolean(), perms: v.array(v.string()) }));
 export type Caller = Decoded<typeof callerArg>;
-
-/** Who did it, as kept on a row (creator.ts `creatorFields`). */
-export const creatorFields = v.object({ sub: v.string(), name: v.string(), email: v.optional(v.string()), picture: v.optional(v.string()) });
-export type Creator = Decoded<typeof creatorFields>;
-
-/** creator.ts `keptCreator`: each part within reason, absent parts left out. */
-export const keptCreator = (actor: Creator): Creator => ({
-  sub: actor.sub.slice(0, 200),
-  name: actor.name.slice(0, 200),
-  ...(actor.email ? { email: actor.email.slice(0, 254) } : {}),
-  ...(actor.picture ? { picture: actor.picture.slice(0, 2000) } : {}),
-});
-
-/** creator.ts `shownCreator`: no email. */
-export const shownCreator = (creator: Creator | undefined) => (creator ? { sub: creator.sub, name: creator.name, picture: creator.picture ?? null } : null);

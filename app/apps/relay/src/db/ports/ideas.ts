@@ -1,6 +1,7 @@
 import { forbidden, mayIdeaOf, needIdeas, NOT_THIS_WORKSPACE, THUMBNAIL_UNAVAILABLE, WORKSPACES } from "../access";
-import { CREATOR, keptCreator, shownCreator, type Creator } from "../creator";
-import { AGAIN, CALLER, callerOf, changed, checkArgs, docsOf, fail, newRowId, retried, uniqueBy, v, type Doc, type Port } from "../port-kit";
+import { creatorFields, keptCreator, shownCreator, type Creator } from "../creator";
+import { AGAIN, callerOf, changed, docsOf, fail, newRowId, retried, uniqueBy, type Doc, type Port } from "../port-kit";
+import { callerArg, checkArgs, v } from "../validate";
 import { insertUnlessOf, patchOf } from "../rows";
 
 /**
@@ -10,7 +11,7 @@ import { insertUnlessOf, patchOf } from "../rows";
  * (`thumbnails:listAssets|putAsset|removeAsset`), each with Convex's
  * arguments, answers and refusals, in Convex's order:
  *
- * - the arguments as Convex's validators check them (port-kit.ts `checkArgs`),
+ * - the arguments as Convex's validators check them (validate.ts `checkArgs`),
  *   then who's asking (`needIdeas`), then the ids, `by`, the workspace and the
  *   sizes, then the row, whose workspace or channel the caller must hold
  *   (access.ts `mayIdeaOf`), then deleted (`missing`), then the rev
@@ -72,7 +73,7 @@ const rowOf = (kind: Kind, doc: Doc) => ({
 const list = (kind: Kind): Port => ({
   kind: "query",
   async run(ctx, args) {
-    checkArgs(args, { caller: CALLER, withCoverage: v.optional(v.boolean) });
+    checkArgs(args, { caller: callerArg, withCoverage: v.optional(v.boolean()) });
     const caller = callerOf(args);
     needIdeas(caller);
     const docs = await docsOf(ctx, kind.table, `SELECT "_id", "_creationTime", "${kind.id}", "workspace", "rev", "summary", "updatedAt", "updatedBy", "deletedAt", "createdBy" FROM "${kind.table}" ORDER BY "updatedAt" DESC, "_creationTime" DESC, "_id" DESC LIMIT ?`, LIST_LIMIT);
@@ -86,7 +87,7 @@ const list = (kind: Kind): Port => ({
 const get = (kind: Kind): Port => ({
   kind: "query",
   async run(ctx, args) {
-    checkArgs(args, { [kind.id]: v.string, caller: CALLER });
+    checkArgs(args, { [kind.id]: v.string(), caller: callerArg });
     const caller = callerOf(args);
     needIdeas(caller);
     const doc = await uniqueBy(ctx, kind.table, kind.id, args[kind.id]);
@@ -101,14 +102,14 @@ const commit = (kind: Kind): Port => ({
   kind: "mutation",
   async run(ctx, args) {
     checkArgs(args, {
-      [kind.id]: v.string,
-      workspace: kind.ownWorkspace ? v.string : v.optional(v.string),
-      baseRev: v.number,
-      body: v.any,
-      summary: v.any,
-      by: v.string,
-      actor: v.optional(CREATOR),
-      caller: CALLER,
+      [kind.id]: v.string(),
+      workspace: kind.ownWorkspace ? v.string() : v.optional(v.string()),
+      baseRev: v.number(),
+      body: v.any(),
+      summary: v.any(),
+      by: v.string(),
+      actor: v.optional(creatorFields),
+      caller: callerArg,
     });
     const caller = callerOf(args);
     needIdeas(caller);
@@ -147,7 +148,7 @@ const commit = (kind: Kind): Port => ({
 const remove = (kind: Kind): Port => ({
   kind: "mutation",
   async run(ctx, args) {
-    checkArgs(args, { [kind.id]: v.string, by: v.string, caller: CALLER });
+    checkArgs(args, { [kind.id]: v.string(), by: v.string(), caller: callerArg });
     const caller = callerOf(args);
     needIdeas(caller);
     const by = label(args.by as string, "by");
@@ -168,7 +169,7 @@ const remove = (kind: Kind): Port => ({
 const listAssets: Port = {
   kind: "query",
   async run(ctx, args) {
-    checkArgs(args, { caller: CALLER });
+    checkArgs(args, { caller: callerArg });
     needIdeas(callerOf(args));
     const docs = await docsOf(ctx, "thumbnailAssets", 'SELECT * FROM "thumbnailAssets" ORDER BY "_creationTime", "_id" LIMIT ?', LIST_LIMIT);
     return docs.filter((doc) => !doc.deletedAt).map((doc) => ({ assetId: doc.assetId, body: doc.body, updatedAt: doc.updatedAt }));
@@ -179,7 +180,7 @@ const listAssets: Port = {
 const putAsset: Port = {
   kind: "mutation",
   async run(ctx, args) {
-    checkArgs(args, { assetId: v.string, body: v.any, by: v.string, caller: CALLER });
+    checkArgs(args, { assetId: v.string(), body: v.any(), by: v.string(), caller: callerArg });
     needIdeas(callerOf(args));
     const assetId = idOf(args.assetId as string, "assetId");
     const by = label(args.by as string, "by");
@@ -203,7 +204,7 @@ const putAsset: Port = {
 const removeAsset: Port = {
   kind: "mutation",
   async run(ctx, args) {
-    checkArgs(args, { assetId: v.string, by: v.string, caller: CALLER });
+    checkArgs(args, { assetId: v.string(), by: v.string(), caller: callerArg });
     needIdeas(callerOf(args));
     const by = label(args.by as string, "by");
     return retried(async () => {

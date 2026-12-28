@@ -1,7 +1,8 @@
 import type { D1, D1Statement } from "../d1";
 import { newRowId, type Port, type PortCtx } from "../port-kit";
 import { isIdOf } from "./notes";
-import { docsOf, guard, insertDoc, retried, v, validate, type Doc } from "./rows";
+import { v } from "../validate";
+import { docsOf, guard, insertDoc, retried, validate, type Doc } from "./rows";
 
 /**
  * The cleanup queue on D1 (convex/cleanup.ts): `cleanup:enqueue`,

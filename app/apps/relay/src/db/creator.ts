@@ -1,4 +1,5 @@
-import { ArgsError, only, v } from "./port-kit";
+import { ArgsError, only } from "./port-kit";
+import { v, type Decoded } from "./validate";
 
 /**
  * Who started a cloud project, script, idea or thumbnail, as accounts'
@@ -8,10 +9,8 @@ import { ArgsError, only, v } from "./port-kit";
  * email.
  */
 
-export type Creator = { sub: string; name: string; email?: string; picture?: string };
-
-/** Convex's `creatorFields` validator (port-kit.ts `v`). */
-export const CREATOR = v.object({ sub: v.string, name: v.string, email: v.optional(v.string), picture: v.optional(v.string) });
+export const creatorFields = v.object({ sub: v.string(), name: v.string(), email: v.optional(v.string()), picture: v.optional(v.string()) });
+export type Creator = Decoded<typeof creatorFields>;
 
 /** `v.optional(creatorFields)`: the argument as Convex's validator takes it (absent: none). */
 export function creatorArg(args: Record<string, unknown>, name: string): Creator | undefined {

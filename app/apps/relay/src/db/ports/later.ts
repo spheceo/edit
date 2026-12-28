@@ -1,6 +1,8 @@
 import { forbidden, laterJudge, mayLater } from "../access";
 import { callerOf, fail, newRowId, type Port, type PortCaller } from "../port-kit";
-import { callerArg, creatorFields, docsOf, insertDoc, keptCreator, setOf, shownCreator, v, validate, type Creator, type Doc } from "./rows";
+import { creatorFields, keptCreator, shownCreator, type Creator } from "../creator";
+import { callerArg, v } from "../validate";
+import { docsOf, insertDoc, setOf, validate, type Doc } from "./rows";
 
 /**
  * Home's Later on D1 (convex/edit.ts, "Later"): `edit:listLater`,

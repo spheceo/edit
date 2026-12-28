@@ -1,7 +1,8 @@
 import { forbidden, needProject } from "../access";
 import { fail, type Port } from "../port-kit";
 import { mutationPort, queryPort, type Doc, type Tx } from "../tx";
-import { callerArg, creatorFields, keptCreator, shownCreator, v, type Caller, type Creator, type Decoded } from "../validate";
+import { creatorFields, keptCreator, shownCreator, type Creator } from "../creator";
+import { callerArg, v, type Caller, type Decoded } from "../validate";
 import { placeAccess } from "./channels";
 
 /**

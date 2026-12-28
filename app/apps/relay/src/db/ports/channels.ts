@@ -2,7 +2,8 @@ import { forbidden } from "../access";
 import { channelGrant } from "../channel-grants";
 import { PortError, type Port, type PortCaller, type PortCtx } from "../port-kit";
 import { mutationPort, queryPort, type Doc, type Tx } from "../tx";
-import { callerArg, creatorFields, keptCreator, shownCreator, v, type Caller, type Creator, type Decoded } from "../validate";
+import { creatorFields, keptCreator, shownCreator, type Creator } from "../creator";
+import { callerArg, v, type Caller, type Decoded } from "../validate";
 import { SCRIPTS_TABLE } from "../../script_names";
 
 /**

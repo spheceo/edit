@@ -1,7 +1,8 @@
 import { forbidden } from "../access";
 import { PortError, type Port } from "../port-kit";
 import { mutationPort, queryPort, type Doc, type Tx } from "../tx";
-import { callerArg, creatorFields, keptCreator, shownCreator, v, type Caller, type Creator } from "../validate";
+import { creatorFields, keptCreator, shownCreator, type Creator } from "../creator";
+import { callerArg, v, type Caller } from "../validate";
 import { accessOf, channelByKey, LANES, lanesArg, uuidHex, withHeldGrants, type Lane } from "./channels";
 import { libraryRow, LIBRARY_LIMIT } from "./library";
 

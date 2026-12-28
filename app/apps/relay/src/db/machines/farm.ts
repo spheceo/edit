@@ -1,7 +1,7 @@
 import type { Doc } from "./docs";
 import { changesProject, dormant, down, fetchSeconds, ineligible, lanes, LEASE_MS, MAX_ATTEMPTS, needsOf, place, renders, slotsOf, WAKE_S, workSeconds, type Kind, type MachineView, type TaskView } from "./farm-place";
 import { Deferred, person, Refusal, validId, type MachinePort, type MachinesCtx, type Who } from "./kit";
-import { v } from "./values";
+import { v } from "../validate";
 
 /**
  * Edit's farm in the Machines object (D1_REWRITE.md, step 3, `Machines`): every function of accounts'
@@ -248,7 +248,7 @@ const headroomFields = v.object({
   availableBytes: v.number(),
   totalBytes: v.number(),
   memory: v.string(),
-  power: v.union(v.literal("mains"), v.literal("battery"), v.literal("unknown")),
+  power: v.literal("mains", "battery", "unknown"),
   small: v.boolean(),
   heavy: v.boolean(),
   why: v.optional(v.string()),
@@ -271,7 +271,7 @@ const heartbeat: MachinePort = {
   args: {
     machineId: v.string(),
     label: v.string(),
-    env: v.union(v.literal("prod"), v.literal("dev")),
+    env: v.literal("prod", "dev"),
     build: v.string(),
     platform: v.string(),
     cores: v.number(),
@@ -279,7 +279,7 @@ const heartbeat: MachinePort = {
     slots: v.optional(v.number()),
     gpu: v.optional(v.string()),
     encoders: v.array(v.string()),
-    kind: v.union(v.literal("own"), v.literal("boat")),
+    kind: v.literal("own", "boat"),
     claude: v.boolean(),
     supportDevice: v.optional(v.string()),
     headroom: headroomFields,
@@ -581,7 +581,7 @@ const create: MachinePort = {
   args: {
     taskId: v.string(),
     shortId: v.string(),
-    kind: v.union(v.literal("agent"), v.literal("export"), v.literal("review"), v.literal("clean"), v.literal("frames"), v.literal("clip"), v.literal("thumb"), v.literal("command")),
+    kind: v.literal("agent", "export", "review", "clean", "frames", "clip", "thumb", "command"),
     projectId: v.optional(v.string()),
     projectName: v.optional(v.string()),
     what: v.string(),
@@ -826,7 +826,7 @@ const machines: MachinePort = {
  */
 const machine: MachinePort = {
   kind: "mutation",
-  args: { machine: v.string(), action: v.union(v.literal("kick"), v.literal("unkick"), v.literal("drain"), v.literal("undrain"), v.literal("rename")), name: v.optional(v.string()) },
+  args: { machine: v.string(), action: v.literal("kick", "unkick", "drain", "undrain", "rename"), name: v.optional(v.string()) },
   run(ctx, caller, args) {
     const who = person(caller);
     const a = args as { machine: string; action: "kick" | "unkick" | "drain" | "undrain" | "rename"; name?: string };

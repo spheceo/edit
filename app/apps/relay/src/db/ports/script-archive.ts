@@ -3,7 +3,8 @@ import { activityColumns, activityOf, activityValues, sameActivity } from "./act
 import type { D1, D1Result, D1Statement } from "../d1";
 import type { Port, PortCtx } from "../port-kit";
 import { queueCleanup } from "./cleanup";
-import { guard, setOf, v, validate } from "./rows";
+import { v } from "../validate";
+import { guard, setOf, validate } from "./rows";
 import { archivedOf, footageOf, smallOf, SCRIPT_CLEANUP_KIND, SMALL_NAMES, whyNotBack, whyNotYet, type ArchiveScript, type ArchiveSmall, type RestoreSource, type ScriptFile } from "./script-archive-plan";
 import { SCRIPT_LOCK_PREFIX, SCRIPTS_TABLE } from "../../script_names";
 

@@ -1,6 +1,7 @@
 import { forbidden, mayClearRestore, mayDoScriptWork, mayReadScript, mayWriteScript, scriptSummary, SCRIPT_UNAVAILABLE } from "../access";
-import { CREATOR, keptCreator, shownCreator, type Creator } from "../creator";
-import { AGAIN, CALLER, callerOf, changed, checkArgs, docsOf, fail, newRowId, retried, uniqueBy, v, type Doc, type Port, type PortCtx } from "../port-kit";
+import { creatorFields, keptCreator, shownCreator, type Creator } from "../creator";
+import { AGAIN, callerOf, changed, docsOf, fail, newRowId, retried, uniqueBy, type Doc, type Port, type PortCtx } from "../port-kit";
+import { callerArg, checkArgs, v } from "../validate";
 import { insertUnlessOf, patchOf } from "../rows";
 import { SCRIPT_KEYS, SCRIPTS_TABLE } from "../../script_names";
 import { ARCHIVED_BY } from "./script-archive-plan";
@@ -92,7 +93,7 @@ const newestFirst = (ctx: PortCtx) => docsOf(ctx, SCRIPTS_TABLE, `SELECT * FROM 
 const listScripts: Port = {
   kind: "query",
   async run(ctx, args) {
-    checkArgs(args, { caller: CALLER });
+    checkArgs(args, { caller: callerArg });
     const caller = callerOf(args);
     return (await newestFirst(ctx)).filter((row) => !caller || mayReadScript(caller, row.summary ?? {}, row.createdBy)).map(card);
   },
@@ -102,7 +103,7 @@ const listScripts: Port = {
 const scriptChanges: Port = {
   kind: "query",
   async run(ctx, args) {
-    checkArgs(args, { since: v.optional(v.number), caller: CALLER });
+    checkArgs(args, { since: v.optional(v.number()), caller: callerArg });
     const cursor = ctx.now();
     const caller = callerOf(args);
     const seen = (row: Doc) => !caller || mayReadScript(caller, row.summary ?? {}, row.createdBy);
@@ -119,7 +120,7 @@ const scriptChanges: Port = {
 const getScript: Port = {
   kind: "query",
   async run(ctx, args) {
-    checkArgs(args, { scriptId: v.string, caller: CALLER });
+    checkArgs(args, { scriptId: v.string(), caller: callerArg });
     const caller = callerOf(args);
     const row = await scriptOf(ctx, args.scriptId);
     if (row && caller && !mayReadScript(caller, row.summary ?? {}, row.createdBy)) throw forbidden(SCRIPT_UNAVAILABLE);
@@ -131,7 +132,7 @@ const getScript: Port = {
 const commitScript: Port = {
   kind: "mutation",
   async run(ctx, args) {
-    checkArgs(args, { scriptId: v.string, baseRev: v.number, title: v.string, bodyKey: v.string, bodySize: v.number, files: v.any, summary: v.any, holder: v.string, actor: v.optional(CREATOR), caller: CALLER });
+    checkArgs(args, { scriptId: v.string(), baseRev: v.number(), title: v.string(), bodyKey: v.string(), bodySize: v.number(), files: v.any(), summary: v.any(), holder: v.string(), actor: v.optional(creatorFields), caller: callerArg });
     const caller = callerOf(args);
     const scriptId = label(args.scriptId as string, "scriptId");
     const holder = label(args.holder as string, "holder");
@@ -166,7 +167,7 @@ const commitScript: Port = {
 const deleteScript: Port = {
   kind: "mutation",
   async run(ctx, args) {
-    checkArgs(args, { scriptId: v.string, holder: v.string, caller: CALLER });
+    checkArgs(args, { scriptId: v.string(), holder: v.string(), caller: callerArg });
     const caller = callerOf(args);
     const holder = label(args.holder as string, "holder");
     return retried(async () => {
@@ -185,7 +186,7 @@ const deleteScript: Port = {
 const setHandoff: Port = {
   kind: "mutation",
   async run(ctx, args) {
-    checkArgs(args, { scriptId: v.string, ready: v.boolean, by: v.string });
+    checkArgs(args, { scriptId: v.string(), ready: v.boolean(), by: v.string() });
     const by = label(args.by as string, "by");
     return retried(async () => {
       const row = await scriptOf(ctx, args.scriptId);
@@ -208,7 +209,7 @@ const setHandoff: Port = {
 const clearRestore: Port = {
   kind: "mutation",
   async run(ctx, args) {
-    checkArgs(args, { scriptId: v.string, back: v.optional(v.boolean), caller: CALLER });
+    checkArgs(args, { scriptId: v.string(), back: v.optional(v.boolean()), caller: callerArg });
     const caller = callerOf(args);
     const row = await scriptOf(ctx, args.scriptId);
     // Who writes scripts, or holds this script's channel.

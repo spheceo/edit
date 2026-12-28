@@ -1,5 +1,5 @@
 import type { Docs } from "./docs";
-import type { Validator } from "./values";
+import type { Validator } from "../validate";
 
 /**
  * What the Machines object's ports are made of (D1_REWRITE.md, step 3, `Machines`): accounts' convex/editFarm.ts and

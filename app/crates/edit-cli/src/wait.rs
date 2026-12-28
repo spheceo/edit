@@ -289,7 +289,7 @@ pub async fn wait_on(
                         return false;
                     }
                     let words = if now.back {
-                        format!("the work carried on: {}", status.get("line").text())
+                        format!("the work carried on: {}", status.text_at("line"))
                     } else {
                         status.text_at("line").to_owned()
                     };
@@ -342,7 +342,7 @@ pub async fn wait_on(
                                     "failed",
                                     &format!(
                                         "the work didn't carry on after the restart: {}",
-                                        ended.get("line").text()
+                                        ended.text_at("line")
                                     ),
                                 ),
                             };
@@ -440,8 +440,8 @@ pub fn then_env(query: &Query, name: Option<&str>, ended: &J) -> Vec<(String, St
     };
     vec![
         pair("EDIT_WHAT", query_get(query, "what").unwrap_or("")),
-        pair("EDIT_STATE", ended.get("state").text()),
-        pair("EDIT_LINE", ended.get("line").text()),
+        pair("EDIT_STATE", ended.text_at("state")),
+        pair("EDIT_LINE", ended.text_at("line")),
         pair("EDIT_PROJECT", query_get(query, "project").unwrap_or("")),
         pair("EDIT_PROJECT_NAME", name.unwrap_or("")),
         pair("EDIT_TASK", &task),
@@ -492,7 +492,7 @@ pub async fn wait_and_say(client: &Client, query: &Query, how: Say<'_>) -> i32 {
     } else if done {
         out(outcome.text_at("line"));
     } else {
-        err(&format!("edit: {}", outcome.get("line").text()));
+        err(&format!("edit: {}", outcome.text_at("line")));
     }
     if how.notify == Notify::Yes || (how.notify == Notify::Failure && !done) {
         tell(
@@ -579,7 +579,7 @@ async fn query_of(client: &Client, what: &str, reference: Option<&str>, opts: &O
     if what == "script" {
         let found = client.resolve_script(reference).await?;
         return Ok(Asked {
-            query: vec![pair("what", what), pair("script", found.get("id").text())],
+            query: vec![pair("what", what), pair("script", found.text_at("id"))],
             name: Some(found.text_at("title").to_owned()),
         });
     }
@@ -600,7 +600,7 @@ async fn query_of(client: &Client, what: &str, reference: Option<&str>, opts: &O
     if what == "notes" || what == "feedback" {
         if let Ok(found) = client.resolve_script(reference).await {
             if crate::client::is_review_link(reference) || found.get("editProject").is_null() {
-                let mut query = vec![pair("what", what), pair("script", found.get("id").text())];
+                let mut query = vec![pair("what", what), pair("script", found.text_at("id"))];
                 query.extend(extra);
                 return Ok(Asked {
                     query,
@@ -700,8 +700,7 @@ async fn run_given(client: &Client, command: &str, given: &Flags) -> Res<()> {
     let idle_ms = match &idle_text {
         None => None,
         Some(text) => Some(
-            duration(text)
-                .ok_or_else(|| Fail::new(format!("--idle {text}: say it as 30m, 1h, 45m or 0")))?,
+            duration(text).ok_or_else(|| format!("--idle {text}: say it as 30m, 1h, 45m or 0"))?,
         ),
     };
     if (idle_ms.is_some() || given.has("open")) && what != "notes" && what != "feedback" {
@@ -714,7 +713,7 @@ async fn run_given(client: &Client, command: &str, given: &Flags) -> Res<()> {
         Some(text) => Some(
             now_ms()
                 - duration(&text)
-                    .ok_or_else(|| Fail::new(format!("--since {text}: say it as 30m, 2h or 1d")))?,
+                    .ok_or_else(|| format!("--since {text}: say it as 30m, 2h or 1d"))?,
         ),
     };
     let timeout = timeout_of(given.get("timeout").as_deref())?;
@@ -767,9 +766,9 @@ async fn run_given(client: &Client, command: &str, given: &Flags) -> Res<()> {
                         .spread(&obj! { "code" => i64::from(code) })
                         .pretty());
                 } else if outcome.string("state") == Some("done") {
-                    out(&format!("{shown}: {}", outcome.get("line").text()));
+                    out(&format!("{shown}: {}", outcome.text_at("line")));
                 } else {
-                    err(&format!("edit: {shown}: {}", outcome.get("line").text()));
+                    err(&format!("edit: {shown}: {}", outcome.text_at("line")));
                 }
                 if notify == Notify::Yes {
                     tell(
@@ -815,7 +814,7 @@ async fn run_given(client: &Client, command: &str, given: &Flags) -> Res<()> {
             ""
         };
         let id = watch.cell_at("id");
-        crate::say(given.json, &watch, &format!("Watching {} (watch {id}){told}. edit watches lists it; edit watches rm {id} ends it", watch.get("title").text()));
+        crate::say(given.json, &watch, &format!("Watching {} (watch {id}){told}. edit watches lists it; edit watches rm {id} ends it", watch.text_at("title")));
         return Ok(());
     }
     let code = wait_and_say(
@@ -840,9 +839,7 @@ async fn run_given(client: &Client, command: &str, given: &Flags) -> Res<()> {
 async fn watches(client: &Client, given: &Flags) -> Res<()> {
     let what = given.rest.first().map(String::as_str);
     if what == Some("rm") {
-        let Some(id) = given.rest.get(1) else {
-            return Err(Fail::new("edit watches rm <id>"));
-        };
+        let id = given.rest.get(1).ok_or("edit watches rm <id>")?;
         let done = client
             .api(
                 "DELETE",
@@ -853,7 +850,7 @@ async fn watches(client: &Client, given: &Flags) -> Res<()> {
         out(&if given.json {
             done.compact()
         } else {
-            format!("Removed watch {}", done.get("removed").cell())
+            format!("Removed watch {}", done.cell_at("removed"))
         });
         return Ok(());
     }
@@ -876,7 +873,7 @@ async fn watches(client: &Client, given: &Flags) -> Res<()> {
         .iter()
         .map(|one| {
             let minutes = js_round((now - one.number("made").unwrap_or(now)) / 60_000.0).max(1.0);
-            obj! { "id" => one.get("id").cell(), "watching" => one.get("title").text(), "for" => format!("{minutes} min"), "now" => one.get("line").text() }
+            obj! { "id" => one.cell_at("id"), "watching" => one.text_at("title"), "for" => format!("{minutes} min"), "now" => one.text_at("line") }
         })
         .collect();
     out(&table_fit(

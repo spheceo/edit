@@ -342,13 +342,11 @@ async fn stills(client: &Client, given: &Flags) -> Res<()> {
             "--grid (one contact sheet of the stills) isn't in this edit yet: the stills alone are",
         ));
     }
-    let Some((project, times)) = given
+    let (project, times) = given
         .rest
         .split_first()
         .filter(|(_, times)| !times.is_empty() || given.has("sweep"))
-    else {
-        return Err(Fail::new(STILLS_USAGE));
-    };
+        .ok_or(STILLS_USAGE)?;
     let found = client.resolve_project(project).await?;
     let live = client
         .get(&format!("/api/projects/{}", encode(&found.id)))
@@ -458,7 +456,7 @@ async fn stills(client: &Client, given: &Flags) -> Res<()> {
                 time_name(at)
             ));
             let bytes = base64_decode(picture.text_at("data"))
-                .ok_or_else(|| Fail::new("render_frame's picture isn't base64"))?;
+                .ok_or("render_frame's picture isn't base64")?;
             std::fs::write(&file, bytes)
                 .map_err(|error| Fail::new(format!("{}: {error}", file.display())))?;
             let label = time_label(at, fps);
@@ -699,7 +697,7 @@ async fn clip(client: &Client, given: &Flags) -> Res<()> {
     let Waited { code, outcome } = wait_on(client, &query, None, Some(&mut hear)).await;
     bar.end();
     if code != 0 {
-        err(&format!("edit: {}", outcome.get("line").text()));
+        err(&format!("edit: {}", outcome.text_at("line")));
         return Err(Fail::silent(code));
     }
     let file = outcome

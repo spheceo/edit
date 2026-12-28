@@ -82,22 +82,23 @@ pub struct Fit<'a> {
 
 impl Default for Fit<'_> {
     fn default() -> Self {
-        Fit {
-            fit: &[],
-            room: width(),
-            drop: &[],
-            middle: &[],
-        }
+        Fit::cut(&[])
     }
 }
 
 impl<'a> Fit<'a> {
+    pub fn within(fit: &'a [&'a str], room: usize) -> Self {
+        Self {
+            fit,
+            room,
+            drop: &[],
+            middle: &[],
+        }
+    }
+
     /// These columns may be cut, in the terminal's width.
     pub fn cut(fit: &'a [&'a str]) -> Self {
-        Fit {
-            fit,
-            ..Fit::default()
-        }
+        Self::within(fit, width())
     }
 }
 
@@ -318,16 +319,7 @@ mod tests {
     fn cuts_the_widest_fit_column_to_the_room() {
         let rows =
             vec![obj! { "id" => "abcde", "name" => "A rather long project name that goes on" }];
-        let text = table_fit(
-            &rows,
-            &["id", "name"],
-            Fit {
-                fit: &["name"],
-                room: 30,
-                drop: &[],
-                middle: &[],
-            },
-        );
+        let text = table_fit(&rows, &["id", "name"], Fit::within(&["name"], 30));
         for line in text.lines() {
             assert!(chars(line) <= 30, "{line}");
         }

@@ -122,9 +122,9 @@ pub fn sign_in_status_line(now: &J) -> String {
         return format!(
             "Signed in as {}",
             whoami_line(
-                now.get("person").str().unwrap_or("?"),
-                now.get("admin").is_true(),
-                now.get("sign_in_renewal").str()
+                now.string("person").unwrap_or("?"),
+                now.flag("admin"),
+                now.string("sign_in_renewal")
             )
         );
     }
@@ -147,12 +147,8 @@ pub fn host_line(now: &J) -> String {
     let stale = now.string("stale_unit").map(|stale| format!(" · {stale} isn't enabled, so it isn't host mode (edit host on replaces it, edit host off removes it)")).unwrap_or_default();
     format!(
         "Host mode {}{how}{}{stale}",
-        if now.get("host").is_true() {
-            "on"
-        } else {
-            "off"
-        },
-        if now.get("window").is_true() {
+        if now.flag("host") { "on" } else { "off" },
+        if now.flag("window") {
             " · window open"
         } else {
             " · no window"
@@ -199,8 +195,8 @@ pub fn heavy_line(heavy: &J) -> Option<String> {
     } else {
         format!(
             "{} of this machine's budget {} · ",
-            heavy.get("used").cell(),
-            heavy.get("budget").cell()
+            heavy.cell_at("used"),
+            heavy.cell_at("budget")
         )
     };
     Some(format!(
@@ -236,13 +232,13 @@ pub fn memory_line(rss: f64, memory: &J) -> String {
                             let count = one.number("count").unwrap_or(1.0);
                             format!(
                                 "{}{} {}",
-                                one.get("kind").cell(),
+                                one.cell_at("kind"),
                                 if count > 1.0 {
                                     format!(" ×{}", J::number_text(count))
                                 } else {
                                     String::new()
                                 },
-                                size(one.get("bytes").num().unwrap_or(0.0))
+                                size(one.number("bytes").unwrap_or(0.0))
                             )
                         })
                         .collect::<Vec<_>>()
@@ -271,7 +267,7 @@ pub fn state_lines(state: &J, pad: &str) -> Vec<String> {
     let mut said = |line: String| lines.push(format!("{pad}{line}"));
     let import = state.get("import");
     if !import.is_null() && import.string("state") != Some("done") {
-        said(format!("Import: {}", import.get("line").text()));
+        said(format!("Import: {}", import.text_at("line")));
     }
     let agent = state.get("agent");
     let queued = agent.number("queued").unwrap_or(0.0);
@@ -303,7 +299,7 @@ pub fn state_lines(state: &J, pad: &str) -> Vec<String> {
     } else if !agent.get("first").is_null() {
         said(format!(
             "Agent: its first message waits ({})",
-            agent.get("first").get("why").text()
+            agent.get("first").text_at("why")
         ));
     } else if queued > 0.0 {
         said(format!("Agent: {}", queued_words(queued)));
@@ -312,10 +308,10 @@ pub fn state_lines(state: &J, pad: &str) -> Vec<String> {
     if lock.flag("cloud") && !lock.get("holder").is_null() {
         said(format!(
             "Lock: {}",
-            if lock.get("here").is_true() {
+            if lock.flag("here") {
                 "held here".to_owned()
             } else {
-                format!("held by {}", lock.get("holder").text())
+                format!("held by {}", lock.text_at("holder"))
             }
         ));
     }
@@ -327,7 +323,7 @@ pub fn state_lines(state: &J, pad: &str) -> Vec<String> {
     }
     let export = state.get("export");
     if !export.is_null() {
-        said(format!("Export: {}", export.get("line").text()));
+        said(format!("Export: {}", export.text_at("line")));
     }
     if let Some(share) = state.string("share") {
         said(format!("Share: {share}"));
@@ -338,11 +334,11 @@ pub fn state_lines(state: &J, pad: &str) -> Vec<String> {
     for question in state.items("questions") {
         said(format!(
             "Question {}: {}\n{pad}  edit answer {} {} <{}>",
-            question.get("id").text(),
-            question.get("asks").text(),
-            state.get("short").text(),
-            question.get("id").text(),
-            question.get("answers").text()
+            question.text_at("id"),
+            question.text_at("asks"),
+            state.text_at("short"),
+            question.text_at("id"),
+            question.text_at("answers")
         ));
     }
     lines
@@ -356,8 +352,8 @@ async fn in_flight(client: &Client) -> Res<(J, Vec<String>)> {
     for state in answer.items("projects") {
         lines.push(format!(
             "{} ({})",
-            state.get("name").text(),
-            state.get("short").text()
+            state.text_at("name"),
+            state.text_at("short")
         ));
         lines.extend(state_lines(state, "  "));
         projects.push(
@@ -433,7 +429,7 @@ pub fn narration_lines(narration: &J) -> Vec<String> {
         if mismatch {
             format!(
                 "{name} (not the channel's voice, {}: revoice_cut_in speaks them again)",
-                channel.get("name").text()
+                channel.text_at("name")
             )
         } else if !channel.is_null() && name == channel.text_at("name") {
             format!("{name} (the channel's)")
@@ -506,10 +502,10 @@ async fn status(client: &Client, given: &Flags) -> Res<()> {
     let mut lines = vec![
         format!(
             "Edit {} on {} · :{port} · pid {} · up {}",
-            now.get("build").cell(),
-            now.get("machine").cell(),
-            now.get("pid").cell(),
-            ago(Some(now_ms() - now.get("up_ms").num().unwrap_or(0.0)))
+            now.cell_at("build"),
+            now.cell_at("machine"),
+            now.cell_at("pid"),
+            ago(Some(now_ms() - now.number("up_ms").unwrap_or(0.0)))
         ),
         sign_in_status_line(&now),
         host_line(&now),
@@ -743,7 +739,7 @@ fn signed_in(client: &Client, given: &Flags, mut account: J, already: bool) -> R
     if given.has("host") {
         if !host_registered(&client.home) {
             let note = enable_host(&client.home, client.port)
-                .map_err(|why| Fail::new(format!("{words}. Couldn’t enable host mode: {why}")))?;
+                .map_err(|why| format!("{words}. Couldn’t enable host mode: {why}"))?;
             if let Some(note) = note {
                 words.push_str(&format!("\n{note}"));
                 account.set("note", J::from(note));
@@ -772,7 +768,7 @@ async fn login(client: &Client, given: &Flags) -> Res<()> {
         let signing = client.post("/api/account/sign-in", &obj! {}).await?;
         lines.push(format!(
             "finish signing in in the browser that opened (or open {})",
-            signing.get("url").text()
+            signing.text_at("url")
         ));
     }
     let device = asked
@@ -786,8 +782,8 @@ async fn login(client: &Client, given: &Flags) -> Res<()> {
             .unwrap_or_default();
         lines.push(format!(
             "or open {} and enter {}{complete}",
-            device.get("verification_uri").text(),
-            device.get("user_code").text()
+            device.text_at("verification_uri"),
+            device.text_at("user_code")
         ));
     }
     if lines.is_empty() {
@@ -915,20 +911,16 @@ pub fn projects_table(projects: &[J], channels: &[(String, String)], room: usize
                 format!(
                     "{}{}",
                     this_machine(),
-                    if one.get("cloud").is_true() {
-                        ""
-                    } else {
-                        " only"
-                    }
+                    if one.flag("cloud") { "" } else { " only" }
                 )
             } else {
                 String::new()
             };
             obj! {
-                "id" => one.get("short").cell(),
-                "name" => one.get("name").cell(),
+                "id" => one.cell_at("short"),
+                "name" => one.cell_at("name"),
                 "channel" => channel,
-                "done" => if one.get("done").is_true() { "done" } else { "" },
+                "done" => if one.flag("done") { "done" } else { "" },
                 "footage" => footage,
                 "editing on" => machine_words(one.get("locked_by")),
                 "changed" => ago_of(one.get("modified_ms")),
@@ -981,7 +973,7 @@ async fn projects(client: &Client, given: &Flags) -> Res<()> {
     let shown: Vec<J> = picked
         .into_iter()
         .map(|one| {
-            let is_done = done.contains(&format!("edit:{}", one.get("id").text()));
+            let is_done = done.contains(&format!("edit:{}", one.text_at("id")));
             one.spread(&obj! { "done" => is_done })
         })
         .collect();
@@ -1054,8 +1046,8 @@ async fn project(client: &Client, given: &Flags, query: &str) -> Res<()> {
             format!(
                 "{} {}{}",
                 machine_words(where_.get("machine")),
-                size(where_.get("bytes").num().unwrap_or(0.0)),
-                if where_.get("complete").is_true() {
+                size(where_.number("bytes").unwrap_or(0.0)),
+                if where_.flag("complete") {
                     ""
                 } else {
                     " (partly)"
@@ -1076,9 +1068,9 @@ async fn project(client: &Client, given: &Flags, query: &str) -> Res<()> {
     let mut lines = vec![
         format!(
             "{} · {} · {}",
-            one.get("name").text(),
-            one.get("short").text(),
-            one.get("id").text()
+            one.text_at("name"),
+            one.text_at("short"),
+            one.text_at("id")
         ),
         format!(
             "Channel {} · {place} · changed {} ago{edited_on}",
@@ -1102,9 +1094,9 @@ async fn project(client: &Client, given: &Flags, query: &str) -> Res<()> {
             .map(|made| {
                 let place = made.string("place");
                 let file = if place == Some("cloud-only") {
-                    format!("{} (cloud only)", made.get("name").text())
+                    format!("{} (cloud only)", made.text_at("name"))
                 } else if made.flag("missing") || place == Some("gone") {
-                    format!("{} (gone)", made.get("name").text())
+                    format!("{} (gone)", made.text_at("name"))
                 } else {
                     made.cell_at("path")
                 };
@@ -1118,10 +1110,10 @@ async fn project(client: &Client, given: &Flags, query: &str) -> Res<()> {
                 };
                 obj! {
                     "file" => file,
-                    "size" => made.get("bytes").num().map(size).unwrap_or_default(),
+                    "size" => made.number("bytes").map(size).unwrap_or_default(),
                     "when" => format!("{} ago", ago_of(made.get("finished_ms"))),
                     "review" => review,
-                    "rev" => made.get("revision").num().map(|revision| format!("r{}", J::number_text(revision))).unwrap_or_default(),
+                    "rev" => made.number("revision").map(|revision| format!("r{}", J::number_text(revision))).unwrap_or_default(),
                     "stale" => match made.get("stale").bool() { None => "", Some(true) => "yes", Some(false) => "no" },
                 }
             })
@@ -1133,7 +1125,7 @@ async fn project(client: &Client, given: &Flags, query: &str) -> Res<()> {
         ));
     }
     if !own.is_empty() {
-        let rows: Vec<J> = own.iter().map(|job| obj! { "key" => job.get("key").cell(), "state" => job.get("state").cell(), "step" => job.get("step").cell() }).collect();
+        let rows: Vec<J> = own.iter().map(|job| obj! { "key" => job.cell_at("key"), "state" => job.cell_at("state"), "step" => job.cell_at("step") }).collect();
         lines.push("Jobs:".to_owned());
         lines.push(table_fit(
             &rows,
@@ -1203,7 +1195,7 @@ pub async fn open_page(client: &Client, page: &str) -> Res<()> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map_err(|error| Fail::new(format!("couldn't open Edit's window: {error}")))?;
+        .map_err(|error| format!("couldn't open Edit's window: {error}"))?;
     Ok(())
 }
 
@@ -1274,7 +1266,7 @@ pub fn shown_jobs(jobs: &[J], all: bool, now: f64) -> (Vec<J>, usize) {
     } else {
         jobs.iter()
             .filter(|job| {
-                matches!(job.get("state").text(), "queued" | "running" | "waiting")
+                matches!(job.text_at("state"), "queued" | "running" | "waiting")
                     || now - job.number("updated_ms").unwrap_or(0.0) < JOBS_ENDED_SHOWN_MS
             })
             .cloned()
@@ -1305,12 +1297,12 @@ pub fn jobs_table(jobs: &[J], room: usize, hidden: usize) -> String {
             let progress = job.number("progress").map(|share| format!(" {}%", js_round(share * 100.0))).unwrap_or_default();
             let why = [job.get("error"), job.get("why"), job.get("given_up")].into_iter().find_map(J::str).unwrap_or("");
             obj! {
-                "key" => job_key_shown(job.get("key").text()),
-                "project" => job.get("short").cell(),
-                "state" => job.get("state").cell(),
-                "step" => format!("{}{progress}", job.get("step").cell()).trim().to_owned(),
-                "left" => job.get("eta_s").num().map(|eta| format!("{} left", lasting(eta))).unwrap_or_default(),
-                "changed" => if job.get("updated_ms").num().unwrap_or(0.0) > 0.0 { format!("{} ago", ago_of(job.get("updated_ms"))) } else { String::new() },
+                "key" => job_key_shown(job.text_at("key")),
+                "project" => job.cell_at("short"),
+                "state" => job.cell_at("state"),
+                "step" => format!("{}{progress}", job.cell_at("step")).trim().to_owned(),
+                "left" => job.number("eta_s").map(|eta| format!("{} left", lasting(eta))).unwrap_or_default(),
+                "changed" => if job.number("updated_ms").unwrap_or(0.0) > 0.0 { format!("{} ago", ago_of(job.get("updated_ms"))) } else { String::new() },
                 "why" => why,
             }
         })
@@ -1336,9 +1328,7 @@ async fn jobs(client: &Client, given: &Flags, what: Option<&str>, key: Option<&s
     let answer = client.get("/api/host/jobs").await?;
     let jobs = answer.items("jobs");
     if what == Some("cancel") {
-        let Some(key) = key else {
-            return Err(Fail::new("usage: edit jobs cancel <key>"));
-        };
+        let key = key.ok_or("usage: edit jobs cancel <key>")?;
         let exact = jobs
             .iter()
             .filter(|job| job.string("key") == Some(key))
@@ -1369,11 +1359,11 @@ async fn jobs(client: &Client, given: &Flags, what: Option<&str>, key: Option<&s
             .post("/api/host/jobs/cancel", &obj! { "key" => chosen })
             .await?;
         let words = if done.flag("ended") {
-            format!("Already ended {}", done.get("cancelled").cell())
+            format!("Already ended {}", done.cell_at("cancelled"))
         } else {
             format!(
                 "Cancelled {}{}",
-                done.get("cancelled").cell(),
+                done.cell_at("cancelled"),
                 cancel_words(&done)
             )
         };

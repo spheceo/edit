@@ -684,7 +684,7 @@ pub fn started_words(started: &crate::json::J) -> String {
         "serve" => "edit serve in a terminal".to_owned(),
         _ => format!(
             "edit serve under {}, not host mode's service",
-            started.get("unit").text()
+            started.text_at("unit")
         ),
     }
 }

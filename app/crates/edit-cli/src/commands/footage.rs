@@ -70,8 +70,7 @@ pub fn where_text(footage: &J, room: usize, now: f64, name: &str) -> String {
         format!(
             "Other machines: not known ({}).",
             footage
-                .get("whereError")
-                .str()
+                .string("whereError")
                 .unwrap_or("the farm didn't answer")
         )
     });
@@ -119,7 +118,7 @@ fn idle_text(report: &J) -> String {
     let biggest = report.items("biggest");
     if !biggest.is_empty() {
         let now = now_ms();
-        let rows: Vec<J> = biggest.iter().map(|one| obj! { "key" => one.get("key").clone(), "size" => gb(num(one.get("bytes"))), "last read" => one.get("lastUsed").num().map_or_else(|| "never seen".to_owned(), |at| ago(at, now)) }).collect();
+        let rows: Vec<J> = biggest.iter().map(|one| obj! { "key" => one.get("key").clone(), "size" => gb(num(one.get("bytes"))), "last read" => one.number("lastUsed").map_or_else(|| "never seen".to_owned(), |at| ago(at, now)) }).collect();
         lines.push(table_fit(
             &rows,
             &["key", "size", "last read"],
@@ -370,9 +369,7 @@ pub async fn hold(client: &Client, command: &str, args: &[String]) -> Res<()> {
         return pull_or(client, &Flags::parse(&more), "pull", &project).await;
     }
     if command == "release" {
-        let Some(which) = given.rest.first() else {
-            return Err(Fail::new("usage: edit release <project>"));
-        };
+        let which = given.rest.first().ok_or("usage: edit release <project>")?;
         let project = client.resolve_project(which).await?;
         let done = client
             .api(
@@ -386,8 +383,7 @@ pub async fn hold(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 "Let go of {} ({}){}",
                 project.name,
                 project.short,
-                done.get("note")
-                    .str()
+                done.string("note")
                     .map(|note| format!(": {note}"))
                     .unwrap_or_default()
             )
@@ -410,7 +406,7 @@ pub async fn hold(client: &Client, command: &str, args: &[String]) -> Res<()> {
             .iter()
             .map(|one| {
                 let unrenewed = one.number("unrenewed_s").map(|seconds| format!(" · NOT RENEWED for {} s of its 120 s lease (the cloud isn't answering)", J::number_text(seconds))).unwrap_or_default();
-                obj! { "id" => short_id(one.get("id").text()), "name" => one.get("name").str().unwrap_or(""), "rev" => one.get("rev").clone(), "kept" => format!("{}{unrenewed}", kept_words(one)) }
+                obj! { "id" => short_id(one.text_at("id")), "name" => one.string("name").unwrap_or(""), "rev" => one.get("rev").clone(), "kept" => format!("{}{unrenewed}", kept_words(one)) }
             })
             .collect();
         table_fit(

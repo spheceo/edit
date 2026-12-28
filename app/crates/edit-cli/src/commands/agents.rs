@@ -64,7 +64,7 @@ pub fn agents_text(here: &J, room: usize) -> String {
     let mut lines = vec![format!(
         "Agent turns here: {} running, at most {} at once on this machine",
         running.len(),
-        here.get("cap").cell()
+        here.cell_at("cap")
     )];
     if !running.is_empty() {
         let rows: Vec<J> = running
@@ -95,12 +95,7 @@ pub fn agents_text(here: &J, room: usize) -> String {
         lines.push(table_fit(
             &rows,
             &["id", "project", "since", "for"],
-            Fit {
-                fit: &["for", "project"],
-                room,
-                drop: &[],
-                middle: &[],
-            },
+            Fit::within(&["for", "project"], room),
         ));
     }
     lines.join("\n")
@@ -144,8 +139,8 @@ pub fn models_text(models: &J, room: usize) -> String {
             let is_default = model.is_some() && (resolved == model || row.string("alias") == model);
             let efforts: Vec<String> = row.items("efforts").iter().map(J::cell).collect();
             obj! {
-                "model" => format!("{}{}", row.get("alias").text(), if is_default { " (default)" } else { "" }),
-                "id" => match resolved { Some(id) if Some(id) != row.get("alias").str() => id.to_owned(), _ => String::new() },
+                "model" => format!("{}{}", row.text_at("alias"), if is_default { " (default)" } else { "" }),
+                "id" => match resolved { Some(id) if Some(id) != row.string("alias") => id.to_owned(), _ => String::new() },
                 "name" => row.get("name").clone(),
                 "efforts" => if efforts.is_empty() { "none".to_owned() } else { efforts.join(" ") },
             }
@@ -155,7 +150,7 @@ pub fn models_text(models: &J, room: usize) -> String {
     let mut lines = vec![
         table_fit(&rows, &["model", "id", "name", "efforts"], Fit { fit: &["efforts", "id", "model"], room, drop: &["name"], middle: &[] }),
         String::new(),
-        format!("Default for an edit's turn: {} ({}), effort {}; a project's own pick in the app's menu holds for it", default.get("name").text(), default.get("model").text(), default.get("effort").text()),
+        format!("Default for an edit's turn: {} ({}), effort {}; a project's own pick in the app's menu holds for it", default.text_at("name"), default.text_at("model"), default.text_at("effort")),
         format!("Listed by Claude Code {} ago (edit models --refresh asks again); edit do --model <model> --effort <level> picks one for a turn", if fetched.is_empty() { "just now" } else { fetched.as_str() }),
     ];
     let used = models.items("used");
@@ -189,12 +184,7 @@ pub fn models_text(models: &J, room: usize) -> String {
         lines.push(table_fit(
             &rows,
             &["project", "turn", "when"],
-            Fit {
-                fit: &["turn"],
-                room,
-                drop: &[],
-                middle: &[],
-            },
+            Fit::within(&["turn"], room),
         ));
     }
     lines.join("\n")
@@ -250,8 +240,8 @@ pub fn queue_lines(queue: &[J]) -> String {
             format!(
                 "{}. {}  ({})",
                 at + 1,
-                clip_end(&one_line(item.get("text").text()), 100),
-                item.get("id").text()
+                clip_end(&one_line(item.text_at("text")), 100),
+                item.text_at("id")
             )
         })
         .collect::<Vec<_>>()
@@ -303,9 +293,7 @@ async fn steer(client: &Client, given: &Flags) -> Res<()> {
         return Ok(());
     }
     given.check(&[], STEER_USAGE)?;
-    let Some((query, words)) = given.rest.split_first() else {
-        return Err(Fail::new(STEER_USAGE));
-    };
+    let (query, words) = given.rest.split_first().ok_or(STEER_USAGE)?;
     let text = words.join(" ").trim().to_owned();
     if text.is_empty() {
         return Err(Fail::new(STEER_USAGE));
@@ -333,7 +321,7 @@ async fn steer(client: &Client, given: &Flags) -> Res<()> {
     }
     client
         .post(
-            &format!("{at}/queue/{}/steer", encode(queued.get("id").text())),
+            &format!("{at}/queue/{}/steer", encode(queued.text_at("id"))),
             &obj! {},
         )
         .await?;
@@ -360,7 +348,7 @@ async fn queue(client: &Client, given: &Flags) -> Res<()> {
     let before = client.get(&at).await?;
     let queued = before.items("queue");
     let Some(drop) = given.get("drop") else {
-        let value = obj! { "project" => found.id.as_str(), "running" => before.get("running").is_true(), "queue" => J::Arr(queued.to_vec()) };
+        let value = obj! { "project" => found.id.as_str(), "running" => before.flag("running"), "queue" => J::Arr(queued.to_vec()) };
         out(&if given.json {
             value.pretty()
         } else {
@@ -390,7 +378,7 @@ async fn queue(client: &Client, given: &Flags) -> Res<()> {
     for item in dropping {
         let done = client
             .post(
-                &format!("{at}/queue/{}/cancel", encode(item.get("id").text())),
+                &format!("{at}/queue/{}/cancel", encode(item.text_at("id"))),
                 &obj! {},
             )
             .await?;

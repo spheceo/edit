@@ -80,7 +80,7 @@ fn head(view: &J) -> String {
     format!(
         "The cache holds {} ({}) · {} free on its disk, Edit keeps {} free",
         size(num(view.get("bytes"))),
-        view.get("dir").text(),
+        view.text_at("dir"),
         size(num(view.get("free"))),
         size(num(view.get("keepFree")))
     )
@@ -105,7 +105,7 @@ pub fn view_text(view: &J, now: f64, room: usize) -> String {
             let opened = num(one.get("opened"));
             obj! {
                 "project" => if id.is_empty() { "(none)".to_owned() } else { short_id(id) },
-                "name" => if id.is_empty() { "no project here uses these".to_owned() } else { one.get("name").str().unwrap_or("").to_owned() },
+                "name" => if id.is_empty() { "no project here uses these".to_owned() } else { one.string("name").unwrap_or("").to_owned() },
                 "size" => size(num(one.get("bytes"))),
                 "copies" => size(num(one.get("copies"))),
                 "state" => one.get("state").clone(),
@@ -225,7 +225,7 @@ pub fn held_text(held: &[J]) -> Vec<String> {
             J::number_text(files),
             if files == 1.0 { " " } else { "s" },
             pad_end(&size(num(one.get("bytes"))), 8),
-            one.get("why").text()
+            one.text_at("why")
         ));
         for path in one.items("examples") {
             lines.push(format!("         {}", path.text()));
@@ -241,7 +241,7 @@ pub fn cache_status_line(cache: &J) -> String {
         .items("areas")
         .iter()
         .filter(|one| num(one.get("bytes")) >= 1e9)
-        .map(|one| format!("{} {}", one.get("area").text(), size(num(one.get("bytes")))))
+        .map(|one| format!("{} {}", one.text_at("area"), size(num(one.get("bytes")))))
         .collect();
     let free = num(cache.get("free"));
     let keep = num(cache.get("keep_free"));

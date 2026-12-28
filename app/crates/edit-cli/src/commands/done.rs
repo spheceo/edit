@@ -32,7 +32,7 @@ async fn script_done(client: &Client, script: &J, undo: bool, json: bool) -> Res
     } else {
         out(&format!(
             "{title} ({}, script): {}",
-            script.get("short").text(),
+            script.text_at("short"),
             if undo { "reopened" } else { "done" }
         ));
     }

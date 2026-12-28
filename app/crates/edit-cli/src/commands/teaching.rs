@@ -218,7 +218,7 @@ pub fn talk_text(messages: &[J], room: usize) -> String {
                 "agent" => "Agent",
                 _ => "Edit",
             };
-            let head = format!("{}  {who}: ", when(one.get("at").num().unwrap_or(0.0)));
+            let head = format!("{}  {who}: ", when(one.number("at").unwrap_or(0.0)));
             let said = one.text_at("text");
             let text = if one.string("who") == Some("agent") && room != ANY {
                 let joined = said
@@ -245,27 +245,20 @@ pub fn calls_text(calls: &[J], room: usize) -> String {
         .iter()
         .map(|call| {
             let first = call.text_at("result").split('\n').find(|line| !line.trim().is_empty()).unwrap_or("").trim().to_owned();
-            let answer = format!("{}{}{}", call.get("status").text(), if call.get("in_batch").is_true() { " (batch)" } else { "" }, if first.is_empty() { String::new() } else { format!(": {first}") });
+            let answer = format!("{}{}{}", call.text_at("status"), if call.flag("in_batch") { " (batch)" } else { "" }, if first.is_empty() { String::new() } else { format!(": {first}") });
             let quote = call.string("quote").map(|quote| format!("\"{quote}\"")).unwrap_or_default();
-            obj! { "when" => when(call.get("at").num().unwrap_or(0.0)), "tool" => call.get("tool").clone(), "of" => call.get("name").clone(), "answer" => answer, "what" => call.get("what").clone(), "quote" => quote }
+            obj! { "when" => when(call.number("at").unwrap_or(0.0)), "tool" => call.get("tool").clone(), "of" => call.get("name").clone(), "answer" => answer, "what" => call.get("what").clone(), "quote" => quote }
         })
         .collect();
     table_fit(
         &rows,
         &["when", "tool", "of", "answer", "what", "quote"],
-        Fit {
-            fit: &["quote", "what", "answer", "of"],
-            room,
-            drop: &[],
-            middle: &[],
-        },
+        Fit::within(&["quote", "what", "answer", "of"], room),
     )
 }
 
 async fn chat(client: &Client, given: &Flags) -> Res<()> {
-    let Some(query) = given.rest.first() else {
-        return Err(Fail::new(CHAT_USAGE));
-    };
+    let query = given.rest.first().ok_or(CHAT_USAGE)?;
     let last = given.has("last");
     let count = given.get("n");
     if count.as_ref().is_some_and(|count| {
@@ -320,8 +313,8 @@ async fn chat(client: &Client, given: &Flags) -> Res<()> {
             .unwrap_or_default();
         let mut lines = vec![format!(
             "{} · {} · its agent's chat from {from}{saved}",
-            project.get("name").text(),
-            project.get("short").text()
+            project.text_at("name"),
+            project.text_at("short")
         )];
         if answer.has("messages") {
             let messages = answer.items("messages");
@@ -511,8 +504,7 @@ fn changed(one: &J) -> String {
     format!(
         "{}{}",
         ago_of(one.get("changed_ms")),
-        one.get("changed_by")
-            .str()
+        one.string("changed_by")
             .map(|by| format!(" {by}"))
             .unwrap_or_default()
     )
@@ -536,14 +528,14 @@ pub fn taught_text(taught: &J, project: Option<(&str, &str)>, room: usize) -> St
     let grouped = if group.is_null() {
         "In no group: everything here is its own".to_owned()
     } else {
-        format!("In a group with {} ({}): \"group\" is taught to all of them, \"channel\" to this one alone, and wins by name", if others.is_empty() { "no other channel".to_owned() } else { others.join(", ") }, group.get("key").text())
+        format!("In a group with {} ({}): \"group\" is taught to all of them, \"channel\" to this one alone, and wins by name", if others.is_empty() { "no other channel".to_owned() } else { others.join(", ") }, group.text_at("key"))
     };
     let mut lines = vec![
         clip(
             &format!(
                 "{}{handle} · {}",
-                channel.get("title").text(),
-                channel.get("key").text()
+                channel.text_at("title"),
+                channel.text_at("key")
             ),
             room,
         ),
@@ -580,18 +572,13 @@ pub fn taught_text(taught: &J, project: Option<(&str, &str)>, room: usize) -> St
         table_fit(
             &rows,
             &["name", "lane", "from", "v", "changed", "state", "says"],
-            Fit {
-                fit: &["says", "changed", "name"],
-                room,
-                drop: &[],
-                middle: &[],
-            },
+            Fit::within(&["says", "changed", "name"], room),
         )
     });
     let effects = taught.items("effects");
     let pieces: Vec<J> = effects
         .iter()
-        .map(|one| obj! { "name" => one.get("name").clone(), "kind" => one.get("kind").clone(), "lane" => one.get("lane").clone(), "from" => one.get("scope").clone(), "v" => version(one), "changed" => changed(one), "state" => state(one), "use when" => one.get("note").str().unwrap_or("") })
+        .map(|one| obj! { "name" => one.get("name").clone(), "kind" => one.get("kind").clone(), "lane" => one.get("lane").clone(), "from" => one.get("scope").clone(), "v" => version(one), "changed" => changed(one), "state" => state(one), "use when" => one.string("note").unwrap_or("") })
         .collect();
     lines.push(String::new());
     lines.push(format!("Effects and sounds ({})", active(effects)));
@@ -603,12 +590,7 @@ pub fn taught_text(taught: &J, project: Option<(&str, &str)>, room: usize) -> St
             &[
                 "name", "kind", "lane", "from", "v", "changed", "state", "use when",
             ],
-            Fit {
-                fit: &["use when", "changed", "name"],
-                room,
-                drop: &[],
-                middle: &[],
-            },
+            Fit::within(&["use when", "changed", "name"], room),
         )
     });
     let draft = taught.get("draft");
@@ -633,7 +615,7 @@ pub fn taught_text(taught: &J, project: Option<(&str, &str)>, room: usize) -> St
                     let lesson = one.string("type") == Some("lesson");
                     let question = one.get("question");
                     let asked = if !question.is_null() {
-                        format!("{}: {}", when(question.get("at").num().unwrap_or(0.0)), question.get("text").text())
+                        format!("{}: {}", when(question.number("at").unwrap_or(0.0)), question.text_at("text"))
                     } else if one.flag("asked") {
                         "asked".to_owned()
                     } else {
@@ -642,21 +624,16 @@ pub fn taught_text(taught: &J, project: Option<(&str, &str)>, room: usize) -> St
                     let answer = if question.is_null() { String::new() } else { question.string("answer").unwrap_or("none yet").to_owned() };
                     obj! {
                         "name" => one.get("name").clone(),
-                        "what" => if lesson { format!("lesson [{}]", one.get("lane").str().unwrap_or("edit")) } else { one.get("kind").str().unwrap_or("effect").to_owned() },
+                        "what" => if lesson { format!("lesson [{}]", one.string("lane").unwrap_or("edit")) } else { one.string("kind").unwrap_or("effect").to_owned() },
                         "asked" => asked, "answer" => answer,
-                        "says" => if lesson { one.get("text").cell() } else { one.get("note").cell() },
+                        "says" => if lesson { one.cell_at("text") } else { one.cell_at("note") },
                     }
                 })
                 .collect();
             lines.push(table_fit(
                 &rows,
                 &["name", "what", "asked", "answer", "says"],
-                Fit {
-                    fit: &["says", "asked", "answer", "name"],
-                    room,
-                    drop: &[],
-                    middle: &[],
-                },
+                Fit::within(&["says", "asked", "answer", "name"], room),
             ));
         }
     }
@@ -668,11 +645,7 @@ fn kept_in(one: &J) -> String {
     if made.is_null() {
         String::new()
     } else {
-        format!(
-            " in {} ({})",
-            made.get("name").text(),
-            made.get("id").text()
-        )
+        format!(" in {} ({})", made.text_at("name"), made.text_at("id"))
     }
 }
 
@@ -682,8 +655,7 @@ fn changed_line(one: &J) -> String {
         "Last changed {} ago ({}){}{}",
         ago(Some(at)),
         when(at),
-        one.get("changed_by")
-            .str()
+        one.string("changed_by")
             .map(|by| format!(" by {by}"))
             .unwrap_or_default(),
         kept_in(one)
@@ -694,10 +666,10 @@ fn head_line(one: &J) -> String {
     let state = state(one);
     format!(
         "{} · {} lane · the {}'s {} · {}{}",
-        one.get("name").text(),
-        one.get("lane").text(),
-        one.get("scope").text(),
-        one.get("kind").text(),
+        one.text_at("name"),
+        one.text_at("lane"),
+        one.text_at("scope"),
+        one.text_at("kind"),
         version(one),
         if state.is_empty() {
             String::new()
@@ -801,7 +773,7 @@ async fn lessons(client: &Client, given: &Flags) -> Res<()> {
     if found.0.is_empty() && found.1.is_empty() {
         return Err(Fail::new(format!(
             "{} has no lesson, effect or sound \"{name}\" (edit lessons {query} lists them)",
-            taught.get("channel").get("title").text()
+            taught.get("channel").text_at("title")
         )));
     }
     let value = obj! { "lessons" => J::Arr(found.0.clone()), "effects" => J::Arr(found.1.clone()) };
@@ -826,9 +798,9 @@ pub fn check_text(answer: &J, room: usize) -> String {
     } else {
         format!(
             "{} ({}) against {channel}'s edit style: its chat (read from {}), review notes and changes made outside the chat",
-            project.get("name").text(),
-            project.get("short").text(),
-            if answer.get("from").str() == Some("cloud") { "the cloud" } else { "this machine" }
+            project.text_at("name"),
+            project.text_at("short"),
+            if answer.string("from") == Some("cloud") { "the cloud" } else { "this machine" }
         )
     };
     let mut lines = vec![clip(&head, room)];
@@ -866,7 +838,7 @@ pub fn check_text(answer: &J, room: usize) -> String {
         let rows: Vec<J> = found
             .iter()
             .map(|one| {
-                let mut row = obj! { "said" => one.get("said").clone(), "instruction" => format!("\"{}\"", one.get("instruction").text()), "lesson" => one.get("lesson").clone() };
+                let mut row = obj! { "said" => one.get("said").clone(), "instruction" => format!("\"{}\"", one.text_at("instruction")), "lesson" => one.get("lesson").clone() };
                 if quoted {
                     let line = one.text_at("line");
                     row.set("its line", J::from(if line.is_empty() { String::new() } else { format!("\"{line}\"") }));
@@ -883,12 +855,7 @@ pub fn check_text(answer: &J, room: usize) -> String {
         lines.push(table_fit(
             &rows,
             columns,
-            Fit {
-                fit: &["why", "its line", "instruction"],
-                room,
-                drop: &[],
-                middle: &[],
-            },
+            Fit::within(&["why", "its line", "instruction"], room),
         ));
     }
     lines.join("\n")
@@ -914,14 +881,11 @@ async fn check(client: &Client, given: &Flags) -> Res<()> {
     };
     if let Some(named) = named {
         let list = channels(client).await?;
-        let Some(channel) = one_channel(&named, &list)? else {
-            return Err(Fail::new(format!("no channel matches \"{named}\"")));
-        };
+        let channel =
+            one_channel(&named, &list)?.ok_or_else(|| format!("no channel matches \"{named}\""))?;
         return channel_check(channel.cell_at("key")).await;
     }
-    let Some(query) = query else {
-        return Err(Fail::new(LESSONS_USAGE));
-    };
+    let query = query.ok_or(LESSONS_USAGE)?;
     let (channel, project) = channel_or_project(client, query).await?;
     let Some(project) = project else {
         return channel_check(channel).await;
@@ -954,13 +918,13 @@ async fn add_lesson(client: &Client, given: &Flags) -> Res<()> {
         .join(" ")
         .trim()
         .to_owned();
-    let Some(named) = given.get("channel").filter(|_| !text.is_empty()) else {
-        return Err(Fail::new(LESSONS_USAGE));
-    };
+    let named = given
+        .get("channel")
+        .filter(|_| !text.is_empty())
+        .ok_or(LESSONS_USAGE)?;
     let list = channels(client).await?;
-    let Some(channel) = one_channel(&named, &list)? else {
-        return Err(Fail::new(format!("no channel matches \"{named}\"")));
-    };
+    let channel =
+        one_channel(&named, &list)?.ok_or_else(|| format!("no channel matches \"{named}\""))?;
     let mut body = obj! { "text" => text };
     for key in ["name", "note", "reason", "for"] {
         if let Some(value) = given.get(key) {
@@ -969,7 +933,7 @@ async fn add_lesson(client: &Client, given: &Flags) -> Res<()> {
     }
     let answer = client
         .post(
-            &format!("/api/host/lessons/{}", encode(channel.get("key").text())),
+            &format!("/api/host/lessons/{}", encode(channel.text_at("key"))),
             &body,
         )
         .await?;
@@ -996,14 +960,14 @@ fn waiting_text(answer: &J) -> String {
         .map(|one| {
             format!(
                 "{}: {} [{}], asked for again on \"{}\" ({})\n  {}\n  They said: \"{}\"\n  Against:\n  {}",
-                one.get("channel").text(),
-                one.get("name").text(),
-                one.get("lane").text(),
-                one.get("video").text(),
-                one.get("project").text(),
-                one.get("text").text(),
-                one.get("said").text(),
-                one.get("against").text().replace('\n', "\n  ")
+                one.text_at("channel"),
+                one.text_at("name"),
+                one.text_at("lane"),
+                one.text_at("video"),
+                one.text_at("project"),
+                one.text_at("text"),
+                one.text_at("said"),
+                one.text_at("against").replace('\n', "\n  ")
             )
         })
         .collect();
@@ -1026,9 +990,8 @@ async fn export(client: &Client, given: &Flags) -> Res<()> {
         let list = channels(client).await?;
         let mut keys = Vec::new();
         for name in named {
-            let Some(channel) = one_channel(name, &list)? else {
-                return Err(Fail::new(format!("no channel matches \"{name}\"")));
-            };
+            let channel = one_channel(name, &list)?
+                .ok_or_else(|| format!("no channel matches \"{name}\""))?;
             keys.push(J::from(channel.text_at("key")));
         }
         body.set("channels", J::Arr(keys));
@@ -1041,7 +1004,7 @@ async fn export(client: &Client, given: &Flags) -> Res<()> {
         .await?;
     if let Some(to) = to {
         let from = PathBuf::from(answer.text_at("path"));
-        let to = std::path::absolute(&to).map_err(|error| Fail::new(format!("{to}: {error}")))?;
+        let to = std::path::absolute(&to).map_err(|error| format!("{to}: {error}"))?;
         // Another disk's can't be renamed across.
         if std::fs::rename(&from, &to).is_err() {
             std::fs::copy(&from, &to)
@@ -1063,12 +1026,12 @@ async fn export(client: &Client, given: &Flags) -> Res<()> {
         };
         format!(
             "{}\n{} MB: {} lessons, {} effects and sounds, {} asks never kept, and Edit's code ({}). Unzip it and open Claude Code or Codex in the folder.{without}",
-            answer.get("path").text(),
-            to_fixed(answer.get("bytes").num().unwrap_or(0.0) / 1e6, 0),
+            answer.text_at("path"),
+            to_fixed(answer.number("bytes").unwrap_or(0.0) / 1e6, 0),
             count("lessons"),
             count("effects"),
             count("asked"),
-            answer.get("code").text(),
+            answer.text_at("code"),
         )
     });
     Ok(())
@@ -1242,7 +1205,7 @@ pub fn channel_text(page: &J, names: &[(String, String)], room: usize) -> String
     let narration = channel.get("narration");
     let narration_words = match narration.string("kind") {
         _ if narration.is_null() => "not set up yet".to_owned(),
-        Some("voice") => format!("{} (a voice)", narration.get("name").text()),
+        Some("voice") => format!("{} (a voice)", narration.text_at("name")),
         _ => "the editor's own recording".to_owned(),
     };
     let style = channel.string("style").map_or_else(
@@ -1259,7 +1222,7 @@ pub fn channel_text(page: &J, names: &[(String, String)], room: usize) -> String
     let watermark = if !channel.get("watermarkUpload").is_null() {
         format!(
             "uploaded on its page ({})",
-            channel.get("watermarkUpload").get("ext").text()
+            channel.get("watermarkUpload").text_at("ext")
         )
     } else if let Some(file) = channel.string("watermark").filter(|file| !file.is_empty()) {
         format!("from the Watermarks folder in Drive ({file})")
@@ -1273,10 +1236,10 @@ pub fn channel_text(page: &J, names: &[(String, String)], room: usize) -> String
     } else {
         format!(
             " · opacity {}, size {}, speed {}, {}",
-            look.get("opacity").cell(),
-            look.get("size").cell(),
-            look.get("speed").cell(),
-            if look.get("motion").is_true() {
+            look.cell_at("opacity"),
+            look.cell_at("size"),
+            look.cell_at("speed"),
+            if look.flag("motion") {
                 "moving"
             } else {
                 "still"
@@ -1289,13 +1252,11 @@ pub fn channel_text(page: &J, names: &[(String, String)], room: usize) -> String
         Some(id) => format!(
             "https://www.youtube.com/channel/{id}{}{}",
             channel
-                .get("subscribers")
-                .num()
+                .number("subscribers")
                 .map(|count| format!(" · {} subscribers", grouped(count)))
                 .unwrap_or_default(),
             channel
-                .get("videos")
-                .num()
+                .number("videos")
                 .map(|count| format!(" · {} videos", J::number_text(count)))
                 .unwrap_or_default()
         ),
@@ -1323,7 +1284,7 @@ pub fn channel_text(page: &J, names: &[(String, String)], room: usize) -> String
             } else {
                 others.join(", ")
             },
-            group.get("key").text()
+            group.text_at("key")
         )
     };
     let trello = channel.get("trello");
@@ -1337,8 +1298,8 @@ pub fn channel_text(page: &J, names: &[(String, String)], room: usize) -> String
             .collect();
         format!(
             "{} {}{}",
-            trello.get("name").text(),
-            trello.get("url").text(),
+            trello.text_at("name"),
+            trello.text_at("url"),
             if lanes.is_empty() {
                 String::new()
             } else {
@@ -1370,15 +1331,15 @@ pub fn channel_text(page: &J, names: &[(String, String)], room: usize) -> String
             "name".to_owned(),
             format!(
                 "{}{handle}{}",
-                channel.get("title").text(),
-                if channel.get("archived").is_true() {
+                channel.text_at("title"),
+                if channel.flag("archived") {
                     " · put away"
                 } else {
                     ""
                 }
             ),
         ),
-        ("key".to_owned(), channel.get("key").cell()),
+        ("key".to_owned(), channel.cell_at("key")),
         ("youtube".to_owned(), youtube),
         ("narration".to_owned(), narration_words),
         (
@@ -1394,7 +1355,7 @@ pub fn channel_text(page: &J, names: &[(String, String)], room: usize) -> String
         ),
         (
             "compilations".to_owned(),
-            if channel.get("compilation").is_true() {
+            if channel.flag("compilation") {
                 "yes"
             } else {
                 "no"
@@ -1441,20 +1402,11 @@ pub fn channel_text(page: &J, names: &[(String, String)], room: usize) -> String
         .into_iter()
         .map(|(setting, value)| obj! { "setting" => setting, "value" => value })
         .collect();
-    table_fit(
-        &shown,
-        &["setting", "value"],
-        Fit {
-            fit: &["value"],
-            room,
-            drop: &[],
-            middle: &[],
-        },
-    )
-    .split('\n')
-    .skip(1)
-    .collect::<Vec<_>>()
-    .join("\n")
+    table_fit(&shown, &["setting", "value"], Fit::within(&["value"], room))
+        .split('\n')
+        .skip(1)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Every channel, active first: the list `edit channel <name>` chooses from.
@@ -1467,8 +1419,8 @@ pub fn channels_table(list: &[J], room: usize) -> String {
         .map(|one| {
             obj! {
                 "key" => one.get("key").clone(), "name" => one.get("title").clone(),
-                "handle" => one.get("handle").str().map(|handle| format!("@{handle}")).unwrap_or_default(),
-                "group" => one.get("group").str().unwrap_or(""), "state" => if one.get("archived").is_true() { "put away" } else { "active" },
+                "handle" => one.string("handle").map(|handle| format!("@{handle}")).unwrap_or_default(),
+                "group" => one.string("group").unwrap_or(""), "state" => if one.flag("archived") { "put away" } else { "active" },
             }
         })
         .collect();
@@ -1484,23 +1436,15 @@ pub fn channels_table(list: &[J], room: usize) -> String {
     table_fit(
         &rows,
         &["key", "name", "handle", "group", "state"],
-        Fit {
-            fit: &["name", "handle", "group"],
-            room,
-            drop: &[],
-            middle: &[],
-        },
+        Fit::within(&["name", "handle", "group"], room),
     )
 }
 
 async fn channel(client: &Client, given: &Flags) -> Res<()> {
-    let Some(query) = given.rest.first() else {
-        return Err(Fail::new(CHANNEL_USAGE));
-    };
+    let query = given.rest.first().ok_or(CHANNEL_USAGE)?;
     let list = channels(client).await?;
-    let Some(found) = one_channel(query, &list)? else {
-        return Err(Fail::new(format!("no channel matches \"{query}\"")));
-    };
+    let found =
+        one_channel(query, &list)?.ok_or_else(|| format!("no channel matches \"{query}\""))?;
     let (key, title) = (found.cell_at("key"), found.cell_at("title"));
     if given.has("open") {
         open_page(client, &format!("/channels/{}", encode(&key))).await?;
@@ -1571,7 +1515,7 @@ fn read_picture(file: &str) -> Res<(Vec<u8>, &'static str)> {
     if !path.is_file() {
         return Err(Fail::new(format!("no image file at {file}")));
     }
-    let bytes = std::fs::read(&path).map_err(|error| Fail::new(format!("{file}: {error}")))?;
+    let bytes = std::fs::read(&path).map_err(|error| format!("{file}: {error}"))?;
     let kind = picture_type(&path, &bytes);
     Ok((bytes, kind))
 }
@@ -1705,13 +1649,10 @@ fn preview_caption(title: &str, preview: &J) -> String {
 }
 
 async fn channel_watermark(client: &Client, given: &Flags) -> Res<()> {
-    let Some(query) = given.rest.first() else {
-        return Err(Fail::new(CHANNEL_USAGE));
-    };
+    let query = given.rest.first().ok_or(CHANNEL_USAGE)?;
     let list = channels(client).await?;
-    let Some(found) = one_channel(query, &list)? else {
-        return Err(Fail::new(format!("no channel matches \"{query}\"")));
-    };
+    let found =
+        one_channel(query, &list)?.ok_or_else(|| format!("no channel matches \"{query}\""))?;
     let (key, title) = (found.cell_at("key"), found.cell_at("title"));
     let looks = look_flags(given)?;
     let reset = given.has("reset-look");
@@ -1746,7 +1687,7 @@ async fn channel_watermark(client: &Client, given: &Flags) -> Res<()> {
         print(given, &value, || {
             format!(
                 "{}\n{}{}",
-                preview.get("file").text(),
+                preview.text_at("file"),
                 preview_caption(&title, &preview),
                 if open {
                     format!("\nOpened {title} in Edit")
@@ -1772,7 +1713,7 @@ async fn channel_watermark(client: &Client, given: &Flags) -> Res<()> {
             )
             .await?;
         let answer = J::parse(&String::from_utf8_lossy(&bytes))
-            .map_err(|error| Fail::new(format!("the upload's answer isn't JSON: {error}")))?;
+            .map_err(|error| format!("the upload's answer isn't JSON: {error}"))?;
         updated = Some(answer.get("channel").clone());
     }
     if has_look {
@@ -1874,7 +1815,7 @@ mod tests {
         assert_eq!(match_channel("@femalefelons", &list).len(), 1);
         assert_eq!(match_channel("fel", &list).len(), 1);
         assert_eq!(match_channel("elon", &list).len(), 2);
-        assert_eq!(match_channel("files", &list)[0].get("key").text(), "ch-2");
+        assert_eq!(match_channel("files", &list)[0].text_at("key"), "ch-2");
         let given = Flags::parse(&args(&[
             "p1",
             "pacing",

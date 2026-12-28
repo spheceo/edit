@@ -127,7 +127,7 @@ pub fn scripts_table(scripts: &[J], room: usize, channels: &[(String, String)]) 
             } else if one.flag("sharing") {
                 "sharing".to_owned()
             } else if proposals > 0.0 {
-                format!("{} ({} prop.)", one.get("status").text(), J::number_text(proposals))
+                format!("{} ({} prop.)", one.text_at("status"), J::number_text(proposals))
             } else {
                 one.cell_at("status")
             };
@@ -198,7 +198,7 @@ pub fn versions_text(versions: &[J], short: &str, room: usize) -> String {
             .unwrap_or(0.0)
             .total_cmp(&a.number("at").unwrap_or(0.0))
     });
-    let rows: Vec<J> = sorted.iter().map(|one| obj! { "version" => one.get("id").clone(), "changed" => ago_of(one.get("at")), "by" => author(one.get("author").text()), "what" => one.get("summary").clone() }).collect();
+    let rows: Vec<J> = sorted.iter().map(|one| obj! { "version" => one.get("id").clone(), "changed" => ago_of(one.get("at")), "by" => author(one.text_at("author")), "what" => one.get("summary").clone() }).collect();
     format!(
         "{}\nBring one back: edit script restore {short} <version>",
         table_fit(
@@ -234,13 +234,13 @@ pub fn proposals_text(script: &J, short: &str) -> String {
         let before = flat(&before);
         lines.push(format!(
             "  {}\n    before: {}\n    after:  {}",
-            one.get("id").text(),
+            one.text_at("id"),
             if before.is_empty() {
                 "(empty)"
             } else {
                 before.as_str()
             },
-            flat(one.get("after").text())
+            flat(one.text_at("after"))
         ));
     }
     lines.push(format!("Accept all: edit script proposals {short} accept  (or: reject, or pass specific proposal ids)"));
@@ -267,14 +267,14 @@ pub fn script_detail_text(
     let mut lines = vec![
         format!(
             "{} · {short} · {}",
-            script.get("title").text(),
-            script.get("id").text()
+            script.text_at("title"),
+            script.text_at("id")
         ),
         format!(
             "Channel {} · status {}{stage} · rev {}{footage}",
             channel_words(script.get("channel"), channels),
-            script.get("status").text(),
-            script.get("revision").cell()
+            script.text_at("status"),
+            script.cell_at("revision")
         ),
     ];
     let review = script.get("review");
@@ -283,24 +283,24 @@ pub fn script_detail_text(
     } else {
         lines.push(format!(
             "Review: {} (v{})",
-            review.get("url").text(),
-            review.get("version").cell()
+            review.text_at("url"),
+            review.cell_at("version")
         ));
     }
     let project = found.get("editProject");
     if !project.is_null() {
         lines.push(format!(
             "Edit project: {} ({} · {})",
-            project.get("name").text(),
-            project.get("short").text(),
-            project.get("id").text()
+            project.text_at("name"),
+            project.text_at("short"),
+            project.text_at("id")
         ));
     }
     let sharing = script.get("sharing");
     if !sharing.is_null() && sharing.bool() != Some(false) {
         lines.push(format!(
             "Sharing: {}",
-            sharing.get("stage").str().unwrap_or("under way")
+            sharing.string("stage").unwrap_or("under way")
         ));
     }
     let importing = found.get("importing");
@@ -308,8 +308,8 @@ pub fn script_detail_text(
         let detail = importing.text_at("detail");
         lines.push(format!(
             "Importing: {} {}%{}",
-            importing.get("stage").text(),
-            importing.get("percent").cell(),
+            importing.text_at("stage"),
+            importing.cell_at("percent"),
             if detail.is_empty() {
                 String::new()
             } else {
@@ -324,8 +324,7 @@ pub fn script_detail_text(
         lines.push(format!(
             "Working: {}",
             build
-                .get("stage")
-                .str()
+                .string("stage")
                 .filter(|stage| !stage.is_empty())
                 .unwrap_or("running")
         ));
@@ -348,13 +347,13 @@ pub fn script_detail_text(
 pub fn outline_text(outline: &J, room: usize) -> String {
     let title = format!(
         "{} ({})",
-        outline.get("title").text(),
-        outline.get("short").text()
+        outline.text_at("title"),
+        outline.text_at("short")
     );
     let items = outline.items("items");
     let mut lines = vec![format!(
         "{title} — {} · {} items",
-        clock(outline.get("durationMs").num().unwrap_or(0.0)),
+        clock(outline.number("durationMs").unwrap_or(0.0)),
         items.len()
     )];
     for item in items {
@@ -368,16 +367,16 @@ pub fn outline_text(outline: &J, room: usize) -> String {
             };
             lines.push(format!(
                 "  i{index}  cut-in [{}]  {}",
-                item.get("role").text(),
+                item.text_at("role"),
                 clip(&text, room.saturating_sub(32).max(40))
             ));
             let proposal = item.get("proposal");
             if !proposal.is_null() {
                 lines.push(format!(
                     "       pending proposal ({}): \"{}\"",
-                    proposal.get("id").text(),
+                    proposal.text_at("id"),
                     clip(
-                        &spaced(proposal.get("after").text()),
+                        &spaced(proposal.text_at("after")),
                         room.saturating_sub(36).max(40)
                     )
                 ));
@@ -385,7 +384,7 @@ pub fn outline_text(outline: &J, room: usize) -> String {
         } else {
             let length = format!(
                 "{}s",
-                to_fixed(item.get("durationMs").num().unwrap_or(0.0) / 1000.0, 1)
+                to_fixed(item.number("durationMs").unwrap_or(0.0) / 1000.0, 1)
             );
             let part = item
                 .string("part")
@@ -400,9 +399,9 @@ pub fn outline_text(outline: &J, room: usize) -> String {
             };
             lines.push(format!(
                 "  i{index}  clip [{}–{}, {length}{part}] ({}w)  {}",
-                clock(item.get("startMs").num().unwrap_or(0.0)),
-                clock(item.get("endMs").num().unwrap_or(0.0)),
-                item.get("wordCount").cell(),
+                clock(item.number("startMs").unwrap_or(0.0)),
+                clock(item.number("endMs").unwrap_or(0.0)),
+                item.cell_at("wordCount"),
                 clip(&words, room.saturating_sub(48).max(32))
             ));
         }
@@ -496,9 +495,9 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             .iter()
             .map(|one| {
                 let project = one.get("editProject");
-                let done = done.contains(&format!("script:{}", one.get("id").text()))
+                let done = done.contains(&format!("script:{}", one.text_at("id")))
                     || (!project.is_null()
-                        && done.contains(&format!("edit:{}", project.get("id").text())));
+                        && done.contains(&format!("edit:{}", project.text_at("id"))));
                 one.clone().spread(&obj! { "done" => done })
             })
             .collect();
@@ -517,9 +516,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
         out(SCRIPT_USAGE);
         return Ok(());
     }
-    let Some((first, more)) = given.rest.split_first() else {
-        return Err(Fail::new(SCRIPT_USAGE));
-    };
+    let (first, more) = given.rest.split_first().ok_or(SCRIPT_USAGE)?;
     match first.as_str() {
         "pull" => {
             given.check(&[], SCRIPT_USAGE)?;
@@ -538,9 +535,9 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
             } else {
                 format!(
                     "{} ({}): pulled to this machine ({}).",
-                    pulled.get("title").text(),
-                    pulled.get("short").text(),
-                    pulled.get("id").text()
+                    pulled.text_at("title"),
+                    pulled.text_at("short"),
+                    pulled.text_at("id")
                 )
             });
             Ok(())
@@ -595,8 +592,8 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 } else {
                     format!(
                         "{} ({short}): script started on {}. Follow with: edit wait script {short}",
-                        script.get("title").text(),
-                        channel.get("title").text()
+                        script.text_at("title"),
+                        channel.text_at("title")
                     )
                 });
                 return Ok(());
@@ -623,7 +620,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 out(&if given.json {
                     value.pretty()
                 } else {
-                    format!("{title} ({short}): build started ({}). Follow with: edit wait script {short}", started.get("stage").str().unwrap_or("running"))
+                    format!("{title} ({short}): build started ({}). Follow with: edit wait script {short}", started.string("stage").unwrap_or("running"))
                 });
                 return Ok(());
             }
@@ -658,7 +655,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 out(&if given.json {
                     value.pretty()
                 } else {
-                    format!("{title} ({short}): revision started ({}). Follow with: edit wait script {short}", started.get("stage").str().unwrap_or("running"))
+                    format!("{title} ({short}): revision started ({}). Follow with: edit wait script {short}", started.string("stage").unwrap_or("running"))
                 });
                 return Ok(());
             }
@@ -733,7 +730,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                     },
                     chosen.len(),
                     if chosen.len() == 1 { "" } else { "s" },
-                    updated.get("revision").cell()
+                    updated.cell_at("revision")
                 )
             });
             Ok(())
@@ -801,13 +798,10 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 client.api("GET", &listed, None)
             );
             let (detail, versions) = (detail?, versions?);
-            let Some(chosen) = versions
+            let chosen = versions
                 .arr()
                 .iter()
-                .find(|one| one.string("id") == Some(version.as_str()))
-            else {
-                return Err(Fail::new(format!("{title} ({short}) has no version {version}. See them with: edit script versions {short}")));
-            };
+                .find(|one| one.string("id") == Some(version.as_str())).ok_or_else(|| format!("{title} ({short}) has no version {version}. See them with: edit script versions {short}"))?;
             let restored = client
                 .post(
                     &format!("{}/versions/{}/restore", script_path(id), encode(version)),
@@ -822,7 +816,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 format!(
                     "{title} ({short}): restored the version saved {} ago ({clips} clips, rev {})",
                     ago_of(chosen.get("at")),
-                    restored.get("revision").cell()
+                    restored.cell_at("revision")
                 )
             });
             Ok(())
@@ -913,8 +907,8 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 } else if !review.is_null() {
                     format!(
                         "{title} ({short}): shared {} (v{})",
-                        review.get("url").text(),
-                        review.get("version").cell()
+                        review.text_at("url"),
+                        review.cell_at("version")
                     )
                 } else {
                     format!("{title} ({short}): share started")
@@ -928,11 +922,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
                 out(&if given.json {
                     value.pretty()
                 } else {
-                    format!(
-                        "{} v{}",
-                        review.get("url").text(),
-                        review.get("version").cell()
-                    )
+                    format!("{} v{}", review.text_at("url"), review.cell_at("version"))
                 });
                 return Ok(());
             }

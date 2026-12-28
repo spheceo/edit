@@ -76,14 +76,10 @@ pub fn range_of(given: &Flags) -> Res<Option<(f64, f64)>> {
     let Some(raw) = given.get("range") else {
         return Ok(None);
     };
-    let Some((start, end)) = raw
+    let (start, end) = raw
         .split_once('-')
         .filter(|(start, end)| decimal(start) && decimal(end))
-    else {
-        return Err(Fail::new(
-            "--range is start-end in seconds, like --range 82.5-91",
-        ));
-    };
+        .ok_or("--range is start-end in seconds, like --range 82.5-91")?;
     let (start, end) = (js_number(start), js_number(end));
     if end <= start {
         return Err(Fail::new("--range's end must be after its start"));
@@ -93,9 +89,7 @@ pub fn range_of(given: &Flags) -> Res<Option<(f64, f64)>> {
 
 async fn transcribe(client: &Client, given: &Flags) -> Res<()> {
     given.check(&["range", "media"], TRANSCRIBE_USAGE)?;
-    let Some(query) = given.rest.first() else {
-        return Err(Fail::new(TRANSCRIBE_USAGE));
-    };
+    let query = given.rest.first().ok_or(TRANSCRIBE_USAGE)?;
     let Some((start, end)) = range_of(given)? else {
         return Err(Fail::new(format!("{TRANSCRIBE_USAGE}\nA range is required, so a bad stretch is heard again instead of the whole file.")));
     };
@@ -107,7 +101,7 @@ async fn transcribe(client: &Client, given: &Flags) -> Res<()> {
         .get("project")
         .items("media")
         .iter()
-        .filter(|one| one.flag("has_audio") && matches!(one.get("kind").text(), "video" | "audio"))
+        .filter(|one| one.flag("has_audio") && matches!(one.text_at("kind"), "video" | "audio"))
         .collect();
     let wanted = given.get("media");
     let media = match &wanted {
@@ -254,28 +248,22 @@ async fn words(client: &Client, given: &Flags) -> Res<()> {
         });
         return Ok(());
     }
-    let Some(word) = given
+    let word = given
         .rest
         .get(1)
         .map(|word| word.trim())
         .filter(|word| !word.is_empty())
-    else {
-        return Err(Fail::new(WORDS_USAGE));
-    };
+        .ok_or(WORDS_USAGE)?;
     if given.has("starred") == given.has("muted") {
         return Err(Fail::new("say --starred or --muted"));
     }
     let projects = client.get("/api/host/projects").await?;
-    let Some(project) = projects
+    let project = projects
         .items("projects")
         .iter()
         .find(|one| one.string("channel") == Some(key.as_str()))
         .map(|one| one.cell_at("id"))
-    else {
-        return Err(Fail::new(format!(
-            "{key} has no project on this machine to set the word through"
-        )));
-    };
+        .ok_or_else(|| format!("{key} has no project on this machine to set the word through"))?;
     let before = client.get(&list_path).await?;
     let own: Vec<String> = before
         .items("channel_additions")
@@ -337,7 +325,7 @@ mod tests {
         let list = J::parse(r#"{"on":false,"built_in":["damn"],"list_additions":[],"channel_additions":["heck"],"starred_additions":["dang"]}"#).unwrap();
         let rows = word_rows(&list);
         assert_eq!(rows.len(), 3);
-        assert_eq!(rows[1].get("where").text(), "channel (off)");
-        assert_eq!(rows[2].get("muted").text(), "no");
+        assert_eq!(rows[1].text_at("where"), "channel (off)");
+        assert_eq!(rows[2].text_at("muted"), "no");
     }
 }

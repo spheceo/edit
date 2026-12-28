@@ -29,7 +29,7 @@ pub fn take_machine(args: &[String]) -> Res<(Option<&str>, Vec<String>)> {
         let name = value
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.starts_with('-'))
-            .ok_or_else(|| Fail::new("--machine requires a name or id (edit devices)"))?;
+            .ok_or("--machine requires a name or id (edit devices)")?;
         if machine.replace(name).is_some() {
             return Err(Fail::new("Choose one --machine per command."));
         }
@@ -206,7 +206,7 @@ pub async fn list(client: &Client, args: &[String]) -> Res<()> {
         let status = if local { "here" } else { match one.get("online").bool() {
             Some(true) => "online", Some(false) => "offline", None => "unknown",
         }};
-        obj! { "computer" => one.get("name").cell(), "status" => status, "id" => one.get("machine").cell(), "host" => if one.get("persistent").is_true() { "on" } else { "off" }, "build" => one.get("build").cell() }
+        obj! { "computer" => one.cell_at("name"), "status" => status, "id" => one.cell_at("machine"), "host" => if one.flag("persistent") { "on" } else { "off" }, "build" => one.cell_at("build") }
     }).collect::<Vec<_>>();
     say(
         given.json,

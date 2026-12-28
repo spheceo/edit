@@ -33,7 +33,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         out(&if given.json {
             done.pretty()
         } else {
-            format!("Brought the export back: {}", done.get("path").text())
+            format!("Brought the export back: {}", done.text_at("path"))
         });
         return Ok(());
     }
@@ -46,8 +46,8 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         } else {
             format!(
                 "Pulled the review's v{} file: {}",
-                done.get("version").cell(),
-                done.get("path").text()
+                done.cell_at("version"),
+                done.text_at("path")
             )
         });
         return Ok(());
@@ -83,7 +83,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     } else if let Some(url) = done.string("url") {
         format!(
             "Uploaded as v{} on the review link: {url}",
-            done.get("version").cell()
+            done.cell_at("version")
         )
     } else {
         format!("Uploading {path} to the review link (edit jobs follows it)")

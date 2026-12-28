@@ -66,7 +66,7 @@ pub fn script_note_line(note: &J, width: usize) -> String {
     } else {
         id.to_owned()
     };
-    let head = format!("v{}  {id}  ", note.get("version").cell());
+    let head = format!("v{}  {id}  ", note.cell_at("version"));
     let quote = note
         .string("quote")
         .filter(|quote| !quote.is_empty())
@@ -95,7 +95,7 @@ pub fn script_note_line(note: &J, width: usize) -> String {
         flat(&body),
         replies(note)
     );
-    let tail = format!("  [{}]", note.get("status").text());
+    let tail = format!("  [{}]", note.text_at("status"));
     let room = width.saturating_sub(chars(&head) + chars(&tail)).max(16);
     format!(
         "{head}{}{tail}",
@@ -149,7 +149,7 @@ pub fn note_line(note: &J, width: usize) -> String {
         } else {
             format!("{author}: ")
         },
-        flat(note.get("text").text()),
+        flat(note.text_at("text")),
         replies(note)
     );
     let room = width.saturating_sub(chars(&head)).max(16);
@@ -190,8 +190,8 @@ pub fn said_line(said: &str) -> String {
     };
     let mut lines = vec![format!(
         "{}: {}{changed}",
-        value.get("note").str().unwrap_or("the note"),
-        value.get("status").str().unwrap_or("done")
+        value.string("note").unwrap_or("the note"),
+        value.string("status").unwrap_or("done")
     )];
     lines.extend(
         ["warning", "check", "teach"]
@@ -239,9 +239,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         out(USAGE);
         return Ok(());
     }
-    let Some((first, rest)) = given.rest.split_first() else {
-        return Err(Fail::new(USAGE));
-    };
+    let (first, rest) = given.rest.split_first().ok_or(USAGE)?;
     let action = match first.as_str() {
         "done" => Some(("feedback_done", "summary")),
         "unfixed" => Some(("feedback_unfixed", "reason")),
@@ -321,7 +319,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             let answer = client
                 .get(&format!(
                     "/api/host/scripts/{}/feedback",
-                    encode(found.get("id").text())
+                    encode(found.text_at("id"))
                 ))
                 .await?;
             let script = answer.get("script");
@@ -334,7 +332,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             let linked = if project.is_null() {
                 " · no edit yet (edit new starts one)".to_owned()
             } else {
-                format!(" · edit: {}", project.get("short").text())
+                format!(" · edit: {}", project.text_at("short"))
             };
             let (title, short) = (script.text_at("title"), script.text_at("short"));
             if notes.is_empty() {

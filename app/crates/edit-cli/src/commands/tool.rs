@@ -156,7 +156,7 @@ pub fn example_of(one: &J) -> String {
     };
     format!(
         "edit tool {}{json}{}",
-        one.get("name").text(),
+        one.text_at("name"),
         if schema.get("properties").has("project_id") {
             " --project <id>"
         } else {
@@ -175,10 +175,7 @@ pub fn help_of(one: &J) -> String {
             return options.iter().map(J::compact).collect::<Vec<_>>().join("|");
         }
         match schema.string("type") {
-            Some("array") => format!(
-                "{}[]",
-                schema.get("items").get("type").str().unwrap_or("any")
-            ),
+            Some("array") => format!("{}[]", schema.get("items").string("type").unwrap_or("any")),
             Some(kind) => kind.to_owned(),
             None => "any".to_owned(),
         }
@@ -202,11 +199,7 @@ pub fn help_of(one: &J) -> String {
         )
     };
     let mut lines = vec![
-        format!(
-            "{}: {}",
-            one.get("name").text(),
-            one.get("description").text()
-        ),
+        format!("{}: {}", one.text_at("name"), one.text_at("description")),
         String::new(),
         table,
         String::new(),
@@ -225,7 +218,7 @@ async fn tool(client: &Client, given: &Flags) -> Res<()> {
         if given.json {
             out(&J::Arr(tools().iter().map(|one| obj! { "name" => one.get("name").clone(), "description" => one.get("description").clone() }).collect()).pretty());
         } else {
-            let rows: Vec<J> = tools().iter().map(|one| obj! { "name" => one.get("name").clone(), "what" => first_line(one.get("description").text(), 100) }).collect();
+            let rows: Vec<J> = tools().iter().map(|one| obj! { "name" => one.get("name").clone(), "what" => first_line(one.text_at("description"), 100) }).collect();
             out(&format!(
                 "{}\n{LIST_FOOTER}",
                 table_fit(&rows, &["name", "what"], Fit::cut(&["what"]))
@@ -269,8 +262,7 @@ async fn tool(client: &Client, given: &Flags) -> Res<()> {
                     })?;
                 text
             } else if let Some(file) = json.strip_prefix('@') {
-                std::fs::read_to_string(file)
-                    .map_err(|error| Fail::new(format!("{file}: {error}")))?
+                std::fs::read_to_string(file).map_err(|error| format!("{file}: {error}"))?
             } else {
                 json.clone()
             };
@@ -308,7 +300,7 @@ async fn ask(client: &Client, name: &str, args: J, project: Option<&str>) -> Res
     if client.remote() {
         let id = project
             .or_else(|| args.string("project_id"))
-            .ok_or_else(|| Fail::new(format!("{name} needs a project")))?;
+            .ok_or_else(|| format!("{name} needs a project"))?;
         let path = format!("/api/projects/{}/tools/{name}", encode(id));
         return client.post(&path, &args).await;
     }
@@ -338,11 +330,11 @@ async fn call_json(client: &Client, name: &str, args: J) -> Res<(J, Vec<String>)
             .unwrap_or_else(|| format!("{name} failed")));
         return Err(Fail::silent(1));
     }
-    let Some(first) = texts.first() else {
-        return Err(Fail::new(format!("{name} returned no content")));
-    };
-    let data = J::parse(first)
-        .map_err(|error| Fail::new(format!("{name} answered what isn't JSON: {error}")))?;
+    let first = texts
+        .first()
+        .ok_or_else(|| format!("{name} returned no content"))?;
+    let data =
+        J::parse(first).map_err(|error| format!("{name} answered what isn't JSON: {error}"))?;
     Ok((data, texts.get(1..).unwrap_or(&[]).to_vec()))
 }
 
@@ -374,38 +366,37 @@ pub fn format_brief(brief: &J) -> String {
     let settings = project.get("settings");
     let channel = brief.get("channel");
     let mut lines = vec![
-        format!("# Edit Project Brief: {}", project.get("name").text()),
+        format!("# Edit Project Brief: {}", project.text_at("name")),
         format!(
             "Project: {} ({}) · rev {} · {}x{}",
-            project.get("id").text(),
-            project.get("short_id").text(),
-            project.get("rev").cell(),
-            settings.get("width").cell(),
-            settings.get("height").cell()
+            project.text_at("id"),
+            project.text_at("short_id"),
+            project.cell_at("rev"),
+            settings.cell_at("width"),
+            settings.cell_at("height")
         ),
         if channel.is_null() {
             "Channel: none (unassigned project)".to_owned()
         } else {
             let group = channel
-                .get("group")
-                .str()
+                .string("group")
                 .filter(|group| !group.is_empty())
                 .map(|group| format!(", group {group}"))
                 .unwrap_or_default();
             format!(
                 "Channel: {} ({}{group})",
-                channel.get("name").text(),
-                channel.get("key").text()
+                channel.text_at("name"),
+                channel.text_at("key")
             )
         },
-        format!("Effects directory: {}", brief.get("effects_dir").text()),
+        format!("Effects directory: {}", brief.text_at("effects_dir")),
     ];
     let running = brief.get("agent_running");
     if !running.is_null() {
         lines.push(format!(
             "Warning: Edit's own agent is running on this project ({}, since {}).",
-            running.get("why").text(),
-            running.get("since").text()
+            running.text_at("why"),
+            running.text_at("since")
         ));
     }
     let lessons = brief.items("memories");
@@ -414,9 +405,9 @@ pub fn format_brief(brief: &J) -> String {
         for item in lessons {
             lines.push(format!(
                 "- {} ({}) — {}",
-                item.get("name").text(),
-                item.get("scope").text(),
-                item.get("text").text()
+                item.text_at("name"),
+                item.text_at("scope"),
+                item.text_at("text")
             ));
         }
     }
@@ -429,15 +420,15 @@ pub fn format_brief(brief: &J) -> String {
             } else {
                 format!(
                     "{} · {} s · {} dB",
-                    item.get("media_id").str().unwrap_or("use_from_library"),
-                    item.get("source_in").cell(),
-                    item.get("volume_db").cell()
+                    item.string("media_id").unwrap_or("use_from_library"),
+                    item.cell_at("source_in"),
+                    item.cell_at("volume_db")
                 )
             };
             lines.push(format!(
                 "- {} ({}) — {details}",
-                item.get("name").text(),
-                item.get("lesson").text()
+                item.text_at("name"),
+                item.text_at("lesson")
             ));
         }
     }
@@ -447,13 +438,9 @@ pub fn format_brief(brief: &J) -> String {
         lines.push("## Open In-App Notes".to_owned());
         for note in notes {
             let span = if note.get("end_frame").is_null() {
-                format!("{}f", note.get("frame").cell())
+                format!("{}f", note.cell_at("frame"))
             } else {
-                format!(
-                    "{}–{}f",
-                    note.get("frame").cell(),
-                    note.get("end_frame").cell()
-                )
+                format!("{}–{}f", note.cell_at("frame"), note.cell_at("end_frame"))
             };
             let by = note
                 .string("by")
@@ -462,9 +449,9 @@ pub fn format_brief(brief: &J) -> String {
                 .unwrap_or_default();
             lines.push(format!(
                 "- [{}] ({}, {span}{by}): {}",
-                note.get("id").text(),
-                note.get("status").text(),
-                note.get("text").text()
+                note.text_at("id"),
+                note.text_at("status"),
+                note.text_at("text")
             ));
         }
     }
@@ -482,8 +469,8 @@ pub fn format_brief(brief: &J) -> String {
             lines.push(String::new());
             lines.push(format!(
                 "### {} ({})",
-                skill.get("name").text(),
-                skill.get("scope").text()
+                skill.text_at("name"),
+                skill.text_at("scope")
             ));
             lines.push(skill.cell_at("text"));
         }
@@ -500,9 +487,7 @@ async fn brief(client: &Client, given: &Flags) -> Res<()> {
         return Ok(());
     }
     given.check(&["skills"], BRIEF_USAGE)?;
-    let Some(query) = given.rest.first() else {
-        return Err(Fail::new(BRIEF_USAGE));
-    };
+    let query = given.rest.first().ok_or(BRIEF_USAGE)?;
     let id = client.resolve_project(query).await?.id;
     let mut args = obj! { "project_id" => id.as_str() };
     if given.has("skills") {
@@ -531,7 +516,7 @@ pub fn format_finish(project: &str, finish: &J) -> String {
     let fixed = finish.number("stereo_clips_fixed").unwrap_or(0.0);
     let house = finish.get("house_words");
     let mut lines = vec![
-        format!("Finished {project} (rev {})", finish.get("rev").cell()),
+        format!("Finished {project} (rev {})", finish.cell_at("rev")),
         format!(
             "- Stereo speech routing: {}",
             if fixed == 0.0 {
@@ -545,7 +530,7 @@ pub fn format_finish(project: &str, finish: &J) -> String {
             if house.is_null() {
                 "no changes".to_owned()
             } else {
-                house.get("line").cell()
+                house.cell_at("line")
             }
         ),
         format!("- Audit: {audit_line}"),
@@ -584,9 +569,7 @@ async fn finish(client: &Client, given: &Flags) -> Res<()> {
         return Ok(());
     }
     given.check(&[], FINISH_USAGE)?;
-    let Some(query) = given.rest.first() else {
-        return Err(Fail::new(FINISH_USAGE));
-    };
+    let query = given.rest.first().ok_or(FINISH_USAGE)?;
     let id = client.resolve_project(query).await?.id;
     let (data, extra) =
         call_json(client, "finish_edit", obj! { "project_id" => id.as_str() }).await?;
@@ -711,10 +694,9 @@ async fn call(
                 if !running.is_null() && value.entries().len() == 1 {
                     err(&format!(
                         "edit: Edit's own agent is running on this project ({}, since {})",
-                        running.get("why").str().unwrap_or("a turn"),
+                        running.string("why").unwrap_or("a turn"),
                         running
-                            .get("since")
-                            .str()
+                            .string("since")
                             .map_or_else(|| "?".to_owned(), str::to_owned)
                     ));
                     continue;
@@ -778,8 +760,7 @@ pub fn picture_files(content: &[J], to: Option<&str>, home: &Path) -> Res<Vec<J>
             parts.push(part.clone());
             continue;
         };
-        let bytes = base64_decode(data)
-            .ok_or_else(|| Fail::new("a picture the tool answered isn't base64"))?;
+        let bytes = base64_decode(data).ok_or("a picture the tool answered isn't base64")?;
         let next = content
             .get(at)
             .filter(|next| next.string("type") == Some("text"))
@@ -865,7 +846,7 @@ mod tests {
         assert!(tools().len() > 50);
         let one = tools()
             .iter()
-            .find(|one| one.get("name").str() == Some("render_frame"))
+            .find(|one| one.string("name") == Some("render_frame"))
             .unwrap();
         assert!(help_of(one).contains("Example: edit tool render_frame"));
         assert_eq!(
@@ -891,7 +872,7 @@ mod tests {
         ];
         let parts = picture_files(&content, None, dir.path()).unwrap();
         assert_eq!(parts.len(), 2);
-        let file = parts[0].get("file").text().to_owned();
+        let file = parts[0].text_at("file").to_owned();
         assert!(file.ends_with(".png") && file.contains("tool-pictures"));
         assert_eq!(std::fs::read(&file).unwrap(), b"hello");
     }

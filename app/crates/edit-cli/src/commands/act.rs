@@ -53,9 +53,9 @@ pub async fn report(client: &Client, args: &[String]) -> Res<()> {
     }
     let res = client.post("/api/report", &body).await?;
     let words = if res.flag("added_to_existing") {
-        format!("Added to the open report: {}", res.get("issue").text())
+        format!("Added to the open report: {}", res.text_at("issue"))
     } else {
-        format!("Reported: {}", res.get("issue").text())
+        format!("Reported: {}", res.text_at("issue"))
     };
     say(given.json, &res, &words);
     Ok(())
@@ -67,11 +67,10 @@ pub async fn export(client: &Client, args: &[String]) -> Res<()> {
         out("usage: edit export <project> [--review] [--into <id>] [--wait] [--json]");
         return Ok(());
     }
-    let Some(id) = given.rest.first() else {
-        return Err(Fail::new(
-            "Usage: edit export <project> [--review] [--wait]",
-        ));
-    };
+    let id = given
+        .rest
+        .first()
+        .ok_or("Usage: edit export <project> [--review] [--wait]")?;
     let found = client.resolve_project(id).await?;
     let path = encode(&found.id);
     if given.has("review") {
@@ -115,7 +114,7 @@ pub async fn export(client: &Client, args: &[String]) -> Res<()> {
 fn stdin_text() -> Res<String> {
     let mut text = String::new();
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
-        .map_err(|error| Fail::new(format!("stdin: {error}")))?;
+        .map_err(|error| format!("stdin: {error}"))?;
     Ok(text)
 }
 
@@ -160,7 +159,7 @@ async fn attach(client: &Client, project: &str, pictures: &[PathBuf]) -> Res<Vec
             .items("added")
             .first()
             .and_then(J::str)
-            .ok_or_else(|| Fail::new(format!("{name}: Edit couldn't read it as a picture")))?;
+            .ok_or_else(|| format!("{name}: Edit couldn't read it as a picture"))?;
         out.push(obj! { "name" => name, "kind" => "image", "media" => media });
     }
     Ok(out)
@@ -185,7 +184,7 @@ pub async fn do_turn(client: &Client, args: &[String]) -> Res<()> {
         stdin_text()?
     } else if given.rest.len() == 2 && said.starts_with('@') {
         let file = said.get(1..).unwrap_or("");
-        std::fs::read_to_string(file).map_err(|error| Fail::new(format!("{file}: {error}")))?
+        std::fs::read_to_string(file).map_err(|error| format!("{file}: {error}"))?
     } else {
         said
     };
@@ -302,7 +301,7 @@ pub async fn render(client: &Client, args: &[String]) -> Res<()> {
         .iter()
         .map(|one| {
             let names = one.items("fonts").iter().map(J::cell).collect::<Vec<_>>().join(", ");
-            format!("{} names fonts it hasn't, drawn in a stand-in: {names} (not on Google Fonts by that name: fetch_font the closest, or use one of Edit's faces)", one.get("name").text())
+            format!("{} names fonts it hasn't, drawn in a stand-in: {names} (not on Google Fonts by that name: fetch_font the closest, or use one of Edit's faces)", one.text_at("name"))
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -311,7 +310,7 @@ pub async fn render(client: &Client, args: &[String]) -> Res<()> {
             "{} ({}): {}",
             found.name,
             found.short,
-            done.get("placement").text()
+            done.text_at("placement")
         )
     } else {
         String::new()
@@ -337,7 +336,7 @@ pub async fn render(client: &Client, args: &[String]) -> Res<()> {
                 failed.len(),
                 failed
                     .iter()
-                    .map(|one| format!("{}: {}", one.get("name").text(), one.get("state").text()))
+                    .map(|one| format!("{}: {}", one.text_at("name"), one.text_at("state")))
                     .collect::<Vec<_>>()
                     .join("; ")
             ));

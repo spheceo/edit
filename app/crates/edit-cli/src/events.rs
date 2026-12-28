@@ -20,11 +20,11 @@ pub fn line(event: &J) -> String {
     let severity = event.text_at("severity").to_uppercase();
     format!(
         "{} {:<5} {:<7} {:<28} {}",
-        clock(event.get("at").num().unwrap_or(0.0)),
+        clock(event.number("at").unwrap_or(0.0)),
         severity,
-        event.get("kind").text(),
+        event.text_at("kind"),
         pad_chars(&name, 28),
-        event.get("text").text()
+        event.text_at("text")
     )
     .trim_end()
     .to_owned()

@@ -86,12 +86,7 @@ pub async fn answer(client: &Client, args: &[String]) -> Res<()> {
     out(&if given.json {
         done.pretty()
     } else {
-        format!(
-            "{} ({}): {}",
-            found.name,
-            found.short,
-            done.get("done").text()
-        )
+        format!("{} ({}): {}", found.name, found.short, done.text_at("done"))
     });
     Ok(())
 }

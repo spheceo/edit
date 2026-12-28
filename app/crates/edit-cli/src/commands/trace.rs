@@ -278,9 +278,9 @@ pub fn stats_text(found: &J, width: usize, limit: usize) -> String {
                 "working, hardly waiting".to_owned()
             };
             let bad: Vec<String> = [
-                (num(one, "failed") > 0.0).then(|| format!("{} failed", one.get("failed").cell())),
+                (num(one, "failed") > 0.0).then(|| format!("{} failed", one.cell_at("failed"))),
                 (num(one, "cancelled") > 0.0)
-                    .then(|| format!("{} cancelled", one.get("cancelled").cell())),
+                    .then(|| format!("{} cancelled", one.cell_at("cancelled"))),
             ]
             .into_iter()
             .flatten()
@@ -299,7 +299,7 @@ pub fn stats_text(found: &J, width: usize, limit: usize) -> String {
             clip(
                 &format!(
                     "{what}: {} · typical {} · worst {} · {mostly}{bad}",
-                    one.get("count").cell(),
+                    one.cell_at("count"),
                     said(num(one, "median_ms")),
                     said(num(one, "max_ms"))
                 ),
@@ -330,7 +330,7 @@ pub fn stats_text(found: &J, width: usize, limit: usize) -> String {
                         String::new()
                     },
                 ],
-                format!("{}: {}", one.get("kind").text(), one.get("name").text()),
+                format!("{}: {}", one.text_at("kind"), one.text_at("name")),
             )
         })
         .collect();
@@ -415,7 +415,7 @@ impl Matcher {
                 RegexBuilder::new(pattern)
                     .case_insensitive(true)
                     .build()
-                    .map_err(|_| Fail::new(format!("--grep {pattern} isn't a pattern")))?,
+                    .map_err(|_| format!("--grep {pattern} isn't a pattern"))?,
             ),
         };
         let levels: Option<&'static [&'static str]> =
@@ -674,8 +674,8 @@ async fn logs(client: &Client, given: &Flags) -> Res<()> {
         } else {
             format!(
                 " · job {}, {}",
-                job.get("id").text(),
-                said(job.get("ms").num().unwrap_or(0.0))
+                job.text_at("id"),
+                said(job.number("ms").unwrap_or(0.0))
             )
         };
         err(&format!(

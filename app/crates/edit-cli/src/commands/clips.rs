@@ -59,7 +59,7 @@ fn num(value: &J) -> f64 {
 }
 
 fn is_timed(clip: &J) -> bool {
-    matches!(clip.get("type").str(), Some("video" | "audio"))
+    matches!(clip.string("type"), Some("video" | "audio"))
 }
 
 /// One clip as `edit clips` lists it.
@@ -118,13 +118,13 @@ pub fn clips_table(rows: &[J], room: usize) -> String {
     let shown: Vec<J> = rows
         .iter()
         .map(|row| {
-            let source = if row.has("source_in_s") { format!("{}–{}s", row.get("source_in_s").cell(), row.get("source_out_s").cell()) } else { String::new() };
+            let source = if row.has("source_in_s") { format!("{}–{}s", row.cell_at("source_in_s"), row.cell_at("source_out_s")) } else { String::new() };
             let name = if row.has("name") { row.cell_at("name") } else { row.cell_at("media_name") };
             obj! {
                 "id" => row.get("id").clone(), "type" => row.get("type").clone(), "track" => row.get("track").clone(),
-                "timeline" => format!("{}–{}s ({}–{}f)", row.get("start_s").cell(), row.get("end_s").cell(), row.get("start_frame").cell(), row.get("end_frame").cell()),
-                "media" => row.get("media").cell(), "source" => source, "speed" => row.get("speed").cell(), "scale" => row.get("scale").cell(),
-                "effect" => row.get("effect").cell(), "name" => name,
+                "timeline" => format!("{}–{}s ({}–{}f)", row.cell_at("start_s"), row.cell_at("end_s"), row.cell_at("start_frame"), row.cell_at("end_frame")),
+                "media" => row.cell_at("media"), "source" => source, "speed" => row.cell_at("speed"), "scale" => row.cell_at("scale"),
+                "effect" => row.cell_at("effect"), "name" => name,
             }
         })
         .collect();
@@ -134,12 +134,7 @@ pub fn clips_table(rows: &[J], room: usize) -> String {
             "id", "type", "track", "timeline", "media", "source", "speed", "scale", "effect",
             "name",
         ],
-        Fit {
-            fit: &["name", "effect", "media"],
-            room,
-            drop: &[],
-            middle: &[],
-        },
+        Fit::within(&["name", "effect", "media"], room),
     )
 }
 
@@ -173,7 +168,7 @@ fn media_rows(project: &J) -> Vec<J> {
                 "id" => media.get("id").clone(), "name" => media.get("name").clone(), "kind" => media.get("kind").clone(),
                 "duration_s" => fixed(num(media.get("duration"))), "path" => media.get("path").clone(),
                 "used_source_ranges_s" => J::Arr(ranges),
-                "scale" => unique(used.iter().filter(|clip| clip.get("type").str() == Some("video")).map(|clip| num(clip.get("transform").get("scale"))).collect()),
+                "scale" => unique(used.iter().filter(|clip| clip.string("type") == Some("video")).map(|clip| num(clip.get("transform").get("scale"))).collect()),
                 "speed" => unique(used.iter().map(|clip| num(clip.get("speed"))).collect()),
                 "clips" => used.len(),
             };
@@ -200,8 +195,8 @@ pub fn media_table(rows: &[J], room: usize) -> String {
             let used = row.items("used_source_ranges_s").iter().map(|range| format!("{}–{}", range.at(0).cell(), range.at(1).cell())).collect::<Vec<_>>().join(", ");
             obj! {
                 "id" => row.get("id").clone(), "name" => row.get("name").clone(), "kind" => row.get("kind").clone(),
-                "length" => format!("{}s", row.get("duration_s").cell()), "clips" => row.get("clips").clone(), "used" => used,
-                "speed" => joined(row.get("speed")), "scale" => joined(row.get("scale")), "effect" => row.get("effect").cell(), "path" => row.get("path").clone(),
+                "length" => format!("{}s", row.cell_at("duration_s")), "clips" => row.get("clips").clone(), "used" => used,
+                "speed" => joined(row.get("speed")), "scale" => joined(row.get("scale")), "effect" => row.cell_at("effect"), "path" => row.get("path").clone(),
             }
         })
         .collect();
@@ -210,12 +205,7 @@ pub fn media_table(rows: &[J], room: usize) -> String {
         &[
             "id", "name", "kind", "length", "clips", "used", "speed", "scale", "effect", "path",
         ],
-        Fit {
-            fit: &["path", "name", "used"],
-            room,
-            drop: &[],
-            middle: &[],
-        },
+        Fit::within(&["path", "name", "used"], room),
     )
 }
 
@@ -241,9 +231,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
     }
     if command == "media" {
         given.check(&[], MEDIA_USAGE)?;
-        let Some(query) = given.rest.first() else {
-            return Err(Fail::new(MEDIA_USAGE));
-        };
+        let query = given.rest.first().ok_or(MEDIA_USAGE)?;
         let project = project_of(client, query).await?;
         let rows = media_rows(&project);
         out(&if given.json {
@@ -254,9 +242,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
         return Ok(());
     }
     given.check(&["at", "range", "type", "effect"], CLIPS_USAGE)?;
-    let Some(query) = given.rest.first() else {
-        return Err(Fail::new(CLIPS_USAGE));
-    };
+    let query = given.rest.first().ok_or(CLIPS_USAGE)?;
     let project = project_of(client, query).await?;
     let fps = num(project.get("settings").get("fps")).max(1.0);
     let mut rows: Vec<J> = project
@@ -651,11 +637,10 @@ pub async fn effect(client: &Client, args: &[String]) -> Res<()> {
                 let mut text = String::new();
                 std::io::stdin()
                     .read_to_string(&mut text)
-                    .map_err(|error| Fail::new(format!("stdin: {error}")))?;
+                    .map_err(|error| format!("stdin: {error}"))?;
                 text
             } else {
-                std::fs::read_to_string(&file)
-                    .map_err(|error| Fail::new(format!("{file}: {error}")))?
+                std::fs::read_to_string(&file).map_err(|error| format!("{file}: {error}"))?
             };
             if !code.contains("window.ready") || !code.contains("window.seek") {
                 return Err(Fail::new("an effect's scene.html must define window.ready and window.seek (the effect check looks for them)"));
@@ -709,7 +694,7 @@ mod tests {
             "clips" => J::Arr(vec![obj! { "id" => "c1", "type" => "video", "track" => "v1", "start" => 30, "duration" => 60, "media" => "m1", "source_in" => 4, "speed" => 1, "transform" => obj! { "scale" => 1.2 } }]),
         };
         let row = clip_row(&project, project.get("clips").at(0));
-        assert_eq!(row.get("source_out_s").num(), Some(6.0));
+        assert_eq!(row.number("source_out_s"), Some(6.0));
         let text = clips_table(&[row], 80);
         assert!(text.contains("1–3s (30–90f)"), "{text}");
         assert_eq!(time_of("300f", 30.0).unwrap(), 10.0);

@@ -67,7 +67,7 @@ pub async fn upload(client: &Client, project: &str, path: &Path, place: bool) ->
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
-        .ok_or_else(|| Fail::new("Invalid file name."))?;
+        .ok_or("Invalid file name.")?;
     let problem = |error| Fail::new(format!("{name}: {error}"));
     let mut file = std::fs::File::open(path).map_err(problem)?;
     let size = file.metadata().map_err(problem)?.len();

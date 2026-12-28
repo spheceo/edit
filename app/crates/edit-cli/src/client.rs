@@ -439,9 +439,7 @@ impl Client {
         let copy = file
             .try_clone()
             .map_err(|error| Fail::new(error.to_string()))?;
-        let Some((name, args)) = program.split_first() else {
-            return Err(Fail::new(host::no_server()));
-        };
+        let (name, args) = program.split_first().ok_or_else(host::no_server)?;
         let mut command = std::process::Command::new(name);
         command
             .args(args)
@@ -463,7 +461,7 @@ impl Client {
         }
         command
             .spawn()
-            .map_err(|error| Fail::new(format!("couldn't start {name}: {error}")))?;
+            .map_err(|error| format!("couldn't start {name}: {error}"))?;
         Ok(())
     }
 
@@ -767,7 +765,7 @@ impl Client {
         let start = self.start.unwrap_or(method != "GET");
         let (base, _) = self.server(start, false).await?;
         let verb = reqwest::Method::from_bytes(method.as_bytes())
-            .map_err(|_| Fail::new(format!("no such method {method}")))?;
+            .map_err(|_| format!("no such method {method}"))?;
         let mut request = self.request(verb, &format!("{base}{path}")).timeout(wait);
         if let Some((kind, data)) = body {
             request = request.header("content-type", kind).body(data);
@@ -916,7 +914,7 @@ impl Client {
                     }
                     return Err(Fail::new(format!(
                         "a script (\"{}\"), no edit yet: edit new {query} starts one",
-                        found.get("title").text()
+                        found.text_at("title")
                     )));
                 }
                 Err(Fail::new(format!(

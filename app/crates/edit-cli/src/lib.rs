@@ -55,28 +55,19 @@ impl Fail {
 
     /// A failure with its own exit code.
     pub fn code(code: i32, message: impl Into<String>) -> Self {
-        Fail {
-            message: message.into(),
-            code,
-            status: None,
-        }
+        Fail::new(message).with_code(code)
     }
 
     /// An exit with nothing more to say (what to say was said).
     pub fn silent(code: i32) -> Self {
-        Fail {
-            message: String::new(),
-            code,
-            status: None,
-        }
+        Fail::code(code, String::new())
     }
 
     /// The server's refusal, in its words.
     pub fn answered(message: impl Into<String>, status: u16) -> Self {
         Fail {
-            message: message.into(),
-            code: 2,
             status: Some(status),
+            ..Fail::new(message)
         }
     }
 

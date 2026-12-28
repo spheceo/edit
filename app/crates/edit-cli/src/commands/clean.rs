@@ -256,12 +256,12 @@ fn item_lines(text: &str) -> Vec<usize> {
 
 /// `--add-file`'s regions; errors name the file and line.
 pub fn regions_from_file(file: &str) -> Res<Vec<J>> {
-    let text = std::fs::read_to_string(file)
-        .map_err(|error| Fail::new(format!("--add-file {file}: {error}")))?;
+    let text =
+        std::fs::read_to_string(file).map_err(|error| format!("--add-file {file}: {error}"))?;
     let mut regions = Vec::new();
     if text.trim_start().starts_with('[') {
-        let items = J::parse(&text)
-            .map_err(|error| Fail::new(format!("{file}: not a JSON array ({error})")))?;
+        let items =
+            J::parse(&text).map_err(|error| format!("{file}: not a JSON array ({error})"))?;
         let J::Arr(items) = items else {
             return Err(Fail::new(format!("{file}: not a JSON array")));
         };
@@ -323,10 +323,10 @@ fn detections_text(detections: &[J]) -> String {
             let corners: Vec<String> = one.items("bbox").iter().map(J::cell).collect();
             let spans = one.items("spans");
             let spans = match (spans.first(), spans.last()) {
-                (Some(first), Some(last)) => format!("{} ({}–{})", spans.len(), time_text(first.get("start").num().unwrap_or(0.0)), time_text(last.get("end").num().unwrap_or(0.0))),
+                (Some(first), Some(last)) => format!("{} ({}–{})", spans.len(), time_text(first.number("start").unwrap_or(0.0)), time_text(last.number("end").unwrap_or(0.0))),
                 _ => "static".to_owned(),
             };
-            obj! { "id" => one.get("id").clone(), "hash" => one.get("hash").clone(), "kind" => one.get("kind").clone(), "box" => corners.join(","), "spans" => spans, "text" => one.get("text").text().chars().take(48).collect::<String>() }
+            obj! { "id" => one.get("id").clone(), "hash" => one.get("hash").clone(), "kind" => one.get("kind").clone(), "box" => corners.join(","), "spans" => spans, "text" => one.text_at("text").chars().take(48).collect::<String>() }
         })
         .collect();
     table(&rows, &["id", "hash", "kind", "box", "spans", "text"])
@@ -345,14 +345,14 @@ pub fn started_line(started: &J) -> String {
                 .unwrap_or(task.text_at("state"))
                 .to_owned(),
         };
-        format!(" · on the farm as {}: {place}", task.get("shortId").text())
+        format!(" · on the farm as {}: {place}", task.text_at("shortId"))
     };
     let queued = if started.flag("queued") {
         "queued behind the clean running".to_owned()
     } else {
         started.get("options").compact()
     };
-    format!("{}{farm} · {queued}", started.get("key").text())
+    format!("{}{farm} · {queued}", started.text_at("key"))
 }
 
 /// A clean's progress in a line: its share done, chunks and time left, and a farm clean's machine or why it waits.
@@ -363,8 +363,8 @@ pub fn status_line(job: &J) -> String {
     } else {
         format!(
             " · {} of {} chunks",
-            chunks.get("done").cell(),
-            chunks.get("total").cell()
+            chunks.cell_at("done"),
+            chunks.cell_at("total")
         )
     };
     let left = job
@@ -383,8 +383,7 @@ pub fn status_line(job: &J) -> String {
     };
     format!(
         "{}%{chunks}{left}{place}",
-        args.get("percent")
-            .num()
+        args.number("percent")
             .map_or_else(|| "0".to_owned(), J::number_text)
     )
 }
@@ -414,10 +413,7 @@ pub fn region_lines(stats: &J) -> Vec<String> {
 }
 
 fn verification_lines(verified: &J) -> Vec<String> {
-    let mut lines = vec![format!(
-        "Before/after sheet: {}",
-        verified.get("sheet").text()
-    )];
+    let mut lines = vec![format!("Before/after sheet: {}", verified.text_at("sheet"))];
     let windows = verified.items("windows");
     if windows.is_empty() {
         lines.push("No text or logos found in the cleaned copy.".to_owned());
@@ -428,10 +424,10 @@ fn verification_lines(verified: &J) -> Vec<String> {
         let text = one.text_at("text");
         lines.push(format!(
             "  {} ({}) {}–{}{}",
-            one.get("id").text(),
-            one.get("kind").text(),
-            time_text(one.get("from").num().unwrap_or(0.0)),
-            time_text(one.get("to").num().unwrap_or(0.0)),
+            one.text_at("id"),
+            one.text_at("kind"),
+            time_text(one.number("from").unwrap_or(0.0)),
+            time_text(one.number("to").unwrap_or(0.0)),
             if text.is_empty() {
                 String::new()
             } else {
@@ -517,8 +513,7 @@ fn read(args: &[String]) -> Res<Option<Asked>> {
             "--remove-timestamp" if overlays || remove => asked.remove_timestamp = true,
             "--keep-timestamp" if remove => asked.keep_timestamp = true,
             "--guide" if overlays || remove => {
-                let guide = J::parse(&value()?)
-                    .map_err(|e| Fail::new(format!("Invalid guide JSON. {e}")))?;
+                let guide = J::parse(&value()?).map_err(|e| format!("Invalid guide JSON. {e}"))?;
                 asked.guides.push(guide);
             }
             "--wait" => asked.wait = true,
@@ -630,11 +625,11 @@ async fn watermark(client: &Client, args: &[String]) -> Res<()> {
     } else {
         out(&format!(
             "{} ms to detect · {} ms to render · {} ms total\nBefore  {}\nAfter   {}",
-            result.get("detectMs").cell(),
-            result.get("renderMs").cell(),
-            result.get("totalMs").cell(),
-            result.get("before").text(),
-            result.get("file").text()
+            result.cell_at("detectMs"),
+            result.cell_at("renderMs"),
+            result.cell_at("totalMs"),
+            result.text_at("before"),
+            result.text_at("file")
         ));
         if !result.text_at("reviewWarning").is_empty() {
             out(result.text_at("reviewWarning"));
@@ -664,9 +659,10 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         out(USAGE);
         return Ok(());
     };
-    let Some(target) = asked.target.clone() else {
-        return Err(Fail::new(format!("usage: edit clean {sub} <project>")));
-    };
+    let target = asked
+        .target
+        .clone()
+        .ok_or_else(|| format!("usage: edit clean {sub} <project>"))?;
     let mut preview_spans: Vec<(f64, f64)> = Vec::new();
     let mut ranges: Vec<J> = Vec::new();
     for raw in &asked.range_specs {
@@ -725,9 +721,9 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             for item in items.arr() {
                 out(&format!(
                     "\n{} ({} -> {})",
-                    item.get("name").text(),
-                    item.get("mediaId").text(),
-                    item.get("cleanedMediaId").text()
+                    item.text_at("name"),
+                    item.text_at("mediaId"),
+                    item.text_at("cleanedMediaId")
                 ));
                 out(&verification_lines(item).join("\n"));
             }
@@ -746,11 +742,11 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             for item in items.arr() {
                 out(&format!(
                     "\n{} ({}) · {}×{} · {} s",
-                    item.get("name").text(),
-                    item.get("mediaId").text(),
-                    item.get("width").cell(),
-                    item.get("height").cell(),
-                    to_fixed(item.get("duration").num().unwrap_or(0.0), 1)
+                    item.text_at("name"),
+                    item.text_at("mediaId"),
+                    item.cell_at("width"),
+                    item.cell_at("height"),
+                    to_fixed(item.number("duration").unwrap_or(0.0), 1)
                 ));
                 if !item.items("playedRanges").is_empty() {
                     out("Showing the parts of this recording used in the edit.");
@@ -850,8 +846,8 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         } else {
             format!(
                 "✓ preview saved {}\nBefore/after sheet: {}\nThe project's media is unchanged.",
-                made.get("file").text(),
-                made.get("sheet").text()
+                made.text_at("file"),
+                made.text_at("sheet")
             )
         });
         return Ok(());
@@ -921,18 +917,18 @@ pub fn removed_line(item: &J) -> String {
         .unwrap_or_default();
     format!(
         "✓ {} -> {} ({} clip{} updated | {} chunks: {} cleaned, {} cached, {} untouched{unused} | texture={} smooth={} math={} kept={})",
-        item.get("name").text(),
-        item.get("cleanedMediaId").text(),
+        item.text_at("name"),
+        item.text_at("cleanedMediaId"),
         J::number_text(clips),
         if clips == 1.0 { "" } else { "s" },
-        item.get("chunksTotal").cell(),
-        item.get("chunksCleaned").cell(),
-        item.get("chunksReused").cell(),
-        item.get("chunksCopied").cell(),
-        stats.get("texture").cell(),
-        stats.get("smooth").cell(),
-        stats.get("math").cell(),
-        stats.get("kept").cell(),
+        item.cell_at("chunksTotal"),
+        item.cell_at("chunksCleaned"),
+        item.cell_at("chunksReused"),
+        item.cell_at("chunksCopied"),
+        stats.cell_at("texture"),
+        stats.cell_at("smooth"),
+        stats.cell_at("math"),
+        stats.cell_at("kept"),
     )
 }
 

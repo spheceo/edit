@@ -83,7 +83,7 @@ fn doing(summary: &J) -> String {
             .string("step")
             .unwrap_or(summary.text_at("run"))
             .to_owned(),
-        "failed" => format!("failed: {}", summary.get("step").str().unwrap_or("?")),
+        "failed" => format!("failed: {}", summary.string("step").unwrap_or("?")),
         _ => String::new(),
     }
 }
@@ -239,7 +239,7 @@ async fn named_channel(client: &Client, named: &str) -> Res<String> {
         many => Err(Fail::new(format!(
             "\"{named}\" could be {}",
             many.iter()
-                .map(|one| one.get("title").cell())
+                .map(|one| one.cell_at("title"))
                 .collect::<Vec<_>>()
                 .join(", ")
         ))),
@@ -287,9 +287,7 @@ pub fn message_of(words: &[String]) -> (String, Vec<String>) {
 }
 
 async fn thumb(client: &Client, given: &Flags) -> Res<()> {
-    let Some((reference, words)) = given.rest.split_first() else {
-        return Err(Fail::new(THUMB_USAGE));
-    };
+    let (reference, words) = given.rest.split_first().ok_or(THUMB_USAGE)?;
     if reference == "new" {
         return make_thumb(client, given, words).await;
     }
@@ -307,7 +305,7 @@ async fn thumb(client: &Client, given: &Flags) -> Res<()> {
             if thumb.get("design").items("layers").is_empty() {
                 return Err(Fail::new(format!(
                     "{} has nothing on it yet",
-                    thumb.get("title").text()
+                    thumb.text_at("title")
                 )));
             }
             let file = save_to(client, given, &thumb).await?;
@@ -424,10 +422,8 @@ async fn overlay(client: &Client, given: &Flags) -> Res<()> {
     let (Some(name), [file]) = (given.get("name"), given.rest.as_slice()) else {
         return Err(Fail::new(OVERLAY_USAGE));
     };
-    let Some(kind) = picture_type(file) else {
-        return Err(Fail::new(format!("{file} isn't a JPEG, PNG or WebP")));
-    };
-    let picture = std::fs::read(file).map_err(|error| Fail::new(format!("{file}: {error}")))?;
+    let kind = picture_type(file).ok_or_else(|| format!("{file} isn't a JPEG, PNG or WebP"))?;
+    let picture = std::fs::read(file).map_err(|error| format!("{file}: {error}"))?;
     let mut path = format!("/api/thumbnails/assets?kind=overlay&name={}", encode(&name));
     for one in ["id", "note"] {
         if let Some(value) = given.get(one) {
@@ -438,7 +434,7 @@ async fn overlay(client: &Client, given: &Flags) -> Res<()> {
         .api_upload("POST", &path, Some((&picture, kind)))
         .await?;
     let answer = J::parse(&String::from_utf8_lossy(&answer))
-        .map_err(|error| Fail::new(format!("the overlay's answer isn't JSON: {error}")))?;
+        .map_err(|error| format!("the overlay's answer isn't JSON: {error}"))?;
     let asset = answer.get("asset");
     let id = asset.cell_at("id");
     let (kept, _) = client
@@ -482,7 +478,7 @@ async fn ask(client: &Client, given: &Flags, id: &str, text: &str, pictures: &[S
     let at = encode(id);
     let mut images = Vec::new();
     for file in pictures {
-        let bytes = std::fs::read(file).map_err(|error| Fail::new(format!("{file}: {error}")))?;
+        let bytes = std::fs::read(file).map_err(|error| format!("{file}: {error}"))?;
         let name = Path::new(file)
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -496,7 +492,7 @@ async fn ask(client: &Client, given: &Flags, id: &str, text: &str, pictures: &[S
             )
             .await?;
         let image = J::parse(&String::from_utf8_lossy(&answer))
-            .map_err(|error| Fail::new(format!("the picture's answer isn't JSON: {error}")))?;
+            .map_err(|error| format!("the picture's answer isn't JSON: {error}"))?;
         images.push(image.get("image").get("id").clone());
     }
     let asked = now_ms();
@@ -520,7 +516,7 @@ async fn ask(client: &Client, given: &Flags, id: &str, text: &str, pictures: &[S
             out(&obj! { "id" => id, "state" => state, "error" => run.get("error").clone(), "said" => said.as_str() }.pretty());
         } else {
             let how = if state == "failed" {
-                format!("failed: {}", run.get("error").str().unwrap_or("?"))
+                format!("failed: {}", run.string("error").unwrap_or("?"))
             } else {
                 "was stopped".to_owned()
             };
@@ -669,10 +665,10 @@ fn changed_ago(item: &J) -> String {
 
 fn working(item: &J) -> Option<String> {
     let run = item.get("run");
-    matches!(run.get("state").text(), "running" | "queued").then(|| {
+    matches!(run.text_at("state"), "running" | "queued").then(|| {
         format!(
             "Claude: {}",
-            run.get("step").str().unwrap_or(run.get("state").text())
+            run.string("step").unwrap_or(run.text_at("state"))
         )
     })
 }
@@ -685,8 +681,8 @@ pub fn thumb_text(thumb: &J, names: &[(String, String)]) -> String {
         .unwrap_or_default();
     let mut lines = vec![format!(
         "{} · {}{channel} · changed {} ago",
-        thumb.get("title").text(),
-        thumb.get("id").text(),
+        thumb.text_at("title"),
+        thumb.text_at("id"),
         changed_ago(thumb)
     )];
     let brief = thumb.text_at("brief");
@@ -700,13 +696,13 @@ pub fn thumb_text(thumb: &J, names: &[(String, String)]) -> String {
             let id = one.string("id");
             format!(
                 "{}{}{}",
-                one.get("name").text(),
-                if id.is_some() && id == thumb.get("activeVersion").str() {
+                one.text_at("name"),
+                if id.is_some() && id == thumb.string("activeVersion") {
                     " (showing)"
                 } else {
                     ""
                 },
-                if id.is_some() && id == thumb.get("finalVersion").str() {
+                if id.is_some() && id == thumb.string("finalVersion") {
                     " (final)"
                 } else {
                     ""
@@ -721,8 +717,8 @@ pub fn thumb_text(thumb: &J, names: &[(String, String)]) -> String {
         .count();
     lines.push(format!(
         "{} layers, {} pictures{}{}",
-        thumb.get("design").get("layers").arr().len(),
-        thumb.get("images").arr().len(),
+        thumb.get("design").items("layers").len(),
+        thumb.items("images").len(),
         if versions.is_empty() {
             String::new()
         } else {
@@ -741,7 +737,7 @@ pub fn thumb_text(thumb: &J, names: &[(String, String)]) -> String {
         .rev()
         .find(|turn| turn.string("role") == Some("claude"))
     {
-        lines.push(format!("Claude said: {}", last.get("text").text()));
+        lines.push(format!("Claude said: {}", last.text_at("text")));
     }
     lines.join("\n")
 }
@@ -761,9 +757,7 @@ async fn show_thumb(client: &Client, given: &Flags, id: &str) -> Res<()> {
 // ---------------------------------------------------------------- ideas
 
 async fn idea(client: &Client, given: &Flags) -> Res<()> {
-    let Some((reference, words)) = given.rest.split_first() else {
-        return Err(Fail::new(IDEA_USAGE));
-    };
+    let (reference, words) = given.rest.split_first().ok_or(IDEA_USAGE)?;
     if reference == "new" {
         return make_ideas(client, given, words).await;
     }
@@ -836,8 +830,8 @@ async fn make_ideas(client: &Client, given: &Flags, words: &[String]) -> Res<()>
             .unwrap_or_default();
         err(&format!(
             "edit: {}: {}{again}",
-            one.get("link").text(),
-            one.get("why").text()
+            one.text_at("link"),
+            one.text_at("why")
         ));
     }
     let mut all_done = refused.is_empty();
@@ -868,12 +862,12 @@ async fn ended(client: &Client, given: &Flags, id: &str, asked: f64) -> Res<bool
         .map(|one| {
             format!(
                 "{}{}",
-                if one.get("id").str().is_some() && one.get("id").str() == main {
+                if one.string("id").is_some() && one.string("id") == main {
                     "* "
                 } else {
                     "  "
                 },
-                one.get("text").text()
+                one.text_at("text")
             )
         })
         .collect();
@@ -883,7 +877,7 @@ async fn ended(client: &Client, given: &Flags, id: &str, asked: f64) -> Res<bool
     } else {
         let how = match state {
             "done" => "done".to_owned(),
-            "failed" => format!("failed: {}", run.get("error").str().unwrap_or("?")),
+            "failed" => format!("failed: {}", run.string("error").unwrap_or("?")),
             other => other.to_owned(),
         };
         let mut lines = vec![format!("{id} · {how}")];
@@ -912,7 +906,7 @@ pub fn idea_text(idea: &J, id: &str, names: &[(String, String)]) -> String {
         .unwrap_or_default();
     let mut lines = vec![format!(
         "{title} · {id}{channel} · {} · changed {} ago",
-        idea.get("status").text(),
+        idea.text_at("status"),
         changed_ago(idea)
     )];
     if titles.len() > 1 {
@@ -920,12 +914,12 @@ pub fn idea_text(idea: &J, id: &str, names: &[(String, String)]) -> String {
         lines.extend(titles.iter().map(|one| {
             format!(
                 "{}{}",
-                if one.get("id").str().is_some() && one.get("id").str() == main {
+                if one.string("id").is_some() && one.string("id") == main {
                     "* "
                 } else {
                     "  "
                 },
-                one.get("text").text()
+                one.text_at("text")
             )
         }));
     }
@@ -942,8 +936,8 @@ pub fn idea_text(idea: &J, id: &str, names: &[(String, String)]) -> String {
     if !card.is_null() {
         lines.push(format!(
             "Card: {} ({})",
-            card.get("url").text(),
-            card.get("list").text()
+            card.text_at("url"),
+            card.text_at("list")
         ));
     }
     lines.extend(working(idea));

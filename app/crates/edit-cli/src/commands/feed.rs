@@ -34,8 +34,8 @@ fn identity_of(event: &J) -> String {
     .unwrap_or_default();
     format!(
         "{}:{}:{work}",
-        event.get("kind").text(),
-        event.get("project").get("id").text()
+        event.text_at("kind"),
+        event.get("project").text_at("id")
     )
 }
 
@@ -61,8 +61,8 @@ pub fn changed(event: &J, seen: &mut Vec<(String, String)>) -> bool {
         .unwrap_or_default();
     let now = format!(
         "{}:{}:{progress}",
-        event.get("severity").text(),
-        steady_words(event.get("text").text())
+        event.text_at("severity"),
+        steady_words(event.text_at("text"))
     );
     let key = identity_of(event);
     match seen.iter_mut().find(|(one, _)| *one == key) {
@@ -99,8 +99,9 @@ async fn run_given(client: &Client, args: &[String]) -> Res<()> {
     let follow = args.iter().any(|one| one == "-f") || given.has("follow");
     let back = match given.get("since") {
         None => 10.0 * 60_000.0,
-        Some(text) => duration(&text)
-            .ok_or_else(|| Fail::new(format!("--since {text}: say it as 30m, 2h or 45s")))?,
+        Some(text) => {
+            duration(&text).ok_or_else(|| format!("--since {text}: say it as 30m, 2h or 45s"))?
+        }
     };
     let project = match given.get("project") {
         Some(asked) => Some(client.resolve_project(&asked).await?.id),

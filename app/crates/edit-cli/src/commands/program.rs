@@ -40,9 +40,7 @@ pub async fn cloud(client: &Client, args: &[String]) -> Res<()> {
         return hand_over("cloud", args);
     }
     let given = Flags::parse(args.get(1..).unwrap_or_default());
-    let Some(asked) = given.rest.first() else {
-        return Err(Fail::new(BACKFILL_USAGE));
-    };
+    let asked = given.rest.first().ok_or(BACKFILL_USAGE)?;
     let looks_like_path = asked.starts_with('.')
         || asked.chars().any(char::is_whitespace)
         || (asked.contains('/') && !asked.starts_with("http://") && !asked.starts_with("https://"));
@@ -127,13 +125,11 @@ pub async fn app(client: &Client, args: &[String]) -> Res<()> {
     {
         return Ok(());
     }
-    let (program, rest) = window
-        .split_first()
-        .ok_or_else(|| Fail::new("no window to open"))?;
+    let (program, rest) = window.split_first().ok_or("no window to open")?;
     let opened = Instant::now();
     let status = desktop::run(program, rest, &client.home, client.port)
         .await
-        .map_err(|error| Fail::new(format!("couldn't open Edit's window: {error}")))?;
+        .map_err(|error| format!("couldn't open Edit's window: {error}"))?;
     // A window that stayed open, closed: the server this started goes with it. One handed to a Chrome already open
     // on Edit's profile returns at once and leaves the server to that window.
     if started && opened.elapsed() > Duration::from_secs(5) {
@@ -376,7 +372,7 @@ pub async fn update(client: &Client, args: &[String]) -> Res<()> {
         };
         say(
             given.json,
-            &obj! { "current" => current.as_str(), "newest" => answer.get("newest").str(), "channel" => channel.as_str(), "update" => due },
+            &obj! { "current" => current.as_str(), "newest" => answer.string("newest"), "channel" => channel.as_str(), "update" => due },
             &words,
         );
         return Ok(());

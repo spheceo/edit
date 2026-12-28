@@ -63,11 +63,11 @@ fn text(card: &J, script: Option<&J>, project: &J, channel: Option<&J>) -> Strin
         None => "",
     };
     let mut lines = vec![
-        format!("{} · {}", card.get("name").text(), card.get("url").text()),
+        format!("{} · {}", card.text_at("name"), card.text_at("url")),
         format!(
             "Board: {} · List: {}",
-            card.get("boardName").str().unwrap_or("unknown"),
-            card.get("listName").str().unwrap_or("unknown")
+            card.string("boardName").unwrap_or("unknown"),
+            card.string("listName").unwrap_or("unknown")
         ),
         format!(
             "Labels: {}",
@@ -79,10 +79,7 @@ fn text(card: &J, script: Option<&J>, project: &J, channel: Option<&J>) -> Strin
         ),
         format!(
             "Channel: {}{whose}",
-            channel.map_or_else(
-                || "unknown".to_owned(),
-                |channel| channel.get("title").cell()
-            )
+            channel.map_or_else(|| "unknown".to_owned(), |channel| channel.cell_at("title"))
         ),
     ];
     match script {
@@ -94,10 +91,10 @@ fn text(card: &J, script: Option<&J>, project: &J, channel: Option<&J>) -> Strin
                 .unwrap_or_default();
             lines.push(format!(
                 "Script: {} ({} · {}) · {}{stage} · changed {}",
-                script.get("title").text(),
-                script.get("short").text(),
-                script.get("id").text(),
-                script.get("status").text(),
+                script.text_at("title"),
+                script.text_at("short"),
+                script.text_at("id"),
+                script.text_at("status"),
                 ago_of(script.get("updatedAt"))
             ));
         }
@@ -109,16 +106,16 @@ fn text(card: &J, script: Option<&J>, project: &J, channel: Option<&J>) -> Strin
     if let Some(made) = made {
         lines.push(format!(
             "Project: {} ({} · {})",
-            made.get("name").text(),
-            made.get("short").text(),
-            made.get("id").text()
+            made.text_at("name"),
+            made.text_at("short"),
+            made.text_at("id")
         ));
     } else if !project.is_null() {
         lines.push(format!(
             "Project: {} ({} · {})",
-            project.get("name").text(),
-            project.get("short").text(),
-            project.get("id").text()
+            project.text_at("name"),
+            project.text_at("short"),
+            project.text_at("id")
         ));
     } else {
         lines.push("Project: none yet".to_owned());
@@ -170,8 +167,8 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         } else {
             format!(
                 "{}: moved to {}{board}",
-                moved.get("name").text(),
-                moved.get("listName").text()
+                moved.text_at("name"),
+                moved.text_at("listName")
             )
         });
         return Ok(());

@@ -67,7 +67,7 @@ pub fn channel_named(name: &str, channels: &[J]) -> Res<J> {
         return Err(Fail::new(format!(
             "--channel {name} could be {}",
             part.iter()
-                .map(|one| one.get("title").text())
+                .map(|one| one.text_at("title"))
                 .collect::<Vec<_>>()
                 .join(" or ")
         )));
@@ -401,15 +401,12 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
                 };
                 return Err(Fail::new(format!(
                     "{} can't start an edit: {why}.",
-                    found.get("title").text()
+                    found.text_at("title")
                 )));
             }
             let imported = client
                 .post(
-                    &format!(
-                        "/api/script/handoff/{}/import",
-                        encode(found.get("id").text())
-                    ),
+                    &format!("/api/script/handoff/{}/import", encode(found.text_at("id"))),
                     &handoff_body(how),
                 )
                 .await?;
@@ -463,7 +460,7 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
                 .map(str::to_owned);
             if needs_first_build(&detail) {
                 if footage.as_deref() != Some("ready") && !detail.has("firstBuild") {
-                    return Err(Fail::new(format!("{}: its script isn't written yet. Finish its import, then: edit script build {}", existing.get("title").text(), short_id(&id))));
+                    return Err(Fail::new(format!("{}: its script isn't written yet. Finish its import, then: edit script build {}", existing.text_at("title"), short_id(&id))));
                 }
                 if footage.as_deref() == Some("ready")
                     && !detail.has("firstBuild")
@@ -517,9 +514,7 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
                 .clone()
                 .or_else(|| how.channel.map(|channel| channel.cell_at("key")))
         };
-        let Some(key) = key else {
-            return Err(Fail::new("say which channel with --channel"));
-        };
+        let key = key.ok_or("say which channel with --channel")?;
         if how.explicit {
             let remember = obj! { "board" => card.get("board").clone(), "boardName" => card.get("boardName").clone(), "list" => card.get("list").clone(), "listName" => card.get("listName").clone(), "channel" => key.as_str() };
             let _ = client.post("/api/script/trello/remember", &remember).await;
@@ -690,14 +685,14 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
                     "say which channel with --channel: {}",
                     channels
                         .iter()
-                        .map(|one| one.get("title").text())
+                        .map(|one| one.text_at("title"))
                         .collect::<Vec<_>>()
                         .join(", ")
                 )));
             }
             if let Some((one, why)) = picked {
                 if !given.json && needs {
-                    err(&format!("edit: on {} ({why}; a Trello card's own channel wins, and --channel picks another)", one.get("title").text()));
+                    err(&format!("edit: on {} ({why}; a Trello card's own channel wins, and --channel picks another)", one.text_at("title")));
                 }
                 channel = Some(one);
             }
@@ -863,23 +858,21 @@ mod tests {
         assert_eq!(
             channel_named("sams compilations", &channels)
                 .unwrap()
-                .get("key")
-                .text(),
+                .text_at("key"),
             "ch-1"
         );
         assert_eq!(
             channel_named("@samcomps", &channels)
                 .unwrap()
-                .get("key")
-                .text(),
+                .text_at("key"),
             "ch-1"
         );
         assert_eq!(
-            channel_named("felon", &channels).unwrap().get("key").text(),
+            channel_named("felon", &channels).unwrap().text_at("key"),
             "ch-2"
         );
         assert_eq!(
-            channel_named("ch-2", &channels).unwrap().get("key").text(),
+            channel_named("ch-2", &channels).unwrap().text_at("key"),
             "ch-2"
         );
         assert_eq!(
@@ -894,8 +887,7 @@ mod tests {
             default_channel(&channels, &projects)
                 .unwrap()
                 .0
-                .get("key")
-                .text(),
+                .text_at("key"),
             "ch-2"
         );
         assert!(needs_first_build(

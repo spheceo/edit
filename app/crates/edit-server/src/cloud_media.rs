@@ -907,9 +907,6 @@ fn launch_upload(app: &Arc<App>, upload: Upload, resumed: Option<&Map<String, Va
     let key = app
         .jobs
         .begin("upload", "-", args, &upload_part(&upload), None);
-    if upload.upload_original {
-        app.cloud.going_up(&upload.original_key);
-    }
     state(app).uploading.lock().insert(
         upload.file.clone(),
         Uploading {
@@ -987,9 +984,6 @@ fn launch_upload(app: &Arc<App>, upload: Upload, resumed: Option<&Map<String, Va
                 );
                 if gone || other {
                     app.jobs.end(&key);
-                    if upload.upload_original && !landed {
-                        app.cloud.up_ended(&upload.original_key, false);
-                    }
                 } else {
                     app.jobs.put_off(&key, &format!("its upload failed: {why}"));
                 }
@@ -1057,8 +1051,6 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
                 ..upload.clone()
             };
             Box::pin(run_upload(app, &there, job)).await?;
-            // Nothing is at its own key, and nothing will be.
-            app.cloud.up_ended(&upload.original_key, false);
             return Ok(());
         }
         let master = crate::cloud::import_master_key(&upload.original_key)
@@ -1178,7 +1170,7 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
         patch.insert("uploadOriginal".to_owned(), Value::Bool(false));
         app.jobs.patch(job, patch);
         app.media.uploaded(&upload.original_key);
-        app.cloud.up_ended(&upload.original_key, true);
+        app.cloud.note_landed(&upload.original_key);
     }
     if let (Some(proxy), Some(local)) = (&upload.proxy, &upload.local) {
         if proxy.starts_with(local_first::WORKING) {
@@ -1288,14 +1280,10 @@ fn resume_upload(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
         if !crate::drives::present_blocking(Path::new(path))
             .map_err(|why| Resume::from(why.to_string()))?
         {
-            if upload.upload_original {
-                app.cloud.up_ended(&upload.original_key, false);
-            }
             return Err(Resume::Gone(format!("{path} is gone")));
         }
     }
     if drive_copy::changed(&upload, args).map_err(|why| Resume::from(why.to_string()))? {
-        app.cloud.up_ended(&upload.original_key, false);
         return Err(Resume::Gone("the Drive recording was replaced".into()));
     }
     launch_upload(app, upload, Some(args));
@@ -1307,20 +1295,6 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
     crate::jobs::Resumers::from([crate::jobs::handler(app, "upload", |app, job| async move {
         resume_upload(&app, &job)
     })])
-}
-
-/// Every upload job still to do whose original goes up: said to the cloud as going up (cloud.ts `goingUp`).
-pub fn note_originals_going_up(app: &App) {
-    for job in app.jobs.list_kind("upload") {
-        if !job.live() {
-            continue;
-        }
-        let original = job.args.string("originalKey");
-        let goes = job.args.get("uploadOriginal") == Some(&Value::Bool(true));
-        if let (true, Some(key)) = (goes, original) {
-            app.cloud.going_up(key);
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------

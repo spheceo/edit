@@ -758,7 +758,6 @@ fn start_work(app: Arc<App>, config: &Config) {
             resumers.extend(script::missing::resumers(&app));
             resumers.extend(script::finder::resumers(&app));
             resumers.extend(watch::resumers(&app));
-            cloud_media::note_originals_going_up(&app);
             app.jobs.resume(resumers).await
         }
     });

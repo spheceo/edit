@@ -93,7 +93,6 @@ impl Prepared {
             later(args, &part, "making it quick to scrub", resume);
         }
         if let Some(args) = self.master {
-            app.cloud.going_up(&self.cloud.original);
             let part = master_part(&self.cloud.original);
             later(args, &part, "making it smaller to keep", make_master);
         }
@@ -727,7 +726,6 @@ pub(super) fn make_master(
     if !crate::drives::present_blocking(Path::new(&coming.file))
         .map_err(|why| Resume::from(why.to_string()))?
     {
-        app.cloud.up_ended(&coming.master, false);
         return Err(Resume::Gone("the recording is gone".to_owned()));
     }
     let (app, key) = (Arc::clone(app), job.key.clone());
@@ -794,7 +792,6 @@ impl Coming {
             fs::hard_link(from, &here).map_err(|e| e.to_string())?;
         }
         self.settle(app, job, &self.raw, &here)?;
-        app.cloud.up_ended(&self.master, false);
         Ok(())
     }
 

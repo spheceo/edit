@@ -26,7 +26,6 @@
 //! a secret: no error or log line ever carries one.
 
 use crate::fields::Fields as _;
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -782,9 +781,6 @@ pub struct Cloud {
     pub(crate) line: crate::network::Line,
     journals: RwLock<Option<PathBuf>>,
     timing: RwLock<Timing>,
-    not_up_yet: Mutex<HashSet<String>>,
-    never_up: Mutex<HashSet<String>>,
-    asked_r2: Mutex<HashMap<String, u64>>,
     /// R2 sizes used by cache eviction. Backfill and cleanup share answers.
     pub(crate) original_checks: crate::cache_cleanup::Originals,
     /// What's in the exports and review files sent before.
@@ -801,9 +797,6 @@ impl Cloud {
             line: crate::network::Line::new(),
             journals: RwLock::new(Some(home.join("uploads"))),
             timing: RwLock::new(Timing::default()),
-            not_up_yet: Mutex::new(HashSet::new()),
-            never_up: Mutex::new(HashSet::new()),
-            asked_r2: Mutex::new(HashMap::new()),
             original_checks: Default::default(),
             known: Arc::default(),
             pieces: tokio::sync::Semaphore::new(PIECES_AT_ONCE),
@@ -894,56 +887,6 @@ impl Cloud {
         if key.starts_with("edit/originals/") {
             self.original_checks.note(key, None);
         }
-    }
-
-    pub fn going_up(&self, key: &str) {
-        self.never_up.lock().remove(key);
-        self.not_up_yet.lock().insert(key.to_owned());
-    }
-
-    pub fn up_ended(&self, key: &str, up: bool) {
-        if up {
-            self.never_up.lock().remove(key);
-            self.note_landed(key);
-        }
-        if self.not_up_yet.lock().remove(key) && !up {
-            self.never_up.lock().insert(key.to_owned());
-        }
-    }
-
-    /// Whether `key`'s original isn't in R2 from here: still on its way up, or its way up ended without it (R2 asked
-    /// again at most once a minute a key, as another computer may have sent it since).
-    pub fn not_up(self: &Arc<Self>, key: &str) -> bool {
-        if self.not_up_yet.lock().contains(key) {
-            return true;
-        }
-        if !self.never_up.lock().contains(key) {
-            return false;
-        }
-        let now = now_ms();
-        let ask = {
-            let mut asked = self.asked_r2.lock();
-            let at = asked.get(key).copied().unwrap_or(0);
-            let ask = now.saturating_sub(at) >= 60_000;
-            if ask {
-                asked.insert(key.to_owned(), now);
-            }
-            ask
-        };
-        if ask {
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                let me = Arc::clone(self);
-                let key = key.to_owned();
-                runtime.spawn(async move {
-                    if let Ok(Some(_)) = me.head(&key).await {
-                        if me.never_up.lock().remove(&key) {
-                            diag::info!("cloud", "{key} is in the cloud after all (sent from another computer): read there again");
-                        }
-                    }
-                });
-            }
-        }
-        true
     }
 
     // ── R2 ──

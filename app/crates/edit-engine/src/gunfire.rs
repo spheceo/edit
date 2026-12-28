@@ -249,8 +249,7 @@ fn decode(path: &Path, mut take: impl FnMut(&[f32]) -> Result<(), String>) -> Re
     crate::util::background_command(&mut command);
     let mut child = command
         .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
-        .args(["-protocol_whitelist", crate::util::protocols(path)])
-        .args(crate::util::url_args(path))
+        .args(crate::util::input_args(path))
         .arg("-i")
         .arg(path)
         .args(["-map", "0:a:0", "-ac", "1", "-ar", "32000"])

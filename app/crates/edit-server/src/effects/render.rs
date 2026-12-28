@@ -1766,8 +1766,7 @@ fn encoder_command(
     frames: usize,
     hardware: Option<&[String]>,
 ) -> Vec<String> {
-    let mut argv = vec![crate::config::tool("ffmpeg").to_string_lossy().into_owned()];
-    argv.extend(["-hide_banner", "-loglevel", "error", "-y"].map(str::to_owned));
+    let mut argv = crate::process::quiet_argv(&["-y"]);
     argv.extend(input);
     argv.extend(["-frames:v".to_owned(), frames.to_string()]);
     argv.extend(encode_args(frame, stacked, hardware));
@@ -1780,9 +1779,7 @@ fn encoder_command(
 /// its keyframes, then on every frame.
 pub fn sees_nothing(path: &Path) -> bool {
     let brightest = |keyframes: bool| -> Option<u32> {
-        let mut argv: Vec<String> =
-            vec![crate::config::tool("ffmpeg").to_string_lossy().into_owned()];
-        argv.extend(["-hide_banner", "-loglevel", "error"].map(str::to_owned));
+        let mut argv = crate::process::quiet_argv(&[]);
         if keyframes {
             argv.extend(["-skip_frame".to_owned(), "nokey".to_owned()]);
         }

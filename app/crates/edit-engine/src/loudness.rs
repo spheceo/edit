@@ -439,16 +439,9 @@ impl Analyser {
 fn analyse(path: &Path) -> Result<Blocks, String> {
     let input = crate::media::analysis_input(path);
     let path = input.as_path();
-    let mut child = crate::util::ffmpeg_command()
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostdin",
-            "-protocol_whitelist",
-            crate::util::protocols(path),
-        ])
-        .args(crate::util::url_args(path))
+    let mut child = crate::util::quiet_ffmpeg()
+        .args(["-nostdin"])
+        .args(crate::util::input_args(path))
         .arg("-i")
         .arg(path)
         .args([

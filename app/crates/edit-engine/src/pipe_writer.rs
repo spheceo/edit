@@ -129,12 +129,9 @@ impl Writer {
         fps: f64,
         options: WriterOptions,
     ) -> Result<Self, String> {
-        let mut command = crate::util::ffmpeg_command();
+        let mut command = crate::util::quiet_ffmpeg();
         command
             .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
                 "-y",
                 "-f",
                 "rawvideo",

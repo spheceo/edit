@@ -286,8 +286,7 @@ pub(super) fn cut(
     let (over, under) = rate_of(rate)?;
     // A quarter of a frame in: the seek lands on the keyframe at or before it.
     let at = (start as f64 + 0.25) * under / over;
-    let mut argv = vec![crate::config::tool("ffmpeg").to_string_lossy().into_owned()];
-    argv.extend(["-hide_banner", "-loglevel", "error", "-y", "-ss"].map(str::to_owned));
+    let mut argv = crate::process::quiet_argv(&["-y", "-ss"]);
     argv.extend([format!("{at:.6}"), "-i".to_owned()]);
     argv.push(from.to_string_lossy().into_owned());
     argv.extend(["-frames:v".to_owned(), count.to_string()]);
@@ -335,8 +334,7 @@ pub(super) fn looks_like(
     let down = height * if stacked { 2 } else { 1 };
     let (over, under) = rate_of(rate)?;
     let at = (index as f64 - 0.5).max(0.0) * under / over;
-    let mut argv = vec![crate::config::tool("ffmpeg").to_string_lossy().into_owned()];
-    argv.extend(["-hide_banner", "-loglevel", "error", "-ss"].map(str::to_owned));
+    let mut argv = crate::process::quiet_argv(&["-ss"]);
     argv.extend([format!("{at:.6}"), "-i".to_owned()]);
     argv.push(video.to_string_lossy().into_owned());
     argv.extend(["-frames:v", "1", "-vf"].map(str::to_owned));

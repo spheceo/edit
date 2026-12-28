@@ -299,10 +299,9 @@ fn read(shared: &Shared, index: usize) {
         }
     };
     let length = (stretch.to - stretch.from).max(0.0);
-    let spawned = crate::util::ffmpeg_command()
-        .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
-        .args(["-protocol_whitelist", crate::util::protocols(&stretch.path)])
-        .args(crate::util::url_args(&stretch.path))
+    let spawned = crate::util::quiet_ffmpeg()
+        .args(["-nostdin"])
+        .args(crate::util::input_args(&stretch.path))
         .args([
             "-ss",
             &format!("{:.3}", stretch.from),

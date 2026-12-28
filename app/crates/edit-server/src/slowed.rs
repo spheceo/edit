@@ -210,10 +210,6 @@ pub fn warm(home: PathBuf) {
     PROBE.warm(move || files(&home).and_then(|have| check(&home, have)));
 }
 
-fn ffmpeg() -> String {
-    edit_engine::util::ffmpeg().to_string_lossy().into_owned()
-}
-
 fn strings(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|part| (*part).to_owned()).collect()
 }
@@ -226,7 +222,7 @@ pub fn check(home: &Path, have: Rife) -> Option<Rife> {
         std::fs::create_dir_all(dir.join("in")).ok()?;
         std::fs::create_dir_all(dir.join("out")).ok()?;
         for name in ["1", "2"] {
-            let mut argv = strings(&[
+            let mut argv = crate::process::ffmpeg_argv(&[
                 "-v",
                 "error",
                 "-y",
@@ -237,7 +233,6 @@ pub fn check(home: &Path, have: Rife) -> Option<Rife> {
                 "-frames:v",
                 "1",
             ]);
-            argv.insert(0, ffmpeg());
             argv.push(
                 dir.join("in")
                     .join(format!("{name}.png"))
@@ -426,14 +421,8 @@ pub fn smooth_with_rife(rife: &Rife, ask: &Ask, work: &Path) -> Result<(), Strin
     std::fs::create_dir_all(&frames).or_message()?;
     std::fs::create_dir_all(&made).or_message()?;
     let result = (|| {
-        let mut argv = vec![ffmpeg()];
-        argv.extend(strings(&[
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-ss",
-        ]));
+        let mut argv =
+            crate::process::ffmpeg_argv(&["-hide_banner", "-loglevel", "error", "-y", "-ss"]);
         argv.push(format!("{:.4}", ask.start));
         argv.push("-t".into());
         argv.push(format!("{:.4}", ask.length));
@@ -477,14 +466,13 @@ pub fn smooth_with_rife(rife: &Rife, ask: &Ask, work: &Path) -> Result<(), Strin
         if count != wanted {
             return Err(format!("RIFE made {count} frames, not {wanted}"));
         }
-        let mut argv = vec![ffmpeg()];
-        argv.extend(strings(&[
+        let mut argv = crate::process::ffmpeg_argv(&[
             "-hide_banner",
             "-loglevel",
             "error",
             "-y",
             "-framerate",
-        ]));
+        ]);
         argv.push(rate(ask.fps));
         argv.extend([
             "-i".to_owned(),
@@ -521,8 +509,7 @@ pub fn smooth_with_ffmpeg(ask: &Ask) -> Result<(), String> {
         speed = ask.speed,
         fps = display(ask.fps)
     );
-    let mut argv = vec![ffmpeg()];
-    argv.extend(strings(&[
+    let mut argv = crate::process::ffmpeg_argv(&[
         "-hide_banner",
         "-loglevel",
         "error",
@@ -532,7 +519,7 @@ pub fn smooth_with_ffmpeg(ask: &Ask) -> Result<(), String> {
         "-filter_threads",
         "1",
         "-ss",
-    ]));
+    ]);
     argv.push(format!("{:.4}", ask.start));
     argv.push("-t".into());
     argv.push(format!("{:.4}", ask.length));

@@ -325,13 +325,23 @@ pub(crate) fn ffmpeg_argv(rest: &[&str]) -> Vec<String> {
     argv
 }
 
+/// Keep the host's bundled-or-PATH selection for commands assembled here
+/// before the engine has been initialised.
+pub(crate) fn quiet_argv(rest: &[&str]) -> Vec<String> {
+    let mut argv = vec![crate::config::tool("ffmpeg").to_string_lossy().into_owned()];
+    argv.extend(
+        edit_engine::util::QUIET
+            .into_iter()
+            .chain(rest.iter().copied())
+            .map(str::to_owned),
+    );
+    argv
+}
+
 /// Input options belong to one source. In particular a local file never
 /// inherits permission to use network protocols from the preceding URL.
 pub(crate) fn input_options(path: &Path) -> Vec<String> {
-    use edit_engine::util::{protocols, url_args};
-    ["-protocol_whitelist", protocols(path)]
-        .into_iter()
-        .chain(url_args(path).iter().copied())
+    edit_engine::util::input_args(path)
         .map(str::to_owned)
         .collect()
 }
@@ -447,6 +457,36 @@ pub(crate) fn test_program(path: &Path, source: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_input_options_never_carry_over_to_a_local_file() {
+        for url in [
+            "https://media.invalid/watch",
+            "http://127.0.0.1:7700/preview",
+        ] {
+            let path = Path::new(url);
+            let remote = input_options(path);
+            assert_eq!(remote_options(path), remote);
+            assert!(remote.iter().any(|arg| arg == "-rw_timeout"));
+            assert!(remote.iter().any(|arg| arg.contains("https")));
+            let local = Path::new("camera file.mp4");
+            assert_eq!(input_options(local), ["-protocol_whitelist", "file,pipe"]);
+            assert!(remote_options(local).is_empty());
+        }
+        let command = quiet_argv(&["-y", "-i", "camera file.mp4"]);
+        assert_eq!(command[0], crate::config::tool("ffmpeg").to_string_lossy());
+        assert_eq!(
+            &command[1..],
+            [
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-i",
+                "camera file.mp4"
+            ]
+        );
+    }
 
     #[test]
     fn last_lines_and_killed_words() {

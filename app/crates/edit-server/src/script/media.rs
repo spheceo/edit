@@ -10,18 +10,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::config;
-
 /// What a file holds: whether it has a picture, a sound, and how long it lasts.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Streams {
     pub video: bool,
     pub audio: bool,
     pub duration_ms: f64,
-}
-
-fn tool(name: &str) -> String {
-    config::tool(name).to_string_lossy().into_owned()
 }
 
 /// What `path` holds, read via `edit_engine::probe`; an error when it can't be read as footage.
@@ -212,11 +206,7 @@ pub async fn join_pieces(
         })
         .collect();
     std::fs::write(&list, quoted).map_err(|error| error.to_string())?;
-    let argv: Vec<String> = [
-        tool("ffmpeg").as_str(),
-        "-hide_banner",
-        "-loglevel",
-        "error",
+    let argv = crate::process::quiet_argv(&[
         "-y",
         "-f",
         "concat",
@@ -231,10 +221,7 @@ pub async fn join_pieces(
         "-f",
         "mp4",
         &dest.to_string_lossy(),
-    ]
-    .iter()
-    .map(|part| (*part).to_owned())
-    .collect();
+    ]);
     let done = run_ffmpeg(
         argv,
         duration_ms / 4.0,
@@ -255,16 +242,7 @@ async fn encode(
     stop: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
     let _ = crate::files::ensure_parent(dest);
-    let mut argv: Vec<String> = [
-        tool("ffmpeg").as_str(),
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-    ]
-    .iter()
-    .map(|part| (*part).to_owned())
-    .collect();
+    let mut argv = crate::process::quiet_argv(&["-y"]);
     argv.extend(input.iter().cloned());
     argv.extend(["-vf".to_owned(), filter.to_owned()]);
     argv.extend(tail.iter().cloned());
@@ -388,25 +366,9 @@ pub async fn peaks(source: String, stop: Option<Arc<AtomicBool>>) -> Result<Vec<
         .await
         .map_or(0.0, |found| found.duration_ms);
     let limit = Duration::from_millis(((length * 4.0) as u64).max(600_000));
-    let argv: Vec<String> = [
-        tool("ffmpeg").as_str(),
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-i",
-        &source,
-        "-vn",
-        "-ac",
-        "1",
-        "-ar",
-        "24000",
-        "-f",
-        "s16le",
-        "pipe:1",
-    ]
-    .iter()
-    .map(|part| (*part).to_owned())
-    .collect();
+    let argv = crate::process::quiet_argv(&[
+        "-i", &source, "-vn", "-ac", "1", "-ar", "24000", "-f", "s16le", "pipe:1",
+    ]);
     crate::spawn_blocking(move || read_peaks(&argv, limit, stop.as_deref()))
         .await
         .map_err(|error| format!("reading the sound: {error}"))?

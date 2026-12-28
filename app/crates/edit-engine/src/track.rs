@@ -1712,8 +1712,7 @@ fn decode_ffmpeg(
     height: usize,
     rate: f64,
 ) -> Result<Frames, String> {
-    let mut command = crate::util::ffmpeg_command();
-    command.args(["-hide_banner", "-loglevel", "error"]);
+    let mut command = crate::util::quiet_ffmpeg();
     if cfg!(target_os = "macos") {
         // Hardware decoding where it can (FFmpeg falls back by itself).
         command.args(["-hwaccel", "videotoolbox"]);
@@ -1724,10 +1723,8 @@ fn decode_ffmpeg(
             &format!("{from:.4}"),
             "-t",
             &format!("{:.4}", to - from),
-            "-protocol_whitelist",
-            crate::util::protocols(path),
         ])
-        .args(crate::util::url_args(path))
+        .args(crate::util::input_args(path))
         .arg("-i")
         .arg(path)
         .args([

@@ -94,15 +94,8 @@ pub(crate) async fn scan(media: &Media, start: f64) -> Option<f64> {
     };
     let output = tokio::time::timeout(
         Duration::from_secs(8),
-        tokio::process::Command::from(edit_engine::util::ffmpeg_command())
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-ss",
-                &format!("{:.3}", start.max(0.)),
-                "-i",
-            ])
+        tokio::process::Command::from(edit_engine::util::quiet_ffmpeg())
+            .args(["-ss", &format!("{:.3}", start.max(0.)), "-i"])
             .arg(input)
             .args([
                 "-map",

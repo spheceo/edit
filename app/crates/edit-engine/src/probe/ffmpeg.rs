@@ -56,8 +56,7 @@ fn run(
     // showinfo packet can otherwise share its line and disappear from a probe.
     command.args(["-hide_banner", "-nostdin", "-nostats"]);
     command.args(before_input);
-    command.args(["-protocol_whitelist", crate::util::protocols(path)]);
-    command.args(crate::util::url_args(path));
+    command.args(crate::util::input_args(path));
     command.arg("-i").arg(path);
     command.args(after_input);
     command

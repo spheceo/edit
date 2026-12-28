@@ -257,22 +257,14 @@ struct FfmpegSource {
 
 impl FfmpegSource {
     fn open(path: &Path, segment: &AudioSegment) -> Result<Self, String> {
-        let mut child = crate::util::ffmpeg_command()
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-nostdin",
-                "-threads",
-                "1",
-            ])
+        let mut child = crate::util::quiet_ffmpeg()
+            .args(["-nostdin", "-threads", "1"])
             .args(["-ss", &format!("{:.6}", segment.source_in)])
             .args([
                 "-t",
                 &format!("{:.6}", segment.duration * segment.speed + 0.05),
             ])
-            .args(["-protocol_whitelist", crate::util::protocols(path)])
-            .args(crate::util::url_args(path))
+            .args(crate::util::input_args(path))
             .arg("-i")
             .arg(path)
             .args([
@@ -960,8 +952,8 @@ struct FfmpegSink {
 
 impl FfmpegSink {
     fn open(codec: &[String], output: &Path) -> Result<Self, String> {
-        let mut child = crate::util::ffmpeg_command()
-            .args(["-hide_banner", "-loglevel", "error", "-y", "-threads", "2"])
+        let mut child = crate::util::quiet_ffmpeg()
+            .args(["-y", "-threads", "2"])
             .args([
                 "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:0", "-vn",
             ])
@@ -1829,11 +1821,8 @@ fn render_kept_in(
         file.flush().map_err(|error| error.to_string())?;
 
         crate::util::watched_output(
-            crate::util::ffmpeg_command()
+            crate::util::quiet_ffmpeg()
                 .args([
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
                     "-y",
                     // The first block's frame before its own, the encoder's delay: an edit list skips it.
                     "-itsoffset",

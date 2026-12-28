@@ -413,19 +413,9 @@ pub fn render_to(
     mut advance: impl FnMut(u64) -> bool,
 ) -> Result<Rendered, String> {
     let started = Instant::now();
-    let mut command = crate::util::ffmpeg_command();
+    let mut command = crate::util::quiet_ffmpeg();
     command
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-            "-s",
-        ])
+        .args(["-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s"])
         .arg(format!("{}x{}", effect.width, effect.height))
         .arg("-framerate")
         .arg(format!("{}", effect.fps))

@@ -1316,8 +1316,7 @@ fn hw_decodes(input: &Path) -> bool {
     if args.is_empty() {
         return false;
     }
-    crate::util::ffmpeg_command()
-        .args(["-hide_banner", "-loglevel", "error"])
+    crate::util::quiet_ffmpeg()
         .args(args)
         .args(["-t", "1", "-i"])
         .arg(input)
@@ -1430,9 +1429,8 @@ fn clean_chunk_once(
         format!("fps={fps:.6},scale={w}:{h}")
     };
 
-    let mut dec = crate::util::ffmpeg_command();
-    dec.args(["-hide_banner", "-loglevel", "error"])
-        .args(hw_decode_args(use_hw_decode))
+    let mut dec = crate::util::quiet_ffmpeg();
+    dec.args(hw_decode_args(use_hw_decode))
         .args(["-ss", &format!("{dec_start_s:.6}"), "-i"])
         .arg(input)
         .args([
@@ -1901,8 +1899,7 @@ fn stream_samples(
     cancel: Option<&AtomicBool>,
     mut on_frame: impl FnMut(usize, Frame) -> bool,
 ) -> Result<(), String> {
-    let mut cmd = crate::util::ffmpeg_command();
-    cmd.args(["-hide_banner", "-loglevel", "error"]);
+    let mut cmd = crate::util::quiet_ffmpeg();
     if keyframes {
         // Request discard at the demuxer too. A decoder-only skip still
         // decodes the inter frames of some long VP9 sources.
@@ -2049,8 +2046,7 @@ fn decode_nv12_at_times(
                     // The keyframe at or before `t_s`, as it is: a sample needn't be exact, and an
                     // exact seek decodes up to a few hundred frames past it for each (48 of them
                     // were 4–5 s of a 4-minute 1080p clean, Dec 3).
-                    let mut cmd = crate::util::ffmpeg_command();
-                    cmd.args(["-hide_banner", "-loglevel", "error"]);
+                    let mut cmd = crate::util::quiet_ffmpeg();
                     if !accurate {
                         // Seeks run in parallel. Each decoder only needs one keyframe.
                         cmd.args([

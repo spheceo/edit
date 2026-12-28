@@ -5,7 +5,7 @@
 //! output always come from the full-size excerpt.
 
 use super::{run_with_cancel, stderr_tail, stream_nv12_sampled, Detection, EncoderProfile};
-use crate::util::{check_cancel, ffmpeg_command, ffmpeg_said, watched_output, Watched};
+use crate::util::{check_cancel, ffmpeg_said, quiet_ffmpeg, watched_output, Watched};
 use edit_clean::fixed::Brush;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -120,11 +120,8 @@ pub fn excerpt(
     }
     let duration = format!("{:.6}", end - start);
     encode(cancel, |profile| {
-        let mut cmd = ffmpeg_command();
+        let mut cmd = quiet_ffmpeg();
         cmd.args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
             "-nostdin",
             "-y",
             "-ss",
@@ -282,8 +279,8 @@ pub(super) fn render_pipe(
         format!("{patch}{pad}null[v]")
     };
     encode(cancel, |profile| {
-        let mut dec = ffmpeg_command();
-        dec.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+        let mut dec = quiet_ffmpeg();
+        dec.args(["-nostdin", "-i"])
             .arg(input)
             .args([
                 "-map",
@@ -301,29 +298,27 @@ pub(super) fn render_pipe(
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut enc = ffmpeg_command();
-        enc.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"])
-            .arg(input)
-            .args([
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "nv12",
-                "-s",
-                &format!("{w}x{h}"),
-                "-r",
-                &rate,
-                "-i",
-                "pipe:0",
-                "-filter_complex",
-                &overlay,
-                "-map",
-                "[v]",
-                "-map",
-                "0:a:0?",
-                "-c:a",
-                "copy",
-            ]);
+        let mut enc = quiet_ffmpeg();
+        enc.args(["-nostdin", "-y", "-i"]).arg(input).args([
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "nv12",
+            "-s",
+            &format!("{w}x{h}"),
+            "-r",
+            &rate,
+            "-i",
+            "pipe:0",
+            "-filter_complex",
+            &overlay,
+            "-map",
+            "[v]",
+            "-map",
+            "0:a:0?",
+            "-c:a",
+            "copy",
+        ]);
         codec(&mut enc, profile);
         enc.arg(output)
             .stdin(Stdio::piped())
@@ -369,6 +364,7 @@ pub(super) fn render_pipe(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::ffmpeg_command;
 
     // An animated coloured wall and one white L leave a known answer. Include a
     // fractional frame rate and sound to exercise the overlay clock as well.

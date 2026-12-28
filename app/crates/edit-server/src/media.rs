@@ -835,19 +835,11 @@ pub fn make_thumbs(
                 interval * 0.99
             )
         };
-        let mut command = edit_engine::util::ffmpeg_command();
+        let mut command = edit_engine::util::quiet_ffmpeg();
         command
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-skip_frame",
-                "nokey",
-            ])
+            .args(["-y", "-skip_frame", "nokey"])
             .args(extra)
-            .args(["-protocol_whitelist", edit_engine::util::protocols(source)])
-            .args(edit_engine::util::url_args(source))
+            .args(edit_engine::util::input_args(source))
             .arg("-i")
             .arg(source)
             .args(["-an", "-vf", &filter, "-fps_mode", "vfr", "-frames:v"])
@@ -904,19 +896,9 @@ pub fn make_thumbs(
         return Err("no thumbnails could be decoded".to_owned());
     }
     let tmp = frames_dir.join("strip.jpg");
-    let mut command = edit_engine::util::ffmpeg_command();
+    let mut command = edit_engine::util::quiet_ffmpeg();
     command
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-threads",
-            "2",
-            "-filter_threads",
-            "1",
-            "-i",
-        ])
+        .args(["-y", "-threads", "2", "-filter_threads", "1", "-i"])
         .arg(frames_dir.join("%04d.jpg"))
         .args([
             "-vf",

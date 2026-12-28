@@ -758,8 +758,8 @@ fn listen(
 /// The stretch written as a file, to be heard.
 fn write_sound(samples: &[f32], path: &Path) -> Result<(), String> {
     use std::io::Write as _;
-    let mut child = edit_engine::util::ffmpeg_command()
-        .args(["-hide_banner", "-loglevel", "error", "-y"])
+    let mut child = edit_engine::util::quiet_ffmpeg()
+        .args(["-y"])
         .args([
             "-f",
             "f32le",

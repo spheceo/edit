@@ -219,8 +219,8 @@ pub async fn faces_in(
 
 /// A still of `media` at `time` seconds into `out`, `wide` pixels across.
 pub(crate) async fn still(media: &str, time: f64, wide: u32, out: &Path) -> Result<(), String> {
-    let mut command = tokio::process::Command::from(edit_engine::util::ffmpeg_command());
-    command.args(["-hide_banner", "-loglevel", "error", "-y"]);
+    let mut command = tokio::process::Command::from(edit_engine::util::quiet_ffmpeg());
+    command.args(["-y"]);
     if time > 0.0 {
         command.args(["-ss", &format!("{time:.3}")]);
     }

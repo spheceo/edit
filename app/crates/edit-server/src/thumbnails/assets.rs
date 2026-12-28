@@ -146,8 +146,7 @@ pub async fn small(app: &App, key: &str) -> Result<(Vec<u8>, &'static str), Fail
     if let Ok(kept) = tokio::fs::read(cache_path(&cache, &shrunk)).await {
         return Ok((kept, type_of(&shrunk)));
     }
-    let mut argv = vec![crate::config::tool("ffmpeg").to_string_lossy().into_owned()];
-    argv.extend(["-hide_banner", "-loglevel", "error", "-i"].map(str::to_owned));
+    let mut argv = crate::process::quiet_argv(&["-i"]);
     argv.push(cache_path(&cache, key).to_string_lossy().into_owned());
     let options =
         format!("-vf scale=-2:'min(192,ih)' -frames:v 1 -q:v 3 -c:v {codec} -f image2pipe -");

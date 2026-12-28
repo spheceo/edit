@@ -483,8 +483,8 @@ async fn sharpest(
         .max(0.0);
     let tag = format!("frame-{}", (asked * 10.0).round() as i64);
     let stem = dir.join(&tag);
-    let mut child = tokio::process::Command::from(edit_engine::util::ffmpeg_command())
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-ss"])
+    let mut child = tokio::process::Command::from(edit_engine::util::quiet_ffmpeg())
+        .args(["-y", "-ss"])
         .arg(format!("{start:.3}"))
         .args(["-t", &WINDOW.to_string(), "-i", source, "-filter_complex"])
         .arg(format!(

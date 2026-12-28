@@ -536,20 +536,7 @@ pub async fn cut(
         .map_err(|_| "Edit is stopping".to_owned())?;
     let start = fixed(window.start.max(0.0), 3);
     let length = fixed(window.end - window.start, 3);
-    let mut argv: Vec<String> = [
-        crate::config::tool("ffmpeg").to_string_lossy().as_ref(),
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-threads",
-        "2",
-        "-filter_threads",
-        "1",
-    ]
-    .iter()
-    .map(|one| (*one).to_owned())
-    .collect();
+    let mut argv = crate::process::quiet_argv(&["-y", "-threads", "2", "-filter_threads", "1"]);
     let audio: Vec<&str> = match &preview {
         Some((light, sound)) => {
             argv.extend(["-skip_frame", "nokey", "-ss", &start, "-t", &length].map(str::to_owned));

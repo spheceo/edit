@@ -837,11 +837,8 @@ impl VideoReader {
         let parallel = cfg!(target_os = "linux")
             && !crate::util::playing()
             && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 8);
-        let mut child = crate::util::ffmpeg_command()
+        let mut child = crate::util::quiet_ffmpeg()
             .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
                 "-threads",
                 if parallel { "4" } else { "2" },
                 "-filter_threads",
@@ -850,10 +847,8 @@ impl VideoReader {
                 "-start_at_zero",
                 "-ss",
                 &format!("{seek_start:.6}"),
-                "-protocol_whitelist",
-                crate::util::protocols(&self.source.key.path),
             ])
-            .args(crate::util::url_args(&self.source.key.path))
+            .args(crate::util::input_args(&self.source.key.path))
             // A cloud original read from R2: decoded on the Mac's media engine.
             .args(
                 if cfg!(target_os = "macos") && crate::util::is_url(&self.source.key.path) {
@@ -952,15 +947,8 @@ impl VideoReader {
         self.stop();
         let path = &self.source.key.path;
         let output = crate::util::watched_output(
-            crate::util::ffmpeg_command()
-                .args([
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-protocol_whitelist",
-                    crate::util::protocols(path),
-                ])
-                .args(crate::util::url_args(path))
+            crate::util::quiet_ffmpeg()
+                .args(crate::util::input_args(path))
                 .arg("-i")
                 .arg(path)
                 .args([
@@ -2819,8 +2807,8 @@ pub fn save_still(media: &Media, time: f64, out: &Path) -> Result<(), String> {
             ),
         }
     }
-    let mut command = crate::util::ffmpeg_command();
-    command.args(["-hide_banner", "-loglevel", "error", "-y"]);
+    let mut command = crate::util::quiet_ffmpeg();
+    command.args(["-y"]);
     // A photo is its one frame, read with no seek: FFmpeg 8 gives no picture
     // at all for a JPEG or PNG asked from -ss 0, and says nothing (Killer
     // Pastor on Linux, Nov 8: still_frame "couldn't take the frame:" on two
@@ -3809,13 +3797,13 @@ fn export_chunked(
             let decoders = crate::util::decoders();
             let joining = scope.spawn(|| {
                 crate::util::with_decoders(decoders, || {
-                    join_chunks_as(
+                    join(
                         options,
                         &fed_list.0,
                         fed_sound.as_deref(),
                         chapters.as_ref().map(|file| file.0.as_path()),
                         output,
-                        Some(index_room(plan.end - plan.start, seconds)),
+                        Join::Chunks(Some(index_room(plan.end - plan.start, seconds))),
                     )
                 })
             });
@@ -4079,13 +4067,13 @@ fn join_chunks(
     seconds: f64,
 ) -> Result<(), String> {
     if matches!(options.format, Format::H264 | Format::Hevc) {
-        match join_chunks_as(
+        match join(
             options,
             list,
             sound,
             chapters,
             output,
-            Some(index_room(frames, seconds)),
+            Join::Chunks(Some(index_room(frames, seconds))),
         ) {
             Ok(()) => return Ok(()),
             Err(error) if error == "cancelled" => return Err(error),
@@ -4097,7 +4085,7 @@ fn join_chunks(
             ),
         }
     }
-    join_chunks_as(options, list, sound, chapters, output, None)
+    join(options, list, sound, chapters, output, Join::Chunks(None))
 }
 
 /// Room for an MP4's index at the front, in bytes: per frame its size, its
@@ -4105,92 +4093,6 @@ fn join_chunks(
 /// tracks' chunk entries (256, ~2x what AAC at 48 kHz takes), and the rest.
 pub fn index_room(frames: i64, seconds: f64) -> u64 {
     frames.max(0) as u64 * 16 + (seconds.max(0.0) * 256.0) as u64 + 128 * 1024
-}
-
-/// [`join_chunks`] laid out a second at a time with `room` kept for the index
-/// at the front, or the plain way (`None`).
-fn join_chunks_as(
-    options: &ExportOptions,
-    list: &Path,
-    sound: Option<&Path>,
-    chapters: Option<&Path>,
-    output: &Path,
-    room: Option<u64>,
-) -> Result<(), String> {
-    let mut command = crate::util::ffmpeg_command();
-    command
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            // A piece still being made is an address on this computer (growing.rs), never through a proxy.
-            "-protocol_whitelist",
-            "file,crypto,data,http,tcp",
-            "-i",
-        ])
-        .arg(list)
-        .env_remove("http_proxy");
-    let mut inputs = 1;
-    if let Some(sound) = sound {
-        command.arg("-i").arg(sound);
-        inputs += 1;
-    }
-    if let Some(chapters) = chapters {
-        command.args(["-f", "ffmetadata", "-i"]).arg(chapters);
-    }
-    command.args(["-map", "0:v:0"]);
-    if sound.is_some() {
-        command.args(["-map", "1:a:0"]);
-    }
-    // The chapters file's metadata, not none: `-map_metadata -1` also drops
-    // the chapters' titles, so every chapter came out unnamed (Oct 31). The
-    // file holds no tags of its own, so the export still carries none.
-    if chapters.is_some() {
-        command.args([
-            "-map_chapters",
-            &inputs.to_string(),
-            "-map_metadata",
-            &inputs.to_string(),
-        ]);
-    } else {
-        command.args(["-map_chapters", "-1", "-map_metadata", "-1"]);
-    }
-    command.args(["-c", "copy"]);
-    if options.format == Format::Hevc {
-        command.args(["-tag:v", "hvc1"]);
-    }
-    match room {
-        // Written as one-second fragments (each track's samples together in
-        // each), made one plain index at the end in the `room` kept at the
-        // front: `faststart` can't go with it. The edit list kept, as the
-        // plain join keeps it, or a picture with B-frames starts late against
-        // its sound (0.1 s, three frames).
-        Some(room) => command.args([
-            "-movflags",
-            "+hybrid_fragmented",
-            "-frag_duration",
-            "1000000",
-            "-moov_size",
-            &room.to_string(),
-            "-use_editlist",
-            "1",
-        ]),
-        None => command.args(["-movflags", "+faststart"]),
-    };
-    let result =
-        crate::util::watched_output(command.args(["-f", "mp4"]).arg(output).stdin(Stdio::null()))?;
-    if !result.status.success() {
-        return Err(
-            crate::util::ffmpeg_said(&String::from_utf8_lossy(&result.stderr))
-                .unwrap_or_else(|| "joining the chunks failed".to_owned()),
-        );
-    }
-    Ok(())
 }
 
 /// Audio that's heard (unmuted, from media with sound) and overlaps frames `[start, end)`.
@@ -4342,6 +4244,7 @@ fn export_with(
                 sound_file.as_ref().map(|file| file.0.as_path()),
                 chapters.as_ref().map(|file| file.0.as_path()),
                 output,
+                Join::Picture,
             )
         })?;
     }
@@ -4443,22 +4346,41 @@ pub fn sound_key(
     format!("{:016x}", hasher.finish())
 }
 
-/// Puts the picture, sound and chapters into `output` without re-encoding.
+enum Join {
+    Picture,
+    /// Keep room for the index while appending fragments, or do a plain concat.
+    Chunks(Option<u64>),
+}
+
+/// Copy picture, sound and chapters without re-encoding. A concat list can
+/// point at pieces still being served on this machine. Its metadata must
+/// come only from the chapter file, so no per-chunk tags leak into the MP4.
 fn join(
     options: &ExportOptions,
     picture: &Path,
     sound: Option<&Path>,
     chapters: Option<&Path>,
     output: &Path,
+    layout: Join,
 ) -> Result<(), String> {
-    let mut command = crate::util::ffmpeg_command();
-    command
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
-        .arg(picture);
-    let mut inputs = 1;
+    let mut command = crate::util::quiet_ffmpeg();
+    command.arg("-y");
+    let chunks = matches!(layout, Join::Chunks(_));
+    if chunks {
+        command
+            .args([
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-protocol_whitelist",
+                "file,crypto,data,http,tcp",
+            ])
+            .env_remove("http_proxy");
+    }
+    command.arg("-i").arg(picture);
     if let Some(sound) = sound {
         command.arg("-i").arg(sound);
-        inputs += 1;
     }
     if let Some(chapters) = chapters {
         command.args(["-f", "ffmetadata", "-i"]).arg(chapters);
@@ -4467,21 +4389,55 @@ fn join(
     if sound.is_some() {
         command.args(["-map", "1:a:0"]);
     }
-    if chapters.is_some() {
-        command.args(["-map_chapters", &inputs.to_string()]);
+    // -map_metadata -1 also drops chapter titles. Use the chapter input
+    // for both switches on a chunked join, after any separate audio input.
+    let metadata = match (chapters, sound) {
+        (None, _) => "-1",
+        (Some(_), None) => "1",
+        (Some(_), Some(_)) => "2",
+    };
+    if chapters.is_some() || chunks {
+        command.args(["-map_chapters", metadata]);
+    }
+    if chunks {
+        command.args(["-map_metadata", metadata]);
     }
     command.args(["-c", "copy"]);
     if options.format == Format::Hevc {
         command.args(["-tag:v", "hvc1"]);
     }
-    if matches!(options.format, Format::H264 | Format::Hevc) {
+    if let Join::Chunks(Some(room)) = layout {
+        // Written as one-second fragments (each track's samples together in
+        // each), made one plain index at the end in the `room` kept at the
+        // front: `faststart` can't go with it. The edit list kept, as the
+        // plain join keeps it, or a picture with B-frames starts late against
+        // its sound (0.1 s, three frames).
+        command.args([
+            "-movflags",
+            "+hybrid_fragmented",
+            "-frag_duration",
+            "1000000",
+            "-moov_size",
+            &room.to_string(),
+            "-use_editlist",
+            "1",
+        ]);
+    } else if chunks || matches!(options.format, Format::H264 | Format::Hevc) {
         command.args(["-movflags", "+faststart"]);
+    }
+    if chunks {
+        command.args(["-f", "mp4"]);
     }
     let result = crate::util::watched_output(command.arg(output).stdin(Stdio::null()))?;
     if !result.status.success() {
+        let reason = if chunks {
+            "joining the chunks failed"
+        } else {
+            "joining the picture and sound failed"
+        };
         return Err(
             crate::util::ffmpeg_said(&String::from_utf8_lossy(&result.stderr))
-                .unwrap_or_else(|| "joining the picture and sound failed".to_owned()),
+                .unwrap_or_else(|| reason.to_owned()),
         );
     }
     Ok(())
@@ -4534,12 +4490,9 @@ fn render_picture(
     }
     let settings = project.settings;
     let (width, height) = (settings.width, settings.height);
-    let mut command = crate::util::ffmpeg_command();
+    let mut command = crate::util::quiet_ffmpeg();
     command
         .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
             "-y",
             "-filter_complex_threads",
             "2",
@@ -7242,7 +7195,15 @@ mod tests {
         let room = index_room(chunks * frames, seconds);
         let after = dir.join("after.mp4");
         let listed = list("after.txt", &there);
-        join_chunks_as(&options, &listed, Some(&sound), None, &after, Some(room)).unwrap();
+        join(
+            &options,
+            &listed,
+            Some(&sound),
+            None,
+            &after,
+            Join::Chunks(Some(room)),
+        )
+        .unwrap();
 
         let feed = crate::growing::Feed::open().unwrap();
         let coming: Vec<PathBuf> = (0..chunks)
@@ -7258,13 +7219,13 @@ mod tests {
         let beside = dir.join("beside.mp4");
         let early = std::thread::scope(|scope| {
             let joining = scope.spawn(|| {
-                join_chunks_as(
+                join(
                     &options,
                     &listed,
                     Some(&sound_at),
                     None,
                     &beside,
-                    Some(room),
+                    Join::Chunks(Some(room)),
                 )
             });
             // The sound lands third, as a mix beside a render does.

@@ -555,11 +555,8 @@ pub fn make_light(source: &Path, paths: &CachePaths, probe: &Probe) -> Result<()
     let card = crate::gpu::take("a light preview");
     let nvenc = card.is_some();
     let gop = (probe.fps / 2.0).round().max(1.0).to_string();
-    let output = crate::util::ffmpeg_command()
+    let output = crate::util::quiet_ffmpeg()
         .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
             "-y",
             "-threads",
             "2",
@@ -915,11 +912,8 @@ pub fn make_cloud_proxy(source: &Path, probe: &Probe, out: &Path) -> Result<(), 
         crate::gpu::take("a proxy")
     };
     let nvenc = card.is_some();
-    let mut command = crate::util::ffmpeg_command();
+    let mut command = crate::util::quiet_ffmpeg();
     command.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
         "-nostdin",
         "-y",
         "-threads",
@@ -1005,16 +999,8 @@ pub fn preview_from_cloud_proxy(
             std::fs::copy(source, &video_tmp).map_err(|error| error.to_string())?;
         }
         if probe.has_audio {
-            run(crate::util::ffmpeg_command()
-                .args([
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-y",
-                    "-protocol_whitelist",
-                    "file,pipe",
-                    "-i",
-                ])
+            run(crate::util::quiet_ffmpeg()
+                .args(["-y", "-protocol_whitelist", "file,pipe", "-i"])
                 .arg(source)
                 .args([
                     "-map",
@@ -1097,13 +1083,9 @@ fn hardware_video(
     let rate = format!("{}k", bitrate / 1000);
     let ceiling = format!("{}k", bitrate * 5 / 4 / 1000);
     let buffer = format!("{}k", bitrate * 2 / 1000);
-    let mut command = crate::util::ffmpeg_command();
+    let mut command = crate::util::quiet_ffmpeg();
     command
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostdin",
+        .args(["-nostdin",
             "-progress",
             "pipe:1",
             "-y",
@@ -1113,10 +1095,7 @@ fn hardware_video(
             "videotoolbox",
             "-hwaccel_output_format",
             "videotoolbox_vld",
-            "-protocol_whitelist",
-            crate::util::protocols(source),
-        ])
-        .args(crate::util::url_args(source))
+            ]).args(crate::util::input_args(source))
         .arg("-i")
         .arg(source)
         .args(["-map", "0:v:0"])
@@ -1341,15 +1320,8 @@ pub fn make_peaks(source: &Path, out: &Path) -> Result<(), String> {
     let rate = PEAKS_PER_SECOND * 40;
     let tmp = out.with_extension("partial");
     // Background work beside the player: below what a person watches.
-    let mut child = crate::util::background_command(&mut crate::util::ffmpeg_command())
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-protocol_whitelist",
-            crate::util::protocols(source),
-        ])
-        .args(crate::util::url_args(source))
+    let mut child = crate::util::background_command(&mut crate::util::quiet_ffmpeg())
+        .args(crate::util::input_args(source))
         .arg("-i")
         .arg(source)
         .args([

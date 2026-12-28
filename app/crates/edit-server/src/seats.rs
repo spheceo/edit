@@ -569,14 +569,7 @@ async fn scan(app: &App, source: &str) -> Result<(Vec<Scene>, usize), String> {
     crate::spawn_blocking(move || {
         let whole = !light.is_file();
         let input = if whole { &source } else { &light };
-        let mut argv: Vec<String> = [
-            crate::config::tool("ffmpeg").to_string_lossy().as_ref(),
-            "-hide_banner",
-            "-loglevel",
-            "error",
-        ]
-        .map(str::to_owned)
-        .to_vec();
+        let mut argv = crate::process::quiet_argv(&[]);
         if whole && keyframes_close(input) {
             argv.extend(["-skip_frame", "nokey"].map(str::to_owned));
         }

@@ -40,6 +40,24 @@ pub fn ffmpeg_command() -> std::process::Command {
     command
 }
 
+pub const QUIET: [&str; 3] = ["-hide_banner", "-loglevel", "error"];
+
+/// For media work that reads only failures. Probes needing progress,
+/// informational messages or a specific option order set their own level.
+pub fn quiet_ffmpeg() -> std::process::Command {
+    let mut command = ffmpeg_command();
+    command.args(QUIET);
+    command
+}
+
+/// These options must precede their input, especially for mixed local and
+/// remote reads. Never enable network protocols for a local file.
+pub fn input_args(path: &Path) -> impl Iterator<Item = &'static str> {
+    ["-protocol_whitelist", protocols(path)]
+        .into_iter()
+        .chain(url_args(path).iter().copied())
+}
+
 // On macOS, a separate copy of Edit holds a process group for the host's
 // FFmpeg children. The host alone holds the write end of its stdin. EOF on
 // normal exit or SIGKILL ends the group, including stopped encoders.

@@ -514,25 +514,23 @@ where
     // A few pieces in flight at most: a slow disk slows the upload instead of filling memory.
     let (send, receive) = std::sync::mpsc::sync_channel::<axum::body::Bytes>(8);
     let (done, written) = tokio::sync::oneshot::channel::<Result<(), String>>();
-    std::thread::Builder::new()
-        .name("upload-writer".to_owned())
-        .spawn(move || {
-            use std::io::Write;
-            let mut file = file;
-            let mut result = Ok(());
-            // Ends when the sender is dropped: the stream ended or was given up.
-            while let Ok(piece) = receive.recv() {
-                if let Err(error) = file.write_all(&piece) {
-                    result = Err(error.to_string());
-                    break;
-                }
+    edit_engine::util::spawn_named("upload-writer", move || {
+        use std::io::Write;
+        let mut file = file;
+        let mut result = Ok(());
+        // Ends when the sender is dropped: the stream ended or was given up.
+        while let Ok(piece) = receive.recv() {
+            if let Err(error) = file.write_all(&piece) {
+                result = Err(error.to_string());
+                break;
             }
-            if result.is_ok() {
-                result = file.sync_all().or_message();
-            }
-            let _ = done.send(result);
-        })
-        .or_message()?;
+        }
+        if result.is_ok() {
+            result = file.sync_all().or_message();
+        }
+        let _ = done.send(result);
+    })
+    .or_message()?;
     let mut received: u64 = 0;
     let streamed: Result<(), String> = async {
         while size.is_none_or(|size| received < size) {

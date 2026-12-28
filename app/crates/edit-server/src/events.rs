@@ -492,11 +492,9 @@ pub fn notify(title: &str, body: &str) {
     match command.spawn() {
         // Reaped on a thread of its own: nothing waits on it.
         Ok(mut child) => {
-            let _ = std::thread::Builder::new()
-                .name("notify".to_owned())
-                .spawn(move || {
-                    let _ = child.wait();
-                });
+            let _ = edit_engine::util::spawn_named("notify", move || {
+                let _ = child.wait();
+            });
         }
         // notify-send not installed: nothing to tell it with.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

@@ -652,12 +652,10 @@ fn next(app: &Arc<App>) {
     };
     publish(app, &id);
     let thread_app = Arc::clone(app);
-    let spawned = std::thread::Builder::new()
-        .name(format!("smooth playback {id}"))
-        .spawn({
-            let id = id.clone();
-            move || run(&thread_app, &id, rev, project)
-        });
+    let spawned = edit_engine::util::spawn_named(format!("smooth playback {id}"), {
+        let id = id.clone();
+        move || run(&thread_app, &id, rev, project)
+    });
     if let Err(error) = spawned {
         crate::diag::error!("playback", "{id}: smooth playback couldn't start: {error}");
         app.playback.state.lock().running = None;
@@ -1036,43 +1034,41 @@ fn render(app: &Arc<App>, project: &Project, cancel: &Arc<AtomicBool>) -> Result
         let hardware = cfg!(target_os = "macos") && options.hardware;
         let (sender, heard_from) = mpsc::channel::<Heard>();
         let worker_stop = Arc::new(AtomicBool::new(false));
-        std::thread::Builder::new()
-            .name(format!("smooth playback engine {}", project.id))
-            .spawn({
-                let worker_stop = Arc::clone(&worker_stop);
-                let sounds = Arc::clone(&sounds);
-                let (own, options, plan, output, cache) = (
-                    own.clone(),
-                    options.clone(),
-                    plan.clone(),
-                    output.clone(),
-                    cache.clone(),
-                );
-                move || {
-                    edit_engine::util::background_thread();
-                    let contents = crate::exports::contents_of(&own);
-                    let result = edit_engine::util::catch("smooth playback's render", || {
-                        edit_engine::media::as_background(|| {
-                            edit_engine::render::export_file_of(
-                                &own,
-                                &options,
-                                &plan,
-                                &output,
-                                &cache,
-                                &sounds.paths,
-                                &contents,
-                                &worker_stop,
-                                |progress| {
-                                    let _ = sender.send(Heard::Progress(progress));
-                                },
-                            )
-                        })
+        edit_engine::util::spawn_named(format!("smooth playback engine {}", project.id), {
+            let worker_stop = Arc::clone(&worker_stop);
+            let sounds = Arc::clone(&sounds);
+            let (own, options, plan, output, cache) = (
+                own.clone(),
+                options.clone(),
+                plan.clone(),
+                output.clone(),
+                cache.clone(),
+            );
+            move || {
+                edit_engine::util::background_thread();
+                let contents = crate::exports::contents_of(&own);
+                let result = edit_engine::util::catch("smooth playback's render", || {
+                    edit_engine::media::as_background(|| {
+                        edit_engine::render::export_file_of(
+                            &own,
+                            &options,
+                            &plan,
+                            &output,
+                            &cache,
+                            &sounds.paths,
+                            &contents,
+                            &worker_stop,
+                            |progress| {
+                                let _ = sender.send(Heard::Progress(progress));
+                            },
+                        )
                     })
-                    .and_then(|result| result);
-                    let _ = sender.send(Heard::Done(result));
-                }
-            })
-            .map_err(|error| format!("couldn't start its render: {error}"))?;
+                })
+                .and_then(|result| result);
+                let _ = sender.send(Heard::Done(result));
+            }
+        })
+        .map_err(|error| format!("couldn't start its render: {error}"))?;
 
         // A software retry uses its own partial file. A whole render also avoids
         // the chunk lock the old thread can hold while unwinding inside AVFoundation.

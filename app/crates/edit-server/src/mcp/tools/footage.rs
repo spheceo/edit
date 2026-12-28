@@ -840,24 +840,22 @@ pub async fn clean_footage(call: ToolCall) -> Answer {
             );
             let (run_app, run_project) = (Arc::clone(&app), project.clone());
             let ticket = crate::ids::uuid();
-            let spawned = std::thread::Builder::new()
-                .name(format!("clean-{project}"))
-                .spawn(move || {
-                    let result = crate::clean::clean_project_media(
-                        &run_app,
-                        &run_project,
-                        &args,
-                        crate::clean::RunAsk {
-                            ticket: Some(ticket),
-                            remaining: Some(progress),
-                            ..crate::clean::RunAsk::default()
-                        },
-                    );
-                    if let Err(error) = &result {
-                        diag::warn!("clean", "{run_project}: {error}");
-                    }
-                    let _ = tell.send(Some(result));
-                });
+            let spawned = edit_engine::util::spawn_named(format!("clean-{project}"), move || {
+                let result = crate::clean::clean_project_media(
+                    &run_app,
+                    &run_project,
+                    &args,
+                    crate::clean::RunAsk {
+                        ticket: Some(ticket),
+                        remaining: Some(progress),
+                        ..crate::clean::RunAsk::default()
+                    },
+                );
+                if let Err(error) = &result {
+                    diag::warn!("clean", "{run_project}: {error}");
+                }
+                let _ = tell.send(Some(result));
+            });
             if let Err(error) = spawned {
                 AGENT_RUNS.lock().remove(&slot);
                 return Err(format!("starting the clean: {error}").into());

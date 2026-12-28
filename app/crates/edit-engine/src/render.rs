@@ -715,17 +715,15 @@ impl VideoReader {
         }
         let mut source = self.source.clone();
         source.key.path = next.path.clone();
-        let thread = std::thread::Builder::new()
-            .name("edit next piece".to_owned())
-            .spawn(move || {
-                // Behind the frame being drawn, and counted as decoding ahead, not as a frame's.
-                crate::util::utility_thread();
-                decode_stats::AHEAD_THREAD.with(|ahead| ahead.set(true));
-                let mut reader = VideoReader::open(source);
-                let mut scratch = vec![0_u8; reader.source.bytes()];
-                reader.frame_into(0.0, &mut scratch, false).ok()?;
-                Some(reader)
-            });
+        let thread = crate::util::spawn_named("edit next piece", move || {
+            // Behind the frame being drawn, and counted as decoding ahead, not as a frame's.
+            crate::util::utility_thread();
+            decode_stats::AHEAD_THREAD.with(|ahead| ahead.set(true));
+            let mut reader = VideoReader::open(source);
+            let mut scratch = vec![0_u8; reader.source.bytes()];
+            reader.frame_into(0.0, &mut scratch, false).ok()?;
+            Some(reader)
+        });
         // One that couldn't start: the excerpt is opened on its frame, as before.
         self.next = thread.ok().map(|thread| (next.path.clone(), thread));
     }
@@ -2113,36 +2111,34 @@ impl PreviewPictures {
                 Arc::clone(&opening),
                 Arc::clone(&requests),
             );
-            let _ = std::thread::Builder::new()
-                .name("edit preview ahead".to_owned())
-                .spawn(move || {
-                    // Behind the frame being drawn: utility work, never ahead of the player's thread.
-                    crate::util::utility_thread();
-                    decode_stats::AHEAD_THREAD.with(|ahead| ahead.set(true));
-                    loop {
-                        // One receiver shared: whichever thread is free takes the next request.
-                        let next = requests.lock().recv();
-                        let Ok((source, time, asked)) = next else {
-                            return;
-                        };
-                        // Asked for a cut that's been reached or left by now: opened, it only took a reader's place.
-                        if asked.elapsed() > AHEAD_STALE {
-                            continue;
-                        }
-                        let key = (source.key.clone(), (time * 1000.0).round() as i64);
-                        if pool.lock().ready(&source, time) || !opening.lock().insert(key.clone()) {
-                            continue;
-                        }
-                        let mut reader = VideoReader::open(source.clone());
-                        let mut scratch = vec![0_u8; source.bytes()];
-                        // The frame decoded here is dropped: the reader now stands on it, and the frame's own
-                        // read is a copy out of what it holds.
-                        if reader.frame_into(time, &mut scratch, false).is_ok() {
-                            pool.lock().put_ahead(reader);
-                        }
-                        opening.lock().remove(&key);
+            let _ = crate::util::spawn_named("edit preview ahead", move || {
+                // Behind the frame being drawn: utility work, never ahead of the player's thread.
+                crate::util::utility_thread();
+                decode_stats::AHEAD_THREAD.with(|ahead| ahead.set(true));
+                loop {
+                    // One receiver shared: whichever thread is free takes the next request.
+                    let next = requests.lock().recv();
+                    let Ok((source, time, asked)) = next else {
+                        return;
+                    };
+                    // Asked for a cut that's been reached or left by now: opened, it only took a reader's place.
+                    if asked.elapsed() > AHEAD_STALE {
+                        continue;
                     }
-                });
+                    let key = (source.key.clone(), (time * 1000.0).round() as i64);
+                    if pool.lock().ready(&source, time) || !opening.lock().insert(key.clone()) {
+                        continue;
+                    }
+                    let mut reader = VideoReader::open(source.clone());
+                    let mut scratch = vec![0_u8; source.bytes()];
+                    // The frame decoded here is dropped: the reader now stands on it, and the frame's own
+                    // read is a copy out of what it holds.
+                    if reader.frame_into(time, &mut scratch, false).is_ok() {
+                        pool.lock().put_ahead(reader);
+                    }
+                    opening.lock().remove(&key);
+                }
+            });
         }
         Self {
             pool,
@@ -2544,20 +2540,18 @@ static LOOK_READERS: Mutex<Option<(ReaderPool, Instant)>> = Mutex::new(None);
 fn with_look_readers<T>(work: impl FnOnce(&mut ReaderPool) -> T) -> T {
     static CLOSER: std::sync::Once = std::sync::Once::new();
     CLOSER.call_once(|| {
-        let _ = std::thread::Builder::new()
-            .name("edit look readers".to_owned())
-            .spawn(|| loop {
-                std::thread::sleep(IDLE / 4);
-                let mut slot = LOOK_READERS.lock();
-                if slot
-                    .as_ref()
-                    .is_some_and(|(_, used)| used.elapsed() >= IDLE)
-                {
-                    *slot = None;
-                    drop(slot);
-                    crate::util::give_back_memory();
-                }
-            });
+        let _ = crate::util::spawn_named("edit look readers", || loop {
+            std::thread::sleep(IDLE / 4);
+            let mut slot = LOOK_READERS.lock();
+            if slot
+                .as_ref()
+                .is_some_and(|(_, used)| used.elapsed() >= IDLE)
+            {
+                *slot = None;
+                drop(slot);
+                crate::util::give_back_memory();
+            }
+        });
     });
     let mut slot = LOOK_READERS.lock();
     let (pool, used) = slot.get_or_insert_with(|| (ReaderPool::new(4, 2), Instant::now()));

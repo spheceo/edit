@@ -103,29 +103,26 @@ const WARM: &[u8] = include_bytes!("warm.mp4");
 pub fn warm_decoders() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let _ = std::thread::Builder::new()
-            .name("edit decoders warm".to_owned())
-            .spawn(|| {
-                crate::util::utility_thread();
-                let started = Instant::now();
-                let file =
-                    std::env::temp_dir().join(format!("edit-warm-{}.mp4", std::process::id()));
-                let warmed = std::fs::write(&file, WARM)
-                    .map_err(|error| error.to_string())
-                    .and_then(|()| crate::mac_media::Reader::open(&file, 64, 64))
-                    .and_then(|mut reader| {
-                        let mut picture = vec![0; 64 * 64 * 4];
-                        reader.frame(0.0, &mut picture, crate::render::Order::Bgra, false)
-                    });
-                let _ = std::fs::remove_file(&file);
-                trace(|| {
-                    format!(
-                        "decoders warmed in {:.1} ms: {}",
-                        started.elapsed().as_secs_f64() * 1000.0,
-                        warmed.err().as_deref().unwrap_or("Ok")
-                    )
+        let _ = crate::util::spawn_named("edit decoders warm", || {
+            crate::util::utility_thread();
+            let started = Instant::now();
+            let file = std::env::temp_dir().join(format!("edit-warm-{}.mp4", std::process::id()));
+            let warmed = std::fs::write(&file, WARM)
+                .map_err(|error| error.to_string())
+                .and_then(|()| crate::mac_media::Reader::open(&file, 64, 64))
+                .and_then(|mut reader| {
+                    let mut picture = vec![0; 64 * 64 * 4];
+                    reader.frame(0.0, &mut picture, crate::render::Order::Bgra, false)
                 });
+            let _ = std::fs::remove_file(&file);
+            trace(|| {
+                format!(
+                    "decoders warmed in {:.1} ms: {}",
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    warmed.err().as_deref().unwrap_or("Ok")
+                )
             });
+        });
     });
 }
 
@@ -584,9 +581,7 @@ impl Player {
         renderer.fonts_mut().reset_to_bundled()?;
         Self::warm_compositor(&mut renderer, format);
         let (pictures, work) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("edit preview pictures".to_owned())
-            .spawn(move || picture_worker(work, wake))
+        crate::util::spawn_named("edit preview pictures", move || picture_worker(work, wake))
             .map_err(|error| format!("the preview's picture worker: {error}"))?;
         Ok(Self {
             renderer,
@@ -1918,12 +1913,10 @@ impl Player {
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancel);
         let count = parts.len();
-        let _ = std::thread::Builder::new()
-            .name("edit preview sound".to_owned())
-            .spawn(move || {
-                crate::util::utility_thread();
-                mix_into(&feed, start, parts, (from, total), rate, &stop);
-            });
+        let _ = crate::util::spawn_named("edit preview sound", move || {
+            crate::util::utility_thread();
+            mix_into(&feed, start, parts, (from, total), rate, &stop);
+        });
         trace(|| format!("sound armed from {from:.3} s at {rate}×, {count} parts, {seconds:.1} s"));
         Some(Mixer {
             from,

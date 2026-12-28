@@ -2222,15 +2222,13 @@ pub fn drain(app: &Arc<App>) {
                 let weak = Arc::downgrade(app);
                 let after =
                     Duration::from_millis(app.exports.tune.recheck_ms.load(Ordering::Relaxed));
-                let _ = std::thread::Builder::new()
-                    .name("export line".to_owned())
-                    .spawn(move || {
-                        std::thread::sleep(after);
-                        if let Some(app) = weak.upgrade() {
-                            app.exports.reg.lock().recheck = false;
-                            drain(&app);
-                        }
-                    });
+                let _ = edit_engine::util::spawn_named("export line", move || {
+                    std::thread::sleep(after);
+                    if let Some(app) = weak.upgrade() {
+                        app.exports.reg.lock().recheck = false;
+                        drain(&app);
+                    }
+                });
             }
             Action::Log(line) => crate::diag::info("export", &line),
         }
@@ -2633,9 +2631,8 @@ fn begin(
                     return;
                 };
                 let thread_app = Arc::clone(&app);
-                let spawned = std::thread::Builder::new()
-                    .name(format!("export {}", job.id))
-                    .spawn(move || {
+                let spawned =
+                    edit_engine::util::spawn_named(format!("export {}", job.id), move || {
                         let _entered = runtime.as_ref().map(|runtime| runtime.enter());
                         run(&thread_app, job);
                     });
@@ -3432,69 +3429,67 @@ fn watch_engine(
             reading.name
         );
     }
-    let spawned = std::thread::Builder::new()
-        .name(format!("export engine {id}"))
-        .spawn({
-            let (mut project, options, plan, output, partial) = (
-                reading.clone(),
-                options,
-                plan.clone(),
-                output.to_path_buf(),
-                partial.to_path_buf(),
-            );
-            let cache = app.store.cache_dir();
-            let cancel = Arc::clone(&cancel);
-            let rendering = rendering.clone();
-            let owner = Arc::clone(app);
-            move || {
-                let claim = crate::trace::engine_into(&project.id, &rendering);
-                let contents = project
-                    .media
-                    .iter()
-                    .take_while(|_| !cancel.load(Ordering::Acquire))
-                    .filter_map(|media| {
-                        content_of(media, Some(&owner)).map(|content| (media.id.clone(), content))
-                    })
-                    .collect();
-                drop(owner);
-                let _inputs = (footage, sounds.pins);
-                let progress_to = sender.clone();
-                if quiet {
-                    edit_engine::util::background_thread();
-                }
-                let mut render = || {
-                    let _pins = pin_graphics(&cache, &mut project, &cancel)?;
-                    edit_engine::render::export_with_archive(
-                        &project,
-                        &options,
-                        &plan,
-                        &output,
-                        &partial,
-                        &cache,
-                        &sounds.paths,
-                        &contents,
-                        previous
-                            .as_ref()
-                            .map(|copy| (&copy.manifest, copy.file.as_path())),
-                        &cancel,
-                        |progress| {
-                            let _ = progress_to.send(Heard::Progress(progress));
-                        },
-                    )
-                };
-                let result = edit_engine::util::catch("the export", || {
-                    if quiet {
-                        edit_engine::media::as_background(render)
-                    } else {
-                        render()
-                    }
+    let spawned = edit_engine::util::spawn_named(format!("export engine {id}"), {
+        let (mut project, options, plan, output, partial) = (
+            reading.clone(),
+            options,
+            plan.clone(),
+            output.to_path_buf(),
+            partial.to_path_buf(),
+        );
+        let cache = app.store.cache_dir();
+        let cancel = Arc::clone(&cancel);
+        let rendering = rendering.clone();
+        let owner = Arc::clone(app);
+        move || {
+            let claim = crate::trace::engine_into(&project.id, &rendering);
+            let contents = project
+                .media
+                .iter()
+                .take_while(|_| !cancel.load(Ordering::Acquire))
+                .filter_map(|media| {
+                    content_of(media, Some(&owner)).map(|content| (media.id.clone(), content))
                 })
-                .map_err(ExportError::from)
-                .and_then(|result| result);
-                claim.release();
-                let _ = sender.send(Heard::Done(result));
+                .collect();
+            drop(owner);
+            let _inputs = (footage, sounds.pins);
+            let progress_to = sender.clone();
+            if quiet {
+                edit_engine::util::background_thread();
             }
-        });
+            let mut render = || {
+                let _pins = pin_graphics(&cache, &mut project, &cancel)?;
+                edit_engine::render::export_with_archive(
+                    &project,
+                    &options,
+                    &plan,
+                    &output,
+                    &partial,
+                    &cache,
+                    &sounds.paths,
+                    &contents,
+                    previous
+                        .as_ref()
+                        .map(|copy| (&copy.manifest, copy.file.as_path())),
+                    &cancel,
+                    |progress| {
+                        let _ = progress_to.send(Heard::Progress(progress));
+                    },
+                )
+            };
+            let result = edit_engine::util::catch("the export", || {
+                if quiet {
+                    edit_engine::media::as_background(render)
+                } else {
+                    render()
+                }
+            })
+            .map_err(ExportError::from)
+            .and_then(|result| result);
+            claim.release();
+            let _ = sender.send(Heard::Done(result));
+        }
+    });
     if let Err(error) = spawned {
         rendering.fail(&error.to_string());
         return Ended::Failed(format!("couldn't start the export's render: {error}").into());

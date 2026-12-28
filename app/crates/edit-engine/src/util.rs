@@ -890,6 +890,16 @@ pub fn catch<T>(what: &str, work: impl FnOnce() -> T) -> Result<T, String> {
     std::panic::catch_unwind(AssertUnwindSafe(work)).map_err(|payload| crashed(what, &*payload))
 }
 
+/// Dedicated threads must stay identifiable in crash reports and profiles.
+/// Give spawn errors to the owner so it can release a pending job or retry.
+#[track_caller]
+pub fn spawn_named<T: Send + 'static>(
+    name: impl Into<String>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<T>> {
+    std::thread::Builder::new().name(name.into()).spawn(work)
+}
+
 /// Marks this thread as utility work (macOS QoS): the system schedules it
 /// behind the threads drawing and playing, so decoding ahead and mixing sound
 /// never take the frame's time on a busy Mac. Elsewhere, nothing.

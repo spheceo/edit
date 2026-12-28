@@ -164,11 +164,9 @@ impl Probe {
     fn warm(&self, look: impl FnOnce() -> Option<Rife> + Send + 'static) {
         self.started.call_once(|| {
             let answer = self.found.clone();
-            let _ = std::thread::Builder::new()
-                .name("rife-look".into())
-                .spawn(move || {
-                    let _ = answer.set(look());
-                });
+            let _ = edit_engine::util::spawn_named("rife-look", move || {
+                let _ = answer.set(look());
+            });
         });
     }
 

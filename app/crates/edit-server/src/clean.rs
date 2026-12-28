@@ -3876,10 +3876,7 @@ fn ended_list(records: Vec<Value>) -> Vec<Value> {
 }
 
 fn spawn_clean(name: &str, work: impl FnOnce() + Send + 'static) {
-    if let Err(error) = std::thread::Builder::new()
-        .name(format!("clean-{name}"))
-        .spawn(work)
-    {
+    if let Err(error) = edit_engine::util::spawn_named(format!("clean-{name}"), work) {
         diag::warn!("clean", "starting a clean: {error}");
     }
 }

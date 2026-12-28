@@ -232,19 +232,16 @@ impl Preroll {
         });
         for _ in 0..workers.clamp(1, count.max(1)) {
             let shared = Arc::clone(&shared);
-            let _ = std::thread::Builder::new()
-                .name("edit preview read-ahead".to_owned())
-                .spawn(move || {
-                    crate::util::utility_thread();
-                    loop {
-                        let index = shared.next.fetch_add(1, Ordering::AcqRel);
-                        if index >= shared.stretches.len() || shared.cancel.load(Ordering::Acquire)
-                        {
-                            return;
-                        }
-                        read(&shared, index);
+            let _ = crate::util::spawn_named("edit preview read-ahead", move || {
+                crate::util::utility_thread();
+                loop {
+                    let index = shared.next.fetch_add(1, Ordering::AcqRel);
+                    if index >= shared.stretches.len() || shared.cancel.load(Ordering::Acquire) {
+                        return;
                     }
-                });
+                    read(&shared, index);
+                }
+            });
         }
         Self {
             from,

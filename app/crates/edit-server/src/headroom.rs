@@ -475,12 +475,10 @@ fn driver_load(
             Ok(None) if started.elapsed() < limit => std::thread::sleep(Duration::from_millis(25)),
             _ => {
                 let _ = child.kill();
-                let _ = std::thread::Builder::new()
-                    .name("GPU probe reaper".to_owned())
-                    .spawn(move || {
-                        let _ = child.wait();
-                        drop(lock);
-                    });
+                let _ = edit_engine::util::spawn_named("GPU probe reaper", move || {
+                    let _ = child.wait();
+                    drop(lock);
+                });
                 return Some(Err("nvidia-smi did not answer in time"));
             }
         }

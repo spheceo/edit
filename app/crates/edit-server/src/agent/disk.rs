@@ -45,9 +45,7 @@ impl Writer {
         if !queue.started {
             queue.started = true;
             let inner = Arc::clone(&self.inner);
-            let spawned = std::thread::Builder::new()
-                .name("agent-disk".to_owned())
-                .spawn(move || run(&inner));
+            let spawned = edit_engine::util::spawn_named("agent-disk", move || run(&inner));
             if spawned.is_err() {
                 queue.started = false;
                 // Keep the lock in the fallback. Otherwise a newer write can

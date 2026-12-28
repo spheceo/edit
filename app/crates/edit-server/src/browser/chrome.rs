@@ -737,42 +737,40 @@ impl ChromePage {
         let loads = Arc::clone(&self.loads);
         let held = Arc::clone(&self.held);
         let what = self.what.clone();
-        let spawned = std::thread::Builder::new()
-            .name("edit-chrome-pipe".into())
-            .spawn(move || {
-                let mut reader = BufReader::with_capacity(1 << 20, from_chrome);
-                let mut message = Vec::new();
-                loop {
-                    message.clear();
-                    match reader.read_until(0, &mut message) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {}
-                    }
-                    if message.last() == Some(&0) {
-                        message.pop();
-                    }
-                    let Ok(parsed) = serde_json::from_slice::<Value>(&message) else {
-                        continue;
-                    };
-                    match parsed.unsigned("id") {
-                        Some(id) => {
-                            if let Some(asker) = pending.lock().remove(&id) {
-                                let _ = asker.send(parsed);
-                            }
+        let spawned = edit_engine::util::spawn_named("edit-chrome-pipe", move || {
+            let mut reader = BufReader::with_capacity(1 << 20, from_chrome);
+            let mut message = Vec::new();
+            loop {
+                message.clear();
+                match reader.read_until(0, &mut message) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                if message.last() == Some(&0) {
+                    message.pop();
+                }
+                let Ok(parsed) = serde_json::from_slice::<Value>(&message) else {
+                    continue;
+                };
+                match parsed.unsigned("id") {
+                    Some(id) => {
+                        if let Some(asker) = pending.lock().remove(&id) {
+                            let _ = asker.send(parsed);
                         }
-                        None => {
-                            if parsed.string("method") == Some("Page.loadEventFired") {
-                                loads.landed();
-                            }
+                    }
+                    None => {
+                        if parsed.string("method") == Some("Page.loadEventFired") {
+                            loads.landed();
                         }
                     }
                 }
-                gone.store(true, Ordering::Release);
-                pending.lock().clear();
-                // Chrome's gone (or its pipe): its lease and card slot go back.
-                held.lock().take();
-                let _ = what;
-            });
+            }
+            gone.store(true, Ordering::Release);
+            pending.lock().clear();
+            // Chrome's gone (or its pipe): its lease and card slot go back.
+            held.lock().take();
+            let _ = what;
+        });
         if spawned.is_err() {
             self.gone.store(true, Ordering::Release);
         }

@@ -45,24 +45,20 @@ impl Feed {
         let held = Arc::new(Held::default());
         let token = token();
         let (serving, expected) = (Arc::clone(&held), token.clone());
-        std::thread::Builder::new()
-            .name("growing join".to_owned())
-            .spawn(move || {
-                for stream in listener.incoming() {
-                    if serving.over.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let Ok(stream) = stream else { continue };
-                    let (held, token) = (Arc::clone(&serving), expected.clone());
-                    let _ = std::thread::Builder::new()
-                        .name("growing join piece".to_owned())
-                        .spawn(move || {
-                            // FFmpeg closes a connection as it seeks: a broken pipe is how a read ends.
-                            let _ = answer(&stream, &held, &token);
-                        });
+        crate::util::spawn_named("growing join", move || {
+            for stream in listener.incoming() {
+                if serving.over.load(Ordering::Acquire) {
+                    return;
                 }
-            })
-            .map_err(|error| error.to_string())?;
+                let Ok(stream) = stream else { continue };
+                let (held, token) = (Arc::clone(&serving), expected.clone());
+                let _ = crate::util::spawn_named("growing join piece", move || {
+                    // FFmpeg closes a connection as it seeks: a broken pipe is how a read ends.
+                    let _ = answer(&stream, &held, &token);
+                });
+            }
+        })
+        .map_err(|error| error.to_string())?;
         Ok(Self { held, at, token })
     }
 

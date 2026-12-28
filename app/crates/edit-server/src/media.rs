@@ -223,15 +223,13 @@ impl Lane {
             task = undelivered.0;
         }
         let (send, receive) = mpsc::channel::<Task>();
-        let spawned = std::thread::Builder::new()
-            .name(self.name.to_owned())
-            .spawn(move || {
-                edit_engine::util::background_thread();
+        let spawned = edit_engine::util::spawn_named(self.name, move || {
+            edit_engine::util::background_thread();
+            task();
+            for task in receive {
                 task();
-                for task in receive {
-                    task();
-                }
-            });
+            }
+        });
         *sender = spawned.ok().map(|_| send);
         sender.is_some()
     }

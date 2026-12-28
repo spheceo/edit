@@ -255,9 +255,9 @@ impl Behind {
                 Arc::clone(&requests),
                 Arc::clone(&readers),
             );
-            let _ = std::thread::Builder::new()
-                .name("edit preview behind".to_owned())
-                .spawn(move || fill(&held, &current, &requests, &readers, idle));
+            let _ = crate::util::spawn_named("edit preview behind", move || {
+                fill(&held, &current, &requests, &readers, idle)
+            });
         }
         Self {
             cache,

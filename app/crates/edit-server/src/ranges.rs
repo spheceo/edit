@@ -341,13 +341,11 @@ fn spawn(
         .insert(id.to_owned(), Arc::clone(&held));
     let app = Arc::clone(app);
     let id = id.to_owned();
-    let spawned = std::thread::Builder::new()
-        .name(format!("marked stretches {id}"))
-        .spawn({
-            let held = Arc::clone(&held);
-            let id = id.clone();
-            move || run_batch(&app, &id, &held, kept, given, mark)
-        });
+    let spawned = edit_engine::util::spawn_named(format!("marked stretches {id}"), {
+        let held = Arc::clone(&held);
+        let id = id.clone();
+        move || run_batch(&app, &id, &held, kept, given, mark)
+    });
     if let Err(error) = spawned {
         let mut batch = held.batch.lock();
         batch.error = Some(format!("couldn't start: {error}"));

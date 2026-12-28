@@ -186,32 +186,30 @@ impl Drive {
             let started = Instant::now();
             state.looking = Some(started);
             let disk = Arc::clone(self);
-            if std::thread::Builder::new()
-                .name("drive probe".into())
-                .spawn(move || {
-                    let ok = look(&root);
-                    let mut state = disk.status.lock();
-                    let previous = state.answer;
-                    state.looking = None;
-                    // A very late response may refer to an earlier mount.
-                    state.answer = (started.elapsed() < limit).then(|| (Instant::now(), ok));
-                    disk.changed.notify_all();
-                    disk.answered.notify_waiters();
-                    // File checks take their turn after the mount probe returns.
-                    disk.file_changed.notify_all();
-                    disk.file_answered.notify_waiters();
-                    drop(state);
-                    if !ok && previous.is_none_or(|(_, was)| was) {
-                        crate::diag::warn!(
-                            "drives",
-                            "{} didn't answer, leaving its files alone",
-                            root.display()
-                        );
-                    } else if ok && previous.is_some_and(|(_, was)| !was) {
-                        crate::diag::info!("drives", "{} answers again", root.display());
-                    }
-                })
-                .is_err()
+            if edit_engine::util::spawn_named("drive probe", move || {
+                let ok = look(&root);
+                let mut state = disk.status.lock();
+                let previous = state.answer;
+                state.looking = None;
+                // A very late response may refer to an earlier mount.
+                state.answer = (started.elapsed() < limit).then(|| (Instant::now(), ok));
+                disk.changed.notify_all();
+                disk.answered.notify_waiters();
+                // File checks take their turn after the mount probe returns.
+                disk.file_changed.notify_all();
+                disk.file_answered.notify_waiters();
+                drop(state);
+                if !ok && previous.is_none_or(|(_, was)| was) {
+                    crate::diag::warn!(
+                        "drives",
+                        "{} didn't answer, leaving its files alone",
+                        root.display()
+                    );
+                } else if ok && previous.is_some_and(|(_, was)| !was) {
+                    crate::diag::info!("drives", "{} answers again", root.display());
+                }
+            })
+            .is_err()
             {
                 state.looking = None;
                 state.answer = Some((Instant::now(), false));
@@ -246,17 +244,15 @@ impl Drive {
         }
         let (send, receive) = mpsc::channel();
         let disk = Arc::clone(self);
-        std::thread::Builder::new()
-            .name("drive removal".into())
-            .spawn(move || {
-                let result = remove(&path);
-                let mut state = disk.status.lock();
-                if state.stuck {
-                    state.stuck = false;
-                    state.answer = None;
-                }
-                let _ = send.send(result);
-            })?;
+        edit_engine::util::spawn_named("drive removal", move || {
+            let result = remove(&path);
+            let mut state = disk.status.lock();
+            if state.stuck {
+                state.stuck = false;
+                state.answer = None;
+            }
+            let _ = send.send(result);
+        })?;
         match receive.recv_timeout(limit) {
             Ok(result) => result,
             Err(_) => {
@@ -371,23 +367,20 @@ impl Drive {
         let disk = Arc::clone(self);
         let answer = Arc::clone(answer);
         state.file_started = Some(Instant::now());
-        if let Err(error) = std::thread::Builder::new()
-            .name("drive file check".into())
-            .spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&path)))
-                    .unwrap_or_else(|_| Err(io::Error::other("drive file check failed")));
-                let mut state = disk.status.lock();
-                let answered = result.is_ok()
-                    || result
-                        .as_ref()
-                        .is_err_and(|why| why.kind() == io::ErrorKind::NotFound);
-                state.file_stuck = !answered && (state.file_stuck || state.file_overdue());
-                *answer.lock() = Some(result);
-                state.file_started = None;
-                disk.file_changed.notify_all();
-                disk.file_answered.notify_waiters();
-            })
-        {
+        if let Err(error) = edit_engine::util::spawn_named("drive file check", move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&path)))
+                .unwrap_or_else(|_| Err(io::Error::other("drive file check failed")));
+            let mut state = disk.status.lock();
+            let answered = result.is_ok()
+                || result
+                    .as_ref()
+                    .is_err_and(|why| why.kind() == io::ErrorKind::NotFound);
+            state.file_stuck = !answered && (state.file_stuck || state.file_overdue());
+            *answer.lock() = Some(result);
+            state.file_started = None;
+            disk.file_changed.notify_all();
+            disk.file_answered.notify_waiters();
+        }) {
             state.file_started = None;
             return Err(error);
         }
@@ -610,26 +603,24 @@ pub(crate) async fn mounted() -> Vec<PathBuf> {
     let (done, mut finished) = tokio::sync::mpsc::unbounded_channel();
     for holder in holders {
         let done = done.clone();
-        let _ = std::thread::Builder::new()
-            .name("mounted drives".into())
-            .spawn(move || {
-                let Ok(entries) = std::fs::read_dir(holder) else {
-                    return;
-                };
-                let mut roots = Vec::new();
-                for entry in entries.flatten() {
-                    let root = entry.path();
-                    if drive_of(&root).as_ref() == Some(&root) {
-                        answering(&root);
-                        roots.push(root);
-                    }
+        let _ = edit_engine::util::spawn_named("mounted drives", move || {
+            let Ok(entries) = std::fs::read_dir(holder) else {
+                return;
+            };
+            let mut roots = Vec::new();
+            for entry in entries.flatten() {
+                let root = entry.path();
+                if drive_of(&root).as_ref() == Some(&root) {
+                    answering(&root);
+                    roots.push(root);
                 }
-                for root in roots {
-                    if check(&root, true) {
-                        let _ = done.send(root);
-                    }
+            }
+            for root in roots {
+                if check(&root, true) {
+                    let _ = done.send(root);
                 }
-            });
+            }
+        });
     }
     drop(done);
     let mut found = Vec::new();

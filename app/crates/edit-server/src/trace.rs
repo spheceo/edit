@@ -1005,12 +1005,10 @@ impl EngineClaim {
                 });
             }
             Err(_) => {
-                let _ = std::thread::Builder::new()
-                    .name("trace grace".to_owned())
-                    .spawn(move || {
-                        std::thread::sleep(Duration::from_millis(ENGINE_GRACE_MS));
-                        drop_it();
-                    });
+                let _ = edit_engine::util::spawn_named("trace grace", move || {
+                    std::thread::sleep(Duration::from_millis(ENGINE_GRACE_MS));
+                    drop_it();
+                });
             }
         }
     }
@@ -1121,50 +1119,48 @@ impl Writer {
     pub fn start(path: &Path, bytes: u64, kept: u32) -> std::io::Result<Self> {
         let mut file = diag::Rotating::open(path, bytes, kept)?;
         let (sender, heard) = mpsc::channel::<Message>();
-        std::thread::Builder::new()
-            .name("timings".to_owned())
-            .spawn(move || {
-                let mut held: Vec<String> = Vec::new();
-                let mut since: Option<Instant> = None;
-                let put = |held: &mut Vec<String>, file: &mut diag::Rotating| {
-                    if held.is_empty() {
+        edit_engine::util::spawn_named("timings", move || {
+            let mut held: Vec<String> = Vec::new();
+            let mut since: Option<Instant> = None;
+            let put = |held: &mut Vec<String>, file: &mut diag::Rotating| {
+                if held.is_empty() {
+                    return;
+                }
+                let mut text = held.join("\n");
+                text.push('\n');
+                file.write(text.as_bytes());
+                held.clear();
+            };
+            loop {
+                let patience = since.map_or(Duration::from_secs(3600), |since| {
+                    Duration::from_millis(FLUSH_MS).saturating_sub(since.elapsed())
+                });
+                // Ends when the Writer is dropped (the sender gone), after writing what it holds.
+                match heard.recv_timeout(patience) {
+                    Ok(Message::Line(line)) => {
+                        held.push(line);
+                        since.get_or_insert_with(Instant::now);
+                        if held.len() >= FLUSH_MOST {
+                            put(&mut held, &mut file);
+                            since = None;
+                        }
+                    }
+                    Ok(Message::Flush(done)) => {
+                        put(&mut held, &mut file);
+                        since = None;
+                        let _ = done.send(());
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        put(&mut held, &mut file);
+                        since = None;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        put(&mut held, &mut file);
                         return;
                     }
-                    let mut text = held.join("\n");
-                    text.push('\n');
-                    file.write(text.as_bytes());
-                    held.clear();
-                };
-                loop {
-                    let patience = since.map_or(Duration::from_secs(3600), |since| {
-                        Duration::from_millis(FLUSH_MS).saturating_sub(since.elapsed())
-                    });
-                    // Ends when the Writer is dropped (the sender gone), after writing what it holds.
-                    match heard.recv_timeout(patience) {
-                        Ok(Message::Line(line)) => {
-                            held.push(line);
-                            since.get_or_insert_with(Instant::now);
-                            if held.len() >= FLUSH_MOST {
-                                put(&mut held, &mut file);
-                                since = None;
-                            }
-                        }
-                        Ok(Message::Flush(done)) => {
-                            put(&mut held, &mut file);
-                            since = None;
-                            let _ = done.send(());
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            put(&mut held, &mut file);
-                            since = None;
-                        }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            put(&mut held, &mut file);
-                            return;
-                        }
-                    }
                 }
-            })?;
+            }
+        })?;
         Ok(Self {
             sender,
             path: path.to_path_buf(),

@@ -201,34 +201,32 @@ impl WebKitPage {
         let gone = Arc::clone(&self.gone);
         let loads = Arc::clone(&self.loads);
         let held = Arc::clone(&self.held);
-        let spawned = std::thread::Builder::new()
-            .name("edit-webkit-out".into())
-            .spawn(move || {
-                let reader = BufReader::new(stdout);
-                for line in reader.lines() {
-                    let Ok(line) = line else {
-                        break;
-                    };
-                    let Ok(message) = serde_json::from_str::<Value>(&line) else {
-                        continue;
-                    };
-                    if let Some(event) = message.string("event") {
-                        if event == "load" {
-                            loads.landed();
-                        }
-                        continue;
+        let spawned = edit_engine::util::spawn_named("edit-webkit-out", move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines() {
+                let Ok(line) = line else {
+                    break;
+                };
+                let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if let Some(event) = message.string("event") {
+                    if event == "load" {
+                        loads.landed();
                     }
-                    if let Some(id) = message.unsigned("id") {
-                        let asker = pending.lock().get(&id).cloned();
-                        if let Some(asker) = asker {
-                            let _ = asker.send(message);
-                        }
+                    continue;
+                }
+                if let Some(id) = message.unsigned("id") {
+                    let asker = pending.lock().get(&id).cloned();
+                    if let Some(asker) = asker {
+                        let _ = asker.send(message);
                     }
                 }
-                gone.store(true, Ordering::Release);
-                pending.lock().clear();
-                held.lock().take();
-            });
+            }
+            gone.store(true, Ordering::Release);
+            pending.lock().clear();
+            held.lock().take();
+        });
         if spawned.is_err() {
             self.gone.store(true, Ordering::Release);
         }

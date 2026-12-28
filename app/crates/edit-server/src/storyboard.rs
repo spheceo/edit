@@ -183,24 +183,22 @@ pub fn board(app: &Arc<App>, id: &str, stamp: &str) -> Answer {
             None => (WIDTH, 108),
         };
         let (id, stamp) = (id.to_owned(), stamp.to_owned());
-        let spawned = std::thread::Builder::new()
-            .name(format!("storyboard {id}"))
-            .spawn({
-                let path = path.clone();
-                move || {
-                    edit_engine::util::background_thread();
-                    let made = make(&id, &path, &stamp, width, height);
-                    let mut cuts = cutting().lock();
-                    cuts.making.remove(&path);
-                    if let Err(error) = made {
-                        crate::diag::warn!(
-                            "playback",
-                            "{id}: the progress bar's frames weren't cut: {error}"
-                        );
-                        cuts.failed.insert(path, stamp);
-                    }
+        let spawned = edit_engine::util::spawn_named(format!("storyboard {id}"), {
+            let path = path.clone();
+            move || {
+                edit_engine::util::background_thread();
+                let made = make(&id, &path, &stamp, width, height);
+                let mut cuts = cutting().lock();
+                cuts.making.remove(&path);
+                if let Err(error) = made {
+                    crate::diag::warn!(
+                        "playback",
+                        "{id}: the progress bar's frames weren't cut: {error}"
+                    );
+                    cuts.failed.insert(path, stamp);
                 }
-            });
+            }
+        });
         if spawned.is_err() {
             cuts.making.remove(&path);
         }

@@ -196,6 +196,7 @@ mod team_pictures;
 
 pub mod team_turn;
 pub mod thumbnails;
+mod timeline_insert;
 pub mod timeline_media;
 mod timers;
 pub mod trace;

@@ -260,7 +260,7 @@ impl ScriptMode {
         state
     }
 
-    pub(crate) fn header(&self, data: &Path, id: &str) -> ApiResult<Arc<Value>> {
+    fn header(&self, data: &Path, id: &str) -> ApiResult<Arc<Value>> {
         let dir = store::script_dir(data, id)?;
         let stamp = store::stamp_of(&dir.join("script.json"));
         if stamp == "none" {
@@ -274,9 +274,15 @@ impl ScriptMode {
         Ok(fields)
     }
 
-    pub fn check_for(&self, app: &App, data: &Path, id: &str) -> ApiResult<()> {
+    // Only the script is cached. A sign-in or a permission change applies on every read.
+    pub(crate) fn header_for(&self, app: &App, data: &Path, id: &str) -> ApiResult<Arc<Value>> {
         let fields = self.header(data, id)?;
-        can::require_script(&fields, &app.store.signed.snapshot()).map_err(ApiError::forbidden)
+        can::require_script(&fields, &app.store.signed.snapshot()).map_err(ApiError::forbidden)?;
+        Ok(fields)
+    }
+
+    pub fn check_for(&self, app: &App, data: &Path, id: &str) -> ApiResult<()> {
+        self.header_for(app, data, id).map(drop)
     }
 
     /// Whether the signed-in person may see script `id`.

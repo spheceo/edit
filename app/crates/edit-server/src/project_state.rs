@@ -832,7 +832,16 @@ pub fn note_project(app: &App, given: &str) -> ApiResult<Value> {
 fn script_note_named(app: &App, id: &str) -> ApiResult<Option<(String, String)>> {
     let data = script_store::data_dir(app.store.home());
     let known = known_script_notes(&data);
-    let found = named_notes(known.iter().map(|(_, note)| note), id);
+    let restricted = app.store.signed.granted().is_some();
+    let found = named_notes(
+        known.iter().filter_map(|(script, note)| {
+            let key = note.string("id")?;
+            (key.starts_with(id)
+                && (!restricted || app.script.sees(app, &data, script.as_deref()?)))
+            .then_some(note)
+        }),
+        id,
+    );
     match found.as_slice() {
         [] => Ok(None),
         [one] => Ok(known
@@ -1057,7 +1066,7 @@ fn local_scripts(app: &App) -> Vec<Value> {
     let progress = crate::script::imports::progress(app);
     let imports: HashMap<_, _> = progress.iter().map(|one| (one.text("id"), one)).collect();
     let row = |key: String| {
-        let script = app.script.header(&data, &key).ok()?;
+        let script = app.script.header_for(app, &data, &key).ok()?;
         let id = script.string("id")?;
         let dir = script_store::script_dir(&data, id).ok()?;
         let title = script.text("title");
@@ -1364,9 +1373,8 @@ pub fn purposes(script: &Value) -> Vec<&'static str> {
 }
 
 /// A script's outline: cut-ins with role and narration, and clips with length and words (#54).
-pub fn script_outline(data: &Path, id: &str) -> ApiResult<Value> {
-    let dir = script_store::script_dir(data, id)?;
-    let script = script_store::read(&dir)?;
+fn script_outline(app: &App, id: &str) -> ApiResult<Value> {
+    let script = app.script.read_for(app, &crate::script::data_of(app), id)?;
     let title = script.text("title");
     let notes_of = |clip: &Value| -> Vec<Value> {
         clip.items("notes")
@@ -1455,8 +1463,7 @@ pub fn script_outline(data: &Path, id: &str) -> ApiResult<Value> {
 }
 
 async fn script_outline_route(Target(app, id): Target) -> Reply {
-    let data = script_store::data_dir(app.store.home());
-    let outline = blocking(move || script_outline(&data, &id)).await??;
+    let outline = blocking(move || script_outline(&app, &id)).await??;
     Ok(Json(outline).into_response())
 }
 

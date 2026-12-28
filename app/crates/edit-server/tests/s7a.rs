@@ -1204,6 +1204,80 @@ async fn import_ended(client: &Client, id: &str) -> Value {
 // ── Scripts on disk ──
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cached_script_respects_changes_to_the_reader_and_the_script() {
+    let _turn = SERIAL.lock().await;
+    let home = Home::new();
+    let client = Client::open(&home);
+    let mut body = bun_script(SCRIPT, "Pending review");
+    body["firstBuild"] = json!(true);
+    body["review"] = json!({"url":"test-link","token":"test-token"});
+    let dir = put_script(&client, &body);
+    let waiting = edit_server::waits::Spec {
+        what: "script".into(),
+        script: Some(SCRIPT.into()),
+        ..Default::default()
+    };
+    for (kind, can_read) in [
+        (None, true),
+        (Some("scripts.foia"), false),
+        (Some("scripts.interrogation"), true),
+    ] {
+        client
+            .app
+            .store
+            .signed
+            .set(kind.map(|k| [k.to_owned()].into_iter().collect()), None);
+        let list = client.get("/api/host/scripts").await.json();
+        assert_eq!(rows(&client).await.len(), usize::from(can_read));
+        assert_eq!(
+            list["scripts"].as_array().unwrap().len(),
+            usize::from(can_read)
+        );
+        let outline = client
+            .get(&format!("/api/host/scripts/{SCRIPT}/outline"))
+            .await;
+        assert_eq!(
+            outline.status,
+            if can_read {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            }
+        );
+        let wait = edit_server::waits::check(&client.app, &waiting).unwrap();
+        assert_eq!(wait.line.contains("Pending review"), can_read);
+        if !can_read {
+            assert!(!list.to_string().contains("test-token"));
+            assert_eq!(
+                client
+                    .get(&format!("/api/host/scripts/resolve?ref={SCRIPT}"))
+                    .await
+                    .status,
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
+    body["kind"] = json!("foia");
+    put_script(&client, &body);
+    assert_eq!(
+        client.get("/api/host/scripts").await.json()["scripts"],
+        json!([])
+    );
+    std::fs::write(dir.join("script.json"), "{").unwrap();
+    assert_eq!(
+        client.get("/api/host/scripts").await.json()["scripts"],
+        json!([])
+    );
+    client.app.store.signed.set(None, None);
+    body["title"] = json!("Recovered");
+    put_script(&client, &body);
+    assert_eq!(
+        client.get("/api/host/scripts").await.json()["scripts"][0]["title"],
+        "Recovered"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_synced_review_clears_the_local_failure_in_the_list_and_detail() {
     let _turn = SERIAL.lock().await;
     let home = Home::new();

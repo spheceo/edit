@@ -142,7 +142,7 @@ impl Live<'_> {
     pub(super) fn script_title(&self, id: &str) -> Option<String> {
         let app = self.0;
         app.script
-            .header(&store::data_dir(app.store.home()), id)
+            .header_for(app, &store::data_dir(app.store.home()), id)
             .ok()?
             .owned_string("title")
     }
@@ -155,7 +155,7 @@ impl Live<'_> {
             .or(spec.project.as_deref())
             .unwrap_or_default();
         let data = store::data_dir(app.store.home());
-        let Ok(body) = app.script.header(&data, id) else {
+        let Ok(body) = app.script.header_for(app, &data, id) else {
             return Outcome::none(format!("no script {id} (edit scripts lists them)"));
         };
         let title = body.text("title");
@@ -246,7 +246,7 @@ impl Live<'_> {
             let data = store::data_dir(app.store.home());
             let body = app
                 .script
-                .header(&data, id)
+                .header_for(app, &data, id)
                 .map_err(|_| Outcome::none(format!("no script {id}")))?;
             (
                 body.get("review").cloned().unwrap_or_default(),

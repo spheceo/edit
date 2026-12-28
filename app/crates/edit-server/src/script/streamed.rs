@@ -10,6 +10,8 @@
 //! every one on the computer that imported it for good, as the only copy (31 GB for one script).
 
 use crate::fields::Fields as _;
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -116,54 +118,65 @@ fn master(entry: &Value) -> Option<(&str, &str)> {
     .then_some((source, key))
 }
 
-pub(crate) fn with_shared_keys(dir: &Path, mut script: Value) -> Value {
-    if script.text("sourceKind") != "compilation" {
-        return script;
+/// A repeated URL or local path cannot tell us which original to use.
+fn unique_positions<'a>(rows: &'a [Value], field: &str) -> HashMap<&'a str, Option<usize>> {
+    let mut positions = HashMap::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        positions
+            .entry(row.text(field))
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(index));
     }
-    let Some(parts) = script.get_mut("parts").and_then(Value::as_array_mut) else {
-        return script;
-    };
-    let mut candidates = parts
-        .iter_mut()
-        .filter(|part| {
+    positions
+}
+
+/// Most saves change no keys. Copy the transcript only if a part gained an original.
+pub(super) fn with_shared_keys<'a>(dir: &Path, script: &'a Value) -> Cow<'a, Value> {
+    let mut keyed = Cow::Borrowed(script);
+    if script.text("sourceKind") != "compilation" {
+        return keyed;
+    }
+    let mut candidates = store::parts(script)
+        .iter()
+        .enumerate()
+        .filter(|(_, part)| {
             part.get("mediaSource").is_none()
                 && matches!(super::imports::drive_of(part.text("url")), Ok((true, _)))
         })
         .peekable();
     if candidates.peek().is_none() {
-        return script;
+        return keyed;
     }
     let kept = entries(dir);
     let manifest: Value =
         crate::files::optional_json(dir.join("compilation/videos.json")).unwrap_or_default();
-    let Some(videos) = manifest.array("videos") else {
-        return script;
-    };
-    for part in candidates {
-        let url = part.text("url");
-        let mut hits = videos
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| v.text("url") == url);
-        let Some((index, _)) = hits.next() else {
+    let videos = unique_positions(manifest.items("videos"), "url");
+    let files = unique_positions(&kept, "file");
+    for (position, part) in candidates {
+        let Some(Some(index)) = videos.get(part.text("url")) else {
             continue;
         };
-        if hits.next().is_some() {
-            continue;
-        }
         let file = format!("compilation/{index:02}.mp4");
-        let mut rows = kept.iter().filter(|row| row.text("file") == file);
-        let Some(row) = rows.next() else { continue };
-        if rows.next().is_some() || store::truthy(row.get("pending")) {
+        let Some(Some(row)) = files.get(file.as_str()) else {
             continue;
-        }
-        if let Some((source, key)) = master(row) {
+        };
+        let Some(row) = kept.get(*row).filter(|r| !store::truthy(r.get("pending"))) else {
+            continue;
+        };
+        let Some((source, key)) = master(row) else {
+            continue;
+        };
+        if let Some(part) = keyed
+            .to_mut()
+            .get_mut("parts")
+            .and_then(|parts| parts.get_mut(position))
+        {
             let fields = store::object(part);
             fields.insert("mediaSource".into(), json!(source));
             fields.insert("originalKey".into(), json!(key));
         }
     }
-    script
+    keyed
 }
 
 // The file may have been replaced while its old upload was finishing.
@@ -191,8 +204,7 @@ fn stamp(app: &App, dir: &Path) {
     let gate = app.script.save_lock(dir);
     let _held = gate.lock();
     let Ok(script) = store::read(dir) else { return };
-    let keyed = with_shared_keys(dir, script.clone());
-    if keyed != script {
+    if let Cow::Owned(keyed) = with_shared_keys(dir, &script) {
         let _ = app.script.write(dir, &keyed);
     }
 }
@@ -678,12 +690,24 @@ fn pending_folder_copy_cannot_be_evicted_or_advertised_as_uploaded() {
     let key = original_key(&source, "joined.mp4");
     remember(dir, Some(&file), &source, &key, true);
     assert!(super::storage::shared(dir).is_empty());
-    assert_eq!(with_shared_keys(dir, script.clone()), script);
+    assert!(matches!(with_shared_keys(dir, &script), Cow::Borrowed(_)));
     keep_shared(dir, Some(&file), &source, &key);
     assert_eq!(super::storage::shared(dir)["compilation/00.mp4"], key);
-    let stamped = with_shared_keys(dir, script.clone());
+    let stamped = with_shared_keys(dir, &script);
     assert_eq!(stamped["parts"][0]["mediaSource"], source);
     assert_eq!(stamped["parts"][0]["originalKey"], key);
+    assert!(matches!(with_shared_keys(dir, &stamped), Cow::Borrowed(_)));
+    assert!(script["parts"][0].get("mediaSource").is_none());
+
+    let row = entries(dir).pop().unwrap();
+    let shared = dir.join("edit-shared.json");
+    crate::files::write_json(&shared, &[&row, &row]).unwrap();
+    assert!(matches!(with_shared_keys(dir, &script), Cow::Borrowed(_)));
+    crate::files::write_json(&shared, &[row]).unwrap();
+    let manifest = dir.join("compilation/videos.json");
+    crate::files::write_json(&manifest, &json!({"videos":[{"url":url},{"url":url}]})).unwrap();
+    assert!(matches!(with_shared_keys(dir, &script), Cow::Borrowed(_)));
+    crate::files::write_json(&manifest, &json!({"videos":[{"url":url}]})).unwrap();
     keep_shared(dir, Some(&file), &source, &format!("{key}/../stale"));
-    assert_eq!(with_shared_keys(dir, script.clone()), script);
+    assert!(matches!(with_shared_keys(dir, &script), Cow::Borrowed(_)));
 }

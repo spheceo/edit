@@ -9,6 +9,7 @@
 //! Bun server's own) so a start skips parsing unchanged multi-MB scripts.
 
 use crate::fields::{Fields as _, OptionalFields as _};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -353,14 +354,13 @@ pub fn writing_state(script: &Value, building: bool, failed: bool) -> String {
 }
 
 /// The body as saved: no `proxyPath`, `archive` or `speakerCheck` (they're this Mac's, worked out on reading).
-pub fn body(script: &Value) -> Value {
-    let mut out = script.clone();
-    if let Some(fields) = out.as_object_mut() {
-        for name in ["proxyPath", "archive", "speakerCheck"] {
-            fields.remove(name);
+pub(super) fn body(mut script: Cow<'_, Value>) -> Cow<'_, Value> {
+    for name in ["proxyPath", "archive", "speakerCheck"] {
+        if script.get(name).is_some() {
+            object(script.to_mut()).remove(name);
         }
     }
-    out
+    script
 }
 
 /// Pretty JSON as `JSON.stringify(value, null, 2)` writes it.
@@ -773,6 +773,22 @@ pub fn remove(data: &Path, id: &str) -> ApiResult<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn persisted_scripts_borrow_the_transcript_and_keep_machine_fields_local() {
+        let plain = serde_json::json!({"words":[{"text":"kept"}],"custom":{"archive":"also kept"}});
+        assert!(matches!(
+            super::body(super::Cow::Borrowed(&plain)),
+            super::Cow::Borrowed(_)
+        ));
+        let mut local = plain.clone();
+        for key in ["proxyPath", "archive", "speakerCheck"] {
+            super::object(&mut local).insert(key.into(), serde_json::Value::Null);
+        }
+        assert_eq!(super::body(super::Cow::Borrowed(&local)).as_ref(), &plain);
+        assert!(local.get("proxyPath").is_some());
+        assert_eq!(super::body(super::Cow::Owned(local)).as_ref(), &plain);
+    }
+
     #[cfg(unix)]
     #[test]
     fn old_names_move_once_and_the_folder_leaves_a_link() {

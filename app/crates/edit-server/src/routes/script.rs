@@ -644,7 +644,7 @@ async fn restore(Target(app, id): Target, Given(body): Given) -> Reply {
 
 async fn edit_project(Target(app, id): Target) -> Reply {
     on_script(app, id, |app, _, id| {
-        Ok(json!({"project": app.script.edit_project(app, id)}))
+        Ok(json!({"project": crate::script_handoff::project_for(app, id)}))
     })
     .await
 }

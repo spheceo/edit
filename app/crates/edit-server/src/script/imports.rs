@@ -1027,7 +1027,7 @@ fn mark_stopped(app: &App, dir: &Path) {
         store::object(&mut script).insert("updatedAt".to_owned(), json!(now_ms()));
         let _ = write_atomic(
             &dir.join("script.json"),
-            store::pretty(&store::body(&script)).as_bytes(),
+            store::pretty(&store::body(std::borrow::Cow::Owned(script))).as_bytes(),
         );
     }
 }

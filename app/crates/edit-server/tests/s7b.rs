@@ -378,7 +378,7 @@ fn sign_in(client: &Client, base: &str, on: bool) {
     client.app.relay.set_url(base);
 }
 
-/// An Edit on a temporary home asking the mock, with the import runner and the handoff record as `serve` sets them.
+/// An Edit on a temporary home asking the mock, with the import runner as `serve` sets them.
 fn open(home: &Home, base: &str, on: bool) -> Client {
     let client = Client::open(home);
     sign_in(&client, base, on);
@@ -390,7 +390,6 @@ fn open(home: &Home, base: &str, on: bool) -> Client {
     });
     app.agent.use_claude(Some(no_claude(home.path())));
     edit_server::script_import::register(app);
-    edit_server::script_handoff::register(app);
     client
 }
 

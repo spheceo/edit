@@ -4,13 +4,11 @@
 //! from Repack's page (archive.rs), and imported (imports.rs: a YouTube video straight to Edit's originals, a Drive
 //! file or folder, a compilation; three at a time and the rest in line, each stopped without deleting it).
 //!
-//! What Slice 7b plugs in, all on `App.script`:
+//! Script jobs, events and saves:
 //! - `jobs.start(...)` runs a script agent turn as a script's job; `jobs.on_ended` hears each end.
 //! - `on_saved` hears every save of a script (a cut that renders again); `on_pulled` every revision another Mac
 //!   pushed.
 //! - `set_share_state` answers a script's review share (`{sharing?, shareFailed?, shared?}`; none: `{}`).
-//! - `set_shared_keys` adds Edit's original keys to a body as it's saved (script_handoff.ts `withSharedKeys`).
-//! - `set_edit_project` answers which Edit project a script became (`GET .../edit`; none: `null`).
 //! - `write`, `update` and `assign_channel` save a body as the routes do (the lock checked, listeners told).
 
 use crate::fields::{Fields as _, OptionalFields as _};
@@ -85,9 +83,6 @@ use crate::App;
 type Saved = Arc<dyn Fn(&str, &Value) + Send + Sync>;
 type Pulled = Arc<dyn Fn(&str) + Send + Sync>;
 type ShareState = Arc<dyn Fn(&str) -> Value + Send + Sync>;
-type SharedKeys = Arc<dyn Fn(&Path, Value) -> Value + Send + Sync>;
-type EditProject = Arc<dyn Fn(&App, &str) -> Value + Send + Sync>;
-
 pub(crate) type SaveLock = parking_lot::ReentrantMutex<()>;
 
 /// Script mode's state on this server.
@@ -111,8 +106,6 @@ pub struct ScriptMode {
     saved: Mutex<Vec<Saved>>,
     pulled: Mutex<Vec<Pulled>>,
     share_state: Mutex<Option<ShareState>>,
-    shared_keys: Mutex<Option<SharedKeys>>,
-    edit_project: Mutex<Option<EditProject>>,
 }
 
 impl ScriptMode {
@@ -134,8 +127,6 @@ impl ScriptMode {
             saved: Mutex::new(Vec::new()),
             pulled: Mutex::new(Vec::new()),
             share_state: Mutex::new(None),
-            shared_keys: Mutex::new(None),
-            edit_project: Mutex::new(None),
         }
     }
 
@@ -163,21 +154,14 @@ impl ScriptMode {
     pub fn write(&self, dir: &Path, script: &Value) -> ApiResult<()> {
         let gate = self.save_lock(dir);
         let _save = gate.lock();
-        let id = script.text("id").to_owned();
-        self.locks.may_write(&id, &self.timing())?;
-        std::fs::create_dir_all(dir).map_err(|error| failed(error.to_string()))?;
-        let keyed = match self.shared_keys.lock().clone() {
-            Some(add) => add(dir, script.clone()),
-            None => script.clone(),
-        };
-        write_atomic(
-            &dir.join("script.json"),
-            store::pretty(&store::body(&keyed)).as_bytes(),
-        )
-        .map_err(|error| failed(error.to_string()))?;
+        let id = script.text("id");
+        self.locks.may_write(id, &self.timing())?;
+        let keyed = streamed::with_shared_keys(dir, script);
+        crate::files::write_json(&dir.join("script.json"), &*store::body(keyed))
+            .map_err(|error| failed(error.to_string()))?;
         let listeners: Vec<Saved> = self.saved.lock().clone();
         for listener in listeners {
-            listener(&id, script);
+            listener(id, script);
         }
         Ok(())
     }
@@ -248,22 +232,6 @@ impl ScriptMode {
             Some(hook) => hook(id),
             None => self.reviews.state(&self.sync, id),
         }
-    }
-
-    pub fn set_shared_keys(&self, hook: impl Fn(&Path, Value) -> Value + Send + Sync + 'static) {
-        *self.shared_keys.lock() = Some(Arc::new(hook));
-    }
-
-    pub fn set_edit_project(&self, hook: impl Fn(&App, &str) -> Value + Send + Sync + 'static) {
-        *self.edit_project.lock() = Some(Arc::new(hook));
-    }
-
-    /// The Edit project this script became, if it has one.
-    pub fn edit_project(&self, app: &App, id: &str) -> Value {
-        self.edit_project
-            .lock()
-            .clone()
-            .map_or(Value::Null, |hook| hook(app, id))
     }
 
     /// What `can` reads of script `id`, parsed once a change: refused when the person may not see it.

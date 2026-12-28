@@ -42,14 +42,6 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/script/handoff/{id}/import", post(import_route))
 }
 
-/// Script mode's "which project did this script become" answers from the handoff's record.
-pub fn register(app: &Arc<App>) {
-    app.script
-        .set_shared_keys(crate::script::streamed::with_shared_keys);
-    app.script
-        .set_edit_project(|app, id| project_for(app, id).map_or(Value::Null, Value::String));
-}
-
 fn imports_file(home: &Path) -> PathBuf {
     home.join("script-imports.json")
 }

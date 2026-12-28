@@ -780,7 +780,6 @@ fn start_work(app: Arc<App>, config: &Config) {
     refetch::attach(&app);
     // Install handlers before any recovered job can enter a script workflow.
     script_import::register(&app);
-    script_handoff::register(&app);
     tokio::spawn({
         let app = Arc::clone(&app);
         async move {

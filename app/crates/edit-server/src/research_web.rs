@@ -20,7 +20,7 @@ use parking_lot::RwLock;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::files::write_atomic;
+pub use crate::research::reject;
 use crate::{research, ResultMessage};
 
 static WEB: LazyLock<RwLock<Option<String>>> = LazyLock::new(RwLock::default);
@@ -384,14 +384,14 @@ pub async fn add_article(
         fields.insert("published".to_owned(), json!(published));
     }
     let folder = research::dir(home, project);
-    std::fs::create_dir_all(&folder).or_message()?;
-    let mut all: Vec<Value> = research::articles(home, project)
-        .into_iter()
-        .filter(|known| known.string("url") != Some(url))
-        .collect();
-    all.push(article.clone());
-    let text = serde_json::to_string_pretty(&all).or_message()?;
-    write_atomic(&folder.join("articles.json"), text.as_bytes()).or_message()?;
+    let article = crate::tool_work(move || {
+        research::edit_list(&folder.join("articles.json"), |rows| {
+            rows.retain(|known| known.get("url") != article.get("url"));
+            rows.push(article.clone());
+            Ok((article, true))
+        })
+    })
+    .await?;
     let hits: Vec<research::Hit> = page
         .images
         .iter()
@@ -408,30 +408,7 @@ pub async fn add_article(
         .collect();
     let (added, _, _) =
         research::store_hits(home, project, &format!("article: {}", page.outlet), hits).await?;
-    Ok((
-        research::articles(home, project)
-            .into_iter()
-            .find(|known| known.get("id") == article.get("id"))
-            .unwrap_or(article),
-        added,
-    ))
-}
-
-/// Rejects found images still new (the agent's own pass before the person looks): how many.
-pub fn reject(home: &Path, project: &str, ids: &[String]) -> Result<usize, String> {
-    let mut count = 0;
-    for id in ids {
-        let new = research::items(home, project).iter().any(|item| {
-            item.string("id") == Some(id.as_str()) && item.string("status") == Some("new")
-        });
-        if new {
-            research::update(home, project, id, |item| {
-                item.insert("status".to_owned(), json!("rejected"));
-            })?;
-            count += 1;
-        }
-    }
-    Ok(count)
+    Ok((article, added))
 }
 
 const NOT_NAMES: &[&str] = &[

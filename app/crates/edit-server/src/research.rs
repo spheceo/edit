@@ -10,7 +10,7 @@
 //!
 //! `use_search` points the search at a test's own server (and lets images come from it).
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -92,13 +92,29 @@ pub fn dir(home: &Path, project: &str) -> PathBuf {
     home.join("research").join(project)
 }
 
-fn read_list(path: &Path) -> Vec<Value> {
-    crate::files::optional_json::<Value>(path)
-        .and_then(|value| match value {
-            Value::Array(list) => Some(list),
-            _ => None,
-        })
-        .unwrap_or_default()
+/// Edit in place so a row from a newer version (or an unreadable one)
+/// survives changes to other rows. The boolean says whether to publish.
+pub(crate) fn edit_list<T>(
+    path: &Path,
+    change: impl FnOnce(&mut Vec<Value>) -> Result<(T, bool), String>,
+) -> Result<T, String> {
+    let lock = crate::files::state_lock(path);
+    let _held = lock.lock();
+    let mut rows = match crate::files::read_state(path)? {
+        Some(Value::Array(rows)) => rows,
+        None => Vec::new(),
+        Some(_) => {
+            return Err(format!(
+                "Expected a list in {}. Left it unchanged.",
+                path.display()
+            ))
+        }
+    };
+    let (result, changed) = change(&mut rows)?;
+    if changed {
+        crate::files::write_json(path, &rows).or_message()?;
+    }
+    Ok(result)
 }
 
 fn is_item(item: &Value) -> bool {
@@ -113,36 +129,31 @@ fn is_item(item: &Value) -> bool {
             .is_none_or(|media| media.is_null() || media.is_string())
 }
 
-/// An item as it's always been written: `media` only once there is one.
-fn shown_item(item: &Value) -> Value {
-    let mut out = Map::new();
-    for key in [
-        "id", "file", "width", "height", "title", "page", "image", "query", "status",
-    ] {
-        out.insert(key.to_owned(), item.value_or_null(key));
+fn shown(mut row: Value, keys: &[&str]) -> Value {
+    if let Some(fields) = row.as_object_mut() {
+        fields.retain(|key, value| !value.is_null() && keys.contains(&key.as_str()));
     }
-    if let Some(media) = item.get("media").filter(|media| media.is_string()) {
-        out.insert("media".to_owned(), media.clone());
-    }
-    Value::Object(out)
+    row
 }
 
-/// The project's found images.
+fn shown_item(row: Value) -> Value {
+    shown(
+        row,
+        &[
+            "id", "file", "width", "height", "title", "page", "image", "query", "status", "media",
+        ],
+    )
+}
+
+/// The project's found images. One unreadable row shouldn't hide the review.
 pub fn items(home: &Path, project: &str) -> Vec<Value> {
-    let list = read_list(&dir(home, project).join("index.json"));
-    if list.iter().all(is_item) {
-        list.iter().map(shown_item).collect()
-    } else {
-        Vec::new()
-    }
-}
-
-fn write_index(home: &Path, project: &str, found: &[Value]) -> Result<(), String> {
-    let shown: Vec<Value> = found.iter().map(shown_item).collect();
-    let text = serde_json::to_string_pretty(&shown).or_message()?;
-    let folder = dir(home, project);
-    std::fs::create_dir_all(&folder).or_message()?;
-    write_atomic(&folder.join("index.json"), text.as_bytes()).or_message()
+    let path = dir(home, project).join("index.json");
+    crate::files::optional_json::<Vec<Value>>(path)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(is_item)
+        .map(shown_item)
+        .collect()
 }
 
 fn is_article(article: &Value) -> bool {
@@ -156,26 +167,24 @@ fn is_article(article: &Value) -> bool {
 
 /// The articles saved for the case.
 pub fn articles(home: &Path, project: &str) -> Vec<Value> {
-    let list = read_list(&dir(home, project).join("articles.json"));
-    if !list.iter().all(is_article) {
-        return Vec::new();
-    }
-    list.iter()
-        .map(|article| {
-            let mut out = Map::new();
-            for key in ["id", "url", "title", "outlet"] {
-                out.insert(key.to_owned(), article.value_or_null(key));
-            }
-            if let Some(published) = article
-                .get("published")
-                .filter(|published| published.is_string())
-            {
-                out.insert("published".to_owned(), published.clone());
-            }
-            for key in ["summary", "text"] {
-                out.insert(key.to_owned(), article.value_or_null(key));
-            }
-            Value::Object(out)
+    let path = dir(home, project).join("articles.json");
+    crate::files::optional_json::<Vec<Value>>(path)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(is_article)
+        .map(|row| {
+            shown(
+                row,
+                &[
+                    "id",
+                    "url",
+                    "title",
+                    "outlet",
+                    "published",
+                    "summary",
+                    "text",
+                ],
+            )
         })
         .collect()
 }
@@ -187,17 +196,36 @@ pub fn update(
     id: &str,
     change: impl FnOnce(&mut Map<String, Value>),
 ) -> Result<Value, String> {
-    let mut index = items(home, project);
-    let item = index
-        .iter_mut()
-        .find(|own| own.string("id") == Some(id))
-        .ok_or_else(|| format!("no found image {id}"))?;
-    if let Value::Object(fields) = item {
-        change(fields);
+    edit_list(&dir(home, project).join("index.json"), |index| {
+        let item = index
+            .iter_mut()
+            .find(|v| v.string("id") == Some(id) && is_item(v))
+            .ok_or_else(|| format!("no found image {id}"))?;
+        if let Some(fields) = item.as_object_mut() {
+            change(fields);
+        }
+        Ok((shown_item(item.clone()), true))
+    })
+}
+
+/// Reject only unreviewed pictures. Check the status under the same
+/// lock as the update, so an agent cannot reverse the person's choice.
+pub fn reject(home: &Path, project: &str, ids: &[String]) -> Result<usize, String> {
+    let mut wanted: HashSet<_> = ids.iter().map(String::as_str).collect();
+    if wanted.is_empty() {
+        return Ok(0);
     }
-    let changed = shown_item(item);
-    write_index(home, project, &index)?;
-    Ok(changed)
+    edit_list(&dir(home, project).join("index.json"), |rows| {
+        let mut count = 0;
+        for row in rows {
+            if row.string("status") == Some("new") && is_item(row) && wanted.remove(row.text("id"))
+            {
+                row.put_if_object("status", json!("rejected"));
+                count += 1;
+            }
+        }
+        Ok((count, count > 0))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -660,29 +688,37 @@ pub(crate) async fn store_hits(
     hits: Vec<Hit>,
 ) -> Result<(usize, usize, usize), String> {
     let folder = dir(home, project);
-    std::fs::create_dir_all(&folder).or_message()?;
+    tokio::fs::create_dir_all(&folder).await.or_message()?;
     let (mut added, mut had, mut failed) = (0, 0, 0);
     for batch in hits.chunks(8) {
         let found =
             futures_util::future::join_all(batch.iter().map(|hit| download(&folder, hit, query)))
                 .await;
-        let mut index = items(home, project);
-        for item in found {
-            let Some(item) = item else {
-                failed += 1;
-                continue;
-            };
-            let known = index.iter().any(|own| {
-                own.get("id") == item.get("id") || own.get("image") == item.get("image")
-            });
-            if known {
-                had += 1;
-            } else {
-                index.push(item);
-                added += 1;
-            }
-        }
-        write_index(home, project, &index)?;
+        let path = folder.join("index.json");
+        let (fresh, known, broken) = crate::tool_work(move || {
+            edit_list(&path, |index| {
+                let (mut fresh, mut had, mut failed) = (0, 0, 0);
+                for item in found {
+                    let Some(item) = item else {
+                        failed += 1;
+                        continue;
+                    };
+                    if index.iter().any(|own| {
+                        own.get("id") == item.get("id") || own.get("image") == item.get("image")
+                    }) {
+                        had += 1;
+                    } else {
+                        index.push(item);
+                        fresh += 1;
+                    }
+                }
+                Ok(((fresh, had, failed), fresh > 0))
+            })
+        })
+        .await?;
+        added += fresh;
+        had += known;
+        failed += broken;
     }
     Ok((added, had, failed))
 }
@@ -759,11 +795,19 @@ pub async fn review_found(
     status: &str,
     origin: &str,
 ) -> Result<Value, String> {
+    // Two simultaneous "keep" actions must not both import the same image.
+    static REVIEWS: LazyLock<crate::keyed_locks::KeyedLocks<(PathBuf, String)>> =
+        LazyLock::new(Default::default);
     let home = app.store.home().to_path_buf();
-    let found = items(&home, id)
-        .into_iter()
-        .find(|own| own.string("id") == Some(item))
-        .ok_or("no such found image")?;
+    let _held = REVIEWS.lock((dir(&home, id), item.to_owned())).await;
+    let (read, project, wanted) = (home.clone(), id.to_owned(), item.to_owned());
+    let found = crate::blocking(move || {
+        items(&read, &project)
+            .into_iter()
+            .find(|own| own.string("id") == Some(wanted.as_str()))
+    })
+    .await?
+    .ok_or("no such found image")?;
     let mut media = found.owned_string("media");
     if status == "kept" && media.is_none() {
         let file = PathBuf::from(found.text("file"));
@@ -798,13 +842,64 @@ pub async fn review_found(
         }
         media = Some(media_id);
     }
-    update(&home, id, item, |own| {
-        own.insert("status".to_owned(), json!(status));
-        match &media {
-            Some(media) => own.insert("media".to_owned(), json!(media)),
-            None => own.remove("media"),
-        };
+    let (id, item, status) = (id.to_owned(), item.to_owned(), status.to_owned());
+    crate::tool_work(move || {
+        update(&home, &id, &item, |own| {
+            own.insert("status".to_owned(), Value::String(status));
+            if let Some(media) = media {
+                own.insert("media".to_owned(), Value::String(media));
+            }
+        })
     })
+    .await
+}
+
+#[test]
+fn reviews_preserve_concurrent_choices_unknown_fields_and_unreadable_neighbors() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let file = dir(home, "p").join("index.json");
+    let image = |id| json!({"id":id,"title":"a","page":"example","image":"example.jpg","file":"image.jpg","width":400,"height":400,"query":"a","status":"new","future":1});
+    let bad = json!({"id":"incomplete"});
+    crate::files::write_json(
+        &file,
+        &json!([image("one"), bad, image("two"), image("three")]),
+    )
+    .unwrap();
+    let gate = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for id in ["one", "two"] {
+            let gate = &gate;
+            scope.spawn(move || {
+                gate.wait();
+                update(home, "p", id, |row| {
+                    row.insert("status".into(), json!("kept"));
+                })
+                .unwrap();
+            });
+        }
+    });
+    let ids = ["three", "two", "missing", "three", "one"].map(String::from);
+    assert_eq!(reject(home, "p", &ids).unwrap(), 1);
+    assert_eq!(reject(home, "p", &ids).unwrap(), 0);
+    let listed = items(home, "p");
+    assert_eq!(
+        listed.iter().map(|v| v.text("status")).collect::<Vec<_>>(),
+        ["kept", "kept", "rejected"]
+    );
+    assert!(listed.iter().all(|v| v.get("future").is_none()));
+    let saved = crate::files::read_json(&file).unwrap();
+    assert_eq!(saved.get(1), Some(&bad));
+    assert_eq!(saved.pointer("/2/future"), Some(&json!(1)));
+    let article = json!({"id":"a","url":"https://example.org","title":"Title","outlet":"Press","summary":"Summary","text":"Text","published":null});
+    crate::files::write_json(
+        &dir(home, "p").join("articles.json"),
+        &json!([bad, article]),
+    )
+    .unwrap();
+    let saved = articles(home, "p");
+    assert_eq!(saved.len(), 1);
+    assert!(saved.first().unwrap().get("published").is_none());
 }
 
 #[cfg(test)]

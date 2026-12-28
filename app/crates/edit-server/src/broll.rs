@@ -51,8 +51,8 @@ fn save(path: &Path, updates: Fields) -> Result<(), String> {
     if updates.is_empty() {
         return Ok(());
     }
-    static WRITING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-    let _held = WRITING.lock();
+    let lock = crate::files::state_lock(path);
+    let _held = lock.lock();
     let mut saved = match crate::files::read_state(path)? {
         None => Fields::new(),
         Some(Value::Object(fields)) => fields,

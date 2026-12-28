@@ -199,7 +199,10 @@ async fn look_at_found(call: ToolCall) -> Answer {
 
 async fn reject_found(call: ToolCall) -> Answer {
     let ids = strings(call.arg("ids"), "")?;
-    let count = crate::research_web::reject(call.app.store.home(), &call.project, &ids)?;
+    let count = crate::tool_work(move || {
+        crate::research::reject(call.app.store.home(), &call.project, &ids)
+    })
+    .await?;
     Ok(text(format!("rejected {count}")))
 }
 

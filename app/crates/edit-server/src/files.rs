@@ -293,6 +293,15 @@ pub(crate) fn optional_json<T: serde::de::DeserializeOwned>(path: impl AsRef<Pat
     serde_json::from_slice(&bytes).ok()
 }
 
+/// Hold across the whole read, change and atomic rename, never a download.
+/// Two writers to different files can proceed at the same time.
+pub(crate) fn state_lock(path: &Path) -> std::sync::Arc<parking_lot::Mutex<()>> {
+    use crate::keyed_locks::KeyedLocks;
+    static LOCKS: std::sync::LazyLock<KeyedLocks<PathBuf, parking_lot::Mutex<()>>> =
+        std::sync::LazyLock::new(KeyedLocks::default);
+    LOCKS.get(path)
+}
+
 /// A JSON state file: `None` when it isn't there. One that isn't JSON (or
 /// UTF-8) is renamed to `<path>.broken-<ms>` (and `None` returned), so the
 /// next write starts it again without losing it. `Err` when it couldn't be

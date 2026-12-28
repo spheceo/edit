@@ -213,6 +213,21 @@ pub(crate) fn ensure_parent(path: &Path) -> std::io::Result<()> {
     path.parent().map_or(Ok(()), std::fs::create_dir_all)
 }
 
+/// Preserve the one-space indentation of the readable job, upload and
+/// export histories. The owner decides when its directory can be made.
+pub(crate) fn write_history(
+    path: &Path,
+    rows: &(impl serde::Serialize + ?Sized),
+) -> std::io::Result<()> {
+    let mut text = Vec::new();
+    let format = serde_json::ser::PrettyFormatter::with_indent(b" ");
+    rows.serialize(&mut serde_json::Serializer::with_formatter(
+        &mut text, format,
+    ))
+    .map_err(std::io::Error::other)?;
+    write_atomic(path, &text)
+}
+
 /// Write compact JSON into an existing directory. In particular, a background
 /// save must not recreate a project that was removed while the work ran.
 /// Finish serializing before replacing any previous, readable copy.

@@ -849,13 +849,7 @@ fn write_records(
     home: &Path,
     records: &std::collections::BTreeMap<String, Vec<ExportRecord>>,
 ) -> Result<(), String> {
-    let mut text = Vec::new();
-    let mut writer = serde_json::Serializer::with_formatter(
-        &mut text,
-        serde_json::ser::PrettyFormatter::with_indent(b" "),
-    );
-    records.serialize(&mut writer).or_message()?;
-    write_atomic(&home.join("exports.json"), &text).or_message()
+    crate::files::write_history(&home.join("exports.json"), records).or_message()
 }
 
 /// The engine's defaults with what was asked over them, field by field (routes.ts: `{...exportDefaults(), ...asked}`).

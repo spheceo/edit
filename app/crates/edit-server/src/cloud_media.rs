@@ -543,11 +543,7 @@ pub fn write_local_originals(
     known: &BTreeMap<String, LocalOriginal>,
 ) -> Result<(), String> {
     std::fs::create_dir_all(cache.join("cloud")).or_message()?;
-    let mut out = Vec::new();
-    let formatter = serde_json::ser::PrettyFormatter::with_indent(b" ");
-    let mut writer = serde_json::Serializer::with_formatter(&mut out, formatter);
-    known.serialize(&mut writer).or_message()?;
-    write_atomic(&local_originals_file(cache), &out).or_message()
+    crate::files::write_history(&local_originals_file(cache), known).or_message()
 }
 
 /// A file's modification time in ms, as Node's `mtimeMs` has it.

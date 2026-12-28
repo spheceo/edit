@@ -34,9 +34,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::accounts::who::Who;
+use crate::diag;
 use crate::failure::{self, Failure, Kind as FailureKind};
-use crate::files::{now_ms, read_state, write_atomic, write_compact_json};
-use crate::{diag, ResultMessage};
+use crate::files::{now_ms, read_state, write_compact_json, write_history};
 
 /// Cut short this many times in a row without ending or getting further: it waits and is tried again by itself.
 const IN_A_ROW: u64 = 2;
@@ -577,15 +577,8 @@ impl Inner {
             .filter_map(|job| serde_json::to_value(job).ok())
             .collect();
         rows.extend(cache.unread.iter().cloned());
-        let mut text = Vec::new();
-        let mut writer = serde_json::Serializer::with_formatter(
-            &mut text,
-            serde_json::ser::PrettyFormatter::with_indent(b" "),
-        );
-        let written = rows.serialize(&mut writer).or_message().and_then(|()| {
-            let _ = crate::files::ensure_parent(&self.file);
-            write_atomic(&self.file, &text).or_message()
-        });
+        let written =
+            crate::files::ensure_parent(&self.file).and_then(|()| write_history(&self.file, &rows));
         match written {
             Ok(()) => {
                 cache.stamp = Some(self.stamp());

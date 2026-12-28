@@ -33,7 +33,7 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::events::{EditEvent, Severity};
 use crate::files::now_ms;
 use crate::jobs::{self, key_of, Job, State, Until};
-use crate::{App, ResultMessage};
+use crate::App;
 
 /// What a wait can be on.
 pub const WHATS: [&str; 14] = [
@@ -1495,16 +1495,8 @@ fn held_watches(home: &Path) -> Option<Vec<Watch>> {
 }
 
 fn write_watches(home: &Path, watches: &[Watch]) {
-    let mut text = Vec::new();
-    let mut writer = serde_json::Serializer::with_formatter(
-        &mut text,
-        serde_json::ser::PrettyFormatter::with_indent(b" "),
-    );
-    let written = watches
-        .serialize(&mut writer)
-        .or_message()
-        .and_then(|()| std::fs::create_dir_all(home).or_message())
-        .and_then(|()| crate::files::write_atomic(&watches_file(home), &text).or_message());
+    let written = std::fs::create_dir_all(home)
+        .and_then(|()| crate::files::write_history(&watches_file(home), watches));
     crate::diag::warn_on_err!("events", written, "couldn't keep the watches");
 }
 

@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::files::write_atomic;
+use crate::files::write_history;
 use crate::media::{extension, is_image_path, is_media_path};
 use crate::{diag, ResultMessage};
 
@@ -96,7 +96,7 @@ pub fn list(dir: &Path) -> Vec<Uploaded> {
 /// Remembers an upload (`JSON.stringify(…, null, 1)`, its last 500).
 pub fn remember(dir: &Path, entry: Uploaded) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    // write_atomic protects readers. Serialize the read/append/write too so
+    // Atomic replacement protects readers. Serialize the read/append/write too so
     // two concurrent uploads cannot drop each other's history.
     static WRITER: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     let _held = WRITER.lock();
@@ -104,13 +104,7 @@ pub fn remember(dir: &Path, entry: Uploaded) -> std::io::Result<()> {
     rows.push(entry);
     let skip = rows.len().saturating_sub(KEPT);
     let rows: Vec<Uploaded> = rows.into_iter().skip(skip).collect();
-    let mut out = Vec::new();
-    let mut writer = serde_json::Serializer::with_formatter(
-        &mut out,
-        serde_json::ser::PrettyFormatter::with_indent(b" "),
-    );
-    rows.serialize(&mut writer).map_err(std::io::Error::other)?;
-    write_atomic(&list_of(dir), &out)
+    write_history(&list_of(dir), &rows)
 }
 
 /// `remember`, a failure only said in the log.

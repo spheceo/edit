@@ -43,7 +43,7 @@ fn forget(app: &App, project: &str) {
 
 /// Whether a project's import is still under way (or waits on the person).
 fn importing(app: &App, project: &str) -> bool {
-    let durable = app.jobs.list().iter().any(|job| {
+    let durable = app.jobs.snapshot().iter().any(|job| {
         job.live()
             && job.project == project
             && (job.kind == "import" || job.kind == crate::script_import::KIND)

@@ -252,7 +252,7 @@ fn apply(
 fn busy(app: &App, c: &Candidate, media: &mut crate::store::SavedMedia) -> bool {
     crate::drive::uploading(None)
         || !app.reviews.going().is_empty()
-        || app.jobs.list().iter().any(|j| {
+        || app.jobs.snapshot().iter().any(|j| {
             j.live()
                 && !j.sending_pinned_review()
                 && (j.project == c.id

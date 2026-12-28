@@ -814,7 +814,7 @@ pub(crate) fn running(app: &App, wait_for_uploads: bool) -> Vec<String> {
     if !app.exports.running().is_empty() {
         said.push("an export".to_owned());
     }
-    let table = app.jobs.list();
+    let table = app.jobs.snapshot();
     let shares = table
         .iter()
         .filter(|job| job.kind == "share" && matches!(job.state, State::Running | State::Queued))
@@ -826,7 +826,7 @@ pub(crate) fn running(app: &App, wait_for_uploads: bool) -> Vec<String> {
     }
     said.extend(live::Live(app).running());
     // What the table holds as running, written by this run (one from before a restart is its resumer's to start).
-    for job in &table {
+    for job in table.iter() {
         if job.state != State::Running || job.updated_ms < app.waits.started_ms {
             continue;
         }
@@ -986,10 +986,7 @@ fn check_full(app: &App, spec: &Spec, project: &str) -> Result<Outcome, String> 
     // Every language's file is its own row: one still going is what's waited on.
     let mut fulls: Vec<Job> = app
         .jobs
-        .list_kind("full")
-        .into_iter()
-        .filter(|one| one.project == project)
-        .collect();
+        .matching(|one| one.kind == "full" && one.project == project);
     fulls.sort_by_key(|one| std::cmp::Reverse(one.started_ms));
     let full = fulls
         .iter()

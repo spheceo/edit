@@ -866,9 +866,9 @@ pub(crate) async fn pending_proxies(
     crate::blocking(move || {
         worker
             .jobs
-            .list_kind("upload")
-            .into_iter()
-            .filter(Job::live)
+            .snapshot()
+            .iter()
+            .filter(|job| job.kind == "upload" && job.live())
             .filter_map(|row| {
                 row.args
                     .get("proxy")?

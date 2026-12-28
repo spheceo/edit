@@ -85,7 +85,7 @@ pub fn self_check(app: &App) -> Vec<String> {
         ));
     }
     // Waits that aren't moving: the same failure three times in a row on a piece of work.
-    for job in app.jobs.list() {
+    for job in app.jobs.snapshot().iter() {
         let same = job.args.unsigned("same_count");
         if job.state != crate::jobs::State::Waiting || same.is_none_or(|same| same < 3) {
             continue;
@@ -366,7 +366,7 @@ pub fn work(app: &App) -> Vec<String> {
         "exports running: {}",
         if running.is_empty() { "no" } else { "yes" }
     )];
-    for job in app.jobs.list() {
+    for job in app.jobs.snapshot().iter() {
         // A finished import is kept only to show its lines on the page: not work under way.
         if job.kind == "case" && job.state == crate::jobs::State::Done {
             continue;
@@ -684,11 +684,11 @@ pub async fn resume(app: &Arc<App>, id: &str) -> Result<String, String> {
     }
     let woke: Vec<String> = app
         .jobs
-        .list()
-        .into_iter()
+        .snapshot()
+        .iter()
         .filter(|job| job.project == id && job.state == crate::jobs::State::Waiting)
         .filter(|job| app.jobs.wake_now(&job.key, "an admin resumed it"))
-        .map(|job| job.key)
+        .map(|job| job.key.clone())
         .collect();
     done.extend(edit_formats::list_note!(woke, ", ", "{} tried again now"));
     let status = app.cloud_projects.status(id);

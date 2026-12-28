@@ -341,10 +341,10 @@ pub(crate) fn cache_activity(app: &App) -> (std::collections::HashSet<String>, b
     busy.extend(app.platform.cleaner.recent(now));
     busy.extend(
         app.jobs
-            .list()
-            .into_iter()
+            .snapshot()
+            .iter()
             .filter(|job| holds_footage(job, now))
-            .map(|job| job.project),
+            .map(|job| job.project.clone()),
     );
     (busy, incomplete)
 }

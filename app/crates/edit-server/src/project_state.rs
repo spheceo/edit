@@ -629,7 +629,7 @@ pub async fn in_flight_all(app: &Arc<App>) -> ApiResult<Vec<Value>> {
                 ids.push(id.to_owned());
             }
         };
-        for job in worker.jobs.list().iter().filter(|job| job.live()) {
+        for job in worker.jobs.snapshot().iter().filter(|job| job.live()) {
             add(&job.project);
         }
         for id in worker.agent.running_projects() {

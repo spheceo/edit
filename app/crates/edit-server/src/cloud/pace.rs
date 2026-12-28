@@ -107,7 +107,7 @@ impl Pace {
         let busy = self.app.get().and_then(Weak::upgrade).is_some_and(|app| {
             !app.blocks.idle()
                 || app.blocks.viewer_busy()
-                || app.jobs.list().iter().any(|j| {
+                || app.jobs.snapshot().iter().any(|j| {
                     j.state == crate::jobs::State::Running
                         && matches!(j.kind.as_str(), "footage" | "case" | "media" | "script")
                 })

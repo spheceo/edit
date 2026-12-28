@@ -598,8 +598,9 @@ impl Agents {
             state.noted.clone()
         };
         let now = now_ms();
-        jobs.list_kind("turn").iter().any(|job| {
-            job.live()
+        jobs.snapshot().iter().any(|job| {
+            job.kind == "turn"
+                && job.live()
                 && !noted.contains(&job.key)
                 && now.saturating_sub(job.updated_ms) <= jobs::TURN_RESUME_MS
         })

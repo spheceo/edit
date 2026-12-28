@@ -54,11 +54,7 @@ fn busy_here(app: &App, id: &str) -> bool {
         || app.project_scripts.working(id)
         || (app.cloud_projects.is_cloud(id) && app.cloud_projects.holds_here(id))
         || app.exports.running().iter().any(|one| one == id)
-        || app
-            .jobs
-            .list()
-            .iter()
-            .any(|job| job.project == id && job.live())
+        || app.jobs.live_in(id)
 }
 
 fn worked_in(app: &App, id: &str, modified_ms: u64, cloud_rev: Option<u64>) -> bool {
@@ -106,11 +102,7 @@ fn fold_scripts(app: &App) -> usize {
         !app.script.working(id)
             && !app.script.locks.open_here(id, &timing)
             && app.script.locks.may_write(id, &timing).is_ok()
-            && !app
-                .jobs
-                .list()
-                .iter()
-                .any(|job| job.project == id && job.live())
+            && !app.jobs.live_in(id)
             && !archive::archived(&data, id)
     };
     let mut titles = std::collections::HashMap::new();

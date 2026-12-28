@@ -317,7 +317,7 @@ impl Live<'_> {
 
     pub(super) fn upload(&self, project: &str) -> Option<Upload> {
         let app = self.0;
-        let jobs = app.jobs.list_kind("full");
+        let jobs = app.jobs.snapshot();
         let mut result = Upload::default();
         let mut missing = HashSet::new();
         {
@@ -325,7 +325,7 @@ impl Live<'_> {
             let now = now_ms();
             for job in jobs
                 .iter()
-                .filter(|job| job.project == project && job.live())
+                .filter(|job| job.kind == "full" && job.project == project && job.live())
             {
                 if let Some(meter) = uploads.get(&job.key) {
                     let upload = meter.progress(now);

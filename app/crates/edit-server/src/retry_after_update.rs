@@ -40,13 +40,13 @@ fn note(jobs: &Jobs, build: &str, now: u64) -> std::io::Result<()> {
     if last.as_ref().and_then(|v| v.string("build")) == Some(build) {
         return Ok(());
     }
-    let rows = jobs.list();
+    let rows = jobs.snapshot();
     let shares: HashSet<_> = rows
         .iter()
         .filter(|j| share(j, now))
         .map(|j| j.project.as_str())
         .collect();
-    for j in &rows {
+    for j in rows.iter() {
         if j.state != State::Failed {
             continue;
         }
@@ -66,21 +66,22 @@ fn note(jobs: &Jobs, build: &str, now: u64) -> std::io::Result<()> {
 }
 
 fn next(jobs: &Jobs, build: &str) -> Option<Job> {
-    jobs.list()
-        .into_iter()
+    jobs.snapshot()
+        .iter()
         .filter(|j| {
             j.state == State::Failed
                 && j.retry.as_deref() == Some(build)
                 && matches!(j.kind.as_str(), "share" | "export" | "clean")
         })
         .min_by_key(|j| (j.kind != "share", j.updated_ms))
+        .cloned()
 }
 
 fn busy(app: &App) -> bool {
     !crate::remote_actions::busy_with(app).is_empty()
         || crate::feedback::readying_any(app)
         || !app.reviews.going().is_empty()
-        || app.jobs.list().iter().any(|j| {
+        || app.jobs.snapshot().iter().any(|j| {
             j.state == State::Running
                 && matches!(
                     j.kind.as_str(),

@@ -160,7 +160,7 @@ async fn status(State(app): State<Arc<App>>) -> Reply {
     blocking(move || {
         let account = app.accounts.status_json();
         let service = std::env::args_os().any(|arg| arg == "--service");
-        let jobs = app.jobs.list().iter().filter(|job| job.live()).count();
+        let jobs = app.jobs.snapshot().iter().filter(|job| job.live()).count();
         let home = app.store.home();
         let host = crate::platform::host_on(home);
         let stale = crate::platform::service(home)
@@ -313,8 +313,8 @@ async fn projects(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Rep
 async fn jobs(State(app): State<Arc<App>>) -> Reply {
     let rows = blocking(move || {
         let mut rows=app.jobs
-            .list()
-            .into_iter()
+            .snapshot()
+            .iter()
             .map(|job| {
                 let progress = (job.kind == "export")
                     .then(|| app.exports.now(&job.project))
@@ -322,7 +322,7 @@ async fn jobs(State(app): State<Arc<App>>) -> Reply {
                     .filter(|now| now.state == "running")
                     .map(|now| now.progress);
                 let short = short_id(&job.project);
-                let mut row = serde_json::to_value(&job).unwrap_or_else(|_| json!({}));
+                let mut row = serde_json::to_value(job).unwrap_or_else(|_| json!({}));
                 if let Some(row) = row.as_object_mut() {
                     row.put_some("progress", progress);
                     row.put("short", short);

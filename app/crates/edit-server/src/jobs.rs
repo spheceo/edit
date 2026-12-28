@@ -221,13 +221,7 @@ impl Job {
     }
 
     fn steps_seen(&self) -> Vec<String> {
-        match self.args.get("steps_seen") {
-            Some(Value::Array(seen)) => seen
-                .iter()
-                .filter_map(|one| one.as_str().map(str::to_owned))
-                .collect(),
-            _ => Vec::new(),
-        }
+        self.args.strings("steps_seen")
     }
 }
 
@@ -374,7 +368,7 @@ fn get(value: &AtomicU64) -> u64 {
 #[derive(Default)]
 struct Cache {
     stamp: Option<(bool, u128, u64)>,
-    jobs: Vec<Job>,
+    jobs: Arc<[Job]>,
     /// Rows with a key that this server can't read: written back as they were.
     unread: Vec<Value>,
     /// The file is there but couldn't be read just now: never written over until it is.
@@ -515,7 +509,7 @@ impl Inner {
                     if !row.get("key").is_some_and(Value::is_string) {
                         continue;
                     }
-                    match serde_json::from_value::<Job>(row.clone()) {
+                    match Job::deserialize(&row) {
                         Ok(job) => jobs.push(job),
                         Err(_) => unread.push(row),
                     }
@@ -534,7 +528,7 @@ impl Inner {
         cache.blocked = false;
         // Stamped after the read: a write between the stat and the read is read again next time.
         cache.stamp = Some(stamp);
-        cache.jobs = jobs;
+        cache.jobs = jobs.into();
         cache.unread = unread;
     }
 
@@ -569,7 +563,7 @@ impl Inner {
         match written {
             Ok(()) => {
                 cache.stamp = Some(self.stamp());
-                cache.jobs = kept;
+                cache.jobs = kept.into();
             }
             Err(error) => {
                 cache.stamp = None;
@@ -582,7 +576,7 @@ impl Inner {
     fn change<T>(&self, edit: impl FnOnce(&mut Vec<Job>) -> (bool, T)) -> T {
         let mut cache = self.table.lock();
         self.read_into(&mut cache);
-        let mut jobs = cache.jobs.clone();
+        let mut jobs = cache.jobs.to_vec();
         let (changed, value) = edit(&mut jobs);
         if changed {
             self.write(&mut cache, jobs);
@@ -599,26 +593,47 @@ impl Inner {
         })
     }
 
-    /// Every row, as the table has it now.
-    pub fn list(&self) -> Vec<Job> {
-        self.rows(|jobs| jobs.to_vec())
-    }
-
-    fn rows<T>(&self, read: impl FnOnce(&[Job]) -> T) -> T {
+    /// Keep a consistent view while checking work. Polling never copies
+    /// every import's arguments or holds the file lock while calling out.
+    pub(crate) fn snapshot(&self) -> Arc<[Job]> {
         let mut cache = self.table.lock();
         self.read_into(&mut cache);
-        read(&cache.jobs)
+        Arc::clone(&cache.jobs)
     }
+
+    pub(crate) fn live_in(&self, project: &str) -> bool {
+        self.snapshot()
+            .iter()
+            .any(|job| job.project == project && job.live())
+    }
+
+    pub fn list(&self) -> Vec<Job> {
+        self.snapshot().to_vec()
+    }
+
+    pub(crate) fn matching(&self, keep: impl Fn(&Job) -> bool) -> Vec<Job> {
+        self.snapshot()
+            .iter()
+            .filter(|job| keep(job))
+            .cloned()
+            .collect()
+    }
+
     pub fn list_kind(&self, kind: &str) -> Vec<Job> {
-        self.rows(|jobs| {
-            jobs.iter()
-                .filter(|job| job.kind == kind)
-                .cloned()
-                .collect()
-        })
+        self.matching(|job| job.kind == kind)
     }
+
     pub fn get(&self, key: &str) -> Option<Job> {
-        self.rows(|jobs| jobs.iter().find(|job| job.key == key).cloned())
+        self.snapshot().iter().find(|row| row.key == key).cloned()
+    }
+
+    fn next_retry(&self, after: Option<u64>) -> Option<u64> {
+        self.snapshot()
+            .iter()
+            .filter(|job| job.asleep())
+            .filter_map(|job| job.retry_at)
+            .filter(|at| after.is_none_or(|now| *at > now))
+            .min()
     }
 
     /// Set once Edit is about to restart itself, before it stops the programs its work runs: what that stop makes
@@ -1694,13 +1709,9 @@ impl Inner {
     /// line. It stops nothing: slow isn't stuck.
     pub fn still(&self, now: u64) -> Vec<Job> {
         let still_ms = get(&self.timing.still_ms);
-        let mut rows: Vec<Job> = self
-            .list()
-            .into_iter()
-            .filter(|job| {
-                job.state == State::Running && now.saturating_sub(job.updated_ms) > still_ms
-            })
-            .collect();
+        let mut rows = self.matching(|job| {
+            job.state == State::Running && now.saturating_sub(job.updated_ms) > still_ms
+        });
         rows.sort_by_key(|job| job.updated_ms);
         let mut said = self.said_still.lock();
         for job in &rows {
@@ -1787,18 +1798,12 @@ impl Inner {
 
     /// The jobs not started again any more, for the diagnostics.
     pub fn given_up(&self) -> Vec<Job> {
-        self.list()
-            .into_iter()
-            .filter(|job| job.state == State::GivenUp)
-            .collect()
+        self.matching(|job| job.state == State::GivenUp)
     }
 
     /// The jobs put off, waiting to be tried again by themselves, for the diagnostics.
     pub fn put_off_now(&self) -> Vec<Job> {
-        self.list()
-            .into_iter()
-            .filter(|job| job.state == State::Waiting && job.put_off.is_some())
-            .collect()
+        self.matching(|job| job.state == State::Waiting && job.put_off.is_some())
     }
 }
 
@@ -1824,12 +1829,7 @@ impl Inner {
             let me = looked;
             let taken = me.take_over(None);
             // A wait already there as this run starts gets its timer too when it's due before the next look.
-            let soon = me
-                .list()
-                .iter()
-                .filter(|job| job.asleep())
-                .filter_map(|job| job.retry_at)
-                .min();
+            let soon = me.next_retry(None);
             (taken, soon)
         })
         .await;
@@ -1970,13 +1970,7 @@ impl Inner {
             }
             me.wake(None).await;
             // Whatever is due next before the next look gets its own timer.
-            let next = me
-                .list()
-                .iter()
-                .filter(|job| job.asleep())
-                .filter_map(|job| job.retry_at)
-                .filter(|later| *later > now_ms())
-                .min();
+            let next = me.next_retry(Some(now_ms()));
             if let Some(next) = next {
                 me.wake_at(next);
             }
@@ -2173,6 +2167,26 @@ mod tests {
         assert!(jobs.waiting_for_wake());
         jobs.note_awake(now_ms());
         assert!(!jobs.waiting_for_wake());
+    }
+
+    #[test]
+    fn reading_jobs_shares_a_revision_and_never_blocks_a_replacement() {
+        let home = tempfile::tempdir().unwrap();
+        let jobs = Jobs::new(home.path());
+        let key = jobs.begin("export", "p1", Map::new(), "", Some("exporting"));
+        let first = jobs.snapshot();
+        assert!(Arc::ptr_eq(&first, &jobs.snapshot()));
+        assert!(jobs.live_in("p1"));
+        assert!(!jobs.live_in("p2"));
+        jobs.step(&key, "joining", Map::new());
+        let next = jobs.snapshot();
+        assert!(!Arc::ptr_eq(&first, &next));
+        assert_eq!(first.first().unwrap().step.as_deref(), Some("exporting"));
+        assert_eq!(next.first().unwrap().step.as_deref(), Some("joining"));
+        jobs.end(&key);
+        assert!(!jobs.live_in("p1"));
+        assert_eq!(first.len(), 1);
+        assert_eq!(next.len(), 1);
     }
 
     #[test]

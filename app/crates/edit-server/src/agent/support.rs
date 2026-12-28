@@ -242,9 +242,7 @@ impl Support {
         if inner.unverified {
             saved.put_if_object("unverified", json!(true));
         }
-        if let Some(parent) = self.file.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+        let _ = crate::files::ensure_parent(&self.file);
         if let Err(error) = crate::files::write_atomic(&self.file, saved.to_string().as_bytes()) {
             diag::warn!("claude", "saving the diagnosis: {error}");
         }

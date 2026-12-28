@@ -504,9 +504,7 @@ pub(crate) async fn get_files_from(
         .map(|(file, target, here)| {
             let app = Arc::clone(app);
             async move {
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent).map_err(failed)?;
-                }
+                crate::files::ensure_parent(&target).map_err(failed)?;
                 let expected = file.clone();
                 let copy = target.clone();
                 // Verify the bytes copied, not a path that can change between hash and copy.

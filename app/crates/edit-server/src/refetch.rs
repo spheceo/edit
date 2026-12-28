@@ -892,9 +892,7 @@ fn note_stopped(home: &Path, key: &str) {
         kept.clone()
     };
     let path = stopped_file(home);
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
+    let _ = crate::files::ensure_parent(&path);
     if let Err(why) = write_atomic(&path, json!(kept).to_string().as_bytes()) {
         diag::warn!("cloud", "keeping {key}'s cancel: {why}");
     }

@@ -249,9 +249,7 @@ pub fn kept(dir: &Path) -> Option<Hunting> {
 
 fn keep(dir: &Path, hunting: &Hunting) {
     let path = state_path(dir);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
+    let _ = crate::files::ensure_parent(&path);
     if let Ok(text) = serde_json::to_string_pretty(hunting) {
         let _ = write_atomic(&path, text.as_bytes());
     }

@@ -232,9 +232,7 @@ pub(super) async fn free_only(app: &App, source: &str) -> Result<(), String> {
         }
     };
     let serialized = words.serialize();
-    if let Some(dir) = target.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
+    crate::files::ensure_parent(&target).map_err(|e| e.to_string())?;
     let _claim = app.hearing.starting.lock();
     if !target.exists() && app.media.status(source).transcript == Stage::Pending {
         crate::files::write_atomic(&target, serialized.as_bytes()).map_err(|e| e.to_string())?;
@@ -261,9 +259,7 @@ pub(super) async fn run(
     if !again && !whole {
         if let Some(words) = free(app, source, target, local.is_some()).await {
             let rough = words.into_rough();
-            if let Some(folder) = target.parent() {
-                std::fs::create_dir_all(folder).map_err(|e| AskError::Unwritable(e.to_string()))?;
-            }
+            crate::files::ensure_parent(target).map_err(|e| AskError::Unwritable(e.to_string()))?;
             crate::files::write_atomic(target, rough.serialize().as_bytes())
                 .map_err(|e| AskError::Unwritable(e.to_string()))?;
             log::line(&format!(
@@ -280,9 +276,7 @@ pub(super) async fn run(
                 ..Default::default()
             }
             .into_rough();
-            if let Some(folder) = target.parent() {
-                std::fs::create_dir_all(folder).map_err(|e| AskError::Unwritable(e.to_string()))?;
-            }
+            crate::files::ensure_parent(target).map_err(|e| AskError::Unwritable(e.to_string()))?;
             return crate::files::write_atomic(target, empty.serialize().as_bytes())
                 .map_err(|e| AskError::Unwritable(e.to_string()));
         }

@@ -230,9 +230,7 @@ fn write(file: &Path, key: &str, blocks: &[u64]) -> std::io::Result<()> {
     bytes.extend(u32::try_from(key.len()).unwrap_or(0).to_le_bytes());
     bytes.extend(key.as_bytes());
     bytes.extend(blocks.iter().flat_map(|block| block.to_le_bytes()));
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
+    crate::files::ensure_parent(file)?;
     crate::files::write_atomic(file, &bytes)
 }
 

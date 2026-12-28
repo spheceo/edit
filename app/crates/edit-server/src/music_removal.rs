@@ -1005,9 +1005,7 @@ async fn clean_source(
         .await?;
         let real = std::fs::canonicalize(&out).unwrap_or_else(|_| out.clone());
         let words = app.media.paths(&real.to_string_lossy()).transcript;
-        if let Some(parent) = words.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+        let _ = crate::files::ensure_parent(&words);
         std::fs::copy(app.media.paths(&original.path).transcript, &words)
             .map_err(|error| format!("the cleaned sound's words: {error}"))?;
         let (app_for, id_for, path) = (

@@ -154,9 +154,7 @@ async fn cesium_file(cache: &Path, path: &str) -> Result<Option<PathBuf>, String
             let bytes = got.bytes().await.map_err(|error| error.to_string())?;
             let local = local.clone();
             crate::blocking(move || {
-                if let Some(parent) = local.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
+                crate::files::ensure_parent(&local)?;
                 crate::files::write_atomic(&local, &bytes)
             })
             .await?

@@ -51,9 +51,7 @@ pub fn keep(app: &App, project: &str, key: &str, value: Value) -> Result<(), Str
     static WRITING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     let _held = WRITING.lock();
     let path = broll_file(app, project);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
-    }
+    crate::files::ensure_parent(&path).map_err(|error| error.to_string())?;
     let mut saved = kept(app, project);
     saved.insert(key.to_owned(), value);
     let body =

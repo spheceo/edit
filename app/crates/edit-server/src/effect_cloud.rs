@@ -383,9 +383,7 @@ pub fn link_into(path: &Path, cache: &Path, key: &str) -> bool {
     if target.is_file() {
         return true;
     }
-    if let Some(dir) = target.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
+    let _ = crate::files::ensure_parent(&target);
     std::fs::hard_link(path, &target).is_ok()
 }
 
@@ -395,9 +393,7 @@ pub fn bring_back(cache: &Path, project: &str, file: &str, out: &Path) -> bool {
     if !here.is_file() {
         return false;
     }
-    if let Some(dir) = out.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
+    let _ = crate::files::ensure_parent(out);
     std::fs::hard_link(&here, out).is_ok()
 }
 
@@ -447,9 +443,7 @@ pub async fn fetch_render(
             return false;
         }
     }
-    if let Some(dir) = out.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
+    let _ = crate::files::ensure_parent(out);
     if !out.is_file() && std::fs::hard_link(&here, out).is_err() {
         return false;
     }

@@ -124,9 +124,7 @@ pub fn keep(app: &App, project: &Project, names: &[String]) -> Result<(), String
 }
 
 fn write(path: &Path, hash: &str, names: &[String]) -> Result<(), String> {
-    if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
-    }
+    crate::files::ensure_parent(path).map_err(|error| error.to_string())?;
     let text = json!({"hash": hash, "names": names}).to_string();
     crate::files::write_atomic(path, text.as_bytes()).map_err(|error| error.to_string())
 }

@@ -1158,9 +1158,7 @@ where
         "tag": tag,
         "transcript": serde_json::from_str::<Value>(&transcript.serialize()).unwrap_or(Value::Null),
     });
-    if let Some(parent) = file.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
+    let _ = crate::files::ensure_parent(file);
     if let Err(error) = crate::files::write_atomic(file, written.to_string().as_bytes()) {
         diag::warn!(
             "media",
@@ -1732,9 +1730,7 @@ pub async fn transcribe_file(
     again: bool,
 ) -> Result<(), AskError> {
     let timing = app.hearing.timing();
-    if let Some(parent) = target.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
+    let _ = crate::files::ensure_parent(target);
     let began = Instant::now();
     let audio = with_extension(target, "ogg");
     let transcript = {

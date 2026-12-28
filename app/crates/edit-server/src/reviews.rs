@@ -4593,9 +4593,7 @@ pub async fn pull_review_file(app: &Arc<App>, project: &str) -> Result<Value, St
         Some(folder) => folder.join(&name),
         None => app.store.home().join("exports").join(&name),
     };
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
+    crate::files::ensure_parent(&dest).map_err(|error| error.to_string())?;
     app.cloud
         .download(&key, &dest, None)
         .await

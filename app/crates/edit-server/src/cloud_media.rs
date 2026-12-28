@@ -768,9 +768,7 @@ pub async fn fetch_key(app: &App, key: &str, local: &Path) -> Result<(), String>
             return Ok(());
         }
         let _ = std::fs::remove_file(local);
-        if let Some(dir) = local.parent() {
-            std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
-        }
+        crate::files::ensure_parent(local).map_err(|error| error.to_string())?;
         app.cloud
             .download(key, local, None)
             .await
@@ -1267,9 +1265,7 @@ async fn adopt_landed_master(app: &Arc<App>, upload: &Upload, size: u64) -> Resu
             if size_of(&staged) != size || !masters::reusable(&source, &staged, true) {
                 return Err("the cloud master doesn't match the imported video".to_owned());
             }
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
+            crate::files::ensure_parent(&dest).map_err(|e| e.to_string())?;
             std::fs::rename(&staged, &dest).map_err(|e| e.to_string())?;
             remember_local_original(&cache, &key, &dest);
         }
@@ -1456,9 +1452,7 @@ pub(crate) async fn put_hashed(
         if made_here {
             let (from, to, probe) = (path.to_path_buf(), local.clone(), probe.clone());
             crate::blocking(move || {
-                if let Some(dir) = to.parent() {
-                    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
-                }
+                crate::files::ensure_parent(&to).map_err(|error| error.to_string())?;
                 edit_engine::media::make_cloud_proxy(&from, &probe, &to).inspect_err(|_| {
                     let _ = std::fs::remove_file(&to);
                 })
@@ -1605,9 +1599,7 @@ pub(crate) async fn put_back(
                             name = from.display()
                         ));
                     }
-                    if let Some(dir) = making.parent() {
-                        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
-                    }
+                    crate::files::ensure_parent(&making).map_err(|error| error.to_string())?;
                     edit_engine::media::make_cloud_proxy(&from, &probe, &making).inspect_err(
                         |_| {
                             let _ = std::fs::remove_file(&making);
@@ -1623,9 +1615,7 @@ pub(crate) async fn put_back(
                     return Ok((key, file, false));
                 }
                 let local = local_path(&worker.store.cache_dir(), &key);
-                if let Some(dir) = local.parent() {
-                    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
-                }
+                crate::files::ensure_parent(&local).map_err(|error| error.to_string())?;
                 std::fs::rename(&making, &local).map_err(|error| {
                     let _ = std::fs::remove_file(&making);
                     error.to_string()
@@ -3971,9 +3961,7 @@ async fn fetch_analysis_of(app: &App, source: &str, dir: &Path) -> usize {
             if local.exists() && !merge {
                 return None;
             }
-            if let Some(parent) = local.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
+            let _ = crate::files::ensure_parent(&local);
             let target = if merge {
                 dir.join(format!(
                     "watch/.keys-{}-{}.json",

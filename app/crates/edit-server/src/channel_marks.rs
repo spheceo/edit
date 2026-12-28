@@ -649,9 +649,7 @@ async fn logo_file(app: &App, picture: &DrivePicture) -> Result<PathBuf, String>
 }
 
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
-    }
+    crate::files::ensure_parent(path).map_err(|error| error.to_string())?;
     let mut partial = path.as_os_str().to_owned();
     partial.push(".part");
     let partial = PathBuf::from(partial);
@@ -988,10 +986,12 @@ pub async fn preview(app: &Arc<App>, channel: &Value, ask: PreviewAsk) -> ApiRes
         }
         None => match channel_picture(app, channel).await.map_err(bad)? {
             Some(path) => (path, key_of(channel).to_owned()),
-            None => return Err(not_found(format!(
+            None => {
+                return Err(not_found(format!(
                 "{} has no watermark yet: upload one first, or pass --file to preview a picture.",
                 title_of(channel)
-            ))),
+            )))
+            }
         },
     };
     let probe = probe_picture(&path).await?;

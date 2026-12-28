@@ -908,9 +908,7 @@ pub fn listen_to(app: &App, media: &Media, start: f64, end: f64) -> Result<Strin
     let heard = hear(Path::new(&media.path), transcript.as_ref(), from, to)?;
     let reply = listened(media, from, to, &heard, transcript.is_some());
     if let Some(cache) = cache {
-        if let Some(dir) = cache.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
+        let _ = crate::files::ensure_parent(&cache);
         let _ = std::fs::write(cache, &reply);
     }
     Ok(reply)

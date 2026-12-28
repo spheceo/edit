@@ -17,12 +17,15 @@ pub(crate) fn modified_ms(metadata: &std::fs::Metadata) -> u64 {
     metadata.modified().map_or(0, time_ms)
 }
 
+/// Create only the directories leading to a file, including on its first save.
+pub(crate) fn ensure_parent(path: &Path) -> std::io::Result<()> {
+    path.parent().map_or(Ok(()), std::fs::create_dir_all)
+}
+
 /// Save a JSON state file, including its parent when this is the first save.
 pub(crate) fn write_json(path: &Path, value: &impl serde::Serialize) -> std::io::Result<()> {
     let bytes = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    ensure_parent(path)?;
     write_atomic(path, &bytes)
 }
 

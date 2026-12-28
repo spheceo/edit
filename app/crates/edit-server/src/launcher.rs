@@ -340,9 +340,7 @@ fn keep_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
         return Ok(());
     }
     let failed = |error: std::io::Error| format!("{}: {error}", path.display());
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(failed)?;
-    }
+    crate::files::ensure_parent(path).map_err(failed)?;
     let next = PathBuf::from(format!("{}.{}.next", path.display(), std::process::id()));
     std::fs::write(&next, bytes).map_err(failed)?;
     #[cfg(unix)]

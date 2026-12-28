@@ -99,9 +99,7 @@ fn run(inner: &(Mutex<Queue>, Condvar)) {
 fn apply(path: &std::path::Path, op: Option<&str>) {
     match op {
         Some(text) => {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
+            let _ = crate::files::ensure_parent(path);
             if let Err(error) = write_atomic(path, text.as_bytes()) {
                 // Kept in memory; the next save tries again.
                 diag::warn!("agent", "saving {}: {error}", path.display());

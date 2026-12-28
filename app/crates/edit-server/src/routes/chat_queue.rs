@@ -189,9 +189,7 @@ impl Chat {
             let mut q = old.clone();
             let result = f(&mut q, &mut active)?;
             if q != old {
-                if let Some(dir) = path.parent() {
-                    std::fs::create_dir_all(dir).map_err(|e| failed(e.to_string()))?;
-                }
+                crate::files::ensure_parent(path).map_err(|e| failed(e.to_string()))?;
                 let bytes = serde_json::to_vec(&q).map_err(|e| failed(e.to_string()))?;
                 files::write_atomic(path, &bytes)
                     .map_err(|e| failed(format!("Can't save the chat queue: {e}")))?;

@@ -243,9 +243,7 @@ async fn heard_by_key(app: &App, key: &str, keep: &Path) -> Result<Vec<Turn>, St
             .then(|| job.owned_string("id"))
             .flatten()
     });
-    if let Some(parent) = keep.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
+    let _ = crate::files::ensure_parent(keep);
     if id.is_none() {
         let started = ask(
             app,
@@ -340,9 +338,7 @@ pub async fn of_file(app: &Arc<App>, source: &str, keep: &Path) -> Result<Vec<Tu
     });
     if key.is_none() {
         let audio = crate::transcribe::with_extension(keep, "ogg");
-        if let Some(parent) = keep.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+        let _ = crate::files::ensure_parent(keep);
         let (input, out) = (source.to_owned(), audio.clone());
         let made = crate::blocking(move || {
             let path = Path::new(&input);
@@ -513,9 +509,7 @@ async fn whole_recording(app: &App, key: &str) -> Option<Vec<Turn>> {
                 "voices",
                 "{key}: its whole recording's voices: {error}; each excerpt is heard on its own"
             );
-            if let Some(parent) = keep.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
+            let _ = crate::files::ensure_parent(&keep);
             let _ = write_atomic(&failed, now_ms().to_string().as_bytes());
             None
         }

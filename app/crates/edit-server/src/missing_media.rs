@@ -127,9 +127,7 @@ fn note(home: &Path, id: &str, outcomes: &[(Media, Option<String>)]) -> Result<b
         all.insert(id.to_owned(), now);
     }
     let path = lost_file(home);
-    if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
-    }
+    crate::files::ensure_parent(&path).map_err(|error| error.to_string())?;
     let text = serde_json::to_string(&all).map_err(|error| error.to_string())?;
     write_atomic(&path, text.as_bytes()).map_err(|error| error.to_string())?;
     Ok(true)

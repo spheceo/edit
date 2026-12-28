@@ -548,9 +548,7 @@ impl Inner {
             .serialize(&mut writer)
             .map_err(|error| error.to_string())
             .and_then(|()| {
-                if let Some(dir) = self.file.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
+                let _ = crate::files::ensure_parent(&self.file);
                 write_atomic(&self.file, &text).map_err(|error| error.to_string())
             });
         match written {

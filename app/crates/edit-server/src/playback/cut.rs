@@ -148,9 +148,7 @@ fn remember(app: &App, key: &str, cut: &Value) -> ApiResult<()> {
     cuts.retain(|other| other.get("rev") != cut.get("rev"));
     cuts.insert(0, cut.clone());
     cuts.truncate(3);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| failed(e.to_string()))?;
-    }
+    crate::files::ensure_parent(&path).map_err(|e| failed(e.to_string()))?;
     crate::files::write_atomic(
         &path,
         &serde_json::to_vec(&cuts).map_err(|e| failed(e.to_string()))?,

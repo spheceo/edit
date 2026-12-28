@@ -508,9 +508,7 @@ impl Voices {
             format!("t{}", *last)
         };
         let path = self.take_path(id, &take_id)?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
+        crate::files::ensure_parent(&path).map_err(|error| error.to_string())?;
         let began = Instant::now();
         let request_id = speak(app, &body, &path).await?;
         diag::info!(

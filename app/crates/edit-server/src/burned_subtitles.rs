@@ -165,9 +165,7 @@ fn load(path: &str) -> Option<State> {
 
 fn keep(path: &str, state: State) {
     let written = kept_file(path).map(|file| {
-        if let Some(dir) = file.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
+        crate::files::ensure_parent(&file)?;
         let bytes = serde_json::to_vec(&state).map_err(std::io::Error::other)?;
         crate::files::write_atomic(&file, &bytes)
     });

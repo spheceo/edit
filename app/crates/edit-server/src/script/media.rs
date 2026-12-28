@@ -254,9 +254,7 @@ async fn encode(
     duration_ms: f64,
     stop: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
-    if let Some(parent) = dest.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
+    let _ = crate::files::ensure_parent(dest);
     let mut argv: Vec<String> = [
         tool("ffmpeg").as_str(),
         "-hide_banner",

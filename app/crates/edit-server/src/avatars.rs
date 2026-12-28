@@ -124,9 +124,7 @@ async fn fetch_to(url: &str, out: &Path) -> Result<bool, String> {
     }
     let out = out.to_path_buf();
     crate::blocking(move || -> std::io::Result<()> {
-        if let Some(dir) = out.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
+        crate::files::ensure_parent(&out)?;
         let tmp = out.with_extension(format!("{}.tmp", std::process::id()));
         std::fs::write(&tmp, &bytes)?;
         std::fs::rename(&tmp, &out)

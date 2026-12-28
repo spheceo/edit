@@ -2667,9 +2667,7 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
                 let kept = json!({ "key": key, "report": report });
                 let file = receipt.clone();
                 let written = crate::spawn_blocking(move || {
-                    if let Some(folder) = file.parent() {
-                        std::fs::create_dir_all(folder)?;
-                    }
+                    crate::files::ensure_parent(&file)?;
                     crate::files::write_atomic(&file, stable_stringify(&kept).as_bytes())
                 })
                 .await;

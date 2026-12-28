@@ -451,9 +451,7 @@ fn follow_words(app: &Arc<App>, source: &str, original: &str, keyterms: &[String
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
         let target = app.media.paths(&source).transcript;
-        if let Some(folder) = target.parent() {
-            let _ = std::fs::create_dir_all(folder);
-        }
+        let _ = crate::files::ensure_parent(&target);
         match std::fs::read(&from).and_then(|bytes| crate::files::write_atomic(&target, &bytes)) {
             Ok(_) => complete(&app, &source, &target),
             Err(error) => app.media.set(&source, |status| {

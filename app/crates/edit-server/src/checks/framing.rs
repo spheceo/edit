@@ -170,9 +170,7 @@ fn find(media: &Media, file: &Path) -> Result<(), String> {
     }
     let found = borders_of(&frames, READ_WIDTH, height);
     KNOWN.lock().insert(media.path.clone(), found);
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
-    }
+    crate::files::ensure_parent(file).map_err(|error| error.to_string())?;
     let kept = json!({ "left": found.left, "right": found.right, "top": found.top, "bottom": found.bottom });
     edit_engine::util::write_atomic(file, kept.to_string().as_bytes())
         .map_err(|error| error.to_string())

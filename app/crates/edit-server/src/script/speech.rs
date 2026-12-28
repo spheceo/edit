@@ -249,9 +249,7 @@ fn run(
         words,
         ..Transcript::default()
     };
-    if let Some(parent) = target.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
+    let _ = crate::files::ensure_parent(target);
     if stop.load(Ordering::Acquire) {
         return Err("Stopped.".into());
     }

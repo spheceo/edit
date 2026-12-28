@@ -189,9 +189,7 @@ fn read_file_store(path: &Path) -> Map<String, Value> {
 
 /// Written beside and renamed over, readable only by this user.
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
+    crate::files::ensure_parent(path)?;
     let next = PathBuf::from(format!(
         "{}.{}.next",
         path.to_string_lossy(),

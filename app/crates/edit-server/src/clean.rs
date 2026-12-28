@@ -662,9 +662,7 @@ pub fn read_state(app: &App, source: &str) -> Option<CleanState> {
 pub fn write_state(app: &App, source: &str, state: &CleanState) {
     let file = state_path(app, source);
     let written = (|| -> Result<(), String> {
-        if let Some(dir) = file.parent() {
-            std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
-        }
+        crate::files::ensure_parent(&file).map_err(|error| error.to_string())?;
         let text = serde_json::to_string_pretty(state).map_err(|error| error.to_string())?;
         crate::files::write_atomic(&file, text.as_bytes()).map_err(|error| error.to_string())
     })();
@@ -1267,9 +1265,7 @@ pub fn verify_files(
     );
     let composed = edit_engine::sheet::compose(&images, &labels, None, &plan);
     let png = edit_engine::render::encode_png(&composed)?;
-    if let Some(dir) = sheet.parent() {
-        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
-    }
+    crate::files::ensure_parent(sheet).map_err(|error| error.to_string())?;
     std::fs::write(sheet, png).map_err(|error| error.to_string())?;
     let mut windows: Vec<Window> = dets(&after.detections)
         .into_iter()
@@ -2590,9 +2586,7 @@ fn inherit_words(app: &App, original: &Media, file: &str, copy: &Media) {
     else {
         return;
     };
-    if let Some(dir) = target.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
+    let _ = crate::files::ensure_parent(&target);
     if crate::files::write_atomic(&target, &words).is_ok() {
         app.media.set(&copy.path, |s| {
             s.transcript = crate::media::Stage::Ready;

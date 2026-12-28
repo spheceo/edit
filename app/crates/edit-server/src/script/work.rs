@@ -278,9 +278,7 @@ pub(super) async fn complete_now(
             let source = if parts.is_empty() {
                 proxy.clone()
             } else {
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
+                crate::files::ensure_parent(&target).map_err(|e| e.to_string())?;
                 let args = vec![
                     crate::config::tool("ffmpeg").to_string_lossy().into_owned(),
                     "-nostdin".into(),

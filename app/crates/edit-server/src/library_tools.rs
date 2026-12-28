@@ -1621,9 +1621,7 @@ async fn snapshot(
         let files = needed(&dir, entry, &also)?;
         for path in &files.keep {
             let to = kept.path().join(path);
-            if let Some(parent) = to.parent() {
-                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-            }
+            crate::files::ensure_parent(&to).map_err(|error| error.to_string())?;
             std::fs::copy(dir.join(path), to).map_err(|error| format!("{path}: {error}"))?;
         }
         Ok((kept, files))

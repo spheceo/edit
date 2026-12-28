@@ -69,11 +69,22 @@ function seenOf(work: Work, computer: Listed, row: Row): Seen {
   }
   if (work.kind === "script") {
     const stage = text(row, "status");
-    return { computer, row, running: stage === "writing" || (importingScript(stage) && !row.stoppedAt), holds: true };
+    return { computer, row, running: inner(row, "sharing") !== null || stage === "writing" || (importingScript(stage) && !row.stoppedAt), holds: true };
   }
   const run = inner(doc(work, row), "run");
   // The run's holder is a computer's name: the one it's going on is the one whose step it is.
   return { computer, row, running: text(run, "state") === "running" && (text(run, "holder") ?? "").includes(computer.name), holds: false };
+}
+
+// Sharing runs on one computer. The other copies can still be ready and have no
+// link. Prefer new work, then a local preview, and never let network speed break ties.
+function scriptOrder(a: Seen, b: Seen): number {
+  const number = (value: unknown) => typeof value === "number" ? value : 0;
+  const latest = (row: Row) => Math.max(number(row.updatedAt), number(inner(row, "review")?.sharedAt), number(inner(row, "sharing")?.startedAt), number(inner(row, "shareFailed")?.at));
+  return number(b.row.revision) - number(a.row.revision)
+    || latest(b.row) - latest(a.row)
+    || Number(!!b.row.proxyPath) - Number(!!a.row.proxyPath)
+    || a.computer.machine.localeCompare(b.computer.machine);
 }
 
 /** One of the person's computers a work is on, that can't say how it's going. */
@@ -121,7 +132,11 @@ export async function where(ctx: Ctx, work: Work, named: string | null): Promise
       }
     }),
   );
-  const seen = found.sort((a, b) => Number(b.running) - Number(a.running) || Number(b.holds) - Number(a.holds))[0] as Seen | undefined;
+  const seen = found.sort((a, b) =>
+    Number(b.running) - Number(a.running)
+    || Number(b.holds) - Number(a.holds)
+    || (work.kind === "script" ? scriptOrder(a, b) : 0)
+  ).at(0);
   if (named === null && !(seen?.running === true || seen?.holds === true) && (work.kind === "edit" || work.kind === "script")) {
     const holder = await holderOf(ctx, work, seen);
     if (typeof holder === "string") {
@@ -349,6 +364,22 @@ async function scriptImport(ctx: Ctx, work: Work, computer: Listed) {
   return { doing, progress };
 }
 
+/** The script page, share response and feedback tools follow the same attempt. */
+export function scriptShare(row: Row) {
+  const active = inner(row, "sharing");
+  if (active === null) {
+    const failed = inner(row, "shareFailed");
+    // One computer can still remember a failure after another shared successfully.
+    if (Number(inner(row, "review")?.sharedAt) > Number(failed?.at)) return null;
+    const why = text(failed, "error");
+    return why === null ? null : { state: "failed" as const, doing: [], problems: [{ why }] };
+  }
+  const stage = text(active, "stage") ?? "preparing";
+  const percent = typeof active.progress === "number" ? Math.round(active.progress * 100) : undefined;
+  const doing = ["Sharing for review, " + stage + (percent === undefined ? "" : " (" + percent + "%)")];
+  return { state: "working" as const, doing, progress: [{ stage, percent, started_at: when(active.startedAt) }], problems: [] };
+}
+
 /** Where a work stands: what it's doing, what it waits on, when Edit tries again, what it asks, what it last said. */
 export async function status(ctx: Ctx, work: Work, seen: Seen): Promise<Status> {
   const { computer, row } = seen;
@@ -399,7 +430,7 @@ export async function status(ctx: Ctx, work: Work, seen: Seen): Promise<Status> 
     ]);
     const last = said.filter((one) => one.who === "agent").at(-1);
     const asks = stage === "needs_choice" ? text(inner(row, "decision"), "summary") ?? "Choose how to continue the import in Edit." : null;
-    const error = text(row, "error") ?? text(inner(row, "shareFailed"), "error");
+    const error = text(row, "error");
     const review = inner(row, "review");
     return {
       ...base,
@@ -411,6 +442,7 @@ export async function status(ctx: Ctx, work: Work, seen: Seen): Promise<Status> 
       doing: seen.running ? [text(row, "stage") ?? "writing"] : [],
       problems: error === null ? [] : [{ why: error }],
       ...importing,
+      ...(stage === "writing" || importingScript(stage) ? null : scriptShare(row)),
       review_link: text(review, "url"),
       proposals: Array.isArray(row.proposals) ? row.proposals.length : 0,
       last_reply: last ? { text: cut(last.text, 2_000), at: last.at } : null,

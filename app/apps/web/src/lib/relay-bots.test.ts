@@ -302,6 +302,74 @@ describe("its tools", () => {
     expect((await use("list_computers")).note).not.toContain("update_computer");
   });
 
+  it("follows a script share across synced computers, including failure and recovery", async () => {
+    const id = "script-302";
+    const path = "/api/script/scripts/" + id;
+    const work = "script:" + id;
+    const url = "https://review.example.test/watch";
+    const ready = { id, title: "Words", status: "ready", revision: 2, updatedAt: clock };
+    const share = { sharing: { stage: "uploading the footage", progress: 0.31, startedAt: clock } };
+    let mini: Json = ready;
+    let book: Json = ready;
+    answers[MINI + " GET " + path] = () => mini;
+    answers[BOOK + " GET " + path] = () => book;
+    answers["GET " + path + "/chat"] = () => [];
+    answers["GET /api/host/scripts/" + id + "/feedback"] = () => ({ script: {}, notes: [] });
+    answers["POST " + path + "/share"] = ({ host }) => {
+      if (host === MINI) mini = { ...ready, ...share };
+      else book = { ...ready, ...share };
+      return { ...ready, ...share };
+    };
+    const status = () => use("get_status", { work });
+    const start = () => use("share_for_review", { work });
+    const notes = () => use("get_feedback", { work });
+    const first = (await status()).computer;
+    devices.reverse();
+    expect((await status()).computer).toBe(first);
+    // Only the mini has the local preview. It must keep winning even when the book answers first.
+    mini = { ...ready, proxyPath: "/private/proxy.mp4" };
+    const sharing = { computer: "Mac mini", state: "working", doing: [expect.stringContaining("uploading the footage")], progress: [{ percent: 31 }], problems: [] };
+    expect(await start()).toMatchObject(sharing);
+    expect(await status()).toMatchObject(sharing);
+    expect(await notes()).toMatchObject({ ...sharing, review_link: null });
+    expect(asked.filter((one) => one.method === "POST" && one.path.endsWith("/share")).map((one) => one.host)).toEqual([MINI]);
+    mini = { ...ready, shareFailed: { at: clock + 1, error: "Preview has not synced." } };
+    const failed = { computer: "Mac mini", state: "failed", problems: [{ why: "Preview has not synced." }] };
+    expect(await status()).toMatchObject(failed);
+    expect(await notes()).toMatchObject(failed);
+    await tell({ id: "f1", work, what: "failed", text: "Preview has not synced." });
+    const review = { url, version: 1, sharedAt: clock + 2 };
+    await tell({ id: "s1", work, what: "finished", text: "Script shared.", review: url });
+    answers["POST " + path + "/share"] = () => (mini = { ...ready, review });
+    expect(await start()).toMatchObject({ review_link: url, now: "Shared." });
+    expect(await status()).toMatchObject({ computer: "Mac mini", state: "idle", review_link: url, problems: [] });
+    expect(await notes()).toMatchObject({ computer: "Mac mini", review_link: url });
+    expect(await store.get("open:" + work)).toBeUndefined();
+    expect((await use("recent_events", { kinds: ["script"] })).events).toMatchObject([
+      { work, what: "failed", text: "Preview has not synced." },
+      { work, what: "finished", review_link: url },
+    ]);
+    mini.shareFailed = { at: clock + 1, error: "Old refusal" };
+    expect(await status()).toMatchObject({ state: "idle", problems: [] });
+    // A later share and its failure take priority over an earlier successful link.
+    book = { ...ready, review, sharing: { ...share.sharing, startedAt: clock + 3 } };
+    expect(await status()).toMatchObject({ ...sharing, computer: "MacBook Pro" });
+    book = { ...ready, review, shareFailed: { at: clock + 4, error: "Publish failed." } };
+    expect(await status()).toMatchObject({ computer: "MacBook Pro", state: "failed", problems: [{ why: "Publish failed." }] });
+    mini = { ...ready, revision: 3, updatedAt: clock + 5 };
+    expect(await status()).toMatchObject({ computer: "Mac mini", state: "idle", review_link: null });
+  });
+
+  it("never promises a script review when its computer returns no progress or an error", async () => {
+    const work = "script:missing";
+    const path = "/api/script/scripts/missing";
+    answers["GET " + path] = () => ({ status: "ready" });
+    answers["POST " + path + "/share"] = () => ({ status: "ready" });
+    expect((await use("share_for_review", { work })).refused).toContain("confirm");
+    answers["POST " + path + "/share"] = () => ({ shareFailed: { error: "No playable preview." } });
+    expect((await use("share_for_review", { work })).refused).toContain("No playable preview.");
+  });
+
   it("reports the import before a Kanban script starts writing, including delays, retries and decisions", async () => {
     const id = "script-1";
     clock = Date.now();

@@ -1312,16 +1312,49 @@ fn shared_link(app: &App, heard: &Heard) -> Option<(String, bool)> {
 
 /// A script that became an edit by itself: a bot that started the script is told of the edit from here on.
 pub fn became(app: &Arc<App>, script: &str, project: &str) {
-    if app.bots.telling.load(Ordering::Relaxed) && app.accounts.has_session() {
-        send_on(
-            app,
-            json!({ "work": format!("edit:{project}"), "of": format!("script:{script}") }),
-        );
-    }
+    send_on(
+        app,
+        json!({ "work": format!("edit:{project}"), "of": format!("script:{script}") }),
+    );
+}
+
+/// Publishing a script can outlive the request. Only the final outcome goes
+/// to the bot, once, after cancellation and the local save have been resolved.
+pub(crate) fn script_share(
+    app: &Arc<App>,
+    id: &str,
+    result: &Result<Value, crate::script::reviews::Stopped>,
+) {
+    send_on(app, script_share_event(id, now_ms(), result));
+}
+
+fn script_share_event(
+    id: &str,
+    at: u64,
+    result: &Result<Value, crate::script::reviews::Stopped>,
+) -> Value {
+    let mut event =
+        json!({"id":format!("script-share:{id}:{at}"),"work":format!("script:{id}"),"at":at});
+    let (what, text) = match result {
+        Ok(script) => {
+            event.put_if_object("review_link", script.child("review").value_or_null("url"));
+            ("finished", "Script shared for review.".to_owned())
+        }
+        Err(why) => (
+            "failed",
+            format!("Script sharing stopped: {}", why.message()),
+        ),
+    };
+    event.put_if_object("what", json!(what));
+    event.put_if_object("text", json!(text));
+    event
 }
 
 /// Tells the relay on its own time, with which computer this is: one that doesn't answer holds back nothing after it.
 fn send_on(app: &Arc<App>, mut event: Value) {
+    if !app.bots.telling.load(Ordering::Relaxed) || !app.accounts.has_session() {
+        return;
+    }
     if let Some(fields) = event.as_object_mut() {
         fields.put("machine", json!(crate::accounts::machine_id()));
         fields.put("computer", json!(app.machine));
@@ -1560,6 +1593,29 @@ mod tests {
         assert_eq!(stopped["what"], "failed");
         assert_eq!(stopped["work"], "idea:i1");
         assert!(event_of_notice(&notice("Hello", "/"), false).is_none());
+    }
+
+    #[test]
+    fn a_script_share_reports_its_final_link_or_the_actual_failure() {
+        use crate::script::reviews::Stopped;
+        let script = json!({"review":{"url":"https://example.test/r/watch"}});
+        let shared = script_share_event("s", 42, &Ok(script));
+        assert_eq!(shared["work"], "script:s");
+        assert_eq!(shared["what"], "finished");
+        assert_eq!(shared["review_link"], "https://example.test/r/watch");
+        assert!(shared.get("full_quality").is_none());
+        for failure in [
+            Stopped::PreviewNotUp("Still uploading.".into()),
+            Stopped::Failed("Timed out.".into()),
+            Stopped::Cancelled,
+        ] {
+            let why = failure.message();
+            let stopped = script_share_event("s", 43, &Err(failure));
+            assert_eq!(stopped["what"], "failed");
+            assert!(stopped.text("text").contains(&why));
+            assert!(stopped.get("review_link").is_none());
+            assert_ne!(shared["id"], stopped["id"]);
+        }
     }
 
     /// One turn's six test exports each woke a bot with "finished", then the share did, all before it was done (#228).

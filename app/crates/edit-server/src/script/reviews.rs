@@ -1523,9 +1523,10 @@ pub fn start_share(
             let mut states = app.script.reviews.shares.lock();
             if let Some(Share::Running(running)) = states.get_mut(&id) {
                 let last = running.end(&id, &data, &mut shared);
-                states.insert(id, Share::Ended(Arc::new(last)));
+                states.insert(id.clone(), Share::Ended(Arc::new(last)));
             }
         }
+        crate::bots::script_share(&app, &id, &shared);
         let _ = tell.send(shared);
     });
     Ok(done)

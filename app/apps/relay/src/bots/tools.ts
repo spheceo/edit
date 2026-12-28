@@ -13,7 +13,7 @@ import { ask, computersOf, fileLink, forNew, freest, look, Missing, onlineOf, re
 import { askEvents, askForKey, EventError, KINDS, WHATS } from "./events";
 import { ALL_RELEASES, changelog } from "./releases";
 import { fileProblem } from "./reports";
-import { bring, cardOf, conversation, cut, doc, editOf, find, inner, linkOf, nameOf, reviewOf, rows, status, text, unreachable, when, where, workOf, type Kind, type Work } from "./work";
+import { bring, cardOf, conversation, cut, doc, editOf, find, inner, linkOf, nameOf, reviewOf, rows, scriptShare, status, text, unreachable, when, where, workOf, type Kind, type Work } from "./work";
 
 const ACCOUNTS = "https://accounts.spheceo.com/account";
 
@@ -252,8 +252,8 @@ export async function run(ctx: Ctx, name: string, given: Given): Promise<Record<
   }
 }
 
-const mine = (ctx: Ctx, work: Work | string, computer: Listed) =>
-  askEvents(ctx.env, ctx.sub, "mine", { connection: ctx.bot.connection, work: typeof work === "string" ? work : nameOf(work), machine: computer.machine, computer: computer.name }).catch((error: unknown) => {
+const mine = (ctx: Ctx, work: Work | string, computer: Listed, watch = true) =>
+  askEvents(ctx.env, ctx.sub, "mine", { connection: ctx.bot.connection, watch, work: typeof work === "string" ? work : nameOf(work), machine: computer.machine, computer: computer.name }).catch((error: unknown) => {
     // Being told of it later is all that's lost.
     console.error(JSON.stringify({ route: "mcp", mine: error instanceof Error ? error.message : String(error) }));
   });
@@ -692,20 +692,31 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
     const { computer } = await bring(ctx, work, null);
     const path = work.kind === "edit" ? `/api/projects/${work.id}/share` : work.kind === "script" ? `/api/script/scripts/${work.id}/share` : `/api/thumbnails/${work.id}/share`;
     const answer = await ask(ctx, computer, "POST", path, work.kind === "edit" ? { reviewed: given.reviewed } : {});
-    await mine(ctx, work, computer);
+    // An immediate reply can arrive after the completion event. Don't reopen
+    // its offline watch when there's nothing left to upload.
+    await mine(ctx, work, computer, work.kind !== "script" || inner(answer, "sharing") !== null);
     const url = text(answer, "url") ?? text(inner(answer, "review"), "url");
-    return { work: nameOf(work), computer: computer.name, ...(url === null ? {} : { review_link: url }), now: url !== null && work.kind === "thumbnail" ? "Shared." : "Being exported and shared. get_status and get_feedback have the link when it's up." };
+    const placed = { work: nameOf(work), computer: computer.name };
+    if (work.kind === "script") {
+      const share = scriptShare(answer);
+      if (share?.state === "failed") throw new Refused(share.problems[0].why);
+      if (share) return { ...placed, ...share, now: share.doing[0] + ". Check get_status for the link." };
+      if (url === null) throw new Refused(computer.name + " did not confirm a script share or return a review link. Check get_status before trying again.");
+      return { ...placed, review_link: url, now: "Shared." };
+    }
+    return { ...placed, ...(url === null ? {} : { review_link: url }), now: url !== null && work.kind === "thumbnail" ? "Shared." : "Being exported and shared. get_status and get_feedback have the link when it's up." };
   },
 
   async get_feedback(ctx, given) {
     const work = workOf(must(given, "work"));
     if (work.kind === "idea") throw new Refused("An idea has no review link.");
     if (work.kind === "thumbnail") throw new Refused("Notes on a thumbnail are on its review page; Edit doesn't give them here. Its link is in get_status.");
-    const { computer } = await bring(ctx, work, null);
+    const { computer, row } = await bring(ctx, work, null);
     const [answer, { link: review, full }] = await Promise.all([ask(ctx, computer, "GET", `/api/host/${work.kind === "edit" ? "projects" : "scripts"}/${work.id}/feedback`), work.kind === "edit" ? reviewOf(ctx, computer, work) : { link: null, full: null }]);
     return {
       work: nameOf(work),
-      review_link: review ?? text(inner(answer, "script"), "reviewUrl"),
+      ...(work.kind === "script" ? { computer: computer.name, ...scriptShare(row) } : {}),
+      review_link: review ?? text(inner(answer, "script"), "reviewUrl") ?? (work.kind === "script" ? text(inner(row, "review"), "url") : null),
       ...(full === null ? {} : { full_quality: full }),
       notes: rows(answer.notes).map(({ id, at, quote, author, text: words, status: state, replies, fix }) => ({ id, ...(typeof at === "number" ? { at_seconds: at } : {}), ...(quote == null ? {} : { about: quote }), author, text: words, state, replies, ...(fix == null ? {} : { fix }) })),
     };

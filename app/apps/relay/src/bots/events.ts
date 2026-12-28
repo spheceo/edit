@@ -312,7 +312,7 @@ export class BotEvents {
   private async act(op: string, given: Record<string, unknown>): Promise<unknown> {
     const connection = String(given.connection ?? "");
     if (op === "tell") return this.tell(given as unknown as Omit<Kept, "seq"> & { of?: string });
-    if (op === "mine") return this.mark(connection, given as unknown as Omit<Open, "since" | "missed">);
+    if (op === "mine") return this.mark(connection, given as unknown as Omit<Open, "since" | "missed">, given.watch !== false);
     if (op === "poll") return this.pollOrWait(connection, given);
     if (op === "subscribe") return this.subscribe(connection, given);
     if (op === "unsubscribe") return this.unsubscribe(connection, given);
@@ -392,12 +392,12 @@ export class BotEvents {
   }
 
   /** Work a bot started or messaged: its own from now on, and going until something is heard of it. */
-  private async mark(connection: string, given: Omit<Open, "since" | "missed">): Promise<unknown> {
+  private async mark(connection: string, given: Omit<Open, "since" | "missed">, watch: boolean): Promise<unknown> {
     const { storage } = this.state;
     const mine = { ...(await storage.get<Record<string, number>>(`mine:${connection}`)), [given.work]: this.now() };
     const newest = Object.entries(mine).sort((a, b) => b[1] - a[1]).slice(0, MINE);
     await storage.put(`mine:${connection}`, Object.fromEntries(newest));
-    await storage.put(`open:${given.work}`, { work: given.work, machine: given.machine, computer: given.computer, since: this.now(), missed: 0 } satisfies Open);
+    if (watch) await storage.put(`open:${given.work}`, { work: given.work, machine: given.machine, computer: given.computer, since: this.now(), missed: 0 } satisfies Open);
     await this.wake();
     return {};
   }

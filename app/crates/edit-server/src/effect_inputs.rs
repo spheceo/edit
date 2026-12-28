@@ -325,18 +325,13 @@ pub async fn effect_footage(call: Call) -> Answer {
         args.extend(range.iter().cloned());
         args.extend(["-vn", "-ac", "1", "-ar", "24000", "-f", "f32le", "-"].map(str::to_owned));
         let pcm = ffmpeg(args).await?;
-        let samples: Vec<f32> = pcm
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|bytes| f32::from_le_bytes(*bytes))
-            .collect();
         let (key, stem_levels, stem_wave) = (
             stem.clone(),
             format!("{stem}.levels.js"),
             format!("{stem}.wave.js"),
         );
         let (levels_text, wave_text) = crate::blocking(move || {
+            let samples = edit_engine::pcm::samples(&pcm);
             (
                 format!(
                     "(window.levels = window.levels || {{}})[{}] = {};\n",

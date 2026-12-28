@@ -1177,6 +1177,7 @@ dependencies = [
 name = "edit-engine"
 version = "0.0.0"
 dependencies = [
+ "bytemuck",
  "cc",
  "ebur128",
  "edit-clean",

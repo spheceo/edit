@@ -11,9 +11,10 @@
 //! normalisation measures the whole mix (EBU R128) and applies one gain kept
 //! under a -1 dBTP true peak. FFmpeg encodes the result once.
 
+use crate::pcm;
 #[cfg(target_os = "macos")]
 use std::collections::HashMap;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -250,7 +251,6 @@ struct FfmpegSource {
     stderr: Option<std::thread::JoinHandle<String>>,
     path: PathBuf,
     ended: bool,
-    bytes: Vec<u8>,
     held: Held,
     time: f64,
 }
@@ -288,7 +288,6 @@ impl FfmpegSource {
             stderr,
             path: path.to_owned(),
             ended: false,
-            bytes: Vec::new(),
             held: if (segment.speed - 1.0).abs() <= 1e-6 {
                 Held::of(segment)
             } else {
@@ -329,30 +328,12 @@ impl FfmpegSource {
 
 impl Source for FfmpegSource {
     fn read(&mut self, out: &mut [f32]) -> Result<usize, String> {
-        self.bytes.resize(out.len() * 4, 0);
-        let mut filled = 0;
-        while filled < self.bytes.len() {
-            match self
-                .stdout
-                .read(self.bytes.get_mut(filled..).unwrap_or_default())
-            {
-                Ok(0) => {
-                    self.finish()?;
-                    break;
-                }
-                Ok(n) => filled += n,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(format!("decoding sound: {error}")),
-            }
+        let filled =
+            pcm::read(&mut self.stdout, out).map_err(|error| format!("decoding sound: {error}"))?;
+        if filled < out.len() {
+            self.finish()?;
         }
-        let frames = filled / 8;
-        for (sample, bytes) in out
-            .iter_mut()
-            .zip(self.bytes.as_chunks::<4>().0)
-            .take(frames * 2)
-        {
-            *sample = f32::from_le_bytes(*bytes);
-        }
+        let frames = filled / 2;
         apply_held(out, frames, &self.held, self.time);
         self.time += frames as f64 / RATE as f64;
         Ok(frames)
@@ -947,7 +928,6 @@ struct FfmpegSink {
     child: crate::util::Watched,
     stdin: Option<BufWriter<std::process::ChildStdin>>,
     stderr: Option<std::thread::JoinHandle<String>>,
-    bytes: Vec<u8>,
 }
 
 impl FfmpegSink {
@@ -970,21 +950,16 @@ impl FfmpegSink {
             child: crate::util::Watched::new(child),
             stdin: Some(BufWriter::with_capacity(1 << 20, stdin)),
             stderr,
-            bytes: Vec::new(),
         })
     }
 }
 
 impl Sink for FfmpegSink {
     fn write(&mut self, samples: &[f32]) -> Result<(), String> {
-        self.bytes.clear();
-        for sample in samples {
-            self.bytes.extend_from_slice(&sample.to_le_bytes());
-        }
         self.stdin
             .as_mut()
             .ok_or("the sound encoder is closed")?
-            .write_all(&self.bytes)
+            .write_all(&pcm::bytes(samples))
             .map_err(|_| "the sound encoder stopped early".to_owned())
     }
 
@@ -1217,7 +1192,7 @@ fn adts_frames(stream: &[u8]) -> Result<Vec<&[u8]>, String> {
 /// so without it the sound's first 1024 samples came out silent (Nov 30). The
 /// join marks that frame as the encoder's delay ([`LEAD_IN`]).
 fn encode_block(
-    window: Vec<u8>,
+    window: &[f32],
     before: usize,
     after: usize,
     frames: usize,
@@ -1261,24 +1236,16 @@ fn encode_block(
         .map_err(|error| format!("ffmpeg: {error}"))?;
     let mut stdin = child.stdin.take().ok_or("ffmpeg stdin")?;
     // Silence where a neighbour is missing (the edit's start and end), so every block starts `context` frames in.
-    let input = [
-        vec![0_u8; context.saturating_sub(before) * 8],
-        window,
-        vec![0_u8; context.saturating_sub(after) * 8],
-    ];
-    let writer = std::thread::spawn(move || -> std::io::Result<()> {
-        for part in &input {
-            stdin.write_all(part)?;
-        }
-        Ok(())
+    let (output, fed) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || -> std::io::Result<()> {
+            stdin.write_all(&vec![0; context.saturating_sub(before) * 8])?;
+            stdin.write_all(&pcm::bytes(window))?;
+            stdin.write_all(&vec![0; context.saturating_sub(after) * 8])
+        });
+        let output = crate::util::Watched::new(child).output();
+        (output, writer.join())
     });
-    let output = crate::util::Watched::new(child)
-        .output()
-        .map_err(|error| format!("ffmpeg: {error}"))?;
-    writer
-        .join()
-        .map_err(|_| "the sound's encoder input stopped".to_owned())?
-        .ok();
+    let output = output.map_err(|error| format!("ffmpeg: {error}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
@@ -1286,6 +1253,8 @@ fn encode_block(
             crate::util::last_line(&stderr, "ffmpeg failed")
         ));
     }
+    fed.map_err(|_| "the sound's encoder input stopped".to_owned())?
+        .map_err(|error| format!("encoding the sound: {error}"))?;
     let all = adts_frames(&output.stdout)?;
     let first = (priming + context) / AAC_FRAME - usize::from(before == 0);
     let count = frames.div_ceil(AAC_FRAME) + usize::from(before == 0);
@@ -1475,16 +1444,8 @@ fn save_measurement(path: &Path, value: &impl serde::Serialize) -> Result<(), St
     crate::util::write_cache(path, &bytes).map_err(|error| error.to_string())
 }
 
-/// `samples` written to `path` whole, a little at a time (no second copy of a minute's mix in memory).
 fn write_samples(path: &Path, samples: &[f32]) -> Result<(), String> {
-    crate::util::write_with(path, &mut std::fs::File::options(), |file| {
-        let mut out = BufWriter::with_capacity(1 << 20, file);
-        for part in samples.chunks(RATE) {
-            out.write_all(&f32_bytes(part))?;
-        }
-        out.flush()
-    })
-    .map_err(|error| error.to_string())
+    crate::util::write_cache(path, &pcm::bytes(samples)).map_err(|error| error.to_string())
 }
 
 /// `window` through a fresh limiter, in its own place: the limiter's output
@@ -1513,24 +1474,6 @@ fn limit_in_place(window: &mut [f32]) {
     }
 }
 
-fn f32_bytes(samples: &[f32]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(samples.len() * 4);
-    for sample in samples {
-        bytes.extend_from_slice(&sample.to_le_bytes());
-    }
-    bytes
-}
-
-fn f32_samples(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|four| f32::from_le_bytes(*four))
-        .collect()
-}
-
-/// For tests: each block a worker makes (its file), and the blocks folder whose workers panic.
 #[cfg(test)]
 static TEST_MADE: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::new());
 #[cfg(test)]
@@ -1663,9 +1606,15 @@ fn render_kept_in(
         #[cfg(test)]
         TEST_MADE.lock().push(blocks.join(&one.key));
         // Mixed for its measure this run: read back, not mixed again.
-        if let Ok(bytes) = std::fs::read(one.scratch_path(blocks)) {
-            if bytes.len() == one.window_frames * 8 {
-                return Ok(f32_samples(&bytes));
+        if let Ok(mut file) = std::fs::File::open(one.scratch_path(blocks)) {
+            if file
+                .metadata()
+                .is_ok_and(|m| m.len() == (one.window_frames * 8) as u64)
+            {
+                let mut window = vec![0.0; one.window_frames * 2];
+                if pcm::read(&mut file, &mut window).ok() == Some(window.len()) {
+                    return Ok(window);
+                }
             }
         }
         let mut window = Vec::with_capacity(one.window_frames * 2);
@@ -1756,10 +1705,13 @@ fn render_kept_in(
                 // The encode's own context before the block (less than the measure's).
                 let before = context.min(one.from);
                 let skip = (one.pre - before) * 2;
-                let bytes = f32_bytes(window.get(skip..).unwrap_or_default());
-                // A minute's mix held once at a time (four workers: Sphe's M4 Air has 16 GB).
-                drop(window);
-                let aac = encode_block(bytes, before, one.after, one.frames, how)?;
+                let aac = encode_block(
+                    window.get(skip..).unwrap_or_default(),
+                    before,
+                    one.after,
+                    one.frames,
+                    how,
+                )?;
                 crate::util::write_cache(&path, &aac).map_err(|error| error.to_string())
             },
         )?;
@@ -1908,7 +1860,6 @@ pub fn render(
             1 << 20,
             std::fs::File::create(scratch).map_err(|error| error.to_string())?,
         );
-        let mut bytes = Vec::with_capacity(WINDOW * 8);
         mix(
             parts,
             total,
@@ -1918,11 +1869,8 @@ pub fn render(
                 meter
                     .add_frames_f32(window)
                     .map_err(|error| format!("loudness meter: {error}"))?;
-                bytes.clear();
-                for sample in window {
-                    bytes.extend_from_slice(&sample.to_le_bytes());
-                }
-                file.write_all(&bytes).map_err(|error| error.to_string())
+                file.write_all(&pcm::bytes(window))
+                    .map_err(|error| error.to_string())
             },
         )?;
         file.flush().map_err(|error| error.to_string())?;
@@ -1990,24 +1938,15 @@ fn limited_pass(
         1 << 20,
         std::fs::File::open(scratch).map_err(|error| error.to_string())?,
     );
-    let mut raw = vec![0_u8; WINDOW * 8];
-    let mut samples = vec![0.0_f32; WINDOW * 2];
+    let mut samples = vec![0.0; WINDOW * 2];
     loop {
         crate::util::check_cancel_flag(cancel)?;
-        let mut filled = 0;
-        while filled < raw.len() {
-            match file.read(raw.get_mut(filled..).unwrap_or_default()) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(error) => return Err(error.to_string()),
-            }
-        }
-        if filled == 0 {
+        let count = pcm::read(&mut file, &mut samples).map_err(|error| error.to_string())? / 2 * 2;
+        if count == 0 {
             break;
         }
-        let count = filled / 8 * 2;
-        for (sample, bytes) in samples.iter_mut().zip(raw.as_chunks::<4>().0).take(count) {
-            *sample = f32::from_le_bytes(*bytes) * factor;
+        for sample in samples.iter_mut().take(count) {
+            *sample *= factor;
         }
         limited.clear();
         limiter.process(samples.get(..count).unwrap_or_default(), &mut limited);
@@ -2858,7 +2797,7 @@ mod tests {
                     .args(["-f", "f32le", "-ac", "2", "-"])
                     .output()
                     .unwrap();
-                let heard = f32_samples(&out.stdout);
+                let heard = pcm::samples(&out.stdout).into_owned();
                 assert!(
                     heard.len() / 2 >= total,
                     "{audiotoolbox}: {} frames",
@@ -2942,7 +2881,7 @@ mod tests {
                 .args(["-f", "f32le", "-ac", "2", "-"])
                 .output()
                 .unwrap();
-            f32_samples(&out.stdout)
+            pcm::samples(&out.stdout).into_owned()
         };
         let mut faded = segment(0.0, 4.0, 0.0);
         faded.fade_in = 1.5;
@@ -3094,7 +3033,7 @@ mod tests {
             .args(["-f", "f32le", "-ac", "2", "-"])
             .output()
             .unwrap();
-        let heard = f32_samples(&out.stdout);
+        let heard = pcm::samples(&out.stdout).into_owned();
         assert!(
             heard.len() / 2 >= total && heard.len() / 2 < total + 2 * AAC_FRAME,
             "{} frames",
@@ -3201,12 +3140,7 @@ mod tests {
                 .args(["-f", "f32le", "-ac", "2", "-"])
                 .output()
                 .unwrap();
-            out.stdout
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|bytes| f32::from_le_bytes(*bytes))
-                .collect()
+            pcm::samples(&out.stdout).into_owned()
         };
         let mut faded = segment(0.0, 4.0, 0.0);
         faded.fade_in = 1.5;

@@ -35,6 +35,7 @@ pub mod media;
 pub mod mix;
 pub mod motion;
 mod nut;
+pub mod pcm;
 pub mod pipe_writer;
 #[cfg(target_os = "macos")]
 pub mod player;

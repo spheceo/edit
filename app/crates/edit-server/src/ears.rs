@@ -170,13 +170,7 @@ pub async fn live_side(input: &str, spans: &[(f64, f64)]) -> Result<Option<Sound
         return Err(said.lines().last().unwrap_or("ffmpeg failed").to_owned());
     }
     let side = crate::mcp::tools::common::blocking(move || {
-        let samples: Vec<f32> = read
-            .stdout
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|bytes| f32::from_le_bytes(*bytes))
-            .collect();
+        let samples = edit_engine::pcm::samples(&read.stdout);
         Ok(side_of(&samples))
     })
     .await?;

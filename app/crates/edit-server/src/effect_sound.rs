@@ -133,13 +133,7 @@ fn samples(
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(part.as_str().unwrap_or_default())
                 .map_err(|error| format!("its samples couldn't be read: {error}"))?;
-            samples.extend(
-                bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|four| f32::from_le_bytes(*four)),
-            );
+            samples.extend_from_slice(&edit_engine::pcm::samples(&bytes));
             at = to;
         }
         channels.push(samples);

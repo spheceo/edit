@@ -568,13 +568,7 @@ fn read_file(path: &Path, start: f64, seconds: f64) -> Result<Vec<f32>, String> 
             said.lines().last().unwrap_or("it has none")
         ));
     }
-    Ok(read
-        .stdout
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|bytes| f32::from_le_bytes(*bytes))
-        .collect())
+    Ok(edit_engine::pcm::samples(&read.stdout).into_owned())
 }
 
 /// One clip heard in the stretch.
@@ -774,7 +768,7 @@ fn write_sound(samples: &[f32], path: &Path) -> Result<(), String> {
         .stdin(std::process::Stdio::piped())
         .spawn()
         .map_err(|error| format!("ffmpeg: {error}"))?;
-    let bytes: Vec<u8> = samples.iter().flat_map(|one| one.to_le_bytes()).collect();
+    let bytes = edit_engine::pcm::bytes(samples);
     let fed = child
         .stdin
         .take()

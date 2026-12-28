@@ -59,6 +59,7 @@ fn main() {
     for path in [
         "../edit-core/src/eval.rs",
         "src/mix.rs",
+        "src/pcm.rs",
         "src/tempo.rs",
         "src/render.rs",
         "src/export.rs",

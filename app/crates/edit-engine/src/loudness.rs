@@ -541,32 +541,13 @@ fn analyse_wav(mut input: impl Read) -> Result<Blocks, String> {
         ));
     }
     let mut analyser = Analyser::new(rate, channels);
-    let frame = 4 * channels;
-    let mut buffer = vec![0_u8; frame * 16384];
-    let mut held = 0;
-    let mut samples: Vec<f32> = Vec::with_capacity(buffer.len() / 4);
-    while let Some(space) = buffer.get_mut(held..) {
-        let read = match input.read(space) {
-            Ok(0) => break,
-            Ok(read) => read,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error.to_string()),
-        };
-        held += read;
-        let whole = held / frame * frame;
-        samples.clear();
-        samples.extend(
-            buffer
-                .get(..whole)
-                .unwrap_or_default()
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|bytes| f32::from_le_bytes(*bytes)),
-        );
-        analyser.push(&samples);
-        buffer.copy_within(whole..held, 0);
-        held -= whole;
+    let mut samples = vec![0.0; channels * 16384];
+    loop {
+        let n = crate::pcm::read(&mut input, &mut samples).map_err(|error| error.to_string())?;
+        analyser.push(samples.get(..n).unwrap_or_default());
+        if n < samples.len() {
+            break;
+        }
     }
     Ok(analyser.finish())
 }
@@ -584,12 +565,7 @@ fn read(file: &Path) -> Option<Blocks> {
     {
         return None;
     }
-    let values: Vec<f32> = body
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|bytes| f32::from_le_bytes(*bytes))
-        .collect();
+    let values = crate::pcm::samples(body);
     Some(Blocks {
         rate,
         energy: values.iter().step_by(2).copied().collect(),

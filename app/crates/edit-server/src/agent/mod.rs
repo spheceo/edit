@@ -58,7 +58,7 @@ use crate::files::now_ms;
 use crate::jobs::{self, Job, Resume, Resumers};
 use crate::opencode;
 use crate::App;
-use chat::{Attached, Chat, Entry, Queued, ToolSchema};
+use chat::{Chat, Entry, Queued, ToolSchema};
 use follow::{agent_event, ClaudeTurn};
 use models::{ModelChoice, TurnUse, Used};
 
@@ -1480,9 +1480,7 @@ async fn resume_pending(app: &Arc<App>, key: &str, pending: Pending, plan: bool)
             app,
             key,
             Turn {
-                text: prompt,
-                model: pending.model.clone(),
-                effort: pending.effort.clone(),
+                item:Queued{model:pending.model.clone(),effort:pending.effort.clone(),..Queued::new(prompt)},
                 generation: Some(generation),
                 replay: true,
                 ..Turn::default()
@@ -1513,75 +1511,68 @@ pub async fn may_write(app: &Arc<App>, project: &str) -> Result<(), String> {
 
 // ------------------------------------------------------------------------------------------- sending a turn
 
-/// One turn to send.
-#[derive(Clone, Debug, Default)]
-pub struct Turn {
-    pub text: String,
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    /// Edit's own next step of a turn (a retry, a resume): only while that turn's generation is the chat's.
+/// One message moves through admission, the saved queue and delivery. Its send
+/// id, attachments and model stay together even when a turn starts in between.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) enum Origin {
+    #[default]
+    Automatic,
+    Person,
+    Queue,
+}
+
+#[derive(Default)]
+pub(crate) struct Turn {
+    pub item: Queued,
+    pub origin: Origin,
+    /// Edit's own next step of a turn (a retry, a resume) belongs to that generation.
     pub generation: Option<u64>,
-    /// Its user entry is already in the chat.
+    /// The original user entry is already in the chat.
     pub replay: bool,
     /// What the agent reads after the message but the chat doesn't show.
     pub context: String,
-    pub attached: Vec<Attached>,
-    /// The person's message to the chat: queued (at the end, or first for one taken out of the queue) while a turn
-    /// runs or the project is paused.
-    pub queue: Option<(bool, Queued)>,
 }
 
-/// Sends a message, starting or resuming the chat's conversation.
-pub async fn send(
-    app: &Arc<App>,
-    key: &str,
-    text: &str,
-    model: Option<String>,
-    effort: Option<String>,
-    context: &str,
-    attached: Vec<Attached>,
-) -> Result<(), String> {
-    send_turn(
-        app,
-        key,
-        Turn {
-            text: text.to_owned(),
-            model,
-            effort,
-            context: context.to_owned(),
-            attached,
-            ..Turn::default()
-        },
-    )
-    .await
-    .map(|_| ())
+impl Turn {
+    pub(crate) fn automatic(text: impl Into<String>) -> Self {
+        Self {
+            item: Queued::new(text.into()),
+            ..Self::default()
+        }
+    }
+
+    // Inspect the running turn and insert under the same lock. Otherwise it
+    // can end, see an empty queue and leave this message stranded.
+    fn queue_if_busy(&mut self, state: &mut State, app: &App, key: &str) -> Option<Queued> {
+        if self.generation.is_some() || self.replay {
+            return None;
+        }
+        let paused = state.paused.contains(project_of(key));
+        let chat = chat_mut(state, app, key);
+        if !paused && (!chat.running || self.origin == Origin::Automatic) {
+            return None;
+        }
+        let item = std::mem::take(&mut self.item);
+        if self.origin == Origin::Queue {
+            chat.queue.insert(0, item.clone());
+        } else {
+            chat.queue.push(item.clone());
+        }
+        Some(item)
+    }
 }
 
-/// The person's message from the chat: sent now, or queued (and returned) while a turn runs. `here`: they sent it on
-/// this computer, so the files it names are theirs to open (typed.rs).
-#[allow(clippy::too_many_arguments)]
-pub async fn message(
+/// Send a first prompt or an automatic message, waiting behind a pause.
+pub async fn send(app: &Arc<App>, key: &str, text: &str) -> Result<(), String> {
+    send_turn(app, key, Turn::automatic(text)).await.map(|_| ())
+}
+
+pub(crate) async fn message(
     app: &Arc<App>,
     key: &str,
-    text: &str,
-    model: Option<String>,
-    effort: Option<String>,
-    context: &str,
-    attached: Vec<Attached>,
-    playhead: Option<f64>,
-    send_id: Option<String>,
+    item: Queued,
     here: bool,
 ) -> Result<Option<Queued>, String> {
-    let item = Queued {
-        id: new_id("queued"),
-        text: text.to_owned(),
-        at: now_ms(),
-        playhead,
-        attachments: (!attached.is_empty()).then(|| attached.clone()),
-        model: model.clone(),
-        effort: effort.clone(),
-        send_id,
-    };
     if here && key == project_of(key) {
         typed::note(app, key, &item).await;
     }
@@ -1589,40 +1580,17 @@ pub async fn message(
         app,
         key,
         Turn {
-            text: text.to_owned(),
-            model,
-            effort,
-            context: context.to_owned(),
-            attached,
-            queue: Some((false, item)),
+            item,
+            origin: Origin::Person,
             ..Turn::default()
         },
     )
     .await
 }
 
-/// Whether this send is the person's message to a chat whose turn is running (or whose project is paused).
-fn queueing(state: &mut State, app: &App, key: &str, turn: &Turn) -> bool {
-    turn.queue.is_some()
-        && turn.generation.is_none()
-        && !turn.replay
-        && (chat_mut(state, app, key).running || state.paused.contains(project_of(key)))
-}
-
-/// Into the chat's queue, saved and shown everywhere.
-fn enqueue(app: &Arc<App>, key: &str, front: bool, item: Queued) -> Queued {
-    {
-        let mut state = app.agent.state.lock();
-        let chat = chat_mut(&mut state, app, key);
-        if front {
-            chat.queue.insert(0, item.clone());
-        } else {
-            chat.queue.push(item.clone());
-        }
-    }
+fn queue_changed(app: &Arc<App>, key: &str) {
     save(app, key);
     emit_queue(app, key);
-    item
 }
 
 fn emit_queue(app: &App, key: &str) {
@@ -1647,17 +1615,17 @@ fn chat_lock(app: &App, key: &str) -> Arc<tokio::sync::Mutex<()>> {
 }
 
 /// Sends a turn (agent.ts `sendTurn`): queued while one runs, else started and followed in the background.
-pub async fn send_turn(app: &Arc<App>, key: &str, turn: Turn) -> Result<Option<Queued>, String> {
+pub(crate) async fn send_turn(
+    app: &Arc<App>,
+    key: &str,
+    mut turn: Turn,
+) -> Result<Option<Queued>, String> {
     crate::reject_if(app.store.get(project_of(key)).is_none(), "no such project")?;
     ensure_loaded(app, key).await;
-    {
-        let mut state = app.agent.state.lock();
-        if queueing(&mut state, app, key, &turn) {
-            drop(state);
-            if let Some((front, item)) = turn.queue {
-                return Ok(Some(enqueue(app, key, front, item)));
-            }
-        }
+    let queued = turn.queue_if_busy(&mut app.agent.state.lock(), app, key);
+    if queued.is_some() {
+        queue_changed(app, key);
+        return Ok(queued);
     }
     // A very short turn can end before its start is handled: one start of a chat at a time.
     let guard = chat_lock(app, key).lock_owned().await;
@@ -1671,38 +1639,17 @@ pub async fn send_turn(app: &Arc<App>, key: &str, turn: Turn) -> Result<Option<Q
         {
             return Ok(None);
         }
-        if chat.running {
-            if queueing(&mut state, app, key, &turn) {
-                drop(state);
-                drop(guard);
-                if let Some((front, item)) = turn.queue {
-                    return Ok(Some(enqueue(app, key, front, item)));
-                }
-            }
-            return Err("the agent is still working; stop it or wait".to_owned());
-        }
-        // Nothing starts on a paused project but its resume (which unpauses it first): what Edit sends by itself (the
-        // case's research once footage is in) waits in the queue with the person's own messages (#246).
-        if state.paused.contains(project_of(key)) {
+        if let Some(item) = turn.queue_if_busy(&mut state, app, key) {
             drop(state);
             drop(guard);
-            if turn.generation.is_some() || turn.replay {
-                return Ok(None);
-            }
-            let (front, item) = turn.queue.unwrap_or_else(|| {
-                let item = Queued {
-                    id: new_id("queued"),
-                    text: turn.text.clone(),
-                    at: now_ms(),
-                    playhead: None,
-                    attachments: (!turn.attached.is_empty()).then(|| turn.attached.clone()),
-                    model: turn.model.clone(),
-                    effort: turn.effort.clone(),
-                    send_id: None,
-                };
-                (false, item)
-            });
-            return Ok(Some(enqueue(app, key, front, item)));
+            queue_changed(app, key);
+            return Ok(Some(item));
+        }
+        if state.paused.contains(project_of(key)) {
+            return Ok(None);
+        }
+        if chat_mut(&mut state, app, key).running {
+            return Err("the agent is still working; stop it or wait".to_owned());
         }
         if turn.generation.is_none() {
             state.pending.retain(|(one, _)| one != key);
@@ -1715,8 +1662,8 @@ pub async fn send_turn(app: &Arc<App>, key: &str, turn: Turn) -> Result<Option<Q
             chat.halted = false;
             chat.retries = 0;
             // Edit picks the model: a caller naming one gets it, and Edit's own retries stay on it.
-            chat.model.clone_from(&turn.model);
-            chat.effort.clone_from(&turn.effort);
+            chat.model.clone_from(&turn.item.model);
+            chat.effort.clone_from(&turn.item.effort);
         }
         let chat = chat_mut(&mut state, app, key);
         chat.running = true;
@@ -1729,7 +1676,7 @@ pub async fn send_turn(app: &Arc<App>, key: &str, turn: Turn) -> Result<Option<Q
         }
         current
     };
-    if turn.generation.is_none() && !turn.replay && !turn.text.starts_with("(Edit, ") {
+    if turn.generation.is_none() && !turn.replay && !turn.item.text.starts_with("(Edit, ") {
         // Only the person's own message ends what their cancel said (#134).
         app.jobs.clear_person_cancels(project_of(key));
         wake::cancel(app, key);
@@ -1738,19 +1685,25 @@ pub async fn send_turn(app: &Arc<App>, key: &str, turn: Turn) -> Result<Option<Q
     watch(app);
     let model_shown = model_name(app, key);
     if key == project_of(key) && turn.generation.is_none() && !turn.replay {
-        app.mcp.review_guard.start(key, &turn.text);
+        app.mcp.review_guard.start(key, &turn.item.text);
     }
     // A retry after a restart may only carry the instruction to continue.
-    if turn.replay || turn.text.starts_with("(Edit,") || key != project_of(key) {
+    if turn.replay || turn.item.text.starts_with("(Edit,") || key != project_of(key) {
         let mut state = app.agent.state.lock();
         let project = project_of(key);
         app.mcp
             .review_guard
             .restore(project, &chat_mut(&mut state, app, project).entries);
     }
+    if turn.origin != Origin::Automatic {
+        // Only consume pending feedback when the message has a turn, at the
+        // playhead where the person sent it.
+        turn.context =
+            context::message_context(app, project_of(key), turn.item.playhead, true).await;
+    }
     // A saved replay may have the invisible context appended to its text.
     if turn.context.contains(crate::feedback::UNTRUSTED_OPEN)
-        || turn.text.contains(crate::feedback::UNTRUSTED_OPEN)
+        || turn.item.text.contains(crate::feedback::UNTRUSTED_OPEN)
     {
         app.mcp.review_guard.restrict(project_of(key));
     }
@@ -1762,15 +1715,12 @@ pub async fn send_turn(app: &Arc<App>, key: &str, turn: Turn) -> Result<Option<Q
             agent_event(key, "model", json!({ "model_name": model_shown })),
         ],
     );
-    let text = turn.text.clone();
-    let send_id = turn
-        .queue
-        .as_ref()
-        .and_then(|(_, item)| item.send_id.clone());
-    match start_turn(app, key, &turn, current, guard, send_id).await {
+    match start_turn(app, key, &turn, current, guard).await {
         Ok(()) => Ok(None),
         Err(said) => {
-            if claude::sign_in_problem(&said) && wait_for_login(app, key, current, &text, false) {
+            if claude::sign_in_problem(&said)
+                && wait_for_login(app, key, current, &turn.item.text, false)
+            {
                 return Ok(None);
             }
             let still = {
@@ -1821,28 +1771,29 @@ async fn start_turn(
     turn: &Turn,
     generation: u64,
     guard: tokio::sync::OwnedMutexGuard<()>,
-    send_id: Option<String>,
 ) -> Result<(), String> {
+    if !still_on(app, key, generation) {
+        return Err("Stopped.".into());
+    }
     let project = project_of(key).to_owned();
     let live = app.store.get(&project).ok_or("no such project")?;
     // The attached pictures as pictures, the rest named.
-    let given = pictures::attached(app, &live.project, &turn.attached).await;
+    let attached = turn.item.attachments.as_deref().unwrap_or_default();
+    let given = pictures::attached(app, &live.project, attached).await;
     let shown: Vec<String> = given.iter().map(|one| one.media.clone()).collect();
-    let about = chat::attached_text(&turn.attached, &shown);
+    let about = chat::attached_text(attached, &shown);
     let context = format!("{}{about}", turn.context);
     if !turn.replay {
-        let mut entry = Entry::new(new_id("user"), "user", turn.text.clone());
-        if !turn.attached.is_empty() {
-            entry.attachments = Some(turn.attached.clone());
-        }
-        entry.send_id = send_id;
-        if turn.text.starts_with(EDIT_EVENT) {
+        let mut entry = Entry::new(new_id("user"), "user", turn.item.text.clone());
+        entry.attachments.clone_from(&turn.item.attachments);
+        entry.send_id.clone_from(&turn.item.send_id);
+        if turn.item.text.starts_with(EDIT_EVENT) {
             entry.by = Some("edit".to_owned());
         }
-        if let Some((_, item)) = &turn.queue {
+        if turn.origin != Origin::Automatic {
             app.agent
                 .typed
-                .landed(&app.agent.disk, key, &item.id, &entry.id);
+                .landed(&app.agent.disk, key, &turn.item.id, &entry.id);
         }
         upsert(app, key, entry);
     }
@@ -1854,6 +1805,7 @@ async fn start_turn(
             return Err("Stopped.".into());
         }
         let model = turn
+            .item
             .model
             .clone()
             .or_else(|| chat.model.clone())
@@ -1870,13 +1822,13 @@ async fn start_turn(
             chat.thread = None;
             chat.provider = Some(provider.into());
         }
-        if switched || turn.model.is_some() {
-            chat.model.clone_from(&turn.model);
+        if switched || turn.item.model.is_some() {
+            chat.model.clone_from(&turn.item.model);
         }
         if provider == "codex" {
             chat.effort = Some(codex::EFFORT.into());
-        } else if switched || turn.effort.is_some() {
-            chat.effort.clone_from(&turn.effort);
+        } else if switched || turn.item.effort.is_some() {
+            chat.effort.clone_from(&turn.item.effort);
         }
         (model, provider)
     };
@@ -1909,7 +1861,7 @@ async fn start_turn(
                     app,
                     key,
                     generation,
-                    &format!("{}{context}", turn.text),
+                    &format!("{}{context}", turn.item.text),
                     false,
                     None,
                 )
@@ -2043,7 +1995,15 @@ async fn start_turn(
             "{key}: told the resumed session what changed in the tools"
         );
     }
-    let text = turn_prompt(app, key, &turn.text, &context, &updated, resumed, &entries);
+    let text = turn_prompt(
+        app,
+        key,
+        &turn.item.text,
+        &context,
+        &updated,
+        resumed,
+        &entries,
+    );
     let run = Follow {
         key: key.to_owned(),
         generation,
@@ -2762,9 +2722,8 @@ fn turn_ended(app: &Arc<App>, key: &str, error: Option<String>) {
                         &app,
                         &key,
                         Turn {
-                            text,
                             generation: Some(generation),
-                            ..Turn::default()
+                            ..Turn::automatic(text)
                         },
                     )
                     .await
@@ -2796,8 +2755,7 @@ fn turn_ended(app: &Arc<App>, key: &str, error: Option<String>) {
                 let mut state = app.agent.state.lock();
                 chat_mut(&mut state, app, key).queue = waiting;
             }
-            save(app, key);
-            emit_queue(app, key);
+            queue_changed(app, key);
             if error.is_none() && !halted {
                 send_queued(app, key);
             }
@@ -2978,8 +2936,7 @@ fn unqueue(app: &Arc<App>, key: &str, id: &str) -> Option<Queued> {
         let at = chat.queue.iter().position(|one| one.id == id)?;
         chat.queue.remove(at)
     };
-    save(app, key);
-    emit_queue(app, key);
+    queue_changed(app, key);
     Some(item)
 }
 
@@ -2997,8 +2954,7 @@ fn send_queued(app: &Arc<App>, key: &str) -> bool {
         next
     };
     let Some(next) = next else { return false };
-    save(app, key);
-    emit_queue(app, key);
+    queue_changed(app, key);
     let (app, key) = (Arc::clone(app), key.to_owned());
     tokio::spawn(async move {
         if let Err(error) = send_queued_now(&app, &key, next).await {
@@ -3012,18 +2968,13 @@ fn send_queued(app: &Arc<App>, key: &str) -> bool {
 /// A message out of the queue, sent as a new turn: what's at its playhead read now. Back first in line when a turn
 /// started meanwhile or it never reached the chat.
 async fn send_queued_now(app: &Arc<App>, key: &str, item: Queued) -> Result<(), String> {
-    let context = context::message_context(app, project_of(key), item.playhead, true).await;
     let since = now_ms();
     let sent = send_turn(
         app,
         key,
         Turn {
-            text: item.text.clone(),
-            model: item.model.clone(),
-            effort: item.effort.clone(),
-            context,
-            attached: item.attachments.clone().unwrap_or_default(),
-            queue: Some((true, item.clone())),
+            item: item.clone(),
+            origin: Origin::Queue,
             ..Turn::default()
         },
     )
@@ -3044,8 +2995,7 @@ async fn send_queued_now(app: &Arc<App>, key: &str, item: Queued) -> Result<(), 
             }
         };
         if put_back {
-            save(app, key);
-            emit_queue(app, key);
+            queue_changed(app, key);
         }
         return Err(error);
     }
@@ -3263,9 +3213,8 @@ async fn carry_on_chat(app: &Arc<App>, key: &str) -> Result<(), String> {
         app,
         key,
         Turn {
-            text: format!("(Edit, automatically) You were paused while working on this request: {last}\nCarry on from where you stopped. Read get_edit_context first and do not repeat completed work."),
             replay: true,
-            ..Turn::default()
+            ..Turn::automatic(format!("(Edit, automatically) You were paused while working on this request: {last}\nCarry on from where you stopped. Read get_edit_context first and do not repeat completed work."))
         },
     )
     .await
@@ -3537,7 +3486,7 @@ async fn resume_turn(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
     };
     let app = Arc::clone(app);
     tokio::spawn(async move {
-        if let Err(error) = send(&app, &key, &words, None, None, "", Vec::new()).await {
+        if let Err(error) = send(&app, &key, &words).await {
             diag::warn!("agent", "carrying on the turn in {key}: {error}");
         }
     });

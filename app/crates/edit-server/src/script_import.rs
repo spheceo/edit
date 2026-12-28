@@ -2174,7 +2174,7 @@ async fn follow_on(
         .get(id)
         .is_some_and(|live| crate::addons::has(&live.project, "case-research"));
     if !recut && case.is_none() && !researched && wants {
-        match crate::agent::send(app, id, RESEARCH, None, None, "", Vec::new()).await {
+        match crate::agent::send(app, id, RESEARCH).await {
             Ok(()) => after_line(
                 app,
                 id,

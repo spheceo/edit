@@ -159,7 +159,7 @@ pub async fn send_ready(app: &Arc<App>) {
         };
         let sent = async {
             super::may_write(app, &project).await?;
-            super::send(app, &project, &text, None, None, "", Vec::new()).await
+            super::send(app, &project, &text).await
         }
         .await;
         drop(slot);

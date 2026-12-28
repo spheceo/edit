@@ -652,12 +652,14 @@ async fn a_message_sent_while_a_turn_runs_is_queued_once_then_sent() {
     live.say(&id, "[slow 1.5] first").await;
     live.until_chat(&id, "the turn to run", running).await;
 
-    let body = json!({ "text": "second", "send_id": "page-1" });
+    let body = json!({ "text": "second", "send_id": "page-1", "playhead": "42.5" });
     let queued = live
         .post(&format!("/api/projects/{id}/agent"), body.clone())
         .await;
     assert_eq!(queued["ok"], true);
     assert_eq!(queued["queued"]["text"], "second");
+    assert_eq!(queued["queued"]["playhead"], 42.5);
+    assert_eq!(queued["queued"]["send_id"], "page-1");
     let qid = queued["queued"]["id"].as_str().unwrap().to_owned();
     // Sent again (its answer lost): the first one's answer, not a second message.
     let again = live.post(&format!("/api/projects/{id}/agent"), body).await;
@@ -955,17 +957,9 @@ async fn nothing_starts_on_a_paused_project_until_its_resumed() {
         json!({ "text": "Start the editing workflow." }),
     )
     .await;
-    edit_server::agent::send(
-        &live.app,
-        &id,
-        "(Edit, automatically) Research the case.",
-        None,
-        None,
-        "",
-        Vec::new(),
-    )
-    .await
-    .unwrap();
+    edit_server::agent::send(&live.app, &id, "(Edit, automatically) Research the case.")
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert!(live.prompts().is_empty(), "{:?}", live.prompts());
     assert!(!live.app.agent.running(&id));

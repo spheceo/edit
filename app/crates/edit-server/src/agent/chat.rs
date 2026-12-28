@@ -222,6 +222,17 @@ pub struct Queued {
     pub send_id: Option<String>,
 }
 
+impl Queued {
+    pub(crate) fn new(text: String) -> Self {
+        Self {
+            id: super::new_id("queued"),
+            at: crate::files::now_ms(),
+            text,
+            ..Self::default()
+        }
+    }
+}
+
 /// A saved chat's queue: what can't be read is left out (it never refuses the chat).
 fn read_queue(value: Option<&Value>) -> Vec<Queued> {
     let Some(list) = value.and_then(Value::as_array) else {

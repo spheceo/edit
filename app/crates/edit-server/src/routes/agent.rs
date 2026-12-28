@@ -28,7 +28,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Map, Value};
 
-use crate::agent::{self, chat, context, models::ModelChoice, pictures, slots};
+use crate::agent::{self, chat, models::ModelChoice, pictures, slots};
 use crate::http::body::Body;
 use crate::http::error::{bad, failed, not_found, ApiError, ApiResult};
 use crate::http::host::query_param;
@@ -293,26 +293,17 @@ async fn take_message(
         .playhead
         .and_then(|frame| frame.trim().parse::<f64>().ok())
         .filter(|frame| frame.is_finite());
-    // One that will queue (a turn running) reads its context when it goes, not now.
-    let read = if app.agent.running(id) {
-        String::new()
-    } else {
-        context::message_context(app, id, playhead, true).await
-    };
-    let queued = agent::message(
-        app,
-        id,
-        &given.said,
-        given.model,
-        given.effort,
-        &read,
-        attached,
+    let item = chat::Queued {
+        model: given.model,
+        effort: given.effort,
         playhead,
         send_id,
-        given.here,
-    )
-    .await
-    .map_err(failed)?;
+        attachments: (!attached.is_empty()).then_some(attached),
+        ..chat::Queued::new(given.said)
+    };
+    let queued = agent::message(app, id, item, given.here)
+        .await
+        .map_err(failed)?;
     Ok(taken_json(queued.map(|queued| {
         serde_json::to_value(queued).unwrap_or(Value::Null)
     })))

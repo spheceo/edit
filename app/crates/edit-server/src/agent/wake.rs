@@ -228,9 +228,8 @@ fn watch(app: &Arc<App>, project: &str) {
                 wake.was
             );
             let turn = Turn {
-                text,
                 generation,
-                ..Turn::default()
+                ..Turn::automatic(text)
             };
             if let Err(error) = send_turn(&app, &project, turn).await {
                 diag::warn!("agent", "going on in {project}: {error}");

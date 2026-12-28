@@ -318,10 +318,9 @@ pub fn launch(app: &Arc<App>, id: &str, before: Live) -> bool {
             &app,
             &id,
             agent::Turn {
-                text: agent::EDIT_EVENT.into(),
                 context,
                 generation: Some(generation),
-                ..Default::default()
+                ..agent::Turn::automatic(agent::EDIT_EVENT)
             },
         )
         .await

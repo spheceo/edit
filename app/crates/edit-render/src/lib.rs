@@ -341,92 +341,91 @@ fn fullscreen_source(body: &str) -> String {
     format!("{}\n{}", include_str!("shaders/fullscreen.wgsl"), body)
 }
 
+/// Bindings in a shader's group zero are numbered in declaration order,
+/// starting at zero. Use that same order for layouts and resources.
+fn numbered<T, U, const N: usize>(items: [T; N], mut bind: impl FnMut(u32, T) -> U) -> [U; N] {
+    let mut slot = 0;
+    items.map(|value| {
+        let entry = bind(slot, value);
+        slot += 1;
+        entry
+    })
+}
+
+fn group_layout<const N: usize>(
+    device: &wgpu::Device,
+    label: &str,
+    bindings: [(wgpu::ShaderStages, wgpu::BindingType); N],
+) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
+    let entries = numbered(bindings, |binding, (visibility, ty)| {
+        wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty,
+            count: None,
+        }
+    });
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &entries,
+    });
+    let pipeline = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
+    });
+    (layout, pipeline)
+}
+
+fn bind_group<const N: usize>(
+    device: &wgpu::Device,
+    label: Option<&str>,
+    layout: &wgpu::BindGroupLayout,
+    resources: [wgpu::BindingResource<'_>; N],
+) -> wgpu::BindGroup {
+    let entries = numbered(resources, |binding, resource| wgpu::BindGroupEntry {
+        binding,
+        resource,
+    });
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label,
+        layout,
+        entries: &entries,
+    })
+}
+
+fn texture_2d(filterable: bool) -> wgpu::BindingType {
+    wgpu::BindingType::Texture {
+        sample_type: wgpu::TextureSampleType::Float { filterable },
+        view_dimension: wgpu::TextureViewDimension::D2,
+        multisampled: false,
+    }
+}
+
 impl Renderer {
     pub fn new(device: wgpu::Device, queue: wgpu::Queue, width: u32, height: u32) -> Self {
-        let layer_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("edit layer"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("edit"),
-            bind_group_layouts: &[Some(&layer_layout)],
-            immediate_size: 0,
-        });
-        // The layer layout plus a second texture: the sharp picture a blur is laid over.
-        let region_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("edit region blur"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let region_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("edit region blur"),
-                bind_group_layouts: &[Some(&region_layout)],
-                immediate_size: 0,
-            });
+        use wgpu::ShaderStages as Stage;
+        let uniform = wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: true,
+            min_binding_size: None,
+        };
+        let picture = (Stage::FRAGMENT, texture_2d(true));
+        let sampler = (
+            Stage::FRAGMENT,
+            wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        );
+        let (layer_layout, pipeline_layout) = group_layout(
+            &device,
+            "edit layer",
+            [(Stage::VERTEX_FRAGMENT, uniform), picture, sampler],
+        );
+        // Region blur samples a second texture: the sharp picture under the blur.
+        let (region_layout, region_pipeline_layout) = group_layout(
+            &device,
+            "edit region blur",
+            [(Stage::FRAGMENT, uniform), picture, sampler, picture],
+        );
         let shader = |label: &str, source: String| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
@@ -451,97 +450,62 @@ impl Renderer {
             fullscreen_source(include_str!("shaders/present.wgsl")),
         );
 
-        let premultiplied_over = wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            },
+        let layer = |label, color| {
+            make_pipeline(
+                &device,
+                &pipeline_layout,
+                &layer_shader,
+                ACCUM_FORMAT,
+                Some(wgpu::BlendState {
+                    color,
+                    alpha: wgpu::BlendComponent::OVER,
+                }),
+                label,
+            )
         };
-        let over_pipeline = make_pipeline(
-            &device,
-            &pipeline_layout,
-            &layer_shader,
-            ACCUM_FORMAT,
-            Some(premultiplied_over),
-            "edit over",
-        );
-        let multiply_pipeline = make_pipeline(
-            &device,
-            &pipeline_layout,
-            &layer_shader,
-            ACCUM_FORMAT,
-            Some(wgpu::BlendState {
-                color: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::Dst,
-                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                    operation: wgpu::BlendOperation::Add,
-                },
-                alpha: premultiplied_over.alpha,
-            }),
+        let over_pipeline = layer("edit over", wgpu::BlendComponent::OVER);
+        let multiply_pipeline = layer(
             "edit multiply",
+            wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Dst,
+                ..wgpu::BlendComponent::OVER
+            },
         );
-        let screen_pipeline = make_pipeline(
-            &device,
-            &pipeline_layout,
-            &layer_shader,
-            ACCUM_FORMAT,
-            Some(wgpu::BlendState {
-                color: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::One,
-                    dst_factor: wgpu::BlendFactor::OneMinusSrc,
-                    operation: wgpu::BlendOperation::Add,
-                },
-                alpha: premultiplied_over.alpha,
-            }),
+        let screen_pipeline = layer(
             "edit screen",
+            wgpu::BlendComponent {
+                dst_factor: wgpu::BlendFactor::OneMinusSrc,
+                ..wgpu::BlendComponent::OVER
+            },
         );
-        let adjust_pipeline = make_pipeline(
-            &device,
+        let effect = |label, layout, shader, format| {
+            make_pipeline(&device, layout, shader, format, None, label)
+        };
+        let adjust_pipeline = effect(
+            "edit adjust",
             &pipeline_layout,
             &adjust_shader,
             ACCUM_FORMAT,
-            None,
-            "edit adjust",
         );
-        let blur_pipeline = make_pipeline(
-            &device,
-            &pipeline_layout,
-            &blur_shader,
-            SOURCE_FORMAT,
-            None,
-            "edit blur",
-        );
-        let blur_accum_pipeline = make_pipeline(
-            &device,
-            &pipeline_layout,
-            &blur_shader,
-            ACCUM_FORMAT,
-            None,
+        let blur_pipeline = effect("edit blur", &pipeline_layout, &blur_shader, SOURCE_FORMAT);
+        let blur_accum_pipeline = effect(
             "edit blur accum",
+            &pipeline_layout,
+            &blur_shader,
+            ACCUM_FORMAT,
         );
-        let region_blur_pipeline = make_pipeline(
-            &device,
+        let region_blur_pipeline = effect(
+            "edit region blur",
             &region_pipeline_layout,
             &region_blur_shader,
             ACCUM_FORMAT,
-            None,
-            "edit region blur",
         );
-        let region_blur_source_pipeline = make_pipeline(
-            &device,
+        let region_blur_source_pipeline = effect(
+            "edit region blur source",
             &region_pipeline_layout,
             &region_blur_shader,
             SOURCE_FORMAT,
-            None,
-            "edit region blur source",
         );
-
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("edit uniforms"),
             size: UNIFORM_SLOT * UNIFORM_SLOTS,
@@ -1904,42 +1868,26 @@ impl Renderer {
         let (picture, width, height) = self.picture();
         let picture = picture.clone();
         let yuv420 = self.yuv420.get_or_insert_with(|| {
-            let module = self
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("edit yuv420"),
-                    source: wgpu::ShaderSource::Wgsl(include_str!("shaders/yuv420.wgsl").into()),
-                });
-            let pipeline = self
-                .device
-                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("edit yuv420"),
-                    layout: None,
-                    module: &module,
-                    entry_point: Some("main"),
-                    compilation_options: Default::default(),
-                    cache: None,
-                });
+            let pipeline = frame::compute_pipeline(
+                &self.device,
+                "edit yuv420",
+                include_str!("shaders/yuv420.wgsl"),
+            );
             let planes = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("edit yuv420 planes"),
                 size: bytes,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
-            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("edit yuv420"),
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&picture),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: planes.as_entire_binding(),
-                    },
+            let group = bind_group(
+                &self.device,
+                Some("edit yuv420"),
+                &pipeline.get_bind_group_layout(0),
+                [
+                    wgpu::BindingResource::TextureView(&picture),
+                    planes.as_entire_binding(),
                 ],
-            });
+            );
             Yuv420 {
                 pipeline,
                 group,
@@ -2653,32 +2601,17 @@ impl Renderer {
             mosaic: blur.mosaic.max(0.0),
         };
         let offset = pass.push(self, &down);
-        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &self.region_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &self.uniforms,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(UNIFORM_SLOT),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(scratch_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(sharp),
-                },
+        let group = bind_group(
+            &self.device,
+            None,
+            &self.region_layout,
+            [
+                self.uniform_binding(),
+                wgpu::BindingResource::TextureView(scratch_view),
+                wgpu::BindingResource::Sampler(&self.sampler),
+                wgpu::BindingResource::TextureView(sharp),
             ],
-        });
+        );
         draw(
             &mut pass.encoder,
             second_pipeline,
@@ -2733,31 +2666,26 @@ impl Renderer {
         group
     }
 
-    fn make_bind(&self, view: &wgpu::TextureView) -> wgpu::BindGroup {
-        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &self.layer_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &self.uniforms,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(UNIFORM_SLOT),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
+    fn uniform_binding(&self) -> wgpu::BindingResource<'_> {
+        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: &self.uniforms,
+            offset: 0,
+            size: wgpu::BufferSize::new(UNIFORM_SLOT),
         })
     }
 
+    fn make_bind(&self, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        bind_group(
+            &self.device,
+            None,
+            &self.layer_layout,
+            [
+                self.uniform_binding(),
+                wgpu::BindingResource::TextureView(view),
+                wgpu::BindingResource::Sampler(&self.sampler),
+            ],
+        )
+    }
     fn present_pipeline(&mut self, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
         if let Some(pipeline) = self.present_pipelines.get(&format) {
             return pipeline.clone();

@@ -1546,3 +1546,46 @@ fn a_waveform_switches_between_glowing_bars_and_a_soft_line() {
     assert!(bars == render(WaveformKind::Bars, true));
     assert!(line == render(WaveformKind::Line, false));
 }
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn switching_export_fills_keeps_the_picture_and_replaces_the_border() {
+    use edit_render::frame::{Fill, Framing};
+    let Some(mut renderer) = renderer(160, 90) else {
+        return;
+    };
+    let scene = Scene {
+        width: 160,
+        height: 90,
+        layers: vec![Layer::Solid {
+            color: Rgba([0.9, 0.2, 0.1, 1.0]),
+            opacity: 1.0,
+            gradient: None,
+        }],
+    };
+    for fill in [
+        Fill::Stretch,
+        Fill::Black,
+        Fill::Crop,
+        Fill::Blur,
+        Fill::Black,
+    ] {
+        renderer.set_framing(Some(Framing {
+            width: 90,
+            height: 160,
+            fill,
+        }));
+        renderer.render(&scene);
+        let pixels = renderer.read_output().unwrap();
+        assert_eq!(pixels.len(), 90 * 160 * 4);
+        let center = (80 * 90 + 45) * 4;
+        assert!(pixels[center] > 180, "{fill:?}");
+        assert_eq!(pixels[0] < 5, fill == Fill::Black, "{fill:?}");
+        assert_eq!(pixels[3], 255, "{fill:?}");
+    }
+    renderer.set_framing(None);
+    renderer.render(&scene);
+    let pixels = renderer.read_output().unwrap();
+    assert_eq!(renderer.picture_size(), (160, 90));
+    assert!(pixels[0] > 180);
+}

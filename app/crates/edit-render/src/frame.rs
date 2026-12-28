@@ -99,12 +99,52 @@ fn gblur(sigma: f64) -> (f32, f32, f64) {
     (nu as f32, (1.0 / (1.0 - nu)) as f32, nu / lambda)
 }
 
-enum Pass {
-    Compute {
+pub(super) fn compute_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    source: &str,
+) -> wgpu::ComputePipeline {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(label),
+        layout: None,
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    })
+}
+
+struct Pass {
+    pipeline: wgpu::ComputePipeline,
+    group: wgpu::BindGroup,
+    groups: (u32, u32),
+}
+
+impl Pass {
+    /// The resample, pack and clear kernels all cover one pixel per invocation.
+    fn pixels<const N: usize>(
+        device: &wgpu::Device,
+        label: &str,
         pipeline: wgpu::ComputePipeline,
-        group: wgpu::BindGroup,
-        groups: (u32, u32),
-    },
+        resources: [wgpu::BindingResource<'_>; N],
+        size: (u32, u32),
+    ) -> Self {
+        let group = super::bind_group(
+            device,
+            Some(label),
+            &pipeline.get_bind_group_layout(0),
+            resources,
+        );
+        Self {
+            pipeline,
+            group,
+            groups: (size.0.div_ceil(8), size.1.div_ceil(8)),
+        }
+    }
 }
 
 pub(crate) struct Framer {
@@ -203,30 +243,17 @@ impl Build<'_> {
             _tail: [0; 2],
             shift: if last { self.shift } else { [0.0; 4] },
         });
-        let pipeline = self.resample.clone();
-        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("edit resample"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(src),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(dst),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: params.as_entire_binding(),
-                },
+        self.passes.push(Pass::pixels(
+            self.device,
+            "edit resample",
+            self.resample.clone(),
+            [
+                wgpu::BindingResource::TextureView(src),
+                wgpu::BindingResource::TextureView(dst),
+                params.as_entire_binding(),
             ],
-        });
-        self.passes.push(Pass::Compute {
-            pipeline,
-            group,
-            groups: (count.0.div_ceil(8), count.1.div_ceil(8)),
-        });
+            count,
+        ));
     }
 
     /// A resize of `src` (`source` px) to `size`, cropped from `crop` to
@@ -287,18 +314,11 @@ impl Framer {
         size: (u32, u32),
         framing: Framing,
     ) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("edit resample"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/resample.wgsl").into()),
-        });
-        let resample = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("edit resample"),
-            layout: None,
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let resample = compute_pipeline(
+            device,
+            "edit resample",
+            include_str!("shaders/resample.wgsl"),
+        );
         let output = (framing.width, framing.height);
         let texture = storage_texture(device, "edit framed", output, HALF);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -427,15 +447,11 @@ fn run(device: &wgpu::Device, queue: &wgpu::Queue, passes: &[Pass]) {
             label: Some("edit framing"),
             timestamp_writes: None,
         });
+
         for step in passes {
-            let Pass::Compute {
-                pipeline,
-                group,
-                groups,
-            } = step;
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups(groups.0.max(1), groups.1.max(1), 1);
+            pass.set_pipeline(&step.pipeline);
+            pass.set_bind_group(0, &step.group, &[]);
+            pass.dispatch_workgroups(step.groups.0.max(1), step.groups.1.max(1), 1);
         }
     }
     queue.submit([encoder.finish()]);
@@ -448,56 +464,31 @@ fn blur(build: &mut Build, back: &wgpu::TextureView, out: &wgpu::TextureView, si
         label: Some("edit fill blur"),
         source: wgpu::ShaderSource::Wgsl(include_str!("shaders/fill_blur.wgsl").into()),
     });
-    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("edit fill blur"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::StorageTexture {
-                    access: wgpu::StorageTextureAccess::WriteOnly,
-                    format: HALF,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                },
-                count: None,
-            },
+
+    use wgpu::ShaderStages as Stage;
+    let buffer = |ty| wgpu::BindingType::Buffer {
+        ty,
+        has_dynamic_offset: false,
+        min_binding_size: None,
+    };
+    let output = wgpu::BindingType::StorageTexture {
+        access: wgpu::StorageTextureAccess::WriteOnly,
+        format: HALF,
+        view_dimension: wgpu::TextureViewDimension::D2,
+    };
+    let (layout, pipeline_layout) = super::group_layout(
+        device,
+        "edit fill blur",
+        [
+            (Stage::COMPUTE, super::texture_2d(false)),
+            (
+                Stage::COMPUTE,
+                buffer(wgpu::BufferBindingType::Storage { read_only: false }),
+            ),
+            (Stage::COMPUTE, buffer(wgpu::BufferBindingType::Uniform)),
+            (Stage::COMPUTE, output),
         ],
-    });
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("edit fill blur"),
-        bind_group_layouts: &[Some(&layout)],
-        immediate_size: 0,
-    });
+    );
     let step = BLUR_STEP;
     let full = size;
     let size = (size.0.div_ceil(step), size.1.div_ceil(step));
@@ -525,28 +516,17 @@ fn blur(build: &mut Build, back: &wgpu::TextureView, out: &wgpu::TextureView, si
         usage: wgpu::BufferUsages::STORAGE,
         mapped_at_creation: false,
     });
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("edit fill blur"),
-        layout: &layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(back),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: lines.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: params.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::TextureView(out),
-            },
+    let group = super::bind_group(
+        device,
+        Some("edit fill blur"),
+        &layout,
+        [
+            wgpu::BindingResource::TextureView(back),
+            lines.as_entire_binding(),
+            params.as_entire_binding(),
+            wgpu::BindingResource::TextureView(out),
         ],
-    });
+    );
     for (entry, groups) in [
         ("load", (size.0.div_ceil(8), size.1.div_ceil(8))),
         ("rows", (size.1.div_ceil(64), 1)),
@@ -561,7 +541,7 @@ fn blur(build: &mut Build, back: &wgpu::TextureView, out: &wgpu::TextureView, si
             compilation_options: Default::default(),
             cache: None,
         });
-        build.passes.push(Pass::Compute {
+        build.passes.push(Pass {
             pipeline,
             group: group.clone(),
             groups,
@@ -573,41 +553,26 @@ fn blur(build: &mut Build, back: &wgpu::TextureView, out: &wgpu::TextureView, si
 /// Black over all of `out` (a Black fill's border).
 fn clear(build: &mut Build, out: &wgpu::TextureView, size: (u32, u32)) {
     let device = build.device;
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("edit framing clear"),
-        source: wgpu::ShaderSource::Wgsl(
-            "@group(0) @binding(0) var out: texture_storage_2d<rgba16float, write>;
+    let label = "edit framing clear";
+    let pipeline = compute_pipeline(
+        device,
+        label,
+        "@group(0) @binding(0) var out: texture_storage_2d<rgba16float, write>;
              @compute @workgroup_size(8, 8)
              fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                  let size = textureDimensions(out);
                  if (id.x < size.x && id.y < size.y) {
                      textureStore(out, vec2<u32>(id.xy), vec4<f32>(0.0, 0.0, 0.0, 1.0));
                  }
-             }"
-            .into(),
-        ),
-    });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("edit framing clear"),
-        layout: None,
-        module: &module,
-        entry_point: Some("main"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("edit framing clear"),
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::TextureView(out),
-        }],
-    });
-    build.passes.push(Pass::Compute {
+             }",
+    );
+    build.passes.push(Pass::pixels(
+        device,
+        label,
         pipeline,
-        group,
-        groups: (size.0.div_ceil(8), size.1.div_ceil(8)),
-    });
+        [wgpu::BindingResource::TextureView(out)],
+        size,
+    ));
 }
 
 /// A pass copying `from` into `to` (RGBA8), pixel for pixel.
@@ -617,10 +582,11 @@ fn copy_pass(
     to: &wgpu::TextureView,
     size: (u32, u32),
 ) -> Pass {
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("edit framing pack"),
-        source: wgpu::ShaderSource::Wgsl(
-            "@group(0) @binding(0) var picture: texture_2d<f32>;
+    let label = "edit framing pack";
+    let pipeline = compute_pipeline(
+        device,
+        label,
+        "@group(0) @binding(0) var picture: texture_2d<f32>;
              @group(0) @binding(1) var to: texture_storage_2d<rgba8unorm, write>;
              @compute @workgroup_size(8, 8)
              fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -628,37 +594,18 @@ fn copy_pass(
                  if (id.x < size.x && id.y < size.y) {
                      textureStore(to, vec2<u32>(id.xy), textureLoad(picture, vec2<u32>(id.xy), 0));
                  }
-             }"
-            .into(),
-        ),
-    });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("edit framing pack"),
-        layout: None,
-        module: &module,
-        entry_point: Some("main"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("edit framing pack"),
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(from),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(to),
-            },
-        ],
-    });
-    Pass::Compute {
+             }",
+    );
+    Pass::pixels(
+        device,
+        label,
         pipeline,
-        group,
-        groups: (size.0.div_ceil(8), size.1.div_ceil(8)),
-    }
+        [
+            wgpu::BindingResource::TextureView(from),
+            wgpu::BindingResource::TextureView(to),
+        ],
+        size,
+    )
 }
 
 #[cfg(test)]

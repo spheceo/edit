@@ -759,9 +759,15 @@ mod tests {
             driver_load(&program, dir.path(), limit),
             Some(Ok("75\n".into()))
         );
+        // A fork in a concurrent test can still have the successful probe's lock.
+        // Give the timeout its own lock so it always reaches the slow child.
         install("#!/bin/sh\nexec sleep 5\n");
         assert_eq!(
-            driver_load(&program, dir.path(), Duration::from_millis(75)),
+            driver_load(
+                &program,
+                &dir.path().join("slow"),
+                Duration::from_millis(75)
+            ),
             Some(Err("nvidia-smi did not answer in time"))
         );
     }

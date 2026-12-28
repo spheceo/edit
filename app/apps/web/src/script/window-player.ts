@@ -27,7 +27,7 @@ import { auditionProject, cutProject, frameAt, msAt, type Cut, type CutSource } 
 import { note, recordTiming, tell } from "../lib/diagnostics";
 import { heardRun, nativePreview, playLine, type NativeRun, type NativeWhere } from "../lib/nativePreview";
 import { isCutIn } from "./clips";
-import { clipStarts, editedAtSource, editedPosition, sameCut, type Item, type Player, type Playhead } from "./playback";
+import { cutClock, editedAtSource, editedPosition, sameCut, type Item, type Player, type Playhead } from "./playback";
 
 /** A frame at rest slower than this shows the wait. */
 const SLOW_MS = 150;
@@ -52,7 +52,7 @@ export class WindowPlayer implements Player {
   buffering = false;
 
   private clips: Item[];
-  private starts: number[];
+  private clock: ReturnType<typeof cutClock>;
   private src = "";
   private rate = 1;
   private running = false;
@@ -107,11 +107,11 @@ export class WindowPlayer implements Player {
     private lost: (why: string) => void,
   ) {
     this.clips = clips;
-    this.starts = clipStarts(clips);
+    this.clock = cutClock(clips);
   }
 
   get duration() {
-    return this.starts[this.starts.length - 1]!;
+    return this.clock.starts[this.clock.starts.length - 1]!;
   }
 
   get playing() {
@@ -120,7 +120,7 @@ export class WindowPlayer implements Player {
 
   get current() {
     if (this.auditioning) return null;
-    return editedPosition(this.clips, this.offset)?.clip ?? null;
+    return editedPosition(this.clips, this.offset, this.clock)?.clip ?? null;
   }
 
   onStatus = this.status.subscribe;
@@ -443,7 +443,7 @@ export class WindowPlayer implements Player {
 
   private report() {
     if (this.auditioning) this.playhead.set(this.offset, this.offsetSource, this.running, true);
-    else this.playhead.set(this.offset, editedPosition(this.clips, this.offset)?.sourceMs ?? 0, this.running, false);
+    else this.playhead.set(this.offset, editedPosition(this.clips, this.offset, this.clock)?.sourceMs ?? 0, this.running, false);
   }
 
   /** Played to the end: the cut rests on its end; an audition's end goes back to the cut (the next Space plays it). */
@@ -467,7 +467,7 @@ export class WindowPlayer implements Player {
       return;
     }
     this.clips = clips;
-    this.starts = clipStarts(clips);
+    this.clock = cutClock(clips);
     this.offset = Math.min(this.offset, this.duration);
     this.epoch++;
     this.cutEdit = null;

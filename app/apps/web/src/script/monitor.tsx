@@ -1,6 +1,6 @@
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { isCutIn } from "./clips";
-import { type Player, clipStarts, editedPosition, type Playhead, usePlayheadValue, usePlaying } from "./playback";
+import { type Player, useCutClock, editedPosition, type Playhead, usePlayheadValue, usePlaying } from "./playback";
 import { captionAt, captionCues } from "./captions";
 import type { Clip, Word } from "./types";
 import { Icon } from "./ui";
@@ -21,8 +21,9 @@ function PlayheadTimecode({ playhead }: { playhead: Playhead }) {
 
 /** Repack's source-timed cues: no subtitles over cut-ins or source audition. */
 function Caption({ clips, cues, corrections, playhead, frameRatio }: { frameRatio: number; clips: Clip[]; cues: Word[][]; corrections: Record<string, string>; playhead: Playhead }) {
+  const timing = useCutClock(clips);
   const caption = usePlayheadValue(playhead, (p) => {
-    const at = editedPosition(clips, p.ms);
+    const at = editedPosition(clips, p.ms, timing);
     return !p.auditioning && at && !isCutIn(at.clip) ? captionAt(cues, p.sourceMs, at.clip, corrections) : null;
   });
   return caption ? <div className="caption-frame" style={{ ["--ratio" as string]: frameRatio }}><p className="caption">{caption}</p></div> : null;
@@ -32,7 +33,7 @@ function Caption({ clips, cues, corrections, playhead, frameRatio }: { frameRati
 function SeekBar({ clips, playhead, player }: { clips: Clip[]; playhead: Playhead; player: Player | null }) {
   const bar = useRef<HTMLDivElement>(null);
   const fill = useRef<HTMLSpanElement>(null);
-  const starts = clipStarts(clips);
+  const { starts } = useCutClock(clips);
   const total = starts[starts.length - 1] || 1;
   useEffect(() => {
     const paint = () => {
@@ -106,11 +107,12 @@ export function Monitor({
   const [captions, setCaptions] = useState(true);
   const playing = usePlaying(playhead);
   const auditioning = usePlayheadValue(playhead, (p) => p.auditioning);
-  const showing = usePlayheadValue(playhead, (p) => (p.auditioning ? null : (editedPosition(clips, p.ms)?.clip ?? null)));
+  const timing = useCutClock(clips);
+  const showing = usePlayheadValue(playhead, (p) => (p.auditioning ? null : (editedPosition(clips, p.ms, timing)?.clip ?? null)));
   const [volume, setVolume] = useState(() => Number(window.localStorage.getItem("script.volume") ?? "1"));
   const [rate, setRate] = useState(1);
   const before = useRef(1);
-  const total = clipStarts(clips)[clips.length] ?? 0;
+  const total = timing.starts[clips.length] ?? 0;
   const card = showing && isCutIn(showing) ? showing : null;
   const cueNumber = card ? clips.filter(isCutIn).findIndex((item) => item.id === card.id) : -1;
   // The player's own status (a decode error, the picture's shape) moves this.

@@ -4,7 +4,7 @@ import { openMenu } from "../components/ContextMenu";
 import { blocks, clipRange, duration, generatedHeading, heading, isCutIn, keptMs } from "./clips";
 import { BLUR_NOTE, caseStarts, COMMENT_AUTHOR, blurSpans, boundary, reuseNote } from "./doc-export";
 import { Grow, LETTER, Paper, pageInView, useScale, useZoom, ZoomTools } from "./paper";
-import { editedPosition, type Playhead, usePlayheadValue } from "./playback";
+import { useCutClock, editedPosition, type Playhead, usePlayheadValue } from "./playback";
 import { wordDiff } from "./diff";
 import type { Clip, Note, Script } from "./types";
 import { type Band, bandProps, isEditNote } from "./review";
@@ -142,7 +142,8 @@ export function FootageDoc({
 
   const parts = blocks(clips);
   const cases = caseStarts(script);
-  const nowId = usePlayheadValue(playhead, (p) => (follow && !p.auditioning ? (editedPosition(clips, p.ms)?.clip.id ?? null) : null));
+  const timing = useCutClock(clips);
+  const nowId = usePlayheadValue(playhead, (p) => (follow && !p.auditioning ? (editedPosition(clips, p.ms, timing)?.clip.id ?? null) : null));
 
   // The playing timestamp's red line fills as its clip runs out.
   useLayoutEffect(() => {
@@ -150,12 +151,12 @@ export function FootageDoc({
     const node = canvas.current?.querySelector<HTMLElement>(`[data-range="${nowId}"]`);
     if (!node) return;
     const paint = () => {
-      const at = editedPosition(clips, playhead.ms);
+      const at = editedPosition(clips, playhead.ms, timing);
       if (at?.clip.id === nowId) node.style.setProperty("--progress", String((at.sourceMs - at.clip.startMs) / Math.max(1, at.clip.endMs - at.clip.startMs)));
     };
     paint();
     return playhead.subscribe(paint);
-  }, [nowId, clips, playhead]);
+  }, [nowId, clips, timing, playhead]);
 
   // A new line playing, or one clicked, is kept a third of the way down.
   useLayoutEffect(() => {

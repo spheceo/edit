@@ -1,9 +1,9 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ClipPreview } from "../components/ClipPreview";
 import { CLIP_HEX } from "../lib/colors";
 import { useVideoStrip } from "../lib/filmstrip";
 import { clock, cutInCard, insertAfter, isCutIn, moveItems, nearestEdge, range, recordingSpans, splitClip, trimClip } from "./clips";
-import { type Player, clipStarts, editedPosition, type Playhead } from "./playback";
+import { type Player, useCutClock, editedPosition, type Playhead } from "./playback";
 import type { Clip, Part, Word } from "./types";
 import { resizeTimelineWindow } from "./timeline-zoom";
 import { Icon } from "./ui";
@@ -80,7 +80,8 @@ export function Timeline({
   const [hovered, setHovered] = useState<string | null>(null);
   const strip = useVideoStrip(preview ?? "", durationMs);
 
-  const starts = useMemo(() => clipStarts(clips), [clips]);
+  const timing = useCutClock(clips);
+  const { starts } = timing;
   const total = starts[starts.length - 1];
   const fit = (view.width - INSET * 2) / Math.max(total, 1000);
   const ppms = Math.max(fit, Math.min(MAX_PPMS, zoom ?? fit));
@@ -147,7 +148,7 @@ export function Timeline({
       for (let px = 0; px < width; px += 2) {
         const ms = (view.scroll + px - INSET) / ppms;
         if (ms < 0 || ms > total) continue;
-        const at = editedPosition(clips, ms);
+        const at = editedPosition(clips, ms, timing);
         if (!at || isCutIn(at.clip)) continue;
         const peak = overview[Math.min(overview.length - 1, Math.floor((at.sourceMs / durationMs) * overview.length))] ?? 0;
         const bar = Math.max(0.5, peak * amp);
@@ -249,7 +250,7 @@ export function Timeline({
     setDrag(null);
   };
 
-  const position = editedPosition(clips, playhead.ms);
+  const position = editedPosition(clips, playhead.ms, timing);
   const splittable = !!position && !isCutIn(position.clip) && position.sourceMs > position.clip.startMs + 100 && position.sourceMs < position.clip.endMs - 100;
   const lastPicked = clips.reduce((last, clip, index) => (selected.includes(clip.id) ? index : last), -1);
   const insertCutIn = () => {

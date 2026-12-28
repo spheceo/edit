@@ -1,5 +1,6 @@
 import { Listeners } from "../lib/listeners";
-import { useSyncExternalStore } from "react";
+import { partitionPoint } from "../lib/sorted";
+import { useMemo, useSyncExternalStore } from "react";
 import { isCutIn } from "./clips";
 import { Decoder, videoTime } from "../lib/decoder";
 import { AUDIO_CHUNK_SECONDS } from "../lib/decoder.protocol";
@@ -45,18 +46,27 @@ export function clipStarts(clips: Clip[]) {
   return starts;
 }
 
+/** Each player and view builds one index per cut. Equal boundaries skip empty
+ * clips. Old projects with reversed spans still use the first matching clip. */
+export function cutClock(clips: Clip[]) {
+  const starts = clipStarts(clips);
+  const ordered = starts.every((start, i) => !i || start >= starts[i - 1]);
+  const last = clips.length - 1;
+  const indexAt = (ms: number) => ordered
+    ? partitionPoint(last, (i) => !(ms < starts[i + 1]))
+    : starts.findIndex((_, i) => i === last || ms < starts[i + 1]);
+  return { starts, indexAt, ordered };
+}
+
+export const useCutClock = (clips: Clip[]) => useMemo(() => cutClock(clips), [clips]);
+
 /** The item at an edited moment, and where in it: footage on its own clock, a card from its start. */
-export function editedPosition(clips: Clip[], ms: number) {
-  let at = 0;
-  for (let index = 0; index < clips.length; index++) {
-    const clip = clips[index];
-    const length = clip.endMs - clip.startMs;
-    if (ms < at + length || index === clips.length - 1) {
-      return { index, clip, sourceMs: clip.startMs + Math.max(0, Math.min(length, ms - at)) };
-    }
-    at += length;
-  }
-  return null;
+export function editedPosition(clips: Clip[], ms: number, clock = cutClock(clips)) {
+  if (!clips.length) return null;
+  const index = clock.indexAt(ms);
+  const clip = clips[index];
+  const length = clip.endMs - clip.startMs;
+  return { index, clip, sourceMs: clip.startMs + Math.max(0, Math.min(length, ms - clock.starts[index])) };
 }
 
 /** The edited moment a footage moment plays at, if the cut plays it. */
@@ -144,7 +154,7 @@ export class ScriptPlayer implements Player {
   buffering = false;
 
   private clips: Item[];
-  private starts: number[];
+  private clock: ReturnType<typeof cutClock>;
   private canvas: HTMLCanvasElement | null = null;
   private ctx: CanvasRenderingContext2D | null = null;
   /** The recording footage clips play from when an item names none. */
@@ -196,11 +206,11 @@ export class ScriptPlayer implements Player {
 
   constructor(clips: Item[], private playhead: Playhead) {
     this.clips = clips;
-    this.starts = clipStarts(clips);
+    this.clock = cutClock(clips);
   }
 
   get duration() {
-    return this.starts[this.starts.length - 1];
+    return this.clock.starts[this.clock.starts.length - 1];
   }
 
   get playing() {
@@ -209,7 +219,7 @@ export class ScriptPlayer implements Player {
 
   get current() {
     if (this.auditioning) return null;
-    return editedPosition(this.clips, this.position())?.clip ?? null;
+    return editedPosition(this.clips, this.position(), this.clock)?.clip ?? null;
   }
 
   onStatus = this.status.subscribe;
@@ -259,7 +269,7 @@ export class ScriptPlayer implements Player {
       return;
     }
     const ms = Math.min(this.duration, Math.max(0, now));
-    this.playhead.set(ms, editedPosition(this.clips, ms)?.sourceMs ?? 0, this.running, false);
+    this.playhead.set(ms, editedPosition(this.clips, ms, this.clock)?.sourceMs ?? 0, this.running, false);
   }
 
   /** What the frame at the position comes from: the file and where in it (source s), with its clip's bounds. */
@@ -267,7 +277,7 @@ export class ScriptPlayer implements Player {
     if (this.auditioning) {
       return this.src ? { url: this.src, sec: pos / 1000, lo: 0, hi: Math.max(this.mediaMs / 1000, pos / 1000 + 1) } : null;
     }
-    const at = editedPosition(this.clips, Math.min(this.duration, Math.max(0, pos)));
+    const at = editedPosition(this.clips, Math.min(this.duration, Math.max(0, pos)), this.clock);
     if (!at || isCutIn(at.clip)) return null;
     const url = this.srcOf(at.clip);
     if (!url) return null;
@@ -281,11 +291,12 @@ export class ScriptPlayer implements Player {
     }
     const spans: { e0: number; e1: number; s0: number; src: string; lane: string }[] = [];
     const until = pos + AUDIO_AHEAD_MS;
-    for (let i = 0; i < this.clips.length && this.starts[i] <= until; i++) {
+    const first = this.clock.ordered ? this.clock.indexAt(pos) : 0;
+    for (let i = first; i < this.clips.length && this.clock.starts[i] <= until; i++) {
       const clip = this.clips[i];
-      if (isCutIn(clip) || this.starts[i + 1] <= pos) continue;
+      if (isCutIn(clip) || this.clock.starts[i + 1] <= pos) continue;
       const src = this.srcOf(clip);
-      if (src) spans.push({ e0: this.starts[i], e1: this.starts[i + 1], s0: clip.startMs, src, lane: `${i}` });
+      if (src) spans.push({ e0: this.clock.starts[i], e1: this.clock.starts[i + 1], s0: clip.startMs, src, lane: `${i}` });
     }
     return spans;
   }
@@ -308,14 +319,14 @@ export class ScriptPlayer implements Player {
       if (wanted !== null) targets.push({ url: wanted.url, lane: "audition", sec: wanted.sec, hi: wanted.hi });
     } else {
       const until = pos + WARM_MS;
-      const startIndex = editedPosition(this.clips, Math.min(this.duration, Math.max(0, pos)))?.index ?? 0;
-      for (let i = startIndex; i < this.clips.length && this.starts[i] <= until; i++) {
+      const startIndex = this.clock.indexAt(Math.min(this.duration, Math.max(0, pos)));
+      for (let i = startIndex; i < this.clips.length && this.clock.starts[i] <= until; i++) {
         const clip = this.clips[i];
-        if (isCutIn(clip) || this.starts[i + 1] <= pos) continue;
+        if (isCutIn(clip) || this.clock.starts[i + 1] <= pos) continue;
         const src = this.srcOf(clip);
         if (!src) continue;
-        const e0 = Math.max(pos, this.starts[i]);
-        targets.push({ url: src, lane: `w:${i}`, sec: (clip.startMs + (e0 - this.starts[i])) / 1000, hi: clip.endMs / 1000 });
+        const e0 = Math.max(pos, this.clock.starts[i]);
+        targets.push({ url: src, lane: `w:${i}`, sec: (clip.startMs + (e0 - this.clock.starts[i])) / 1000, hi: clip.endMs / 1000 });
       }
     }
     for (const target of targets) {
@@ -540,7 +551,7 @@ export class ScriptPlayer implements Player {
     const was = this.running;
     this.pause();
     this.clips = clips;
-    this.starts = clipStarts(clips);
+    this.clock = cutClock(clips);
     this.seek(Math.min(ms, this.duration));
     if (was) this.play();
   }

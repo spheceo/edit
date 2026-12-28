@@ -950,17 +950,8 @@ pub fn projects_table(projects: &[J], channels: &[(String, String)], room: usize
 
 async fn projects(client: &Client, given: &Flags) -> Res<()> {
     let answer = client.get("/api/host/projects?machines=1").await?;
-    let channels = channel_list(client).await;
-    let done = client.done_keys().await;
-    let names: Vec<(String, String)> = channels
-        .iter()
-        .map(|one| {
-            (
-                one.text_at("key").to_owned(),
-                one.text_at("title").to_owned(),
-            )
-        })
-        .collect();
+    let (channels, done) = tokio::join!(channel_list(client), client.done_keys());
+    let names = Client::names_of(&channels);
     let all = answer.items("projects");
     let picked = match given.get("channel") {
         None => all.to_vec(),
@@ -973,33 +964,33 @@ async fn projects(client: &Client, given: &Flags) -> Res<()> {
             one.spread(&obj! { "done" => is_done })
         })
         .collect();
-    let value = J::Arr(shown.iter().map(|one| named(one, &names)).collect());
-    say(given.json, &value, &projects_table(&shown, &names, width()));
+    if given.json {
+        out(&J::Arr(shown.iter().map(|one| named(one, &names)).collect()).pretty());
+    } else {
+        out(&projects_table(&shown, &names, width()));
+    }
     Ok(())
 }
 
 async fn project(client: &Client, given: &Flags, query: &str) -> Res<()> {
-    let found = client.resolve_project(query).await?;
+    let (found, listed) = client.lookup_project(query, true).await?;
     let path = encode(&found.id);
-    let listed = client.get("/api/host/projects?machines=1").await?;
-    let exports = client
-        .get(&format!("/api/projects/{path}/exports"))
-        .await
-        .unwrap_or(J::Arr(Vec::new()));
-    let review = client
-        .get(&format!("/api/projects/{path}/review"))
-        .await
-        .unwrap_or(J::Null);
-    let jobs = client.get("/api/host/jobs").await?;
-    let state = client
-        .get(&format!("/api/host/projects/{path}/state"))
-        .await
-        .unwrap_or(J::Null);
-    let narration = client
-        .get(&format!("/api/host/projects/{path}/narration"))
-        .await
-        .unwrap_or(J::Null);
-    let channels = client.channel_names().await;
+    // These are independent reads. Only the job list is required, and
+    // each optional endpoint keeps its original fallback.
+    let read = async |url: String| client.get(&url).await;
+    let (exports, review, jobs, state, narration, channels) = tokio::join!(
+        read(format!("/api/projects/{path}/exports")),
+        read(format!("/api/projects/{path}/review")),
+        client.get("/api/host/jobs"),
+        read(format!("/api/host/projects/{path}/state")),
+        read(format!("/api/host/projects/{path}/narration")),
+        client.channel_names()
+    );
+    let jobs = jobs?;
+    let exports = exports.unwrap_or_else(|_| J::Arr(Vec::new()));
+    let review = review.unwrap_or(J::Null);
+    let state = state.unwrap_or(J::Null);
+    let narration = narration.unwrap_or(J::Null);
     let one = listed.items("projects").iter().find(|row| row.string("id") == Some(found.id.as_str())).cloned().unwrap_or_else(|| obj! { "id" => found.id.as_str(), "short" => found.short.as_str(), "name" => found.name.as_str() });
     let own: Vec<J> = jobs
         .items("jobs")
@@ -1007,15 +998,19 @@ async fn project(client: &Client, given: &Flags, query: &str) -> Res<()> {
         .filter(|job| job.string("project") == Some(found.id.as_str()))
         .cloned()
         .collect();
-    let review_url = review.get("review").get("url").clone();
-    let value = named(&one, &channels).spread(&obj! {
-        "exports" => exports.clone(),
-        "review" => review_url.clone(),
-        "jobs" => J::Arr(own.clone()),
-        "state" => state.clone(),
-        "tasks" => J::Arr(Vec::new()),
-        "narration" => narration.clone(),
-    });
+    let review_url = review.get("review").get("url");
+    if given.json {
+        let value = named(&one, &channels).spread(&obj! {
+            "exports" => exports,
+            "review" => review_url.clone(),
+            "jobs" => J::Arr(own),
+            "state" => state,
+            "tasks" => J::Arr(Vec::new()),
+            "narration" => narration,
+        });
+        out(&value.pretty());
+        return Ok(());
+    }
     let locked = one.get("locked_by");
     let place = if one.flag("cloud") {
         format!(
@@ -1134,7 +1129,7 @@ async fn project(client: &Client, given: &Flags, query: &str) -> Res<()> {
     if !state.is_null() {
         lines.extend(state_lines(&state, ""));
     }
-    say(given.json, &value, &lines.join("\n"));
+    out(&lines.join("\n"));
     Ok(())
 }
 

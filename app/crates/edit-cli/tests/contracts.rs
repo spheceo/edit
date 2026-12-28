@@ -143,6 +143,50 @@ esac
 }
 
 #[test]
+fn project_detail_uses_one_listing_even_for_an_ambiguous_prefix_and_tolerates_missing_optional_data(
+) {
+    let server = mock(|req| match req.route() {
+        "/api/host/projects" => Some(json(projects())),
+        "/api/host/jobs" => Some(json(
+            j!({"jobs":[{"project":ID,"state":"done"},{"project":"other"}]}),
+        )),
+        "/api/channels" => Some(json(channels())),
+        _ => None,
+    });
+    let home = running_home(server.port);
+    let ran = edit(home.path(), server.port, &["project", ID, "--json"]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let value: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
+    assert_eq!(value["id"], ID);
+    assert_eq!(value["jobs"], j!([{"project":ID,"state":"done"}]));
+    assert_eq!(value["exports"], j!([]));
+    for key in ["review", "state", "narration"] {
+        assert_eq!(value.get(key), Some(&j!(null)));
+    }
+    let calls = server.requests();
+    let lists = calls
+        .iter()
+        .filter(|req| req.route() == "/api/host/projects")
+        .collect::<Vec<_>>();
+    assert_eq!(lists.len(), 1);
+    assert_eq!(lists[0].query("machines").as_deref(), Some("1"));
+    let ran = edit(home.path(), server.port, &["project", "proj-000", "--json"]);
+    assert_ne!(ran.code, 0);
+    assert!(ran.stderr.contains("matches 2 projects"), "{}", ran.stderr);
+    let all = server.requests();
+    assert_eq!(
+        all.iter()
+            .filter(|r| r.route() == "/api/host/projects")
+            .count(),
+        2
+    );
+    assert_eq!(
+        all.iter().filter(|r| r.route() == "/api/host/jobs").count(),
+        1
+    );
+}
+
+#[test]
 fn projects_lists_them_with_their_channels() {
     let server = mock(|req| match req.route() {
         "/api/host/projects" => Some(json(projects())),

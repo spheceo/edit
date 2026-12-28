@@ -867,10 +867,16 @@ impl Client {
     /// A project by its full id, short id, a unique prefix (3+), a link to it, its review link, or a script
     /// id or review link (#50).
     pub async fn resolve_project(&self, query: &str) -> Res<Project> {
+        self.lookup_project(query, false).await.map(|(one, _)| one)
+    }
+
+    /// Resolve against the same list the detail command displays. Review
+    /// links still check the machine and the link before requesting the list.
+    pub(crate) async fn lookup_project(&self, query: &str, machines: bool) -> Res<(Project, J)> {
         if let Some(expected) = crate::commands::devices::link_machine(query)? {
             self.check_machine(&expected)?;
         }
-        if is_review_link(query) {
+        let review = if is_review_link(query) {
             let found = self
                 .get(&format!(
                     "/api/host/review-project?link={}",
@@ -878,14 +884,29 @@ impl Client {
                 ))
                 .await?;
             let id = found.text_at("id").to_owned();
-            return Ok(Project {
+            Some(Project {
                 short: short_id(&id),
                 name: found.text_at("name").to_owned(),
                 id,
-            });
-        }
-        let listed = self.get("/api/host/projects").await?;
-        let projects = listed.items("projects");
+            })
+        } else {
+            None
+        };
+        let listed = if machines {
+            self.get("/api/host/projects?machines=1").await?
+        } else if review.is_some() {
+            J::Null
+        } else {
+            self.get("/api/host/projects").await?
+        };
+        let found = match review {
+            Some(found) => found,
+            None => self.project_from(query, listed.items("projects")).await?,
+        };
+        Ok((found, listed))
+    }
+
+    async fn project_from(&self, query: &str, projects: &[J]) -> Res<Project> {
         let ids: Vec<&str> = projects.iter().map(|one| one.text_at("id")).collect();
         let found = match_projects(query, &ids);
         let name_of = |id: &str| {
@@ -937,19 +958,22 @@ impl Client {
 
     /// The channels' titles by key; none when the server can't say.
     pub async fn channel_names(&self) -> Vec<(String, String)> {
-        match self.get("/api/channels").await {
-            Ok(answer) => answer
-                .items("channels")
-                .iter()
-                .map(|one| {
-                    (
-                        one.text_at("key").to_owned(),
-                        one.text_at("title").to_owned(),
-                    )
-                })
-                .collect(),
-            Err(_) => Vec::new(),
-        }
+        self.get("/api/channels")
+            .await
+            .map(|answer| Self::names_of(answer.items("channels")))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn names_of(channels: &[J]) -> Vec<(String, String)> {
+        channels
+            .iter()
+            .map(|one| {
+                (
+                    one.text_at("key").to_owned(),
+                    one.text_at("title").to_owned(),
+                )
+            })
+            .collect()
     }
 
     /// The keys Later holds done (`edit done`), for `edit projects` and `edit scripts` to show.

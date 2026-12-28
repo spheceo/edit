@@ -201,10 +201,8 @@ pub fn watch(app: &Arc<App>) {
 /// Asks for `project` once nothing has moved on it for `after`.
 fn ask_after(app: &Arc<App>, project: &str, after: Duration) {
     let moved = app.exports.ahead.moved(project);
-    let (weak, project) = (Arc::downgrade(app), project.to_owned());
-    tokio::spawn(async move {
-        tokio::time::sleep(after).await;
-        let Some(app) = weak.upgrade() else { return };
+    let project = project.to_owned();
+    app.after(after, async move |app| {
         if app.exports.ahead.state.lock().moved.get(&project) == Some(&moved) {
             ask(&app, &project);
         }

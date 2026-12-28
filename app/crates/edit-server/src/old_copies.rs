@@ -374,12 +374,8 @@ async fn rename(app: &Arc<App>, id: &str, name: &str) -> Result<(), String> {
 
 /// Folds the old copies a minute after the start.
 pub fn start(app: &Arc<App>) {
-    let weak = Arc::downgrade(app);
-    tokio::spawn(async move {
-        tokio::time::sleep(AFTER_START).await;
-        if let Some(app) = weak.upgrade() {
-            fold(&app).await;
-        }
+    app.after(AFTER_START, async move |app| {
+        fold(&app).await;
     });
 }
 

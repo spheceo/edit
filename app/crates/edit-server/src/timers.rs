@@ -7,6 +7,25 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::{AbortHandle, Id};
 
+impl crate::App {
+    /// Wait for the requested time without keeping an old server alive.
+    pub(crate) fn after<F>(
+        self: &Arc<Self>,
+        delay: Duration,
+        work: impl FnOnce(Arc<Self>) -> F + Send + 'static,
+    ) where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            if let Some(app) = weak.upgrade() {
+                work(app).await;
+            }
+        });
+    }
+}
+
 #[derive(Default)]
 struct Pending {
     tasks: HashMap<String, AbortHandle>,

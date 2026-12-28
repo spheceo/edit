@@ -982,21 +982,17 @@ fn queue_render(
                     .lock()
                     .insert(slot.clone(), (said.clone(), at));
                 if again {
-                    let (weak, project, slot) =
-                        (Arc::downgrade(&app), render.project.clone(), slot.clone());
-                    tokio::spawn(async move {
-                        tokio::time::sleep(FAILED_FOR).await;
-                        if let Some(app) = weak.upgrade() {
-                            let same = app
-                                .effects
-                                .renders
-                                .failed
-                                .lock()
-                                .get(&slot)
-                                .is_some_and(|(_, when)| *when == at);
-                            if same {
-                                render_soon(&app, &project);
-                            }
+                    let (project, slot) = (render.project.clone(), slot.clone());
+                    app.after(FAILED_FOR, async move |app| {
+                        let same = app
+                            .effects
+                            .renders
+                            .failed
+                            .lock()
+                            .get(&slot)
+                            .is_some_and(|(_, when)| *when == at);
+                        if same {
+                            render_soon(&app, &project);
                         }
                     });
                 }

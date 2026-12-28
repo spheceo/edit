@@ -775,10 +775,7 @@ pub fn restart(app: &Arc<App>) -> Result<String, String> {
         ));
     }
     diag::info("remote", "restarting, as an admin asked");
-    let weak = Arc::downgrade(app);
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        let Some(app) = weak.upgrade() else { return };
+    app.after(Duration::from_secs(3), async move |app| {
         // Looked at again: work that started in the 3 s isn't cut off either.
         let started = busy_with(&app);
         if started.is_empty() {

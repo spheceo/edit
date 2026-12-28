@@ -317,23 +317,15 @@ pub fn start(app: &Arc<App>) {
     let renders: Vec<String> = crate::files::optional_json(kept_renders(app)).unwrap_or_default();
     let _ = std::fs::remove_file(kept_renders(app));
     if !renders.is_empty() {
-        let weak = Arc::downgrade(app);
-        tokio::spawn(async move {
-            tokio::time::sleep(AFTER_START).await;
-            if let Some(app) = weak.upgrade() {
-                draw_on(&app, renders).await;
-            }
+        app.after(AFTER_START, async move |app| {
+            draw_on(&app, renders).await;
         });
     }
     if !kept(app).exists() {
         return;
     }
-    let weak = Arc::downgrade(app);
-    tokio::spawn(async move {
-        tokio::time::sleep(AFTER_START).await;
-        if let Some(app) = weak.upgrade() {
-            carry_on(&app).await;
-        }
+    app.after(AFTER_START, async move |app| {
+        carry_on(&app).await;
     });
 }
 

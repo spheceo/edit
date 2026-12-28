@@ -988,10 +988,7 @@ impl Narration {
 }
 
 pub(super) fn start(app: &Arc<App>) {
-    let weak = Arc::downgrade(app);
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(30)).await;
-        let Some(app) = weak.upgrade() else { return };
+    app.after(Duration::from_secs(30), async move |app| {
         let _ = crate::spawn_blocking(move || {
             for project in app.store.visible() {
                 if let Some(id) = project

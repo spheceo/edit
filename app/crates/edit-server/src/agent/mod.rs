@@ -1204,10 +1204,7 @@ fn freshen_models(app: &Arc<App>) {
     if !stale {
         return;
     }
-    let weak = Arc::downgrade(app);
-    tokio::spawn(async move {
-        tokio::time::sleep(timing.models_delay).await;
-        let Some(app) = weak.upgrade() else { return };
+    app.after(timing.models_delay, async move |app| {
         match fetch_models(&app).await {
             Ok(found) => diag::info!(
                 "agent",
@@ -1368,10 +1365,8 @@ fn plan_used_up(app: &App) -> String {
 
 /// The message held for the plan's reset `until` goes in `wait` (unless it was cancelled or held again).
 fn plan_later(app: &Arc<App>, key: &str, until: u64, wait: Duration) {
-    let (weak, key) = (Arc::downgrade(app), key.to_owned());
-    tokio::spawn(async move {
-        tokio::time::sleep(wait).await;
-        let Some(app) = weak.upgrade() else { return };
+    let key = key.to_owned();
+    app.after(wait, async move |app| {
         let (pending, running) = {
             let mut state = app.agent.state.lock();
             if state.quitting {
@@ -2698,10 +2693,8 @@ fn turn_ended(app: &Arc<App>, key: &str, error: Option<String>) {
                 )),
                 Some(&failure),
             );
-            let (weak, key) = (Arc::downgrade(app), key.to_owned());
-            tokio::spawn(async move {
-                tokio::time::sleep(wait).await;
-                let Some(app) = weak.upgrade() else { return };
+            let key = key.to_owned();
+            app.after(wait, async move |app| {
                 let go = {
                     let mut state = app.agent.state.lock();
                     let chat = chat_mut(&mut state, &app, &key);
@@ -2816,13 +2809,10 @@ pub(crate) fn settle_later(app: &Arc<App>, key: &str) {
     if app.agent.state.lock().quitting {
         return;
     }
-    let (weak, root) = (Arc::downgrade(app), project_of(key).to_owned());
+    let root = project_of(key).to_owned();
     let wait = app.agent.timing().settle;
-    tokio::spawn(async move {
-        tokio::time::sleep(wait).await;
-        if let Some(app) = weak.upgrade() {
-            settled(&app, &root);
-        }
+    app.after(wait, async move |app| {
+        settled(&app, &root);
     });
 }
 
@@ -3082,10 +3072,8 @@ pub async fn stop(app: &Arc<App>, key: &str, clear_queue: bool, cancel_renders: 
     let grace = app.agent.timing().stop_grace;
     if running {
         // Should the agent never end it (an interrupt lost, a process hung), the turn is ended here.
-        let (weak, key) = (Arc::downgrade(app), key.to_owned());
-        tokio::spawn(async move {
-            tokio::time::sleep(grace).await;
-            let Some(app) = weak.upgrade() else { return };
+        let key = key.to_owned();
+        app.after(grace, async move |app| {
             let stuck = {
                 let mut state = app.agent.state.lock();
                 let chat = chat_mut(&mut state, &app, &key);

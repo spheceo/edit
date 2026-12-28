@@ -429,13 +429,9 @@ impl Support {
             Self::stop_recheck(&mut inner);
             inner.recheck = Some(Arc::clone(&cancel));
         }
-        let app = Arc::downgrade(app);
-        tokio::spawn(async move {
-            // The delay ends at the launch retry, five minutes, or the plan reset.
-            tokio::time::sleep(delay).await;
-            if let Some(app) = app.upgrade() {
-                app.agent.support.recheck(&app, &cancel).await;
-            }
+        // The delay ends at the launch retry, five minutes, or the plan reset.
+        app.after(delay, async move |app| {
+            app.agent.support.recheck(&app, &cancel).await;
         });
     }
 

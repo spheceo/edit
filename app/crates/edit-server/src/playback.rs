@@ -1418,12 +1418,7 @@ pub fn attach(app: &Arc<App>) {
                     }
                     let after =
                         Duration::from_millis(app.playback.after_turn_ms.load(Ordering::Relaxed));
-                    let weak = Arc::downgrade(&app);
-                    tokio::spawn(async move {
-                        tokio::time::sleep(after).await;
-                        let Some(app) = weak.upgrade() else {
-                            return;
-                        };
+                    app.after(after, async move |app| {
                         if app.playback.state.lock().turns.get(&project) != Some(&turn) {
                             return;
                         }

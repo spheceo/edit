@@ -136,10 +136,7 @@ fn schedule(app: &Arc<App>, topic: &'static str) {
         one.0 = true;
         DEBOUNCE_MS.max((one.1 + gap_ms(topic)).saturating_sub(now_ms()))
     };
-    let weak = Arc::downgrade(app);
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(wait)).await;
-        let Some(app) = weak.upgrade() else { return };
+    app.after(Duration::from_millis(wait), async move |app| {
         let refreshes: Vec<Refresh> = {
             let mut state = app.team_feed.state.lock();
             state.pending.insert(topic, (false, now_ms()));

@@ -2633,10 +2633,7 @@ fn retry_preview(app: &Arc<App>, key: String, tries: usize, after: u64) {
         .lock()
         .states
         .insert(key.clone(), PreviewState::Retry { at, tries });
-    let weak = Arc::downgrade(app);
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(after)).await;
-        let Some(app) = weak.upgrade() else { return };
+    app.after(Duration::from_secs(after), async move |app| {
         {
             let mut queue = state(&app).previews.lock();
             if !matches!(queue.states.get(&key),Some(PreviewState::Retry{at:when,..}) if *when==at)

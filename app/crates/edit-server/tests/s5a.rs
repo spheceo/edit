@@ -1880,6 +1880,21 @@ async fn a_backfill_puts_footage_and_its_analysis_up_and_another_machine_streams
         .await;
     assert_eq!(nowhere.status, StatusCode::BAD_REQUEST);
 
+    // B already knows a local media key. Fetching A's list must keep both and
+    // must not mark the merged copy as already shared.
+    let b_path = cloud_media::playback_path(&original, b.app.port());
+    let before = b.app.media.media_dir(&b_path);
+    std::fs::create_dir_all(before.join("watch")).unwrap();
+    std::fs::write(
+        before.join("watch/keys.json"),
+        json!({"keys":["local"]}).to_string(),
+    )
+    .unwrap();
+    world.lock().unwrap().objects.insert(
+        format!("edit/analysis/sha256/{hex}/watch/keys.json"),
+        json!({"keys":["remote","local"]}).to_string().into_bytes(),
+    );
+
     // B opens it: the sound streams from R2 and the transcript comes down, nothing heard again.
     let opened = b
         .post(
@@ -1896,6 +1911,11 @@ async fn a_backfill_puts_footage_and_its_analysis_up_and_another_machine_streams
         b_dir.join("transcript.json").is_file()
     })
     .await;
+    until("B merged both media keys", || {
+        cloud_media::watch_keys(&b_dir) == ["local", "remote"]
+    })
+    .await;
+    assert!(!cloud_media::analysis_held(&b_dir).1);
     let fetched: Value =
         serde_json::from_str(&std::fs::read_to_string(b_dir.join("transcript.json")).unwrap())
             .unwrap();

@@ -3147,13 +3147,13 @@ pub async fn restore_stills(app: &Arc<App>, project: &Project) {
 /// Cloud projects whose footage isn't to go up (`<home>/cloud/no-footage.json`): old projects moved to the cloud only
 /// to be listed and archived, and archived ones.
 pub fn no_footage(home: &Path) -> HashSet<String> {
-    crate::files::optional_json::<Vec<String>>(home.join("cloud").join("no-footage.json"))
-        .unwrap_or_default()
-        .into_iter()
-        .collect()
+    crate::files::optional_json(home.join("cloud").join("no-footage.json")).unwrap_or_default()
 }
 
 pub fn set_no_footage(home: &Path, id: &str, on: bool) {
+    // Different projects can be archived and restored at the same time.
+    static WRITE: Mutex<()> = Mutex::new(());
+    let _writing = WRITE.lock();
     let mut ids = no_footage(home);
     if on {
         ids.insert(id.to_owned());
@@ -3640,46 +3640,46 @@ fn read_shared(dir: &Path) -> Map<String, Value> {
     crate::files::optional_json(dir.join(SHARED)).unwrap_or_default()
 }
 
-fn write_shared(dir: &Path, shared: &Map<String, Value>) {
-    if let Ok(text) = serde_json::to_vec(shared) {
-        let _ = std::fs::write(dir.join(SHARED), text);
+/// A fetch and an upload can finish in either order. Commit only the
+/// entries confirmed by this operation, never the map it saw at the start.
+fn write_shared(dir: &Path, updates: Map<String, Value>) {
+    if updates.is_empty() {
+        return;
     }
-}
-
-/// The media keys named in a keys file (`{"keys": [...]}`).
-fn keys_in(path: &Path) -> Vec<String> {
-    crate::files::optional_json::<Value>(path)
-        .and_then(|value| value.array("keys").cloned())
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|key| key.as_str().map(str::to_owned))
-        .collect()
+    static WRITE: Mutex<()> = Mutex::new(());
+    let _writing = WRITE.lock();
+    let mut shared = read_shared(dir);
+    shared.extend(updates);
+    let _ = write_compact_json(&dir.join(SHARED), &shared);
 }
 
 pub fn watch_keys(dir: &Path) -> Vec<String> {
-    keys_in(&dir.join(WATCH_KEYS))
+    crate::files::read_json(&dir.join(WATCH_KEYS))
+        .map(|value| value.strings("keys"))
+        .unwrap_or_default()
 }
 
-/// Adds `keys` to a cache folder's `watch/keys.json` (written only when it changes).
-fn add_watch_keys(dir: &Path, keys: &[String]) {
-    let had = watch_keys(dir);
-    let mut all = had.clone();
+/// Merge the media keys that can reuse paid analysis. Only an exact match
+/// can mark the local list as shared. A merged list must go up on the next push.
+fn add_watch_keys(dir: &Path, keys: &[String]) -> Option<String> {
+    static WRITE: Mutex<()> = Mutex::new(());
+    let _writing = WRITE.lock();
+    let mut all = watch_keys(dir);
+    let had = all.len();
     crate::extend_unique(&mut all, keys);
-    if all.len() == had.len() {
-        return;
+    let path = dir.join(WATCH_KEYS);
+    if all.len() != had {
+        let written = crate::files::ensure_parent(&path)
+            .and_then(|()| write_compact_json(&path, &json!({"keys": all})));
+        diag::warn_on_err!(
+            "cloud",
+            &written,
+            "noting the watcher's keys in {}",
+            dir.display()
+        );
+        written.ok()?;
     }
-    let written = std::fs::create_dir_all(dir.join("watch")).and_then(|()| {
-        std::fs::write(
-            dir.join(WATCH_KEYS),
-            serde_json::to_vec(&json!({ "keys": all })).unwrap_or_default(),
-        )
-    });
-    diag::warn_on_err!(
-        "cloud",
-        written,
-        "noting the watcher's keys in {}",
-        dir.display()
-    );
+    (all == keys && !all.is_empty()).then(|| stamp(&path))
 }
 
 fn media_key(path: &str) -> String {
@@ -3759,31 +3759,37 @@ pub async fn share_analysis(app: &Arc<App>, id: &str) -> usize {
         let Some(prefix) = analysis_prefix(&source) else {
             continue;
         };
-        let mut shared = read_shared(&dir);
-        let mut changed = false;
-        let mut files = analysis_files(&dir);
-        let asked_here = files
-            .iter()
-            .any(|(name, _)| name.starts_with("watch/") && name != WATCH_KEYS);
-        if asked_here && !watch_keys(&dir).contains(&key) {
-            add_watch_keys(&dir, std::slice::from_ref(&key));
-            if !files.iter().any(|(name, _)| name == WATCH_KEYS) {
-                files.push((WATCH_KEYS.to_owned(), dir.join(WATCH_KEYS)));
+        let folder = dir.clone();
+        let files = crate::blocking_default(move || {
+            let shared = read_shared(&folder);
+            let mut files = analysis_files(&folder);
+            if files
+                .iter()
+                .any(|(name, _)| name.starts_with("watch/") && name != WATCH_KEYS)
+            {
+                add_watch_keys(&folder, std::slice::from_ref(&key));
+                if !files.iter().any(|(name, _)| name == WATCH_KEYS) {
+                    files.push((WATCH_KEYS.to_owned(), folder.join(WATCH_KEYS)));
+                }
             }
-        }
-        for (name, path) in files {
-            let now = stamp(&path);
-            if shared.string(&name) == Some(now.as_str()) {
-                continue;
-            }
+            files
+                .into_iter()
+                .filter_map(|(name, path)| {
+                    let now = stamp(&path);
+                    (shared.string(&name) != Some(now.as_str())).then_some((name, path, now))
+                })
+                .collect::<Vec<_>>()
+        })
+        .await;
+        let mut updates = Map::new();
+        for (name, path, now) in files {
             match app
                 .cloud
                 .upload_file(&path, &format!("{prefix}{name}"), None, None)
                 .await
             {
                 Ok(()) => {
-                    shared.insert(name, Value::String(now));
-                    changed = true;
+                    updates.insert(name, Value::String(now));
                     sent += 1;
                 }
                 Err(error) => diag::warn!(
@@ -3793,8 +3799,8 @@ pub async fn share_analysis(app: &Arc<App>, id: &str) -> usize {
                 ),
             }
         }
-        if changed {
-            write_shared(&dir, &shared);
+        if !updates.is_empty() {
+            crate::blocking_default(move || write_shared(&dir, updates)).await;
         }
     }
     sent
@@ -3858,7 +3864,7 @@ async fn fetch_analysis_of(app: &App, source: &str, dir: &Path) -> usize {
             return 0;
         }
     };
-    let shared = Mutex::new(read_shared(dir));
+    let shared = Mutex::new(Map::new());
     let one = |key: String| {
         let shared = &shared;
         let prefix = &prefix;
@@ -3867,40 +3873,40 @@ async fn fetch_analysis_of(app: &App, source: &str, dir: &Path) -> usize {
             if name == WHOLE || name == KEPT || !is_analysis(&name) {
                 return None;
             }
+            if name == WATCH_KEYS {
+                // A local key can be added even on the very first download.
+                let text = match app.cloud.download_text(&key, dir).await {
+                    Ok(text) => text?,
+                    Err(error) => {
+                        diag::warn!("cloud", "fetching {key}: {}", diag::scrub(&error));
+                        return None;
+                    }
+                };
+                let folder = dir.to_owned();
+                let same = crate::blocking_default(move || {
+                    let value: Value = serde_json::from_str(&text).ok()?;
+                    add_watch_keys(&folder, &value.strings("keys"))
+                })
+                .await;
+                if let Some(now) = same {
+                    shared.lock().insert(name, Value::String(now));
+                }
+                return Some(());
+            }
             let local = dir.join(&name);
-            let merge = name == WATCH_KEYS && local.exists();
-            if local.exists() && !merge {
+            if local.exists() {
                 return None;
             }
-            let _ = crate::files::ensure_parent(&local);
-            let target = if merge {
-                dir.join(format!(
-                    "watch/.keys-{}-{}.json",
-                    std::process::id(),
-                    next_file_id()
-                ))
-            } else {
-                local.clone()
-            };
-            let result = app.cloud.download(&key, &target, None).await;
-            let done = match result {
+            match app.cloud.download(&key, &local, None).await {
                 Ok(()) => {
-                    if merge {
-                        add_watch_keys(dir, &keys_in(&target));
-                    } else {
-                        shared.lock().insert(name, Value::String(stamp(&local)));
-                    }
+                    shared.lock().insert(name, Value::String(stamp(&local)));
                     Some(())
                 }
                 Err(error) => {
                     diag::warn!("cloud", "fetching {key}: {}", diag::scrub(error.message()));
                     None
                 }
-            };
-            if merge {
-                let _ = std::fs::remove_file(&target);
             }
-            done
         }
     };
     let keys: Vec<String> = objects.iter().map(|object| object.key.clone()).collect();
@@ -3927,7 +3933,8 @@ async fn fetch_analysis_of(app: &App, source: &str, dir: &Path) -> usize {
         }
     }
     if fetched > 0 {
-        write_shared(dir, &shared.lock());
+        let folder = dir.to_owned();
+        crate::blocking_default(move || write_shared(&folder, shared.into_inner())).await;
     }
     fetched
 }
@@ -4104,6 +4111,46 @@ pub fn footage_by_source(project: &Project) -> BTreeMap<String, Vec<Media>> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn simultaneous_archives_and_analysis_saves_keep_each_others_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        const COUNT: usize = 16;
+        let start = std::sync::Barrier::new(COUNT);
+        let save = |i: usize| {
+            let id = format!("key-{i}");
+            start.wait();
+            set_no_footage(home, &id, true);
+            start.wait();
+            add_watch_keys(home, std::slice::from_ref(&id));
+            start.wait();
+            write_shared(home, Map::from_iter([(id, json!("now"))]));
+        };
+        std::thread::scope(|scope| {
+            for i in 0..COUNT {
+                let f = &save;
+                scope.spawn(move || f(i));
+            }
+        });
+        let all = no_footage(home);
+        assert_eq!(all.len(), COUNT);
+        let keys = watch_keys(home);
+        assert_eq!(keys.iter().cloned().collect::<HashSet<_>>(), all);
+        assert_eq!(
+            read_shared(home)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<HashSet<_>>(),
+            all
+        );
+        let first = keys.first().unwrap();
+        set_no_footage(home, first, false);
+        assert_eq!(no_footage(home).len(), COUNT - 1);
+        assert!(add_watch_keys(home, std::slice::from_ref(first)).is_none());
+        assert!(add_watch_keys(home, &keys).is_some());
+        assert_eq!(watch_keys(home), keys);
+    }
 
     #[test]
     fn a_drive_away_holds_up_an_export_only_for_footage_the_edit_uses() {

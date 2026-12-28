@@ -129,9 +129,12 @@ describe("D1's ports, as Convex runs them", () => {
     const d1 = await fresh();
     try {
       const ctx = ctxOn(d1.db, { files: { text: async () => null, delete: async () => {}, url: async (key) => key } });
-      for (const [kind, path] of [["mutation", "edit:sweepUploads"], ["mutation", "footage:clear"], ["query", "footage:state"], ["action", "footageSweep:run"]]) {
+      for (const [kind, path] of [["mutation", "edit:sweepUploads"], ["mutation", "footage:clear"], ["query", "footage:state"], ["query", "footage:registry"], ["action", "footageSweep:run"], ["action", "footage:archiveScripts"]]) {
         expect(await call(ctx, kind!, path!, {})).toEqual({ status: "error", errorMessage: `Could not find public function for '${path}'.` });
       }
+      // The public and internal names share the sweep, with separate access.
+      expect(await call(ctx, "action", "footage:sweep", {})).toMatchObject({ errorMessage: expect.stringMatching(/^ArgumentValidationError/) });
+      expect(await call(ctx, "action", "footageSweep:run", {}, true)).toMatchObject({ errorMessage: expect.stringMatching(/^ArgumentValidationError/) });
       expect(await call(ctx, "mutation", "edit:sweepUploads", {}, true)).toEqual({ status: "success", value: { removed: 0 } });
     } finally {
       await d1.dispose();

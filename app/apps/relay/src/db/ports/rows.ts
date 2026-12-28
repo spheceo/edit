@@ -1,6 +1,6 @@
 import { stringify } from "../cjson";
 import type { D1, D1Statement } from "../d1";
-import { checkArgs, type Shape } from "../validate";
+import type { Shape } from "../validate";
 import { checkedPort, type Handler, type Port } from "../port-kit";
 import { columnsOf, insertOf, lineOf, rowOf, tableOf } from "../rows";
 
@@ -9,7 +9,7 @@ import { columnsOf, insertOf, lineOf, rowOf, tableOf } from "../rows";
  * read as Convex documents and written from them, and transactions as Convex
  * runs a mutation.
  *
- * - **Arguments** (`validate`): checked before anything else, as Convex does,
+ * - **Arguments** (`rowPort`): checked before anything else, as Convex does,
  *   extra fields refused too (Convex's "Object contains extra field"), with
  *   `ArgsError`, which the relay answers as Convex's ArgumentValidationError.
  * - **Rows**: `docOf` reads a row as the document Convex would hand the
@@ -29,10 +29,6 @@ const fieldError = (args: Record<string, unknown>) => `Value does not match vali
 
 export function rowPort<S extends Shape>(kind: Port["kind"], shape: S, run: Handler<S>): Port {
   return checkedPort(kind, shape, run, fieldError);
-}
-
-export function validate<S extends Shape>(args: Record<string, unknown>, shape: S) {
-  return checkArgs(args, shape, fieldError);
 }
 
 // ---------------------------------------------------------------- rows as documents

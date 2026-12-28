@@ -4,7 +4,7 @@ import type { Port, PortCtx } from "../port-kit";
 import { queueCleanup } from "./cleanup";
 import { CLEANUP_KIND, DAY, INACTIVE_DAYS, baseOf, clearedIds, clearedMedia, due, dueForKeptSource, footageOf, identities, isMasterKey, keptSourcePrefix, lastActive, plan, refetchable, registrySources, rotated, type RegistryRow, type SweepProject, type SweepScript, type Unit } from "./footage-plan";
 import { v } from "../validate";
-import { docsOf, guard, isStale, retried, validate, type Doc } from "./rows";
+import { docsOf, guard, isStale, retried, rowPort, type Doc } from "./rows";
 import { activityColumns, activityOf, activityValues, idleOwners, referenceStamp, sameActivity, sameReferences } from "./activity";
 import { SCRIPT_LOCK_PREFIX, SCRIPTS_TABLE } from "../../script_names";
 
@@ -401,63 +401,15 @@ async function run(ctx: PortCtx, scriptShared: { scriptId: string; text: string 
   };
 }
 
-const scriptSharedArg = v.array(v.object({ scriptId: v.string(), text: v.string() }));
+const sweep = rowPort("action", { scriptShared: v.array(v.object({ scriptId: v.string(), text: v.string() })) },
+  (ctx, args) => run(ctx, args.scriptShared));
+const readRegistry = rowPort("query", { sources: v.array(v.string()) }, (ctx, args) => registry(ctx, args.sources));
+const clearProjects = rowPort("mutation", { projects: v.array(plannedArg) }, (ctx, args) => clear(ctx, args.projects));
 
 export const footagePorts: [string, Port][] = [
-  [
-    "footage:state",
-    {
-      kind: "query",
-      internal: true,
-      async run(ctx, args) {
-        validate(args, {});
-        return state(ctx);
-      },
-    },
-  ],
-  [
-    "footage:registry",
-    {
-      kind: "query",
-      internal: true,
-      async run(ctx, args) {
-        validate(args, { sources: v.array(v.string()) });
-        return registry(ctx, args.sources as string[]);
-      },
-    },
-  ],
-  [
-    "footage:clear",
-    {
-      kind: "mutation",
-      internal: true,
-      async run(ctx, args) {
-        validate(args, { projects: v.array(plannedArg) });
-        return clear(ctx, args.projects as Planned[]);
-      },
-    },
-  ],
-  [
-    "footageSweep:run",
-    {
-      kind: "action",
-      internal: true,
-      async run(ctx, args) {
-        validate(args, { scriptShared: scriptSharedArg });
-        return run(ctx, args.scriptShared as { scriptId: string; text: string }[]);
-      },
-    },
-  ],
-  [
-    "footage:sweep",
-    {
-      kind: "action",
-      async run(ctx, args) {
-        validate(args, { scriptShared: scriptSharedArg });
-        return run(ctx, args.scriptShared as { scriptId: string; text: string }[]);
-      },
-    },
-  ],
+  ["footage:state", { ...rowPort("query", {}, state), internal: true }],
+  ["footage:registry", { ...readRegistry, internal: true }],
+  ["footage:clear", { ...clearProjects, internal: true }],
+  ["footageSweep:run", { ...sweep, internal: true }],
+  ["footage:sweep", sweep],
 ];
-
-

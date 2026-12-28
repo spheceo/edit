@@ -4,7 +4,7 @@ import type { D1, D1Result, D1Statement } from "../d1";
 import type { Port, PortCtx } from "../port-kit";
 import { queueCleanup } from "./cleanup";
 import { v } from "../validate";
-import { guard, setOf, validate } from "./rows";
+import { guard, rowPort, setOf } from "./rows";
 import { archivedOf, footageOf, smallOf, SCRIPT_CLEANUP_KIND, SMALL_NAMES, whyNotBack, whyNotYet, type ArchiveScript, type ArchiveSmall, type RestoreSource, type ScriptFile } from "./script-archive-plan";
 import { SCRIPT_LOCK_PREFIX, SCRIPTS_TABLE } from "../../script_names";
 
@@ -345,16 +345,10 @@ export async function archiveScripts(given: PortCtx, on = SCRIPT_ARCHIVE.on, kno
   };
 }
 
+const archive = rowPort("action", {
+  known: v.optional(v.array(v.object({ scriptId: v.string(), changedAt: v.number(), why: v.string() }))),
+}, (ctx, args) => archiveScripts(ctx, SCRIPT_ARCHIVE.on, args.known ?? []));
+
 export const scriptArchivePorts: [string, Port][] = [
-  [
-    "footage:archiveScripts",
-    {
-      kind: "action",
-      internal: true,
-      async run(ctx, args) {
-        validate(args, { known: v.optional(v.array(v.object({ scriptId: v.string(), changedAt: v.number(), why: v.string() }))) });
-        return archiveScripts(ctx, SCRIPT_ARCHIVE.on, (args.known as Known[] | undefined) ?? []);
-      },
-    },
-  ],
+  ["footage:archiveScripts", { ...archive, internal: true }],
 ];

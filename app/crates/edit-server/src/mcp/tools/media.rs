@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use super::common::{blocking, fixed, floor, live, round, save, strings};
 use super::project::free_track_from;
 use crate::mcp::registry::{text, Answer, ToolCall};
-use crate::App;
+use crate::{App, ResultMessage};
 
 pub async fn list_library(call: ToolCall) -> Answer {
     let listing = crate::library::list(&call.app, call.flag("refresh").unwrap_or(false)).await?;
@@ -437,8 +437,8 @@ pub(super) fn sound_path(app: &App, file: &str) -> Result<PathBuf, String> {
         .join("sfx")
         .join(format!("{stem}-{:08x}.{extension}", fnv1a32(data)));
     if std::fs::read(&out).ok().as_deref() != Some(data) {
-        std::fs::create_dir_all(app.store.home().join("sfx")).map_err(|error| error.to_string())?;
-        crate::files::write_atomic(&out, data).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(app.store.home().join("sfx")).or_message()?;
+        crate::files::write_atomic(&out, data).or_message()?;
     }
     Ok(out)
 }

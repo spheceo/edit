@@ -62,12 +62,12 @@ use sha2::{Digest, Sha256};
 
 use crate::cloud::{valid_key, Verb};
 use crate::cloud_blocks::{Sign, Source};
-use crate::diag;
 use crate::files::{is_file, next_file_id, now_ms, write_atomic};
 use crate::http::host::{PLAYBACK_ROUTE, READER_PREFIX};
 use crate::jobs::{Job, Resume, Resumers};
 use crate::media::{cloud_local_path, playback_key, probe_of, stream_key};
 use crate::App;
+use crate::{diag, ResultMessage};
 
 /// A video Edit made up to this size goes up as it is and is its own proxy; bigger is footage and gets a proxy.
 pub const OWN_FILE_MAX: u64 = 256 << 20;
@@ -407,7 +407,7 @@ pub fn previewable(key: &str) -> bool {
 /// `<cache>/cloud/tmp`, for files on their way up; what a run that died left there over half a day ago goes.
 pub fn scratch_dir(cache: &Path) -> Result<PathBuf, String> {
     let dir = cache.join("cloud").join("tmp");
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&dir).or_message()?;
     let now = std::time::SystemTime::now();
     for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         let old = entry
@@ -541,14 +541,12 @@ pub fn write_local_originals(
     cache: &Path,
     known: &BTreeMap<String, LocalOriginal>,
 ) -> Result<(), String> {
-    std::fs::create_dir_all(cache.join("cloud")).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(cache.join("cloud")).or_message()?;
     let mut out = Vec::new();
     let formatter = serde_json::ser::PrettyFormatter::with_indent(b" ");
     let mut writer = serde_json::Serializer::with_formatter(&mut out, formatter);
-    known
-        .serialize(&mut writer)
-        .map_err(|error| error.to_string())?;
-    write_atomic(&local_originals_file(cache), &out).map_err(|error| error.to_string())
+    known.serialize(&mut writer).or_message()?;
+    write_atomic(&local_originals_file(cache), &out).or_message()
 }
 
 /// A file's modification time in ms, as Node's `mtimeMs` has it.
@@ -569,7 +567,7 @@ fn same_ms(a: f64, b: f64) -> bool {
 /// Notes `path` as the original of `key` here (blocking).
 pub fn remember_local_original(cache: &Path, key: &str, path: &Path) {
     let noted = crate::drives::metadata_blocking(path)
-        .map_err(|error| error.to_string())
+        .or_message()
         .and_then(|meta| {
             let mut known = read_local_originals(cache);
             known.insert(
@@ -679,7 +677,7 @@ struct Hashed {
 pub fn sha256_file(app: &App, path: &Path) -> Result<String, String> {
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
-    let meta = crate::drives::metadata_blocking(path).map_err(|error| error.to_string())?;
+    let meta = crate::drives::metadata_blocking(path).or_message()?;
     let file = app.store.home().join("hashes.json");
     let key = path.to_string_lossy().into_owned();
     let read_all = || -> BTreeMap<String, Hashed> {
@@ -704,13 +702,11 @@ pub fn sha256_file(app: &App, path: &Path) -> Result<String, String> {
         }
     }
     let mut hasher = Sha256::new();
-    let mut handle = crate::drives::file_blocking(path, |file| std::fs::File::open(file))
-        .map_err(|error| error.to_string())?;
+    let mut handle =
+        crate::drives::file_blocking(path, |file| std::fs::File::open(file)).or_message()?;
     let mut buffer = vec![0u8; 8 << 20];
     loop {
-        let got = handle
-            .read(&mut buffer)
-            .map_err(|error| error.to_string())?;
+        let got = handle.read(&mut buffer).or_message()?;
         if got == 0 {
             break;
         }
@@ -766,7 +762,7 @@ pub async fn fetch_key(app: &App, key: &str, local: &Path) -> Result<(), String>
             return Ok(());
         }
         let _ = std::fs::remove_file(local);
-        crate::files::ensure_parent(local).map_err(|error| error.to_string())?;
+        crate::files::ensure_parent(local).or_message()?;
         app.cloud.download(key, local, None).await?;
         if !has_bytes(local) {
             let _ = std::fs::remove_file(local);
@@ -1063,11 +1059,7 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
         let mut size = upload.size;
         // A failed HEAD is not proof of absence. Never replace a different
         // cloud original because a check timed out during an outage.
-        let there = app
-            .cloud
-            .head(&upload.original_key)
-            .await
-            .map_err(|e| e.to_string())?;
+        let there = app.cloud.head(&upload.original_key).await.or_message()?;
         crate::reject_if(upload.size == 0, "the original is empty")?;
         if let Some(head) = there {
             if master {
@@ -1078,12 +1070,7 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
             app.cloud.forget_upload(&upload.original_key).await;
         } else {
             let file = PathBuf::from(&upload.file);
-            if crate::drives::metadata(&file)
-                .await
-                .map_err(|e| e.to_string())?
-                .len()
-                != upload.size
-            {
+            if crate::drives::metadata(&file).await.or_message()?.len() != upload.size {
                 return Err("the original changed before upload".into());
             }
             if let Some(hash) = upload
@@ -1103,7 +1090,7 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
                     let check = upload.clone();
                     let changed = crate::blocking(move || drive_copy::changed(&check, &row.args))
                         .await?
-                        .map_err(|why| why.to_string())?;
+                        .or_message()?;
                     crate::reject_if(changed, "the Drive recording changed before upload")?;
                 }
                 let (jobs, key) = (app.jobs.shared(), job.to_owned());
@@ -1122,11 +1109,7 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
                     Err(error) => return Err(error.message().to_owned()),
                 }
             }
-            let confirmed = app
-                .cloud
-                .head(&upload.original_key)
-                .await
-                .map_err(|e| e.to_string())?;
+            let confirmed = app.cloud.head(&upload.original_key).await.or_message()?;
             if lost {
                 let head = confirmed.ok_or("the competing master is missing")?;
                 size = adopt_landed_master(app, upload, head.size).await?;
@@ -1181,10 +1164,10 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
         }
         let size = crate::drives::metadata(Path::new(local))
             .await
-            .map_err(|e| e.to_string())?
+            .or_message()?
             .len();
         crate::reject_if(size == 0, "the working copy is empty")?;
-        let present = app.cloud.head(proxy).await.map_err(|e| e.to_string())?;
+        let present = app.cloud.head(proxy).await.or_message()?;
         // Another device may have encoded these frames at a different
         // bitrate. Replacing an existing key would corrupt cached ranges.
         if !present.is_some_and(|head| head.size > 0) {
@@ -1201,7 +1184,7 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
                 .cloud
                 .head(proxy)
                 .await
-                .map_err(|e| e.to_string())?
+                .or_message()?
                 .is_some_and(|head| head.size == size)
             {
                 return Err("the cloud did not confirm the working copy's size".to_owned());
@@ -1238,7 +1221,7 @@ async fn adopt_landed_master(app: &Arc<App>, upload: &Upload, size: u64) -> Resu
         .filter(|path| path.is_file())
         .unwrap_or_else(|| PathBuf::from(&upload.file));
     let _pinned = crate::file_pins::pin([&dest, &source]);
-    let folder = tempfile::tempdir_in(scratch_dir(&cache)?).map_err(|e| e.to_string())?;
+    let folder = tempfile::tempdir_in(scratch_dir(&cache)?).or_message()?;
     let staged = folder.path().join("winner.mp4");
     local_first::room(app, size)?;
     fetch_key(app, &upload.original_key, &staged).await?;
@@ -1250,8 +1233,8 @@ async fn adopt_landed_master(app: &Arc<App>, upload: &Upload, size: u64) -> Resu
             if size_of(&staged) != size || !masters::reusable(&source, &staged, true) {
                 return Err("the cloud master doesn't match the imported video".to_owned());
             }
-            crate::files::ensure_parent(&dest).map_err(|e| e.to_string())?;
-            std::fs::rename(&staged, &dest).map_err(|e| e.to_string())?;
+            crate::files::ensure_parent(&dest).or_message()?;
+            std::fs::rename(&staged, &dest).or_message()?;
             remember_local_original(&cache, &key, &dest);
         }
         worker.media.evicted(&dest.to_string_lossy());
@@ -1419,7 +1402,7 @@ pub(crate) async fn put_hashed(
         if made_here {
             let (from, to, probe) = (path.to_path_buf(), local.clone(), probe.clone());
             crate::blocking(move || {
-                crate::files::ensure_parent(&to).map_err(|error| error.to_string())?;
+                crate::files::ensure_parent(&to).or_message()?;
                 edit_engine::media::make_cloud_proxy(&from, &probe, &to).inspect_err(|_| {
                     let _ = std::fs::remove_file(&to);
                 })
@@ -1558,7 +1541,7 @@ pub(crate) async fn put_back(
                             name = from.display()
                         ));
                     }
-                    crate::files::ensure_parent(&making).map_err(|error| error.to_string())?;
+                    crate::files::ensure_parent(&making).or_message()?;
                     edit_engine::media::make_cloud_proxy(&from, &probe, &making).inspect_err(
                         |_| {
                             let _ = std::fs::remove_file(&making);
@@ -1574,7 +1557,7 @@ pub(crate) async fn put_back(
                     return Ok((key, file, false));
                 }
                 let local = local_path(&worker.store.cache_dir(), &key);
-                crate::files::ensure_parent(&local).map_err(|error| error.to_string())?;
+                crate::files::ensure_parent(&local).or_message()?;
                 std::fs::rename(&making, &local).map_err(|error| {
                     let _ = std::fs::remove_file(&making);
                     error.to_string()
@@ -1798,7 +1781,7 @@ fn block_source(app: &Arc<App>, key: &str, etag: Option<String>) -> Source {
                 let app = app.upgrade().ok_or_else(|| "Edit is stopping".to_owned())?;
                 let signed = streaming_url(&app, &key, edge).await?;
                 if let Some(etag) = etag.filter(|_| edge) {
-                    let mut url = reqwest::Url::parse(&signed).map_err(|err| err.to_string())?;
+                    let mut url = reqwest::Url::parse(&signed).or_message()?;
                     if url.path().starts_with("/v1/media/") {
                         url.query_pairs_mut().append_pair("etag", &etag);
                         return Ok(url.into());
@@ -2207,8 +2190,7 @@ pub(crate) fn for_export_checked(app: &Arc<App>, project: &Project) -> Result<Pr
         }
         if image
             && cloud.proxy.as_deref().unwrap_or(&original) == original
-            && crate::drives::present_blocking(Path::new(&media.path))
-                .map_err(|why| why.to_string())?
+            && crate::drives::present_blocking(Path::new(&media.path)).or_message()?
         {
             continue;
         }
@@ -2532,7 +2514,7 @@ pub(crate) fn encode_restored_proxy(
             ])
             .arg(out)
             .output()
-            .map_err(|err| err.to_string())?;
+            .or_message()?;
         return if encoded.status.success() {
             Ok(())
         } else {
@@ -4086,7 +4068,7 @@ pub async fn restore_here(app: &Arc<App>, id: &str) -> Result<Vec<String>, Strin
     {
         if !crate::drives::present(Path::new(&media.path))
             .await
-            .map_err(|why| why.to_string())?
+            .or_message()?
         {
             away.push(media);
         }

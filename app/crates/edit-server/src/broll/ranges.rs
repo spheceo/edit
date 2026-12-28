@@ -2,7 +2,7 @@
 //! probe. Otherwise seek the registered original, or ask YouTube for just this section.
 //! Project origins use seconds, independently of the registry's millisecond keys.
 use super::*;
-use crate::{cloud_media as cloud, script_import::Excerpt};
+use crate::{cloud_media as cloud, script_import::Excerpt, ResultMessage};
 use edit_core::CloudMedia;
 use std::time::Duration;
 
@@ -76,7 +76,7 @@ async fn download(
         let result = tokio::time::timeout(Duration::from_secs(600), command.output())
             .await
             .map_err(|_| "cutting the cloud excerpt timed out")?
-            .map_err(|e| e.to_string())?;
+            .or_message()?;
         if !result.status.success() {
             return Err("couldn't cut the excerpt from the cloud original".into());
         }
@@ -195,10 +195,8 @@ async fn one(
         });
     }
     let cache = app.store.cache_dir();
-    let scratch = blocking(move || {
-        tempfile::tempdir_in(cloud::scratch_dir(&cache)?).map_err(|e| e.to_string())
-    })
-    .await?;
+    let scratch =
+        blocking(move || tempfile::tempdir_in(cloud::scratch_dir(&cache)?).or_message()).await?;
     let name = format!("{id}-{span}.mp4");
     let path = scratch.path().join(&name);
     if let Some(key) = &original {
@@ -210,7 +208,7 @@ async fn one(
     let (probe, size) = blocking(move || {
         Ok((
             edit_engine::media::probe(&file)?,
-            std::fs::metadata(file).map_err(|e| e.to_string())?.len(),
+            std::fs::metadata(file).or_message()?.len(),
         ))
     })
     .await?;

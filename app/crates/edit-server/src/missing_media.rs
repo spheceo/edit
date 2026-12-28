@@ -33,11 +33,11 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::diag;
 use crate::failure::{self, Kind};
 use crate::files::{now_ms, write_atomic};
 use crate::jobs::{self, Resume, Resumers, Settled, State};
 use crate::App;
+use crate::{diag, ResultMessage};
 
 /// The row a project's missing footage waits in.
 const KIND: &str = "media";
@@ -127,9 +127,9 @@ fn note(home: &Path, id: &str, outcomes: &[(Media, Option<String>)]) -> Result<b
         all.insert(id.to_owned(), now);
     }
     let path = lost_file(home);
-    crate::files::ensure_parent(&path).map_err(|error| error.to_string())?;
-    let text = serde_json::to_string(&all).map_err(|error| error.to_string())?;
-    write_atomic(&path, text.as_bytes()).map_err(|error| error.to_string())?;
+    crate::files::ensure_parent(&path).or_message()?;
+    let text = serde_json::to_string(&all).or_message()?;
+    write_atomic(&path, text.as_bytes()).or_message()?;
     Ok(true)
 }
 

@@ -18,6 +18,7 @@
 //! Google has it (`fetch_named`), so it's drawn as asked, never in a stand-in.
 
 use crate::fields::Fields as _;
+use crate::ResultMessage;
 pub mod project;
 
 use std::collections::{HashMap, HashSet};
@@ -581,7 +582,7 @@ pub async fn fetch_google(
     let stage =
         crate::blocking(move || crate::files::FolderUpdate::new(&destination, ".download-"))
             .await?
-            .map_err(|error| error.to_string())?;
+            .or_message()?;
     let mut faces = Vec::new();
     for (weight, style, url) in found {
         let got = fetch(&url).await?;
@@ -601,7 +602,7 @@ pub async fn fetch_google(
         let bytes = got.bytes().await.map_err(crate::service::request_error)?;
         tokio::fs::write(stage.path().join(&file), &bytes)
             .await
-            .map_err(|error| error.to_string())?;
+            .or_message()?;
         faces.push(Face {
             weight,
             style,
@@ -611,8 +612,7 @@ pub async fn fetch_google(
     let source = "Google Fonts (open licence: free to use in videos)".to_owned();
     let manifest = json!({ "family": name, "faces": faces, "source": source });
     crate::tool_work(move || {
-        crate::files::write_json(&stage.path().join(MANIFEST), &manifest)
-            .map_err(|error| error.to_string())?;
+        crate::files::write_json(&stage.path().join(MANIFEST), &manifest).or_message()?;
         stage.install_if(|_| true)
     })
     .await?;

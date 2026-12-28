@@ -10,6 +10,7 @@
 //!   turn, which comes with S6b's turn; it answers as pending until then.
 
 use crate::fields::Fields as _;
+use crate::ResultMessage;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -194,8 +195,8 @@ pub async fn report_problem(call: ToolCall) -> Answer {
     let local = dir.join(format!("{}-agent-{}.txt", today(), crate::files::now_ms()));
     let written = local.clone();
     blocking(move || {
-        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-        crate::files::write_atomic(&written, report.as_bytes()).map_err(|error| error.to_string())
+        std::fs::create_dir_all(&dir).or_message()?;
+        crate::files::write_atomic(&written, report.as_bytes()).or_message()
     })
     .await?;
     let local = local.display().to_string();

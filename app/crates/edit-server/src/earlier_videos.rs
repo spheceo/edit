@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 use crate::effects::ready;
 use crate::exports::{self, Extra};
 use crate::in_language::{in_language, language_name};
-use crate::{diag, languages, App};
+use crate::{diag, languages, App, ResultMessage};
 pub(crate) mod retention;
 
 /// How long an earlier video's export in a language may take (two hours of edit took 25 minutes here).
@@ -388,7 +388,7 @@ async fn earlier_in(
         }
     }
     if !has_bytes(&output, None) {
-        std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(&folder).or_message()?;
         let mut done = export(app, &other, code, end, &output).await;
         let gone =
             |why: &String| why.contains("didn't come in") || why.contains("isn't in the cloud");
@@ -516,7 +516,7 @@ async fn export(
         _ => {
             app.exports
                 .unlist(app.store.home(), id, &[shown.into_owned()]);
-            std::fs::rename(&started, output).map_err(|error| error.to_string())
+            std::fs::rename(&started, output).or_message()
         }
     }
 }

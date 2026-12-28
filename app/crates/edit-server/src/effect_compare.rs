@@ -10,6 +10,7 @@ use super::{
     Answer, Call, Content, EFFECT_FRAMES_MOST,
 };
 use crate::fields::Fields as _;
+use crate::ResultMessage;
 use edit_core::MediaKind;
 use edit_engine::render::{self, RgbaImage};
 use serde_json::Value;
@@ -132,7 +133,7 @@ fn sheet(
         "mjpeg".into(),
         "pipe:1".into(),
     ]);
-    let done = crate::process::run(&cmd, Duration::from_secs(90)).map_err(|e| e.to_string())?;
+    let done = crate::process::run(&cmd, Duration::from_secs(90)).or_message()?;
     if !done.status.success() || done.stdout.is_empty() {
         return Err(format!("comparison sheet: {}", done.stderr_text()));
     }
@@ -235,7 +236,7 @@ pub(super) async fn compare(call: &Call, name: &str) -> Answer {
         let cache = app.store.cache_dir();
         let first = times.first().copied().unwrap_or_default();
         for part in look.stills.chunks(columns * 4) {
-            let scratch = effects::Scratch::new(&cache, "compare-").map_err(|e| e.to_string())?;
+            let scratch = effects::Scratch::new(&cache, "compare-").or_message()?;
             let dir = scratch.path();
             let mut labels = Vec::new();
             for (i, still) in part.iter().enumerate() {
@@ -245,7 +246,7 @@ pub(super) async fn compare(call: &Call, name: &str) -> Answer {
                     "png"
                 };
                 std::fs::write(dir.join(format!("ours{i:03}.{kind}")), &still.picture)
-                    .map_err(|e| e.to_string())?;
+                    .or_message()?;
                 let mut label = format!("{:.2}s f{:.0}", still.time, still.time * fps);
                 if let Some(source) = &reference {
                     let media = &source.media;
@@ -276,7 +277,7 @@ pub(super) async fn compare(call: &Call, name: &str) -> Answer {
                         dir.join(format!("ref{i:03}.png")),
                         render::encode_png(&frame)?,
                     )
-                    .map_err(|e| e.to_string())?;
+                    .or_message()?;
                 }
                 labels.push(label);
             }

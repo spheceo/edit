@@ -1,6 +1,7 @@
 //! A file that didn't come in before layout can replace its own black
 //! cards later. Never re-run layout, or put a removed card back.
 use super::{gone_without, laid_out, pending_case, GONE_WITHOUT_NOTE};
+use crate::ResultMessage;
 use crate::{
     diag, failure,
     project_state::UNANSWERED_NOTE,
@@ -207,7 +208,7 @@ pub(crate) async fn retry(app: &Arc<App>, id: &str, file: &str) -> Result<(), St
         attempt.run(&app, &id).await;
     })
     .await
-    .map_err(|error| error.to_string())
+    .or_message()
 }
 
 impl Attempt {
@@ -267,10 +268,7 @@ impl Attempt {
                 )
             })
             .collect();
-        let bytes = tokio::fs::metadata(&path)
-            .await
-            .map_err(|e| e.to_string())?
-            .len();
+        let bytes = tokio::fs::metadata(&path).await.or_message()?.len();
         let name = path
             .file_name()
             .unwrap_or_default()
@@ -379,7 +377,7 @@ fn fill_cards(
                 "type":"video", "media":id, "source_in":from, "speed":1,
                 "transform":script_layout::fill(p,&found)
             }))
-            .map_err(|e| e.to_string())?;
+            .or_message()?;
         } else {
             return Err("Expected a video or sound recording.".into());
         }

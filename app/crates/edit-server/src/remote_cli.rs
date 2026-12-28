@@ -7,6 +7,7 @@
 //! a request to one says why, and each request made is in its owner's history.
 
 use crate::fields::Fields as _;
+use crate::ResultMessage;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -172,7 +173,7 @@ async fn sign_in(asked: &Asked) -> Result<Signed, String> {
             asked.seconds.saturating_add(15).max(30),
         ))
         .build()
-        .map_err(|error| error.to_string())?;
+        .or_message()?;
     Ok(Signed {
         cloud,
         relay,
@@ -203,7 +204,7 @@ async fn devices(signed: &Signed) -> Result<Vec<Value>, String> {
     if !(200..300).contains(&status) {
         return Err(format!("/v1/devices/all answered {status}: {body}"));
     }
-    let value: Value = serde_json::from_str(&body).map_err(|error| error.to_string())?;
+    let value: Value = serde_json::from_str(&body).or_message()?;
     Ok(value.items("devices").to_vec())
 }
 
@@ -294,8 +295,7 @@ async fn tunnel(
         format!("/{route}")
     };
     let url = format!("https://{}{route}", device.text("hostname"));
-    let method = reqwest::Method::from_bytes(method.to_uppercase().as_bytes())
-        .map_err(|error| error.to_string())?;
+    let method = reqwest::Method::from_bytes(method.to_uppercase().as_bytes()).or_message()?;
     let mut request = signed.http.request(method, &url).bearer_auth(&signed.token);
     if let Some(body) = body {
         request = request
@@ -559,7 +559,7 @@ async fn run(asked: Asked) -> Result<(), String> {
                 None,
             )
             .await?;
-            let data: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+            let data: Value = serde_json::from_str(&text).or_message()?;
             let lines: Vec<&str> = data
                 .items("lines")
                 .iter()

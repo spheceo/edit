@@ -45,7 +45,7 @@ use crate::http::error::{bad, failed, ApiError, ApiResult};
 use crate::routes::blocking;
 use crate::script::styles;
 use crate::teaching_read::{self, day};
-use crate::App;
+use crate::{App, ResultMessage};
 
 /// A lesson up to this long is in SKILL.md itself; a longer one is a file it says to read first.
 const INLINE_MOST: usize = 1_200;
@@ -403,7 +403,7 @@ async fn fetch_code(base: &str, build: &str, to: &Path) -> Result<String, String
         .connect_timeout(Duration::from_secs(15))
         .timeout(CODE_WAIT)
         .build()
-        .map_err(|error| error.to_string())?;
+        .or_message()?;
     let mut refs = vec!["refs/heads/main".to_owned()];
     // `v0.0.0` is a build from source (and an old tag).
     if build != "v0.0.0" {
@@ -425,19 +425,17 @@ async fn fetch_code(base: &str, build: &str, to: &Path) -> Result<String, String
             continue;
         }
         let answer = answer.error_for_status().map_err(words)?;
-        let mut file = tokio::fs::File::create(to)
-            .await
-            .map_err(|error| error.to_string())?;
+        let mut file = tokio::fs::File::create(to).await.or_message()?;
         let mut body = answer.bytes_stream();
         while let Some(chunk) = body.next().await {
             let chunk = chunk.map_err(words)?;
             tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
                 .await
-                .map_err(|error| error.to_string())?;
+                .or_message()?;
         }
         tokio::io::AsyncWriteExt::flush(&mut file)
             .await
-            .map_err(|error| error.to_string())?;
+            .or_message()?;
         return Ok(one.rsplit('/').next().unwrap_or(one).to_owned());
     }
     Err("Edit's code isn't on GitHub where it's expected".to_owned())

@@ -5,7 +5,7 @@
 use crate::fields::Fields as _;
 mod astra;
 
-use crate::App;
+use crate::{App, ResultMessage};
 use edit_engine::clean::{overlays, watermark};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -78,8 +78,7 @@ pub(crate) async fn preview(
             range(start, end, original.duration)?;
             let path = PathBuf::from(super::local_original_path(&app, original)?);
             let dir = app.store.clean_previews(&id)?;
-            let scratch =
-                crate::effects::Scratch::new(&dir, "watermark-").map_err(|e| e.to_string())?;
+            let scratch = crate::effects::Scratch::new(&dir, "watermark-").or_message()?;
             let overview = with_astra.then(|| scratch.path().join("overview.mp4"));
             let before = scratch.path().join("before.mp4");
             let lease = crate::encoder::background_blocking(|| cancel.load(Ordering::Acquire))?;
@@ -126,7 +125,7 @@ pub(crate) async fn preview(
         std::fs::rename(scratch.path(), ready)
     })
     .await?
-    .map_err(|e| e.to_string())?;
+    .or_message()?;
     let mut report = json!({
         "before":dir.join("before.mp4"), "file":dir.join("after.mp4"), "sourceRange":span,
         "width":result.info.width, "height":result.info.height,

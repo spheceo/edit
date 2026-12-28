@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 
 use super::jobs::Job;
 use super::{media, store, versions};
-use crate::App;
+use crate::{App, ResultMessage};
 
 /// Attached files wait here, a folder each, until the message adds them.
 const UPLOADS: &str = ".added/uploads";
@@ -278,7 +278,7 @@ pub(super) async fn complete_now(
             let source = if parts.is_empty() {
                 proxy.clone()
             } else {
-                crate::files::ensure_parent(&target).map_err(|e| e.to_string())?;
+                crate::files::ensure_parent(&target).or_message()?;
                 let args = vec![
                     crate::config::tool("ffmpeg").to_string_lossy().into_owned(),
                     "-nostdin".into(),
@@ -299,7 +299,7 @@ pub(super) async fn complete_now(
                 ];
                 let out = crate::process::run_async(args, std::time::Duration::from_secs(600))
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .or_message()?;
                 if !out.status.success() {
                     return Err(format!(
                         "Couldn't read recording {}: {}",
@@ -554,7 +554,7 @@ pub fn prepare_upload(
     }
     let upload = crate::ids::uuid();
     let folder = dir.join(UPLOADS).join(&upload);
-    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&folder).or_message()?;
     Ok((upload, name, folder))
 }
 

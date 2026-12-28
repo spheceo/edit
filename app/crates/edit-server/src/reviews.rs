@@ -48,7 +48,6 @@ use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 use tokio::sync::Notify;
 
-use crate::checks;
 use crate::effects::ready;
 use crate::events::Severity;
 use crate::exports::{self, ExportRecord, Extra};
@@ -58,6 +57,7 @@ use crate::jobs::{self, Job, Resume, Resumers, Settled, State};
 use crate::review_notes::{self, all as notes_of, is_root};
 use crate::store::Live;
 use crate::App;
+use crate::{checks, ResultMessage};
 
 const FILE: &str = "reviews.json";
 /// How often the reviews are read while Edit runs, and this computer checks in.
@@ -1422,7 +1422,7 @@ pub(crate) fn copy_ahead(
     copy: &Path,
     stop: &Arc<AtomicBool>,
 ) -> Result<bool, String> {
-    let runtime = tokio::runtime::Handle::try_current().map_err(|error| error.to_string())?;
+    let runtime = tokio::runtime::Handle::try_current().or_message()?;
     runtime.block_on(copy::pieces(folder, exported, copy, stop, None))
 }
 
@@ -1447,7 +1447,7 @@ pub(crate) async fn send_ahead(
             return Err(format!("its review copy: {why}"));
         }
         if let Ok(peaks) = peaks_of(copy, stop).await {
-            crate::files::write_atomic(waveform, &peaks).map_err(|error| error.to_string())?;
+            crate::files::write_atomic(waveform, &peaks).or_message()?;
         }
         sent.checked = true;
         keep(sent)?;
@@ -1470,7 +1470,7 @@ pub(crate) async fn send_ahead(
         app.cloud
             .upload_behind(file, &key, None, Some(stop.as_ref()))
             .await
-            .map_err(|error| error.to_string())?;
+            .or_message()?;
         sent.up.push(key);
         keep(sent)?;
     }
@@ -1559,8 +1559,8 @@ async fn export_step(
             }
             let edit = (*live.project).clone();
             let _ = std::fs::create_dir_all(home.join("jobs"));
-            let text = serde_json::to_vec(&edit).map_err(|error| error.to_string())?;
-            write_atomic(&snapshot_path, &text).map_err(|error| error.to_string())?;
+            let text = serde_json::to_vec(&edit).or_message()?;
+            write_atomic(&snapshot_path, &text).or_message()?;
             let mut taken = Map::new();
             taken.insert(
                 "snapshot".to_owned(),
@@ -1643,8 +1643,8 @@ async fn export_once(
     if copies(&edit) != before {
         let path = snapshot_path(app, project);
         edit = crate::blocking(move || {
-            let text = serde_json::to_vec(&edit).map_err(|error| error.to_string())?;
-            write_atomic(&path, &text).map_err(|error| error.to_string())?;
+            let text = serde_json::to_vec(&edit).or_message()?;
+            write_atomic(&path, &text).or_message()?;
             Ok::<_, String>(edit)
         })
         .await??;
@@ -1869,7 +1869,7 @@ fn begin_ahead(
     let share = args.text("id");
     let (_, prefix, assets) = folders_of(project, &made, latest.as_ref(), replace, share);
     let work = app.store.home().join("cache").join("reviews").join(project);
-    std::fs::create_dir_all(&work).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&work).or_message()?;
     let (copy, video, beside) = if code == own {
         (made, format!("{prefix}/video.mp4"), assets)
     } else {
@@ -2108,7 +2108,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
     limit_review(&mut primary, &mut clips, chosen.frames);
     let fps = primary.fps();
     let work = home.join("cache").join("reviews").join(project);
-    std::fs::create_dir_all(&work).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&work).or_message()?;
     let copy = work.join(format!("{made_of}.mp4"));
     let poster = work.join(format!("{made_of}.jpg"));
     let stop = app.reviews.stop_of(project).flag();
@@ -2630,21 +2630,13 @@ async fn restore_export(app: &App, record: &ExportRecord, path: &Path) -> Result
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .ok_or("the export has no destination folder")?;
-    tokio::fs::create_dir_all(parent)
-        .await
-        .map_err(|e| e.to_string())?;
-    let dir = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
+    tokio::fs::create_dir_all(parent).await.or_message()?;
+    let dir = tempfile::tempdir_in(parent).or_message()?;
     let temp = tempfile::NamedTempFile::new_in(dir.path())
-        .map_err(|e| e.to_string())?
+        .or_message()?
         .into_temp_path();
-    app.cloud
-        .download(key, &temp, None)
-        .await
-        .map_err(|e| e.to_string())?;
-    let size = tokio::fs::metadata(&temp)
-        .await
-        .map_err(|e| e.to_string())?
-        .len();
+    app.cloud.download(key, &temp, None).await.or_message()?;
+    let size = tokio::fs::metadata(&temp).await.or_message()?.len();
     crate::reject_if(size == 0, "the archived export was empty")?;
     if let Some(bytes) = record.bytes.filter(|bytes| *bytes != size) {
         return Err(format!(
@@ -3508,10 +3500,7 @@ pub async fn full_behind(
                 return Ok(());
             }
             let available = crate::drives::require(&file).await;
-            let here = available.is_ok()
-                && tokio::fs::try_exists(&file)
-                    .await
-                    .map_err(|e| e.to_string())?;
+            let here = available.is_ok() && tokio::fs::try_exists(&file).await.or_message()?;
             // An archive already holds the export. A refused copy (Ok(None))
             // does not make a download available. Fall back to the file here.
             if let Some(record) = &archived {
@@ -3559,13 +3548,13 @@ pub async fn full_behind(
                 app.cloud
                     .upload_behind(&file, key, Some(report), Some(&app.cloud_media.stopping))
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .or_message()?;
             }
             if !app
                 .cloud
                 .head(key)
                 .await
-                .map_err(|error| error.to_string())?
+                .or_message()?
                 .is_some_and(|head| head.size == total)
             {
                 return Err("the cloud did not confirm the full-quality export's size".to_owned());
@@ -4310,7 +4299,7 @@ async fn rescue_export(
             .cloud
             .head(archive)
             .await
-            .map_err(|e| e.to_string())?
+            .or_message()?
             .is_some_and(|head| {
                 head.size > 0 && record.bytes.is_none_or(|bytes| bytes == head.size)
             })
@@ -4320,11 +4309,7 @@ async fn rescue_export(
             return Ok(());
         }
     }
-    let saved = app
-        .cloud
-        .copy(from, &key)
-        .await
-        .map_err(|e| e.to_string())?;
+    let saved = app.cloud.copy(from, &key).await.or_message()?;
     let size = match saved {
         Some(bytes) => bytes,
         None => {
@@ -4350,7 +4335,7 @@ async fn rescue_export(
             app.cloud
                 .upload_file(path, &key, None, Some(&app.cloud_media.stopping))
                 .await
-                .map_err(|error| error.to_string())?;
+                .or_message()?;
             meta.len()
         }
     };
@@ -4360,7 +4345,7 @@ async fn rescue_export(
             .cloud
             .head(&key)
             .await
-            .map_err(|e| e.to_string())?
+            .or_message()?
             .is_some_and(|head| head.size == size)
     {
         let message = format!("The backup of {} was not verified", record.name);
@@ -4410,25 +4395,13 @@ async fn rescue_exports(
         };
         let full = full_key_of(&format!("{prefix}{timeline}"), path);
         let archive = format!("edit/exports/{project}/{name}");
-        if app
-            .cloud
-            .head(&archive)
-            .await
-            .map_err(|e| e.to_string())?
-            .is_some()
-        {
+        if app.cloud.head(&archive).await.or_message()?.is_some() {
             continue;
         }
-        let Some(source) = app.cloud.head(&full).await.map_err(|e| e.to_string())? else {
+        let Some(source) = app.cloud.head(&full).await.or_message()? else {
             continue;
         };
-        if app
-            .cloud
-            .copy(&full, &archive)
-            .await
-            .map_err(|e| e.to_string())?
-            != Some(source.size)
-        {
+        if app.cloud.copy(&full, &archive).await.or_message()? != Some(source.size) {
             return Err(format!(
                 "Could not preserve {name} for the computer that exported it. The link was kept."
             ));
@@ -4551,11 +4524,8 @@ pub async fn pull_review_file(app: &Arc<App>, project: &str) -> Result<Value, St
         Some(folder) => folder.join(&name),
         None => app.store.home().join("exports").join(&name),
     };
-    crate::files::ensure_parent(&dest).map_err(|error| error.to_string())?;
-    app.cloud
-        .download(&key, &dest, None)
-        .await
-        .map_err(|error| error.to_string())?;
+    crate::files::ensure_parent(&dest).or_message()?;
+    app.cloud.download(&key, &dest, None).await.or_message()?;
     let bytes = std::fs::metadata(&dest).map_or(0, |meta| meta.len());
     Ok(json!({ "path": dest.to_string_lossy(), "version": n, "bytes": bytes }))
 }

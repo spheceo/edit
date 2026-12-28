@@ -4,6 +4,7 @@
 //! before the caller publishes the file, even on the single-connection path.
 use super::{drive_error, signed, through, App, API};
 use crate::fields::Fields as _;
+use crate::ResultMessage;
 use futures_util::{stream, StreamExt};
 use reqwest::header::{CONTENT_RANGE, RANGE};
 use serde::{Deserialize, Serialize};
@@ -91,18 +92,15 @@ impl Journal {
     }
 
     async fn save(&self, path: &Path) -> Result<(), String> {
-        let bytes = serde_json::to_vec(self).map_err(err)?;
+        let bytes = serde_json::to_vec(self).or_message()?;
         let path = path.to_owned();
         crate::spawn_blocking(move || crate::files::write_atomic(&path, &bytes))
             .await
-            .map_err(err)?
-            .map_err(err)
+            .or_message()?
+            .or_message()
     }
 }
 
-fn err(e: impl std::fmt::Display) -> String {
-    e.to_string()
-}
 fn stopped(stop: Option<&AtomicBool>) -> bool {
     stop.is_some_and(|s| s.load(Ordering::Acquire))
 }
@@ -176,7 +174,7 @@ async fn metadata(app: &App, id: &str) -> Result<Remote, String> {
     if status != 200 {
         return Err(drive_error(status, &body));
     }
-    let meta = serde_json::from_str::<Value>(&body).map_err(err)?;
+    let meta = serde_json::from_str::<Value>(&body).or_message()?;
     let size = meta
         .get("size")
         .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
@@ -430,7 +428,7 @@ impl Transfer<'_> {
             .truncate(saved.total() == 0);
         #[cfg(unix)]
         options.custom_flags(libc::O_NOFOLLOW);
-        let file = options.open(self.path).await.map_err(err)?;
+        let file = options.open(self.path).await.or_message()?;
         saved.save(&mark).await?;
         let failed = AtomicBool::new(false);
         let mut parts =
@@ -448,7 +446,7 @@ impl Transfer<'_> {
             }
         }
         outcome?;
-        file.sync_all().await.map_err(err)?;
+        file.sync_all().await.or_message()?;
         if self.journal.lock().await.total() != size {
             return Err("Drive file has missing parts".into());
         }
@@ -458,8 +456,8 @@ impl Transfer<'_> {
 
 async fn verify(path: &Path, md5: Option<&str>, size: Option<u64>) -> Result<(), String> {
     use md5::{Digest, Md5};
-    let mut input = fs::File::open(path).await.map_err(err)?;
-    let len = input.metadata().await.map_err(err)?.len();
+    let mut input = fs::File::open(path).await.or_message()?;
+    let len = input.metadata().await.or_message()?.len();
     if len == 0 || size.is_some_and(|s| s != len) {
         return Err("Google Drive download ended at the wrong length".into());
     }
@@ -467,7 +465,7 @@ async fn verify(path: &Path, md5: Option<&str>, size: Option<u64>) -> Result<(),
         let mut check = Md5::new();
         let mut buffer = vec![0; 256 << 10];
         loop {
-            let n = input.read(&mut buffer).await.map_err(err)?;
+            let n = input.read(&mut buffer).await.or_message()?;
             if n == 0 {
                 break;
             }
@@ -475,7 +473,7 @@ async fn verify(path: &Path, md5: Option<&str>, size: Option<u64>) -> Result<(),
         }
         if format!("{:x}", check.finalize()) != expected {
             drop(input);
-            fs::remove_file(path).await.map_err(err)?;
+            fs::remove_file(path).await.or_message()?;
             let _ = fs::remove_file(marker(path)).await;
             return Err(
                 "Drive download doesn't match its checksum. Retry to fetch a clean copy.".into(),

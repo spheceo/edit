@@ -39,7 +39,7 @@ use crate::ask_claude::{OPUS, SONNET};
 use crate::files::{now_ms, write_atomic};
 use crate::ideas::youtube;
 use crate::transcribe::{Transcript, Word};
-use crate::{channels, diag, lanes, skills, App};
+use crate::{channels, diag, lanes, skills, App, ResultMessage};
 
 /// The longest message a style is learned from: a script pasted in whole, read whole.
 pub const MOST_PASTED: usize = 100_000;
@@ -745,7 +745,7 @@ async fn words_of(
     let folder = tempfile::Builder::new()
         .prefix("sound-")
         .tempdir_in(dir)
-        .map_err(|error| error.to_string())?;
+        .or_message()?;
     let hearing = async {
         if let Some(copy) = super::streamed::own_copy(app, id).await {
             stage("Hearing the video");
@@ -839,7 +839,7 @@ async fn read_video(
         };
         return Ok((read, 0.0));
     }
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&dir).or_message()?;
     let details = scripting::or_stopped(job, details_of(app, id)).await??;
     if details.seconds > LONGEST_S {
         return Err(format!(
@@ -885,7 +885,7 @@ async fn read_video(
         text: rebuild(&details, &url, &lines, &marked, voiced),
     };
     let text = json!({ "about": read.about, "text": read.text }).to_string();
-    write_atomic(&kept_at, text.as_bytes()).map_err(|error| error.to_string())?;
+    write_atomic(&kept_at, text.as_bytes()).or_message()?;
     Ok((read, cost))
 }
 

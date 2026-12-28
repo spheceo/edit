@@ -2,6 +2,7 @@
 //! Only join stretches from the same source bytes, dimensions and encoder.
 //! A directory left by Bun without per-stretch hashes is left untouched.
 use super::{inspect, needs_master, rate_for, run_encode, verify, working_size, Rate};
+use crate::ResultMessage;
 use crate::{
     cloud_media::{local_first::room, sha256_file},
     App,
@@ -73,8 +74,8 @@ fn run(app: &App, options: &[&str], out: &Path) -> Result<(), String> {
 
 fn hash_file(path: &Path) -> Result<String, String> {
     let mut hash = sha2::Sha256::new();
-    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
-    std::io::copy(&mut file, &mut hash).map_err(|e| e.to_string())?;
+    let mut file = fs::File::open(path).or_message()?;
+    std::io::copy(&mut file, &mut hash).or_message()?;
     Ok(format!("{:x}", hash.finalize()))
 }
 
@@ -102,7 +103,7 @@ pub(in crate::cloud_media) fn make(
     let size = working_size(info.shown.0, info.shown.1);
     let (w, h) = size;
     let count = (info.length / SECONDS).ceil() as u64;
-    let bytes = input.metadata().map_err(|e| e.to_string())?.len();
+    let bytes = input.metadata().or_message()?.len();
     let bps = ((bytes as f64 * 8. / info.length) - 128000.)
         .clamp(400000., 1800000.)
         .round() as u64;
@@ -138,7 +139,7 @@ pub(in crate::cloud_media) fn make(
                 Default::default(),
             );
             room(app, (SECONDS * bps as f64 * 1.25 / 8.).ceil() as u64)?;
-            let temp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
+            let temp = tempfile::NamedTempFile::new_in(&dir).or_message()?;
             run(app,&[
                 "-ss",&format!("{:.9}", first as f64/rate.fps()),"-i",&input.to_string_lossy(),
                 "-map","0:V:0","-an","-sn","-dn","-map_chapters","-1",
@@ -157,11 +158,11 @@ pub(in crate::cloud_media) fn make(
                 return Err("the working copy stretch did not match the source".into());
             }
             let hex = hash_file(temp.path())?;
-            temp.persist(&part).map_err(|e| e.to_string())?;
-            crate::files::write_atomic(&digest, hex.as_bytes()).map_err(|e| e.to_string())?;
+            temp.persist(&part).or_message()?;
+            crate::files::write_atomic(&digest, hex.as_bytes()).or_message()?;
             app.jobs.progressed(job);
         }
-        total_bytes = total_bytes.saturating_add(part.metadata().map_err(|e| e.to_string())?.len());
+        total_bytes = total_bytes.saturating_add(part.metadata().or_message()?.len());
         // The mp4 container can round a stretch's duration up to a whole
         // millisecond. Give the concat demuxer the actual frame duration.
         list.push_str(&format!(
@@ -170,7 +171,7 @@ pub(in crate::cloud_media) fn make(
         ));
     }
     let index = dir.join("list.txt");
-    crate::files::write_atomic(&index, list.as_bytes()).map_err(|e| e.to_string())?;
+    crate::files::write_atomic(&index, list.as_bytes()).or_message()?;
     app.jobs.step(
         job,
         &format!("Making it quick to scrub, {count} of {count} min"),

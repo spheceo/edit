@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 
 use crate::ask_claude::{ask_json, Question, OPUS};
 use crate::transcribe::Transcript;
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 /// Seconds between frames read (more on a long file: at most `MOST` frames).
 const EVERY: f64 = 5.0;
@@ -71,8 +71,7 @@ pub async fn read(app: &App, source: &str) -> Option<Reading> {
 
 async fn read_sheets(app: &App, source: &str, seconds: f64) -> Result<Reading, String> {
     let step = EVERY.max(seconds / MOST);
-    let folder = crate::effects::Scratch::new(&app.store.cache_dir(), "cameras-")
-        .map_err(|error| error.to_string())?;
+    let folder = crate::effects::Scratch::new(&app.store.cache_dir(), "cameras-").or_message()?;
     // Each frame's top and bottom eighth stacked, 480 wide: an overlay's ID reads at that size.
     let filter = format!(
         "fps=1/{step:.3},split[a][b];[a]crop=iw:ih/8:0:0[top];[b]crop=iw:ih/8:0:ih*7/8[bottom];[top][bottom]vstack,scale=480:-2,pad=iw+4:ih+4:2:2:red,tile=4x{}",
@@ -87,7 +86,7 @@ async fn read_sheets(app: &App, source: &str, seconds: f64) -> Result<Reading, S
     argv.push(sheet("sheet-%03d.jpg"));
     let made = crate::process::run_async(argv, STRIPS_LIMIT)
         .await
-        .map_err(|error| error.to_string())?;
+        .or_message()?;
     if !made.status.success() {
         let said = String::from_utf8_lossy(&made.stderr).trim().to_owned();
         return Err(format!("couldn't cut the camera strips: {said}"));

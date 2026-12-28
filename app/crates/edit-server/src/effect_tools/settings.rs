@@ -12,7 +12,7 @@ use edit_effect_spec::{Files, Sheet, FILE_LIMIT, INPUTS, PAGE, SCENE, SPEC, VALU
 use serde_json::{json, Value};
 
 use super::{blocking, effects, library, look_at_effect, picture_into, text, Answer, Call};
-use crate::App;
+use crate::{App, ResultMessage};
 
 fn read(dir: &Path) -> Result<Files, String> {
     let mut files = Files::new();
@@ -92,9 +92,9 @@ fn resolve_pictures(
                 .extension()
                 .and_then(|s| s.to_str())
                 .ok_or("Missing picture type")?;
-            let sha = library::sha256_file(&source).map_err(|e| e.to_string())?;
+            let sha = library::sha256_file(&source).or_message()?;
             let target = format!("picture-{sha:.20}.{ext}");
-            fs::rename(&source, stage.join(&target)).map_err(|e| e.to_string())?;
+            fs::rename(&source, stage.join(&target)).or_message()?;
             added.insert(target.clone());
             *patch = Value::String(target);
         }
@@ -138,8 +138,8 @@ fn publish(
     for name in assets {
         if fs::symlink_metadata(dir.join(&name)).is_ok() {
             if !media_exists(dir, &name)
-                || library::sha256_file(&dir.join(&name)).map_err(|e| e.to_string())?
-                    != library::sha256_file(&stage.join(&name)).map_err(|e| e.to_string())?
+                || library::sha256_file(&dir.join(&name)).or_message()?
+                    != library::sha256_file(&stage.join(&name)).or_message()?
             {
                 return Err(format!("A different file already exists at {name}"));
             }
@@ -150,7 +150,7 @@ fn publish(
     // Sidecars first, scene last. Each published file is a complete rename.
     for name in [SPEC, VALUES, "lines.js", "subs.js", PAGE, SCENE] {
         if let Some(body) = next.get(name).filter(|s| old.get(name) != Some(*s)) {
-            fs::write(stage.join(name), body).map_err(|e| e.to_string())?;
+            fs::write(stage.join(name), body).or_message()?;
             pending.push(name.to_string());
         }
     }
@@ -258,7 +258,7 @@ fn edit(
     let stage = tempfile::Builder::new()
         .prefix(".settings-")
         .tempdir_in(dir.parent().ok_or("No effects directory")?)
-        .map_err(|e| e.to_string())?;
+        .or_message()?;
     let mut added = BTreeSet::new();
     if let Some(mut patch) = args.get("values").filter(|v| !v.is_null()).cloned() {
         if !patch.is_object() || patch.to_string().len() > FILE_LIMIT {
@@ -295,7 +295,7 @@ fn edit(
             let mut header = vec![];
             fs::File::open(here.join(file))
                 .and_then(|f| f.take(262_144).read_to_end(&mut header))
-                .map_err(|e| e.to_string())?;
+                .or_message()?;
             if let Some((width, height)) = crate::research::image_dimensions(&header) {
                 sheet.check_screenshot(width, height)?;
             }

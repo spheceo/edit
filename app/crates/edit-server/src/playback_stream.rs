@@ -16,6 +16,7 @@
 //! chunk is listed only once the sound is mixed too, so none is ever heard silent. One planned and not made yet, or
 //! one FFmpeg couldn't read just now, answers 503 with `Retry-After: 1`; a revision whose render isn't here, 410.
 
+use crate::ResultMessage;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -350,12 +351,12 @@ fn ffmpeg_bytes(
 ) -> Result<(Vec<u8>, bool, String), String> {
     let mut argv = vec![edit_engine::util::ffmpeg().to_string_lossy().into_owned()];
     argv.extend(args.iter().cloned());
-    let mut command = crate::process::Group::command(&argv).map_err(|error| error.to_string())?;
+    let mut command = crate::process::Group::command(&argv).or_message()?;
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     if input.is_some() {
         command.stdin(Stdio::piped());
     }
-    let mut group = crate::process::Group::spawn(command).map_err(|error| error.to_string())?;
+    let mut group = crate::process::Group::spawn(command).or_message()?;
     let writer = group
         .child()
         .stdin
@@ -382,9 +383,7 @@ fn ffmpeg_bytes(
         }
         text
     });
-    let status = group
-        .wait_until(Instant::now() + CHUNK_TIME)
-        .map_err(|error| error.to_string())?;
+    let status = group.wait_until(Instant::now() + CHUNK_TIME).or_message()?;
     let Some(status) = status else {
         group.kill();
         return Err("FFmpeg took too long".to_owned());
@@ -459,8 +458,8 @@ fn adts_of(dir: &Path, sound: &Path) -> Result<Arc<Adts>, String> {
             "FFmpeg couldn't copy the sound",
         ));
     }
-    std::fs::rename(&partial, &path).map_err(|error| error.to_string())?;
-    let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
+    std::fs::rename(&partial, &path).or_message()?;
+    let bytes = std::fs::read(&path).or_message()?;
     let mut offsets = Vec::new();
     let mut at = 0;
     while at + 7 <= bytes.len() {
@@ -500,12 +499,10 @@ fn sound_slice(dir: &Path, sound: &Path, from: f64, to: f64) -> Result<(Vec<u8>,
     let (Some(&a), Some(&b)) = (adts.offsets.get(start), adts.offsets.get(end)) else {
         return Err("the sound is shorter than the chunk".to_owned());
     };
-    let mut file = std::fs::File::open(&adts.path).map_err(|error| error.to_string())?;
+    let mut file = std::fs::File::open(&adts.path).or_message()?;
     let mut bytes = vec![0; b - a];
-    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(a as u64))
-        .map_err(|error| error.to_string())?;
-    file.read_exact(&mut bytes)
-        .map_err(|error| error.to_string())?;
+    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(a as u64)).or_message()?;
+    file.read_exact(&mut bytes).or_message()?;
     Ok((bytes, adts.first + start as f64 * 1024.0 / adts.rate))
 }
 

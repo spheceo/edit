@@ -26,10 +26,10 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::diag;
 use crate::events::Events;
 use crate::files::is_file;
 use crate::http::host::{query_param, PLAYBACK_ROUTE};
+use crate::{diag, ResultMessage};
 
 /// Waveform resolution (media.ts `PEAKS_PER_SECOND`).
 pub const PEAKS_PER_SECOND: u32 = engine::PEAKS_PER_SECOND;
@@ -817,7 +817,7 @@ pub fn make_thumbs(
     let interval = (probe.duration / wanted as f64).max(0.05);
     let frames_dir = paths.thumbs.with_extension("frames");
     let _ = std::fs::remove_dir_all(&frames_dir);
-    std::fs::create_dir_all(&frames_dir).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&frames_dir).or_message()?;
     let read = |extra: &[String], out: &Path, frames: usize| -> Result<(), String> {
         let filter = if frames == 1 {
             format!("scale=-2:{THUMB_HEIGHT}")
@@ -925,11 +925,11 @@ pub fn make_thumbs(
     let tiled = engine::run_background(&mut command);
     let _ = std::fs::remove_dir_all(&frames_dir);
     tiled?;
-    std::fs::rename(&tmp, &paths.thumbs).map_err(|error| error.to_string())?;
+    std::fs::rename(&tmp, &paths.thumbs).or_message()?;
     let meta = json!({ "count": count, "interval": interval });
     edit_engine::util::write_atomic(&paths.thumbs_meta, meta.to_string().as_bytes())
-        .map_err(|error| error.to_string())?;
-    u32::try_from(count).map_err(|error| error.to_string())
+        .or_message()?;
+    u32::try_from(count).or_message()
 }
 
 /// `{media: {<id>: {...status, stamps: {light, preview}}}}`, ids in order (routes.ts `mediaStatus`).

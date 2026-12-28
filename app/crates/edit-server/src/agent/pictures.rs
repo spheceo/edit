@@ -16,7 +16,7 @@ use sha1::{Digest, Sha1};
 
 use super::chat::{Attached, Entry};
 use crate::team_chat::Conversation;
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 /// The project's folder of kept pictures.
 pub const CHAT_PICTURES: &str = "chat-pictures";
@@ -381,7 +381,7 @@ pub async fn share_picture(app: &Arc<App>, project: &str, file: &Path) {
             .cloud
             .upload_file(file, &key, None, None)
             .await
-            .map_err(|error| error.to_string()),
+            .or_message(),
         Err(error) => Err(error.to_string()),
     };
     if let Err(error) = sent {
@@ -546,7 +546,7 @@ pub async fn attached(
 
 fn to_jpeg(source: &Path, dir: &Path, media: &str) -> Result<Vec<u8>, String> {
     crate::reject_if(!source.is_file(), "its file isn't here")?;
-    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(dir).or_message()?;
     let out = dir.join(format!("{media}-{}.jpg", crate::files::now_ms()));
     let mut command = if cfg!(target_os = "macos") {
         let mut command = std::process::Command::new("/usr/bin/sips");
@@ -587,10 +587,10 @@ fn to_jpeg(source: &Path, dir: &Path, media: &str) -> Result<Vec<u8>, String> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    let mut group = crate::process::Group::spawn(command).map_err(|error| error.to_string())?;
+    let mut group = crate::process::Group::spawn(command).or_message()?;
     let status = group
         .wait_until(Instant::now() + Duration::from_secs(20))
-        .map_err(|error| error.to_string())?;
+        .or_message()?;
     if status.is_none() {
         group.kill();
         return Err("converting it took too long".to_owned());
@@ -598,7 +598,7 @@ fn to_jpeg(source: &Path, dir: &Path, media: &str) -> Result<Vec<u8>, String> {
     if !status.is_some_and(|status| status.success()) || !out.is_file() {
         return Err("it couldn't be converted".to_owned());
     }
-    std::fs::read(&out).map_err(|error| error.to_string())
+    std::fs::read(&out).or_message()
 }
 
 #[cfg(test)]

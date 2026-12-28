@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use crate::files::write_atomic;
 use crate::transcribe::{Transcript, Word};
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 /// Where a hearing is, as the helper says it ("speech: …").
 pub type Progress = Arc<dyn Fn(&str) + Send + Sync>;
@@ -122,7 +122,7 @@ fn run(
         "--ffmpeg".to_owned(),
         crate::config::tool("ffmpeg").to_string_lossy().into_owned(),
     ];
-    let mut command = crate::process::Group::command(&argv).map_err(|error| error.to_string())?;
+    let mut command = crate::process::Group::command(&argv).or_message()?;
     command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -241,7 +241,7 @@ fn run(
     };
     let _ = crate::files::ensure_parent(target);
     crate::reject_if(stop.load(Ordering::Acquire), "Stopped.")?;
-    write_atomic(target, transcript.serialize().as_bytes()).map_err(|error| error.to_string())?;
+    write_atomic(target, transcript.serialize().as_bytes()).or_message()?;
     diag::info!(
         "speech",
         "{}: {} words in {:.1} s",
@@ -315,7 +315,7 @@ pub(super) async fn first_words(
     let Some(source) = source else {
         return transcribe_with(app, file, &target, length, Some(progress), Some(case)).await;
     };
-    std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(folder).or_message()?;
     let marker = folder.join("source.txt");
     let captions = folder.join("captions.json");
     let partial = folder.join("partial.json");
@@ -337,7 +337,7 @@ pub(super) async fn first_words(
         }
     }
     // Invalidate the marker before replacing either file, even if the task is stopped.
-    write_atomic(&marker, b"").map_err(|e| e.to_string())?;
+    write_atomic(&marker, b"").or_message()?;
     let finish = |heard: Transcript, path: &Path| -> Result<Transcript, String> {
         write_atomic(
             &marker,
@@ -347,7 +347,7 @@ pub(super) async fn first_words(
             )
             .as_bytes(),
         )
-        .map_err(|e| e.to_string())?;
+        .or_message()?;
         Ok(heard)
     };
     if app.cloud.enabled() {
@@ -372,7 +372,7 @@ pub(super) async fn first_words(
                     } else {
                         &target
                     };
-                    write_atomic(dest, text.as_bytes()).map_err(|e| e.to_string())?;
+                    write_atomic(dest, text.as_bytes()).or_message()?;
                     return finish(heard, dest);
                 }
             }
@@ -380,7 +380,7 @@ pub(super) async fn first_words(
     }
     if let Some(id) = video {
         if let Some(words) = crate::ideas::youtube::timed_words(app, &id).await {
-            write_atomic(&captions, words.serialize().as_bytes()).map_err(|e| e.to_string())?;
+            write_atomic(&captions, words.serialize().as_bytes()).or_message()?;
             return finish(words, &captions);
         }
     }

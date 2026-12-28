@@ -230,6 +230,18 @@ use tokio::task::JoinHandle;
 
 pub use config::Config;
 
+/// Keep the original error text at boundaries returning a message to Edit.
+/// For network requests use service::words instead so signed URLs stay private.
+pub(crate) trait ResultMessage<T> {
+    fn or_message(self) -> Result<T, String>;
+}
+
+impl<T, E: std::fmt::Display> ResultMessage<T> for Result<T, E> {
+    fn or_message(self) -> Result<T, String> {
+        self.map_err(|error| error.to_string())
+    }
+}
+
 /// A validation failure carries the same words to the server, the tools
 /// and the caller. Allocate the error only when the input was refused.
 pub(crate) fn reject_if(invalid: bool, message: &'static str) -> Result<(), String> {
@@ -256,9 +268,7 @@ pub(crate) fn spawn_blocking<T: Send + 'static>(
 pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
-    spawn_blocking(work)
-        .await
-        .map_err(|error| error.to_string())
+    spawn_blocking(work).await.or_message()
 }
 
 /// Optional background reads can fall back when the worker or the read failed.

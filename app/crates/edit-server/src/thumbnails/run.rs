@@ -38,7 +38,7 @@ use crate::run_lease::Ending;
 pub use crate::team_chat::stale;
 use crate::team_docs::{now, Failure};
 use crate::team_turn::{Question, Stop};
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 /// Turns at once on one Mac.
 pub const AT_ONCE: usize = 2;
@@ -758,7 +758,7 @@ async fn file_of(app: &Arc<App>, working: &Working, image: &ThumbImage) -> Resul
         .join(format!("{}.{}", image.id, extension_of(&image.key)));
     if !path.exists() {
         let from = assets::local_path(app, &image.key).await?;
-        std::fs::copy(from, &path).map_err(|error| error.to_string())?;
+        std::fs::copy(from, &path).or_message()?;
     }
     Ok(path)
 }
@@ -1756,7 +1756,7 @@ async fn grab_frames(app: &Arc<App>, working: &Working, args: &Value) -> Result<
             .await
             .ok_or("YouTube has no thumbnail to give of that video just now.")?;
         let path = working.folder.join(format!("thumbnail-{id}.jpg"));
-        std::fs::copy(&found.path, &path).map_err(|error| error.to_string())?;
+        std::fs::copy(&found.path, &path).or_message()?;
         got.push((
             format!("YouTube thumbnail of {id}"),
             "the video's thumbnail".to_owned(),
@@ -1775,9 +1775,7 @@ async fn grab_frames(app: &Arc<App>, working: &Working, args: &Value) -> Result<
     }
     let mut added = Vec::new();
     for (name, _, path) in &got {
-        let bytes = tokio::fs::read(path)
-            .await
-            .map_err(|error| error.to_string())?;
+        let bytes = tokio::fs::read(path).await.or_message()?;
         let (width, height) =
             size::size_of(&bytes).map_or((WIDTH, HEIGHT), |(w, h)| (f64::from(w), f64::from(h)));
         let key = cloud::put(app, &working.id, bytes, "image/jpeg", "jpg").await?;
@@ -1861,7 +1859,7 @@ async fn cut_out(app: &Arc<App>, working: &Working, args: &Value) -> Result<Stri
         let (app, input, output) = (Arc::clone(app), input.clone(), output.clone());
         crate::blocking(move || subject_cutout(&app, &input, &output, point)).await??
     };
-    let bytes = std::fs::read(&output).map_err(|error| error.to_string())?;
+    let bytes = std::fs::read(&output).or_message()?;
     let key = cloud::put(app, &working.id, bytes, "image/png", "png").await?;
     let image = ThumbImage {
         id: short_id(),

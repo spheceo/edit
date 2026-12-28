@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::skills::Skill;
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 /// The tools that keep, change, draft or put away what a channel is taught: their answers are kept in the chat.
 pub const TEACHING_TOOLS: [&str; 6] = [
@@ -854,9 +854,8 @@ fn commit_draft(home: &Path, project: &str, draft: &Draft) -> Result<u64, String
             .checked_add(1)
             .ok_or("Invalid draft timestamp")?,
     );
-    let text = serde_json::to_string_pretty(&kept).map_err(|error| error.to_string())?;
-    crate::files::write_atomic(&draft_path(home, project), text.as_bytes())
-        .map_err(|error| error.to_string())?;
+    let text = serde_json::to_string_pretty(&kept).or_message()?;
+    crate::files::write_atomic(&draft_path(home, project), text.as_bytes()).or_message()?;
     Ok(kept.saved_at)
 }
 
@@ -888,13 +887,12 @@ pub fn save_draft(app: &Arc<App>, project: &str, draft: &Draft) -> Result<(), St
 }
 
 fn take_draft(home: &Path, project: &str, text: &str) -> Result<bool, String> {
-    let theirs: Draft = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    let theirs: Draft = serde_json::from_str(text).or_message()?;
     let _writing = DRAFT_DISK.lock();
     if theirs.saved_at <= read_draft(home, project).saved_at {
         return Ok(false);
     }
-    crate::files::write_atomic(&draft_path(home, project), text.as_bytes())
-        .map_err(|error| error.to_string())?;
+    crate::files::write_atomic(&draft_path(home, project), text.as_bytes()).or_message()?;
     Ok(true)
 }
 

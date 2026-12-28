@@ -16,6 +16,7 @@ use serde::Serialize;
 
 use crate::export_capacity::THIS_MACHINE;
 use crate::files::{expand_home, user_home, write_atomic};
+use crate::ResultMessage;
 
 const FILE: &str = "export-folder.json";
 
@@ -146,19 +147,19 @@ pub fn save_export_folder(home: &Path, given: &str) -> Result<ExportFolder, Stri
     if !path.is_dir() {
         crate::reject_if(path.exists(), "that isn't a folder")?;
         if path == suggestion(home) {
-            std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
+            std::fs::create_dir_all(&path).or_message()?;
         } else {
             let above = path.parent().filter(|above| above.is_dir());
             if above.is_none() {
                 return Err(format!("that folder isn't on {THIS_MACHINE}"));
             }
-            std::fs::create_dir(&path).map_err(|error| error.to_string())?;
+            std::fs::create_dir(&path).or_message()?;
         }
     }
     crate::reject_if(!path.is_dir(), "that isn't a folder")?;
-    let real = std::fs::canonicalize(&path).map_err(|error| error.to_string())?;
-    std::fs::create_dir_all(home).map_err(|error| error.to_string())?;
-    remember(home, &real).map_err(|e| e.to_string())?;
+    let real = std::fs::canonicalize(&path).or_message()?;
+    std::fs::create_dir_all(home).or_message()?;
+    remember(home, &real).or_message()?;
     Ok(read_export_folder(home))
 }
 

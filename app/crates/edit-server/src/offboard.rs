@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::accounts::who::{self, Who};
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 mod clear;
 pub use clear::{clear, Cleared};
@@ -73,8 +73,8 @@ fn read(home: &Path) -> Option<Leaving> {
 }
 
 fn write(home: &Path, leaving: &Leaving) -> Result<(), String> {
-    let text = serde_json::to_vec(leaving).map_err(|error| error.to_string())?;
-    crate::files::write_atomic(&file(home), &text).map_err(|error| error.to_string())
+    let text = serde_json::to_vec(leaving).or_message()?;
+    crate::files::write_atomic(&file(home), &text).or_message()
 }
 
 /// Keeps the order, before the sign-in it came for goes. The same one again changes nothing.

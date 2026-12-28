@@ -38,7 +38,7 @@ use crate::http::error::{bad, failed, not_found, ApiError, ApiResult};
 use crate::http::host::query_param;
 use crate::routes::short_id;
 use crate::teaching::{read_draft, Draft, TEACHING_TOOLS};
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 /// The most of each part the check hands the model: each message, the chat, each lesson.
 const MESSAGE_MOST: usize = 2_000;
@@ -137,7 +137,7 @@ fn bare(tool: &str) -> &str {
 
 /// A chat's entries from its kept text (`{entries: […], savedAt}`), each as kept; what isn't an entry left out.
 pub fn entries_of(text: &str) -> Result<Vec<Value>, String> {
-    let kept: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    let kept: Value = serde_json::from_str(text).or_message()?;
     Ok(kept
         .items("entries")
         .iter()
@@ -526,7 +526,7 @@ async fn project_row(app: &Arc<App>, id: &str) -> ApiResult<Value> {
 /// A small file of the cloud's as text: `None` when it isn't there. Fetched into this Edit's cache, then let go.
 pub(crate) async fn cloud_text(app: &App, key: &str) -> Result<Option<String>, String> {
     let dir = app.store.cache_dir().join("reads");
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&dir).or_message()?;
     let safe: String = key
         .chars()
         .map(|char| {
@@ -542,7 +542,7 @@ pub(crate) async fn cloud_text(app: &App, key: &str) -> Result<Option<String>, S
     let read = std::fs::read_to_string(&temp);
     let _ = std::fs::remove_file(&temp);
     match got {
-        Ok(()) => read.map(Some).map_err(|error| error.to_string()),
+        Ok(()) => read.map(Some).or_message(),
         Err(error) if error.not_there() => Ok(None),
         Err(error) => Err(error.message().to_owned()),
     }

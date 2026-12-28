@@ -42,7 +42,7 @@ use super::locks::{self, State};
 use super::{cloud, jobs, scripting, sources, storage, store};
 use crate::cloud::SCRIPT_KEYS;
 use crate::files::{now_ms, write_atomic};
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 /// Who the relay's footage sweep says archived a script (script-archive-plan.ts `ARCHIVED_BY`).
 pub const SWEEP: &str = "the footage sweep";
@@ -101,8 +101,8 @@ fn change_away(dir: &Path, edit: impl FnOnce(&mut Away)) -> Result<Away, String>
     let before = kept.clone();
     edit(&mut kept);
     if kept != before || !dir.join(AWAY_FILE).is_file() {
-        let text = serde_json::to_string_pretty(&kept).map_err(|error| error.to_string())?;
-        write_atomic(&dir.join(AWAY_FILE), text.as_bytes()).map_err(|error| error.to_string())?;
+        let text = serde_json::to_string_pretty(&kept).or_message()?;
+        write_atomic(&dir.join(AWAY_FILE), text.as_bytes()).or_message()?;
     }
     Ok(kept)
 }

@@ -1,7 +1,7 @@
 //! Only timed YouTube captions are precise enough for a cut. Modern media
 //! origins use seconds, legacy cloud excerpt keys use milliseconds.
 use super::*;
-use crate::{ideas::youtube, refetch, script::speech};
+use crate::{ideas::youtube, refetch, script::speech, ResultMessage};
 
 fn video(app: &App, source: &str) -> Option<(String, (f64, f64))> {
     app.store.list().into_iter().find_map(|summary| {
@@ -159,7 +159,7 @@ async fn apple_audio(source: &Path, output: &Path) -> Result<(), String> {
         .stderr(std::process::Stdio::null())
         .status()
         .await
-        .map_err(|error| error.to_string())?;
+        .or_message()?;
     if status.success() {
         Ok(())
     } else {
@@ -192,7 +192,7 @@ async fn free(app: &App, source: &str, target: &Path, local: bool) -> Option<Tra
     let heard = tokio::time::timeout(limit, async {
         let source = Path::new(source);
         if edit_engine::util::is_url(source) {
-            let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let temp = tempfile::tempdir().or_message()?;
             let audio = temp.path().join("speech.m4a");
             apple_audio(source, &audio).await?;
             speech::hear(&audio, &apple, seconds * 1000., None).await
@@ -232,10 +232,10 @@ pub(super) async fn free_only(app: &App, source: &str) -> Result<(), String> {
         }
     };
     let serialized = words.serialize();
-    crate::files::ensure_parent(&target).map_err(|e| e.to_string())?;
+    crate::files::ensure_parent(&target).or_message()?;
     let _claim = app.hearing.starting.lock();
     if !target.exists() && app.media.status(source).transcript == Stage::Pending {
-        crate::files::write_atomic(&target, serialized.as_bytes()).map_err(|e| e.to_string())?;
+        crate::files::write_atomic(&target, serialized.as_bytes()).or_message()?;
         app.media.set(source, |s| s.transcript = Stage::Ready);
     }
     Ok(())

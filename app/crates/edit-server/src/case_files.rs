@@ -12,7 +12,7 @@ use futures_util::future::join_all;
 use crate::drive_import::{self, Found};
 use crate::mcp::registry::{text, Answer, Content, ToolCall};
 use crate::mcp::tools::common::{blocking, live, strings};
-use crate::App;
+use crate::{App, ResultMessage};
 
 /// The most files listed, and photos looked at, in one call.
 const LISTED: usize = 200;
@@ -176,7 +176,7 @@ async fn fetched(app: &App, id: &str) -> Result<(tempfile::TempDir, std::path::P
         return Err("it's over 100 MB".to_owned());
     }
     let name = drive_import::name_of(app, id).await?;
-    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let dir = tempfile::tempdir().or_message()?;
     let path = drive_import::download(app, dir.path(), id, &name, "", None).await?;
     Ok((dir, path))
 }
@@ -197,7 +197,7 @@ async fn photo(app: &App, id: &str) -> Vec<Content> {
                 "id": "look", "name": name, "path": path.to_string_lossy(), "kind": probed.kind,
                 "duration": probed.duration, "width": probed.width, "height": probed.height,
             }))
-            .map_err(|error| error.to_string())?;
+            .or_message()?;
             let still = edit_engine::render::media_still(&media, 0.0)?;
             let picture = crate::mcp::tools::look::picture(
                 &edit_engine::render::downscale(&still, SIDE),

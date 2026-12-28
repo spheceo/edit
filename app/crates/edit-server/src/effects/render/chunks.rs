@@ -20,7 +20,7 @@ use super::pixels::{self, Mailbox, SHOT};
 use super::prints::{self, Drawn, Known, Print, Record};
 use super::{turns::Ticket, video_rate, Frame, Page, Running};
 use crate::browser::{capture, Waits};
-use crate::App;
+use crate::{App, ResultMessage};
 
 /// About 200 MB of PNGs, at least one whole keyframe interval.
 fn chunk_frames(frame: Frame) -> u64 {
@@ -136,7 +136,7 @@ impl Pieces {
     fn see_through(&self) -> Result<Self, String> {
         let name = self.dir.file_name().unwrap_or_default().to_string_lossy();
         let dir = self.dir.with_file_name(name.replace("-plain", "-alpha"));
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&dir).or_message()?;
         Ok(Self {
             dir,
             ..self.clone()
@@ -203,13 +203,13 @@ fn path(dir: &Path, index: u64) -> PathBuf {
 fn join(app: &App, dir: &Path, count: u64, frames: u64, output: &Path) -> Result<(), String> {
     let partial = output.with_extension("partial.mp4");
     if count == 1 {
-        return std::fs::rename(path(dir, 0), output).map_err(|e| e.to_string());
+        return std::fs::rename(path(dir, 0), output).or_message();
     }
     let bytes = (0..count)
         .try_fold(0_u64, |size, index| {
             std::fs::metadata(path(dir, index)).map(|meta| size.saturating_add(meta.len()))
         })
-        .map_err(|e| e.to_string())?;
+        .or_message()?;
     make_room(app, dir, "Joining the effect", bytes)?;
     let mut list = String::new();
     let mut setup = None;
@@ -223,20 +223,20 @@ fn join(app: &App, dir: &Path, count: u64, frames: u64, output: &Path) -> Result
         list.push_str(&format!("file 'chunk-{i:05}.mp4'\n"));
     }
     let manifest = dir.join("chunks.txt");
-    std::fs::write(&manifest, list).map_err(|e| e.to_string())?;
+    std::fs::write(&manifest, list).or_message()?;
     let mut argv = vec![crate::config::tool("ffmpeg").to_string_lossy().into_owned()];
     argv.extend(["-v", "error", "-y", "-f", "concat", "-i"].map(str::to_owned));
     argv.push(manifest.to_string_lossy().into_owned());
     argv.extend(["-c", "copy", "-an", "-movflags", "+faststart"].map(str::to_owned));
     argv.push(partial.to_string_lossy().into_owned());
-    let done = crate::process::run(&argv, Duration::from_secs(3600)).map_err(|e| e.to_string())?;
+    let done = crate::process::run(&argv, Duration::from_secs(3600)).or_message()?;
     if !done.status.success() || !complete(&partial, frames) {
         return Err(format!(
             "its frames didn't join into a video: {}",
             done.stderr_text()
         ));
     }
-    std::fs::rename(partial, output).map_err(|e| e.to_string())
+    std::fs::rename(partial, output).or_message()
 }
 
 /// The compositor streams a single file in the usual case. Only a pause cuts it into
@@ -292,14 +292,14 @@ pub(super) fn compositor(
     let end = first + rendered.frames;
     render.drawn.store(end, Ordering::Release);
     if first == 0 && end == total {
-        std::fs::rename(&partial, out).map_err(|e| e.to_string())?;
+        std::fs::rename(&partial, out).or_message()?;
     } else {
         if !complete(&partial, rendered.frames) {
             return Err("the compositor didn't save every frame".into());
         }
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&dir).or_message()?;
         let piece = path(&dir, index);
-        std::fs::rename(&partial, &piece).map_err(|e| e.to_string())?;
+        std::fs::rename(&partial, &piece).or_message()?;
         if end < total {
             render.pieces.lock().insert(piece, rendered.frames);
             return Ok(false);
@@ -438,8 +438,8 @@ impl Capture<'_> {
                 None => hand.mail = Some(mail),
                 Some(why) => {
                     self.shoots(&why);
-                    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-                    std::fs::write(root.join(SHOT), []).map_err(|e| e.to_string())?;
+                    std::fs::create_dir_all(&root).or_message()?;
+                    std::fs::write(root.join(SHOT), []).or_message()?;
                 }
             }
             hand.names(&[]);
@@ -480,8 +480,8 @@ impl Capture<'_> {
         } else {
             // Keep the same encoder when an extra turn yields and resumes
             // in the primary slot. Different SPS/PPS cannot be concatenated.
-            std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-            std::fs::write(&fallback, []).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(&root).or_message()?;
+            std::fs::write(&fallback, []).or_message()?;
             if begun > 0 {
                 self.render.start_over(
                     begun * per,
@@ -533,7 +533,7 @@ impl Capture<'_> {
                     self.render.drawn.load(Ordering::Acquire),
                     &format!("{error}, so it's made without the card's encoder"),
                 );
-                std::fs::write(fallback, []).map_err(|e| e.to_string())?;
+                std::fs::write(fallback, []).or_message()?;
                 Ok(Outcome::Yield)
             }
             other => other,
@@ -589,8 +589,8 @@ impl Capture<'_> {
         if let (false, Some(base)) = (stacked, base) {
             let app = self.app;
             if prints::was_stacked(app, &self.render.project, &self.render.name, base, kind) {
-                std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
-                std::fs::write(&marker, []).map_err(|e| e.to_string())?;
+                std::fs::create_dir_all(root).or_message()?;
+                std::fs::write(&marker, []).or_message()?;
                 stacked = true;
             }
         }
@@ -600,7 +600,7 @@ impl Capture<'_> {
                 per,
                 frames: self.count,
             };
-            std::fs::create_dir_all(&pieces.dir).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(&pieces.dir).or_message()?;
             let mut record = Record {
                 base: base.unwrap_or_default().to_owned(),
                 kind: kind.to_owned(),
@@ -639,7 +639,7 @@ impl Capture<'_> {
             match came? {
                 Came::Yield => return Ok(Outcome::Yield),
                 Came::SeeThrough => {
-                    std::fs::write(&marker, []).map_err(|e| e.to_string())?;
+                    std::fs::write(&marker, []).or_message()?;
                     stacked = true;
                     // Every piece must have the same picture format, including opaque frames preceding the first alpha.
                     self.starts_over(&round.pieces, "it turned out see-through, so every frame keeps its transparency from the first on");
@@ -651,7 +651,7 @@ impl Capture<'_> {
                         self.render.project,
                         self.render.name
                     );
-                    std::fs::write(&doubted, []).map_err(|e| e.to_string())?;
+                    std::fs::write(&doubted, []).or_message()?;
                     round.pieces.drop_taken();
                     self.render.start_over(
                         self.render.drawn.load(Ordering::Acquire),
@@ -661,13 +661,13 @@ impl Capture<'_> {
                 }
                 Came::Apart(why) => {
                     // From its first frame, in a page that hasn't drawn yet.
-                    std::fs::write(root.join(ALONE), []).map_err(|e| e.to_string())?;
+                    std::fs::write(root.join(ALONE), []).or_message()?;
                     self.render.shared.store(0, Ordering::Release);
                     self.starts_over(&round.pieces, &format!("it doesn't draw the same picture for the same time ({why}), so one page draws all of it"));
                     return Ok(Outcome::Yield);
                 }
                 Came::Shot(why) => {
-                    std::fs::write(root.join(SHOT), []).map_err(|e| e.to_string())?;
+                    std::fs::write(root.join(SHOT), []).or_message()?;
                     self.starts_over(
                         &round.pieces,
                         &format!("it shows more than its canvases ({why}), so its frames are shot"),
@@ -1049,7 +1049,7 @@ impl Hand<'_> {
         let follows = before == self.last.get() || !self.spare && self.last.get().is_none();
         if let (false, Some(_)) = (follows, before) {
             let png = self.shot(range.start - 1)?;
-            crate::files::write_atomic(&pieces.seam(index), &png).map_err(|e| e.to_string())?;
+            crate::files::write_atomic(&pieces.seam(index), &png).or_message()?;
         }
         let indexes: Vec<_> = range.clone().collect();
         let encoded = self.piece(&indexes, &partial, stacked)?;
@@ -1078,7 +1078,7 @@ impl Hand<'_> {
         }
         let _ = prints::keep(&pieces.names(index), &names);
         let path = pieces.path(index);
-        std::fs::rename(partial, &path).map_err(|e| e.to_string())?;
+        std::fs::rename(partial, &path).or_message()?;
         of.render.pieces.lock().insert(path, frames);
         self.last.set(Some(index));
         Ok(made)
@@ -1228,9 +1228,9 @@ impl Hand<'_> {
             }
         }
         self.names(&[]);
-        prints::keep(&pieces.names(index), &names).map_err(|e| e.to_string())?;
-        std::fs::write(pieces.taken(index), []).map_err(|e| e.to_string())?;
-        std::fs::rename(partial, pieces.path(index)).map_err(|e| e.to_string())?;
+        prints::keep(&pieces.names(index), &names).or_message()?;
+        std::fs::write(pieces.taken(index), []).or_message()?;
+        std::fs::rename(partial, pieces.path(index)).or_message()?;
         Ok(Taken::Whole)
     }
 
@@ -1279,7 +1279,7 @@ impl Hand<'_> {
             }
         }
         let scratch = super::super::Scratch::new(&self.of.app.store.cache_dir(), "effect-chunk-")
-            .map_err(|e| e.to_string())?;
+            .or_message()?;
         let dir = scratch.path();
         let mut alpha = false;
         // An older helper doesn't say.
@@ -1352,9 +1352,9 @@ impl Hand<'_> {
         use crate::process::Group;
 
         let scratch = super::super::Scratch::new(&self.of.app.store.cache_dir(), "effect-stream-")
-            .map_err(|e| e.to_string())?;
+            .or_message()?;
         let fifo = scratch.path().join("frames.rgba");
-        let fifo_c = CString::new(fifo.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+        let fifo_c = CString::new(fifo.as_os_str().as_bytes()).or_message()?;
         // SAFETY: fifo_c is a valid NUL-terminated path in this chunk's scratch directory.
         if unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) } != 0 {
             return Err(format!(
@@ -1396,7 +1396,7 @@ impl Hand<'_> {
         command
             .stdin(reader)
             .stdout(Stdio::null())
-            .stderr(File::create(&log).map_err(|e| e.to_string())?);
+            .stderr(File::create(&log).or_message()?);
         let mut encoder = Group::spawn(command).map_err(|e| format!("ffmpeg: {e}"))?;
         let drawn = helper.stream_rgba(
             indexes,

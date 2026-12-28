@@ -34,9 +34,9 @@ use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 use tokio::sync::oneshot;
 
-use crate::diag;
 use crate::files::now_ms;
 use crate::mp4_index::{self, Mp4Index, Parsed};
+use crate::{diag, ResultMessage};
 
 pub const BLOCK: u64 = 2 * 1024 * 1024;
 /// Blocks read ahead past the last one asked for: a bounded read's (the page's), and a read to the end's (FFmpeg).
@@ -904,7 +904,7 @@ impl Blocks {
         let keepable = self.keepable();
         let (bytes, key_owned) = (got.bytes.clone(), key.to_owned());
         let kept = off(move || -> Result<bool, String> {
-            std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+            std::fs::create_dir_all(&folder).or_message()?;
             if let Some(total) = got.total {
                 if meta_of(&folder).is_none() {
                     let meta = json!({
@@ -1486,7 +1486,7 @@ impl Blocks {
             return Ok(false);
         }
         let kept = off(move || {
-            std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+            std::fs::create_dir_all(&folder).or_message()?;
             keep_file(&path, &bytes)
         })
         .await??;

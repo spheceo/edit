@@ -25,7 +25,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::channel_marks::drive_error;
-use crate::App;
+use crate::{App, ResultMessage};
 
 /// "Music & SFX Library" in the team's Drive.
 const DEFAULT_FOLDER: &str = "1GngDWLQUNOYEnI068QsEkoAfHPAuZAyM";
@@ -158,8 +158,7 @@ async fn children(app: &App, folder: &str) -> Result<Vec<Value>, String> {
         if !page.is_empty() {
             url.push_str(&format!("&pageToken={}", encode(&page)));
         }
-        let value: Value =
-            serde_json::from_str(&text(app, &url).await?).map_err(|error| error.to_string())?;
+        let value: Value = serde_json::from_str(&text(app, &url).await?).or_message()?;
         if let Some(listed) = value.array("files") {
             files.extend(listed.iter().cloned());
         }
@@ -344,18 +343,12 @@ pub async fn file(app: &App, sound: &Sound) -> Result<PathBuf, String> {
         .join(kind)
         .join(sound.folder());
     let path = dir.join(safe_name(&sound.file));
-    if crate::drives::present(&path)
-        .await
-        .map_err(|why| why.to_string())?
-    {
+    if crate::drives::present(&path).await.or_message()? {
         return Ok(path);
     }
     // One download per file at a time (two sounds in Drive can be the same file): a second ask waits, then finds it.
     let _held = app.library.downloads.lock(&path).await;
-    if crate::drives::present(&path)
-        .await
-        .map_err(|why| why.to_string())?
-    {
+    if crate::drives::present(&path).await.or_message()? {
         return Ok(path);
     }
     let part = dir.join(format!(".{}.download", safe_name(&sound.file)));
@@ -369,7 +362,7 @@ pub async fn file(app: &App, sound: &Sound) -> Result<PathBuf, String> {
             }
         })
         .await?
-        .map_err(|error| error.to_string())?;
+        .or_message()?;
     }
     let started = Instant::now();
     let fetched = download(app, &sound.id, &part).await;
@@ -388,7 +381,7 @@ pub async fn file(app: &App, sound: &Sound) -> Result<PathBuf, String> {
                 let _ = std::fs::remove_file(&part);
                 return Err(error);
             }
-            std::fs::rename(&part, &path).map_err(|error| error.to_string())
+            std::fs::rename(&part, &path).or_message()
         })
         .await?
     };

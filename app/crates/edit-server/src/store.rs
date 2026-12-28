@@ -25,6 +25,7 @@
 
 use crate::fields::Fields as _;
 use crate::keyed_locks::KeyedLocks;
+use crate::ResultMessage;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -239,7 +240,7 @@ impl Store {
     /// a preview folder redirected to another project or elsewhere.
     pub(crate) fn clean_previews(&self, project: &str) -> Result<PathBuf, String> {
         crate::reject_if(!valid_id(project), "invalid project")?;
-        let mut path = self.cache_dir().canonicalize().map_err(|e| e.to_string())?;
+        let mut path = self.cache_dir().canonicalize().or_message()?;
         for part in ["clean-preview", project] {
             path.push(part);
             match path.symlink_metadata() {
@@ -714,8 +715,7 @@ impl Store {
         let json = compact(&project)?;
         let lock = self.lock_for(&id);
         let held = lock.lock();
-        self.write_file(&id, &json, FIRST_REV)
-            .map_err(|error| error.to_string())?;
+        self.write_file(&id, &json, FIRST_REV).or_message()?;
         let live = Live {
             rev: FIRST_REV,
             project: Arc::new(project),
@@ -984,7 +984,7 @@ impl Store {
             Err(problem) => Err(format!("this machine's copy of {id} won't load: {problem}")),
             Ok(Some(current)) => self
                 .commit_locked(&id, &current, project, origin)
-                .map_err(|error| error.to_string()),
+                .or_message(),
             Ok(None) => {
                 let json = compact(&project)?;
                 // Past any revision a project of this id had here before.
@@ -992,8 +992,7 @@ impl Store {
                     .kept_rev(&id)
                     .checked_add(1)
                     .ok_or("project revision overflow")?;
-                self.write_file(&id, &json, rev)
-                    .map_err(|error| error.to_string())?;
+                self.write_file(&id, &json, rev).or_message()?;
                 let live = Live {
                     rev,
                     project: Arc::new(project),
@@ -1053,7 +1052,7 @@ pub fn valid_id(id: &str) -> bool {
 
 /// The project as the store writes it: compact, serde's order.
 pub fn compact(project: &Project) -> Result<String, String> {
-    serde_json::to_string(project).map_err(|error| error.to_string())
+    serde_json::to_string(project).or_message()
 }
 
 /// A project's text as serde reads it. The Bun server writes JS's negative

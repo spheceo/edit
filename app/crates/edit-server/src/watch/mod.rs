@@ -43,7 +43,7 @@ use crate::mcp::registry::{text, Answer as ToolAnswer, ToolCall};
 use crate::mcp::stable_stringify;
 use crate::subtitles::TimedWord;
 use crate::transcribe::{Transcript, Word};
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 /// Who watches: Opus, from frames. Gemini's earlier answers stay readable: `GEMINI` names their cache keys, so footage
 /// watched before isn't watched again.
@@ -628,15 +628,12 @@ pub async fn cut(
     if preview.is_none() {
         let path = Path::new(source);
         if crate::drives::drive_of(path).is_some() {
-            if !crate::drives::present(path)
-                .await
-                .map_err(|why| why.to_string())?
-            {
+            if !crate::drives::present(path).await.or_message()? {
                 return Err(format!("{source} is missing"));
             }
             crate::drives::file(path, |path| std::fs::File::open(path).map(drop))
                 .await
-                .map_err(|why| why.to_string())?;
+                .or_message()?;
         }
     }
     let _slot = CUTS
@@ -739,9 +736,7 @@ pub async fn cut(
                 }
             ));
         }
-        let size = std::fs::metadata(&out)
-            .map_err(|error| error.to_string())?
-            .len();
+        let size = std::fs::metadata(&out).or_message()?.len();
         if size > MAX_CLIP_BYTES {
             return Err(format!(
                 "the window's clip is too big to send ({} MB)",
@@ -792,7 +787,7 @@ pub async fn sheets(
             ));
         }
         let mut found: Vec<PathBuf> = std::fs::read_dir(&dir)
-            .map_err(|error| error.to_string())?
+            .or_message()?
             .filter_map(Result::ok)
             .map(|entry| entry.path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "jpg"))
@@ -880,9 +875,7 @@ pub async fn watch_window(
 ) -> Result<(Answer, f64, bool), String> {
     let path = Path::new(source);
     if crate::drives::drive_of(path).is_some() {
-        crate::drives::present(path)
-            .await
-            .map_err(|why| why.to_string())?;
+        crate::drives::present(path).await.or_message()?;
     }
     let source_path = source.to_owned();
     let own = crate::blocking(move || media_key(&source_path)).await?;
@@ -918,7 +911,7 @@ pub async fn watch_window(
     let folder = dir.to_path_buf();
     crate::blocking(move || std::fs::create_dir_all(folder))
         .await?
-        .map_err(|error| error.to_string())?;
+        .or_message()?;
     let clip = dir.join(format!("{key}.mp4"));
     let what = format!("{source} {}–{}", clock(window.start), clock(window.end));
     if let Err(error) = cut(input, dir.parent(), window, &clip).await {
@@ -1714,9 +1707,7 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
     for media in &medias {
         let path = Path::new(&media.path);
         if crate::drives::drive_of(path).is_some() {
-            crate::drives::present(path)
-                .await
-                .map_err(|why| why.to_string())?;
+            crate::drives::present(path).await.or_message()?;
         }
     }
     let fetched = if options.background {

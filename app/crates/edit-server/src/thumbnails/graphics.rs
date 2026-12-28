@@ -18,7 +18,7 @@ use super::{cloud, render};
 use crate::agent_library::{self, Item, Saving};
 use crate::ideas::types::short_id;
 use crate::team_docs::{now, Failure};
-use crate::App;
+use crate::{App, ResultMessage};
 
 /// What a graphic's tool needs of the turn.
 pub struct Turn {
@@ -225,7 +225,7 @@ async fn keep(
         )
         .await?;
     let path = turn.folder.join(format!("{}.png", image.id));
-    std::fs::write(&path, &bytes).map_err(|error| error.to_string())?;
+    std::fs::write(&path, &bytes).or_message()?;
     let moved = *moved.lock();
     Ok((image, path, moved))
 }
@@ -270,7 +270,7 @@ fn kept_in(app: &App, channel: &str, given: Option<&Value>) -> Result<(String, S
 
 fn remade(dir: &Path) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(dir);
-    std::fs::create_dir_all(dir).map_err(|error| error.to_string())
+    std::fs::create_dir_all(dir).or_message()
 }
 
 /// One of the graphics tools, answered in words.
@@ -426,8 +426,7 @@ pub async fn call(
             let Some(version) = version else {
                 return Err(format!("There's no graphic {wanted}: graphics lists them."));
             };
-            let code =
-                std::fs::read_to_string(dir.join(CODE)).map_err(|error| error.to_string())?;
+            let code = std::fs::read_to_string(dir.join(CODE)).or_message()?;
             let kept: Value = crate::files::optional_json(dir.join(SIZE)).unwrap_or(Value::Null);
             let width = size(kept.get("width"), "its width", most_w)?;
             let height = size(kept.get("height"), "its height", most_h)?;
@@ -470,8 +469,7 @@ pub async fn call(
             }
             let dir = turn.folder.join(format!("teach-{wanted}"));
             remade(&dir)?;
-            std::fs::write(dir.join(CODE), code_of(app, &found).await?)
-                .map_err(|error| error.to_string())?;
+            std::fs::write(dir.join(CODE), code_of(app, &found).await?).or_message()?;
             std::fs::write(
                 dir.join(SIZE),
                 format!(
@@ -479,7 +477,7 @@ pub async fn call(
                     json!({ "width": found.width, "height": found.height })
                 ),
             )
-            .map_err(|error| error.to_string())?;
+            .or_message()?;
             let (place, words) = match turn.channel.as_deref() {
                 None => ("thumbnails".to_owned(), String::new()),
                 Some(channel) => kept_in(app, channel, args.get("for"))?,

@@ -70,7 +70,7 @@ use crate::events::Severity;
 use crate::files::now_ms;
 use crate::jobs::{key_of, Cancelled, Job, Resume, Resumers, Settled, State};
 use crate::stills::to_fixed;
-use crate::{diag, stills, App};
+use crate::{diag, stills, App, ResultMessage};
 
 const STATE_FILE: &str = "clean-v2.json";
 const SCAN_VERSION: u32 = 6;
@@ -651,9 +651,9 @@ pub fn read_state(app: &App, source: &str) -> Option<CleanState> {
 pub fn write_state(app: &App, source: &str, state: &CleanState) {
     let file = state_path(app, source);
     let written = (|| -> Result<(), String> {
-        crate::files::ensure_parent(&file).map_err(|error| error.to_string())?;
-        let text = serde_json::to_string_pretty(state).map_err(|error| error.to_string())?;
-        crate::files::write_atomic(&file, text.as_bytes()).map_err(|error| error.to_string())
+        crate::files::ensure_parent(&file).or_message()?;
+        let text = serde_json::to_string_pretty(state).or_message()?;
+        crate::files::write_atomic(&file, text.as_bytes()).or_message()
     })();
     if let Err(error) = written {
         diag::warn!(
@@ -1254,8 +1254,8 @@ pub fn verify_files(
     );
     let composed = edit_engine::sheet::compose(&images, &labels, None, &plan);
     let png = edit_engine::render::encode_png(&composed)?;
-    crate::files::ensure_parent(sheet).map_err(|error| error.to_string())?;
-    std::fs::write(sheet, png).map_err(|error| error.to_string())?;
+    crate::files::ensure_parent(sheet).or_message()?;
+    std::fs::write(sheet, png).or_message()?;
     let mut windows: Vec<Window> = dets(&after.detections)
         .into_iter()
         .flat_map(|one| {
@@ -1410,7 +1410,7 @@ pub fn preview_project_clean(
     let state = read_state(app, &input);
     let options = merge_options(state.as_ref().and_then(|s| s.settings(id)), args);
     let dir = app.store.clean_previews(id)?;
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&dir).or_message()?;
     // An imported preview has its own copy beside the project.
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten() {
@@ -3579,7 +3579,7 @@ pub fn clean_project_media(
                 let _ = folder.set_modified(std::time::SystemTime::now());
             }
             let out_dir = app.store.uploads_dir(project_id).join("cleaned");
-            std::fs::create_dir_all(&out_dir).map_err(|error| error.to_string())?;
+            std::fs::create_dir_all(&out_dir).or_message()?;
             let stem = Path::new(&original.name)
                 .file_stem()
                 .map(|stem| stem.to_string_lossy().replace('/', "-"))

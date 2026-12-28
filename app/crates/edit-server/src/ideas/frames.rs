@@ -25,7 +25,7 @@ use tokio::io::AsyncReadExt;
 use super::sources::clock;
 use super::youtube::{self, Way};
 use crate::team_turn::Stop;
-use crate::App;
+use crate::{App, ResultMessage};
 
 /// A storyboard sheet: its picture, the second its first tile shows, and its tiles.
 #[derive(Clone, Debug)]
@@ -255,7 +255,7 @@ pub async fn scan(
                 .bytes()
                 .await
                 .map_err(crate::service::request_error)?;
-            std::fs::write(&path, &bytes).map_err(|error| error.to_string())?;
+            std::fs::write(&path, &bytes).or_message()?;
         }
         out.push(Scanned {
             path,
@@ -307,7 +307,7 @@ async fn fetch(
                     .map_err(|_| "the YouTube proxy's address is wrong".to_owned())?,
             )
             .build()
-            .map_err(|error| error.to_string())?
+            .or_message()?
     } else {
         app.relay.http()
     };
@@ -386,9 +386,7 @@ pub async fn grab(
     if port == 0 {
         return Err("Edit isn't listening on a port for FFmpeg to read the video from.".to_owned());
     }
-    tokio::fs::create_dir_all(dir)
-        .await
-        .map_err(|e| e.to_string())?;
+    tokio::fs::create_dir_all(dir).await.or_message()?;
     let token = super::types::hex_token(16);
     app.ideas.forwarding.lock().insert(
         token.clone(),
@@ -522,7 +520,7 @@ async fn sharpest(
         () = stop.wait() => return Err("Stopped.".to_owned()),
     };
     let mut made: Vec<String> = std::fs::read_dir(dir)
-        .map_err(|error| error.to_string())?
+        .or_message()?
         .flatten()
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .filter(|name| name.starts_with(&format!("{tag}-")) && name.ends_with(".jpg"))
@@ -564,7 +562,7 @@ async fn sharpest(
         .0;
     let path = PathBuf::from(format!("{}.jpg", stem.display()));
     if let Some(name) = made.get(best) {
-        std::fs::rename(dir.join(name), &path).map_err(|error| error.to_string())?;
+        std::fs::rename(dir.join(name), &path).or_message()?;
     }
     for (n, name) in made.iter().enumerate() {
         if n != best {

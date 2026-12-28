@@ -4,6 +4,7 @@
 //! thread; here it's a thread of the blocking pool reading the page's own pipe, so neither is needed. WebKit's helper
 //! draws and writes its frames itself (`WebKitPage::frames`).
 
+use crate::ResultMessage;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -134,14 +135,12 @@ pub fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
 pub fn png_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().map_err(|error| error.to_string())?;
+    let mut reader = decoder.read_info().or_message()?;
     let size = reader
         .output_buffer_size()
         .ok_or("a picture too big to read")?;
     let mut pixels = vec![0_u8; size];
-    let frame = reader
-        .next_frame(&mut pixels)
-        .map_err(|error| error.to_string())?;
+    let frame = reader.next_frame(&mut pixels).or_message()?;
     pixels.truncate(frame.buffer_size());
     let (width, height) = (frame.width, frame.height);
     let rgba = match frame.color_type {

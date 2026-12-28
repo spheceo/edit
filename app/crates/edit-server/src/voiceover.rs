@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 use crate::mcp::tools::footage::is_voiceover;
 use crate::transcribe::Word;
 use crate::voice::{VoiceProject, Voices};
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 /// The cut-in's picture before the narration starts and after it ends (seconds).
 pub const NARRATION_ROOM: f64 = 0.25;
@@ -1025,7 +1025,7 @@ async fn send(
     let voices = Voices::of(app);
     let voice = voices.get(voice_id)?;
     let dir = app.store.uploads_dir(id).join("voice-over");
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&dir).or_message()?;
     let stand_in = crate::script_import::narration_of(app, expected) == "recording";
     let mut takes: Vec<(usize, String)> = Vec::new();
     for (index, line) in voice.lines.iter().enumerate() {
@@ -1051,7 +1051,7 @@ async fn send(
             format!("{} - {label}", voice.name)
         };
         let file = dir.join(format!("{} ({chosen}).mp3", name.replace(['/', '\\'], "-")));
-        std::fs::copy(&path, &file).map_err(|error| error.to_string())?;
+        std::fs::copy(&path, &file).or_message()?;
         takes.push((number, file.to_string_lossy().into_owned()));
     }
     crate::reject_if(takes.is_empty(), "No lines have a chosen take yet.")?;
@@ -1233,12 +1233,12 @@ pub(crate) async fn revoice_for(
         .and_then(|line| line.chosen.clone())
         .ok_or("the line wasn't spoken")?;
     let dir = app.store.uploads_dir(id).join("voice-over");
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&dir).or_message()?;
     let file = dir.join(format!(
         "{} - {label} ({take}).mp3",
         voice.name.replace(['/', '\\'], "-")
     ));
-    std::fs::copy(voices.take_path(&voice.id, &take)?, &file).map_err(|error| error.to_string())?;
+    std::fs::copy(voices.take_path(&voice.id, &take)?, &file).or_message()?;
     let imported = {
         let (app, id, path) = (
             Arc::clone(app),

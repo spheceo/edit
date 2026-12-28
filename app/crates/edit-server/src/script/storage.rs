@@ -39,7 +39,7 @@ use serde_json::Value;
 
 use super::{archive, cloud, jobs, media, scripting, sources, store};
 use crate::files::now_ms;
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 /// A script untouched this long, and footage this old, may be left to the cloud when room is short.
 pub const IDLE_MS: u64 = 30 * 60_000;
@@ -519,10 +519,7 @@ async fn from_drive(
             .await?;
         let differs = match &known {
             Known::Size(size) => {
-                let got_size = tokio::fs::metadata(&got)
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .len();
+                let got_size = tokio::fs::metadata(&got).await.or_message()?.len();
                 (got_size != *size).then(|| {
                     format!("Drive's file is {got_size} bytes now, not the {size} it was when the script was made")
                 })
@@ -545,9 +542,7 @@ async fn from_drive(
             let _ = tokio::fs::remove_file(&got).await;
             return Ok(());
         }
-        tokio::fs::rename(&got, &place)
-            .await
-            .map_err(|error| error.to_string())
+        tokio::fs::rename(&got, &place).await.or_message()
     };
     Some(fetched.await)
 }
@@ -584,7 +579,7 @@ pub(crate) async fn remake_preview(app: &Arc<App>, data: &Path, id: &str) -> Res
             .prefix(".proxy-making-")
             .suffix(".mp4")
             .tempfile_in(&dir)
-            .map_err(|e| e.to_string())?
+            .or_message()?
             .into_temp_path();
         crate::playback::cut::progress(app, id, 1, 2);
         media::encode_proxy(&source, &partial, duration, None).await?;
@@ -599,9 +594,7 @@ pub(crate) async fn remake_preview(app: &Arc<App>, data: &Path, id: &str) -> Res
         if store::read(&dir)? != script {
             return Err("the script changed while its preview was being made".into());
         }
-        partial
-            .persist_noclobber(&proxy)
-            .map_err(|e| e.to_string())?;
+        partial.persist_noclobber(&proxy).or_message()?;
     } else {
         rebuild(app, data, id, &dir, &script, None).await?;
     }
@@ -952,9 +945,7 @@ async fn one_back(
         job.check()?;
         if count == 1 {
             if let Some(parent) = piece.parent() {
-                tokio::fs::create_dir_all(parent)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                tokio::fs::create_dir_all(parent).await.or_message()?;
             }
             media::encode_proxy(&file, &piece, plan.duration_ms, Some(job.flag())).await?;
         } else {
@@ -1010,9 +1001,7 @@ async fn assemble(
     let made = async {
         match pieces.as_slice() {
             [] => return Err("The script has no recording.".to_owned()),
-            [one] => tokio::fs::rename(one, &partial)
-                .await
-                .map_err(|error| error.to_string())?,
+            [one] => tokio::fs::rename(one, &partial).await.or_message()?,
             _ => media::join_pieces(&pieces, &partial, total, stop()).await?,
         }
         let length = media::streams(&partial).await?.duration_ms;
@@ -1023,9 +1012,7 @@ async fn assemble(
                 total / 1000.0
             ));
         }
-        tokio::fs::rename(&partial, &proxy)
-            .await
-            .map_err(|error| error.to_string())
+        tokio::fs::rename(&partial, &proxy).await.or_message()
     }
     .await;
     let _ = tokio::fs::remove_file(&partial).await;
@@ -1560,9 +1547,7 @@ async fn rebuild(
             } else {
                 let piece = again.join("pieces").join(format!("{step:02}.mp4"));
                 if let Some(parent) = piece.parent() {
-                    tokio::fs::create_dir_all(parent)
-                        .await
-                        .map_err(|error| error.to_string())?;
+                    tokio::fs::create_dir_all(parent).await.or_message()?;
                 }
                 media::encode_piece(&file, &piece, &streams, stop()).await?;
                 let length = media::streams(&piece).await?.duration_ms;
@@ -1582,9 +1567,7 @@ async fn rebuild(
             }
             media::join_pieces(&pieces, &partial, at, stop()).await?;
         }
-        tokio::fs::rename(&partial, &proxy)
-            .await
-            .map_err(|error| error.to_string())
+        tokio::fs::rename(&partial, &proxy).await.or_message()
     }
     .await;
     let _ = tokio::fs::remove_file(&partial).await;
@@ -1670,13 +1653,9 @@ async fn from_link(
         let got = fetch_stretch(app, data, id, dir, &again, at, &stretch, job).await?;
         if got != place {
             if let Some(parent) = place.parent() {
-                tokio::fs::create_dir_all(parent)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                tokio::fs::create_dir_all(parent).await.or_message()?;
             }
-            tokio::fs::rename(&got, &place)
-                .await
-                .map_err(|error| error.to_string())?;
+            tokio::fs::rename(&got, &place).await.or_message()?;
         }
         Ok(())
     }

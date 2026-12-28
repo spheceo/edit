@@ -13,7 +13,7 @@
 
 use super::{copy, Arc, Path, PathBuf, TOOL_MOST};
 use crate::cloud::growing::{Growing, Written};
-use crate::App;
+use crate::{App, ResultMessage};
 use futures_util::StreamExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -249,7 +249,7 @@ impl Making {
             return Err("nothing to make it of".to_owned());
         }
         let dir = copy::pieces_dir(&self.folder);
-        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(&dir).or_message()?;
         let feed = edit_engine::growing::Feed::open()?;
         let (mut list, mut pieces, mut start) = (String::new(), Vec::new(), 0_i64);
         let mut todo = Vec::new();
@@ -261,7 +261,7 @@ impl Making {
             start += chunk.frames;
         }
         let manifest = self.growing.with_extension("txt");
-        std::fs::write(&manifest, list).map_err(|error| error.to_string())?;
+        std::fs::write(&manifest, list).or_message()?;
         let ours = dir.join("sound.m4a");
         let sound = one.sound.as_deref().map(|from| (from, feed.address(&ours)));
         let joined = async {
@@ -349,7 +349,7 @@ impl Making {
             }
         })
         .await??;
-        std::fs::rename(&self.growing, &self.copy).map_err(|error| error.to_string())
+        std::fs::rename(&self.growing, &self.copy).or_message()
     }
 
     /// The export's sound as `ours`. The export takes its own away as it ends, and one whose chunks were mostly made
@@ -375,7 +375,7 @@ impl Making {
             // A folder that takes no links, or another drive's.
             let copying = ours.with_extension("partial.m4a");
             if tokio::fs::copy(from, &copying).await.is_ok() {
-                return std::fs::rename(&copying, ours).map_err(|error| error.to_string());
+                return std::fs::rename(&copying, ours).or_message();
             }
             let _ = std::fs::remove_file(&copying);
             tokio::time::sleep(LOOK).await;

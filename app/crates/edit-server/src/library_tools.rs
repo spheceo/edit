@@ -29,13 +29,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::agent_library::{self as library, Item, Version};
-use crate::asked_before;
 use crate::effect_tools::{settings, text, Answer, Call, Content};
 use crate::effects::{self, fonts};
 use crate::lanes;
 use crate::skills;
 use crate::teaching::{self, Draft, DraftEffect, DraftLesson};
 use crate::App;
+use crate::{asked_before, ResultMessage};
 
 /// A sound made in code: its page (effects.ts `SOUND_ENTRY`).
 pub const SOUND_ENTRY: &str = "sound.html";
@@ -206,8 +206,8 @@ fn shareable(path: &str, said: &Value) -> Value {
 }
 
 fn write_json(path: &Path, value: &Value) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
-    crate::files::write_atomic(path, text.as_bytes()).map_err(|error| error.to_string())
+    let text = serde_json::to_string_pretty(value).or_message()?;
+    crate::files::write_atomic(path, text.as_bytes()).or_message()
 }
 
 /// Notes footage handed to the effect in `dir`: its picture, its sound's levels and wave, the seconds they hold.
@@ -274,7 +274,7 @@ fn note_from(dir: &Path, name: &str, version: &Version) -> Result<(), String> {
             .to_string()
             .as_bytes(),
     )
-    .map_err(|error| error.to_string())
+    .or_message()
 }
 
 fn reads_as_text(path: &str) -> bool {
@@ -338,7 +338,7 @@ pub struct Needed {
 /// and Edit's own marks (dot files). Footage given from this project is left out unless `also` names it.
 pub fn needed(dir: &Path, entry: &str, also: &[String]) -> Result<Needed, String> {
     let all: Vec<(String, u64)> = effects::files_in(dir)
-        .map_err(|error| error.to_string())?
+        .or_message()?
         .into_iter()
         .map(|file| (file.0, file.1))
         .collect();
@@ -567,17 +567,9 @@ async fn copy_media_bytes(
     target: &Path,
 ) -> Result<(), String> {
     let path = PathBuf::from(&media.path);
-    if crate::drives::present(&path)
-        .await
-        .map_err(|why| why.to_string())?
-    {
+    if crate::drives::present(&path).await.or_message()? {
         let target = target.to_path_buf();
-        return blocking(move || {
-            std::fs::copy(&path, &target)
-                .map(|_| ())
-                .map_err(|error| error.to_string())
-        })
-        .await;
+        return blocking(move || std::fs::copy(&path, &target).map(|_| ()).or_message()).await;
     }
     if let Some(original) = media.cloud.as_ref().map(|cloud| cloud.original.clone()) {
         if crate::cloud::valid_key(&original) {
@@ -588,12 +580,8 @@ async fn copy_media_bytes(
                     .await?;
             if let Some(local) = local {
                 let target = target.to_path_buf();
-                return blocking(move || {
-                    std::fs::copy(&local, &target)
-                        .map(|_| ())
-                        .map_err(|error| error.to_string())
-                })
-                .await;
+                return blocking(move || std::fs::copy(&local, &target).map(|_| ()).or_message())
+                    .await;
             }
             return crate::cloud_media::fetch_key(app, &original, target).await;
         }
@@ -620,7 +608,7 @@ async fn stage_from_media(
     let (filename, extension) = filename_of(media)?;
     let audio = format!("{AUDIO_BASE}.{extension}");
     let target = dir.join(&audio);
-    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(dir).or_message()?;
     copy_media_bytes(app, media, &target).await?;
     let sha256 = sha256_of(app, &target).await?;
     let meta = AudioMeta {
@@ -647,8 +635,8 @@ async fn stage_from_media(
             .filter_map(|marker| serde_json::to_value(marker).ok())
             .collect(),
     };
-    let text = serde_json::to_string_pretty(&meta).map_err(|error| error.to_string())?;
-    std::fs::write(dir.join(META_FILE), format!("{text}\n")).map_err(|error| error.to_string())?;
+    let text = serde_json::to_string_pretty(&meta).or_message()?;
+    std::fs::write(dir.join(META_FILE), format!("{text}\n")).or_message()?;
     Ok(meta)
 }
 
@@ -697,13 +685,13 @@ pub async fn read_meta(
     if let Some(meta) = app.skills.audio_meta.lock().get(&entry.sha256).cloned() {
         return Ok(Some((version, meta)));
     }
-    let scratch = effects::Scratch::new(&app.store.cache_dir(), "library-sound-meta")
-        .map_err(|error| error.to_string())?;
+    let scratch =
+        effects::Scratch::new(&app.store.cache_dir(), "library-sound-meta").or_message()?;
     let target = scratch.path().join(META_FILE);
     app.cloud
         .download(&library::file_key(&entry.sha256), &target, None)
         .await?;
-    let read = std::fs::read_to_string(&target).map_err(|error| error.to_string())?;
+    let read = std::fs::read_to_string(&target).or_message()?;
     let meta = serde_json::from_str::<Value>(&read)
         .ok()
         .and_then(parse_meta);
@@ -862,8 +850,7 @@ pub async fn ensure_in_project(
     }
     let short: String = meta.sha256.chars().take(16).collect();
     let dir = app.store.uploads_dir(project).join("library").join(short);
-    let scratch = effects::Scratch::new(&app.store.cache_dir(), "library-sound")
-        .map_err(|error| error.to_string())?;
+    let scratch = effects::Scratch::new(&app.store.cache_dir(), "library-sound").or_message()?;
     let files = version.files.clone().unwrap_or_default();
     library::get_files(app, &files, &scratch.path().join("item")).await?;
     let audio = scratch.path().join("item").join(&meta.audio);
@@ -873,9 +860,9 @@ pub async fn ensure_in_project(
             item.name
         ));
     }
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&dir).or_message()?;
     let named = dir.join(clean_filename(&meta.filename));
-    std::fs::copy(&audio, &named).map_err(|error| error.to_string())?;
+    std::fs::copy(&audio, &named).or_message()?;
     let (app2, id, path) = (
         Arc::clone(app),
         project.to_owned(),
@@ -1107,8 +1094,7 @@ async fn read_one(call: &Call, kind: &str, name: &str, here: &[String]) -> Answe
             signed(meta.volume_db, 1)
         )));
     }
-    let scratch = effects::Scratch::new(&app.store.cache_dir(), "library-read")
-        .map_err(|error| error.to_string())?;
+    let scratch = effects::Scratch::new(&app.store.cache_dir(), "library-read").or_message()?;
     let into = scratch.path().join("item");
     let version = listed.as_ref().ok_or("Missing library version")?;
     let files = version.files.as_ref().ok_or("Missing library files")?;
@@ -1148,7 +1134,7 @@ async fn read_one(call: &Call, kind: &str, name: &str, here: &[String]) -> Answe
     library::get_files(app, std::slice::from_ref(page), &into).await?;
     let code = tokio::fs::read_to_string(into.join(&page.path))
         .await
-        .map_err(|e| e.to_string())?;
+        .or_message()?;
     let files: Vec<String> = files
         .iter()
         .filter(|file| file.path != page.path)
@@ -1396,15 +1382,15 @@ pub async fn use_from_library(call: Call) -> Answer {
     }
     let from = listed;
     let parent = into.parent().ok_or("Missing effects directory")?;
-    let stage = crate::files::Scratch::new(parent, ".import-").map_err(|e| e.to_string())?;
+    let stage = crate::files::Scratch::new(parent, ".import-").or_message()?;
     let fresh = stage.path().join("item");
     let files = from.files.as_deref().ok_or_else(missing)?;
     if let Some(slot) = slot.filter(|_| kind == "template") {
         let original = if let Some(original) = original {
             original
         } else {
-            let original = effects::Scratch::new(&app.store.cache_dir(), "library-template")
-                .map_err(|e| e.to_string())?;
+            let original =
+                effects::Scratch::new(&app.store.cache_dir(), "library-template").or_message()?;
             library::get_files(app, files, &original.path().join("item")).await?;
             original
         };
@@ -1429,12 +1415,12 @@ pub async fn use_from_library(call: Call) -> Answer {
     {
         let gate = library::save_gate(app.store.home(), &library::effect_key(project, &as_name));
         let _lock = gate.lock().await;
-        if into.try_exists().map_err(|e| e.to_string())? {
+        if into.try_exists().or_message()? {
             return Err(format!(
                 "{as_name} already exists. Pick another name with as."
             ));
         }
-        std::fs::rename(&fresh, &into).map_err(|e| e.to_string())?;
+        std::fs::rename(&fresh, &into).or_message()?;
     }
     let expected = given(&into);
     let footage: Vec<(&String, &Value)> = expected
@@ -1608,15 +1594,14 @@ async fn snapshot(
 ) -> Result<(effects::Scratch, Needed), String> {
     let gate = library::save_gate(app.store.home(), &library::effect_key(project, name));
     let guard = gate.lock_owned().await;
-    let kept = effects::Scratch::new(&app.store.cache_dir(), "library-effect-save")
-        .map_err(|error| error.to_string())?;
+    let kept = effects::Scratch::new(&app.store.cache_dir(), "library-effect-save").or_message()?;
     let dir = dir.to_path_buf();
     crate::blocking(move || {
         let _guard = guard;
         let files = needed(&dir, entry, &also)?;
         for path in &files.keep {
             let to = kept.path().join(path);
-            crate::files::ensure_parent(&to).map_err(|error| error.to_string())?;
+            crate::files::ensure_parent(&to).or_message()?;
             std::fs::copy(dir.join(path), to).map_err(|error| format!("{path}: {error}"))?;
         }
         Ok((kept, files))
@@ -1846,8 +1831,8 @@ async fn save_audio(app: &Arc<App>, project: &str, args: &Value, media_id: &str)
     };
     place_here(app, project).await;
     let (place, words) = kept_in(app, project, args.get("for"))?;
-    let scratch = effects::Scratch::new(&app.store.cache_dir(), "library-audio-save")
-        .map_err(|error| error.to_string())?;
+    let scratch =
+        effects::Scratch::new(&app.store.cache_dir(), "library-audio-save").or_message()?;
     let meta = stage_from_media(app, media, scratch.path(), volume_db, source_in).await?;
     let saving = library::Saving {
         category: Some(category),

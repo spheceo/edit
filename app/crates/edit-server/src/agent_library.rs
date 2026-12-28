@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::App;
+use crate::{App, ResultMessage};
 
 /// An item's kind.
 pub const KINDS: [&str; 5] = ["effect", "template", "sound", "skill", "font"];
@@ -187,10 +187,6 @@ pub fn enabled(app: &App) -> bool {
     app.cloud.enabled()
 }
 
-fn failed(error: impl std::fmt::Display) -> String {
-    error.to_string()
-}
-
 async fn query<T: serde::de::DeserializeOwned>(
     app: &App,
     path: &str,
@@ -288,13 +284,12 @@ pub async fn put_files(
     let folder = dir.to_owned();
     let files: Vec<String> = crate::spawn_blocking(move || checked_walk(&folder))
         .await
-        .map_err(failed)?
-        .map_err(failed)?
+        .or_message()?
+        .or_message()?
         .into_iter()
         .filter(|path| only.is_none_or(|only| only.contains(path)))
         .collect();
-    let copies =
-        crate::effects::Scratch::new(&app.store.cache_dir(), "edit-put-").map_err(failed)?;
+    let copies = crate::effects::Scratch::new(&app.store.cache_dir(), "edit-put-").or_message()?;
     let manifest: Vec<(File, std::path::PathBuf)> = stream::iter(files.into_iter().enumerate())
         .map(|(at, path)| {
             let copy = copies.path().join(at.to_string());
@@ -306,8 +301,8 @@ pub async fn put_files(
                     Ok((File { path, sha256, size }, copy))
                 })
                 .await
-                .map_err(failed)?
-                .map_err(failed)
+                .or_message()?
+                .or_message()
             }
         })
         .buffered(FILES_AT_ONCE)
@@ -470,7 +465,7 @@ pub(crate) async fn get_files_from(
             return Err(format!("invalid or duplicate library file: {}", file.path));
         }
     }
-    let stage = crate::files::FolderUpdate::new(dir, ".library-").map_err(failed)?;
+    let stage = crate::files::FolderUpdate::new(dir, ".library-").or_message()?;
     let fresh = stage.path();
     let downloads = files
         .iter()
@@ -486,7 +481,7 @@ pub(crate) async fn get_files_from(
         .map(|(file, target, here)| {
             let app = Arc::clone(app);
             async move {
-                crate::files::ensure_parent(&target).map_err(failed)?;
+                crate::files::ensure_parent(&target).or_message()?;
                 let expected = file.clone();
                 let copy = target.clone();
                 // Verify the bytes copied, not a path that can change between hash and copy.
@@ -497,10 +492,10 @@ pub(crate) async fn get_files_from(
                         && matches_file(&copy, &expected)
                 })
                 .await
-                .map_err(failed)?;
+                .or_message()?;
                 if !same {
                     if target.exists() {
-                        std::fs::remove_file(&target).map_err(failed)?;
+                        std::fs::remove_file(&target).or_message()?;
                     }
                     app.cloud
                         .download(&file_key(&file.sha256), &target, None)
@@ -508,7 +503,7 @@ pub(crate) async fn get_files_from(
                     let expected = file.clone();
                     if !crate::spawn_blocking(move || matches_file(&target, &expected))
                         .await
-                        .map_err(failed)?
+                        .or_message()?
                     {
                         return Err(format!(
                             "the library copy of {} doesn't match the version",

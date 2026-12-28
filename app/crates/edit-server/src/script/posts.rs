@@ -9,7 +9,7 @@ use std::{
 };
 
 use super::preview::{post_canonical, post_site};
-use crate::{process::Group, App};
+use crate::{process::Group, App, ResultMessage};
 
 const MAX_BYTES: u64 = 800 * 1024 * 1024;
 const PICTURES: &str = "That post is pictures only, with no video to play.";
@@ -160,16 +160,14 @@ async fn download_using(
     let url = canonical(url).ok_or("That link isn't a supported HTTPS video post.")?;
     let key = format!("{:x}", crate::wyhash::hash(url.as_bytes()));
     let _held = LOCKS.lock(dir.join(&key)).await;
-    tokio::fs::create_dir_all(dir)
-        .await
-        .map_err(|e| e.to_string())?;
+    tokio::fs::create_dir_all(dir).await.or_message()?;
     if let Some(path) = finished(dir, &key).await {
         return Ok(path);
     }
     let binary = binary()?;
-    let temp = tempfile::tempdir_in(dir).map_err(|e| e.to_string())?;
+    let temp = tempfile::tempdir_in(dir).or_message()?;
     let log = temp.path().join("errors.log");
-    let errors = std::fs::File::create(&log).map_err(|e| e.to_string())?;
+    let errors = std::fs::File::create(&log).or_message()?;
     let mut command = Command::new(binary);
     command
         .args(args(&url))
@@ -185,13 +183,11 @@ async fn download_using(
     let mut child = Group::spawn(command).map_err(|e| format!("yt-dlp: {e}"))?;
     let began = Instant::now();
     loop {
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+        if let Some(status) = child.try_wait().or_message()? {
             if status.success() {
                 if let Some(file) = finished(temp.path(), &key).await {
                     let dest = dir.join(file.file_name().ok_or("No video file name")?);
-                    tokio::fs::rename(file, &dest)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    tokio::fs::rename(file, &dest).await.or_message()?;
                     return Ok(dest);
                 }
             }

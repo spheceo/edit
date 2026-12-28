@@ -65,7 +65,7 @@ use crate::failure::{self, Failure, Kind};
 use crate::files::{is_file, now_ms, write_atomic};
 use crate::jobs::{key_of, Job, Resume, Resumers, Settled, State};
 use crate::trace::Span;
-use crate::App;
+use crate::{App, ResultMessage};
 
 pub mod ahead;
 mod excerpts;
@@ -802,22 +802,19 @@ fn write_records(
         &mut text,
         serde_json::ser::PrettyFormatter::with_indent(b" "),
     );
-    records
-        .serialize(&mut writer)
-        .map_err(|error| error.to_string())?;
-    write_atomic(&home.join("exports.json"), &text).map_err(|error| error.to_string())
+    records.serialize(&mut writer).or_message()?;
+    write_atomic(&home.join("exports.json"), &text).or_message()
 }
 
 /// The engine's defaults with what was asked over them, field by field (routes.ts: `{...exportDefaults(), ...asked}`).
 pub fn options_of(asked: Option<&Value>) -> Result<ExportOptions, String> {
-    let mut options =
-        serde_json::to_value(ExportOptions::default()).map_err(|error| error.to_string())?;
+    let mut options = serde_json::to_value(ExportOptions::default()).or_message()?;
     if let (Some(Value::Object(asked)), Some(options)) = (asked, options.as_object_mut()) {
         for (key, value) in asked {
             options.insert(key.clone(), value.clone());
         }
     }
-    serde_json::from_value(options).map_err(|error| error.to_string())
+    serde_json::from_value(options).or_message()
 }
 
 /// The exported timeline's fingerprint: the same whatever revision saved it, different after any edit.
@@ -1313,7 +1310,7 @@ pub async fn resolve_mark(app: &App, mark: &str) -> Result<Mark, String> {
     let (path, code, name) = crate::channel_marks::picture_file(app, &picture).await?;
     let probing = path.clone();
     let (probe, sha256) = crate::blocking(move || {
-        let bytes = std::fs::read(&probing).map_err(|error| error.to_string())?;
+        let bytes = std::fs::read(&probing).or_message()?;
         let sha: String = crate::ids::hex(&Sha256::digest(&bytes));
         edit_engine::media::probe(&probing).map(|probe| (probe, sha))
     })
@@ -1581,7 +1578,7 @@ pub fn request(job: &Job) -> Result<(ExportOptions, PathBuf, Extra), String> {
             .cloned()
             .unwrap_or_else(|| Value::Object(job.args.clone())),
     )
-    .map_err(|e| e.to_string())?;
+    .or_message()?;
     extra.rev = None;
     Ok((options, PathBuf::from(output), extra))
 }
@@ -2408,7 +2405,7 @@ fn begin(
         .file_name()
         .map(std::ffi::OsStr::to_os_string)
         .ok_or("export needs a file name")?;
-    let real = std::fs::canonicalize(&folder).map_err(|error| error.to_string())?;
+    let real = std::fs::canonicalize(&folder).or_message()?;
     path = real.join(name);
     if path.exists() {
         let existing = std::fs::canonicalize(&path).ok();
@@ -2495,11 +2492,11 @@ fn begin(
     let snapshot = (!extra.stretch).then(|| snapshot_file(&home, &own.id));
     if let Some(snapshot) = &snapshot {
         serde_json::to_vec(&own)
-            .map_err(|error| error.to_string())
+            .or_message()
             .and_then(|text| {
                 std::fs::create_dir_all(home.join("jobs"))
                     .and_then(|()| write_atomic(snapshot, &text))
-                    .map_err(|error| error.to_string())
+                    .or_message()
             })
             .map_err(|error| {
                 format!("couldn't keep this export's timeline for a restart: {error}")

@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use crate::team_docs::now;
 use crate::team_turn::Stop;
 use crate::transcribe::Transcript;
-use crate::{diag, re, App};
+use crate::{diag, re, App, ResultMessage};
 
 pub use crate::links::video_id;
 
@@ -1117,10 +1117,8 @@ async fn hear_sound(app: &App, id: &str) -> Result<Option<Transcript>, String> {
     if let Some(words) = kept() {
         return Ok(Some(words));
     }
-    tokio::fs::create_dir_all(&folder)
-        .await
-        .map_err(|error| error.to_string())?;
-    let sound = tempfile::tempdir_in(&folder).map_err(|error| error.to_string())?;
+    tokio::fs::create_dir_all(&folder).await.or_message()?;
+    let sound = tempfile::tempdir_in(&folder).or_message()?;
     let path = crate::script::sources::fetch_sound(app, id, sound.path(), false).await?;
     use crate::script::speech;
     let audio = path.clone();

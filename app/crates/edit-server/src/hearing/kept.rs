@@ -1,6 +1,7 @@
 //! All times here are seconds. One Scribe request covers all newly kept
 //! ranges. The one-second silences between them belong to no source.
 use super::*;
+use crate::ResultMessage;
 use sha2::{Digest, Sha256};
 
 type Span = [f64; 2];
@@ -197,7 +198,7 @@ pub(super) async fn refine(
             .as_bytes(),
     );
     let work = target.with_file_name("kept").join(format!("{key:x}"));
-    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&work).or_message()?;
     log::line(&format!(
         "{}: Scribe hears {} of {}",
         log::label_of(source),
@@ -209,7 +210,7 @@ pub(super) async fn refine(
         if !path.is_file() {
             transcribe::transcribe_file(app, source, &path, names, false)
                 .await
-                .map_err(|e| e.to_string())?
+                .or_message()?
         }
         (
             Transcript::read(&path).ok_or("the new words don't read")?,
@@ -231,7 +232,7 @@ pub(super) async fn refine(
     } else {
         merge(now, &spans, &result.1, length, result.0, names, again)
     };
-    crate::files::write_atomic(target, next.serialize().as_bytes()).map_err(|e| e.to_string())?;
+    crate::files::write_atomic(target, next.serialize().as_bytes()).or_message()?;
     let _ = std::fs::remove_dir_all(work);
     Ok(true)
 }

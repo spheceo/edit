@@ -48,7 +48,7 @@ use crate::http::body::{bounded, Body};
 use crate::http::error::{bad, failed, not_found, ApiError, ApiResult};
 use crate::http::host::query_param;
 use crate::routes::blocking;
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
@@ -881,8 +881,8 @@ fn record_activity(home: &std::path::Path, id: &str, at: u64) -> Result<(), Stri
         return Ok(());
     }
     times.insert(id.to_owned(), json!(at));
-    let bytes = serde_json::to_vec(&times).map_err(|e| e.to_string())?;
-    crate::files::write_atomic(&file, &bytes).map_err(|e| e.to_string())
+    let bytes = serde_json::to_vec(&times).or_message()?;
+    crate::files::write_atomic(&file, &bytes).or_message()
 }
 
 async fn mark_activity(State(app): State<Arc<App>>, request: Request) -> Reply {

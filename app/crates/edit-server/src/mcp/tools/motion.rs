@@ -22,6 +22,7 @@ use super::common::live;
 use crate::ask_claude::{self, Question};
 use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::mcp::stable_stringify;
+use crate::ResultMessage;
 
 static RENDER: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
 static READER: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
@@ -53,8 +54,8 @@ async fn render(call: &ToolCall, sample: &Sample) -> Result<tempfile::TempDir, S
     let dir = sample.dir.clone();
     let (_guard, cancel) = crate::stop::CancelOnDrop::pair();
     let work = super::common::blocking(move || {
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let scratch = tempfile::tempdir_in(dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&dir).or_message()?;
+        let scratch = tempfile::tempdir_in(dir).or_message()?;
         let project = crate::missing_media::playable(app.store.home(), &project);
         let project = crate::cloud_media::for_export_checked(&app, &project)?;
         let plan = edit_engine::render::export_plan(&project, &options)?;
@@ -95,7 +96,7 @@ async fn cut_sheets(dir: &std::path::Path) -> Result<Vec<PathBuf>, String> {
     let output = tokio::time::timeout(Duration::from_secs(120), command.output())
         .await
         .map_err(|_| "the sample's frames timed out")?
-        .map_err(|e| e.to_string())?;
+        .or_message()?;
     if !output.status.success() {
         return Err(format!(
             "the sample's frames couldn't be taken: {}",
@@ -103,8 +104,8 @@ async fn cut_sheets(dir: &std::path::Path) -> Result<Vec<PathBuf>, String> {
         ));
     }
     let mut paths = Vec::new();
-    let mut entries = tokio::fs::read_dir(dir).await.map_err(|e| e.to_string())?;
-    while let Some(entry) = entries.next_entry().await.map_err(|e| e.to_string())? {
+    let mut entries = tokio::fs::read_dir(dir).await.or_message()?;
+    while let Some(entry) = entries.next_entry().await.or_message()? {
         let path = entry.path();
         if path.extension().is_some_and(|ext| ext == "jpg") {
             paths.push(path);
@@ -278,7 +279,7 @@ pub async fn review_motion(call: ToolCall) -> Answer {
     let saved = sample.saved();
     let bytes = result.clone();
     let _ = super::common::blocking(move || {
-        crate::files::write_atomic(&saved, bytes.as_bytes()).map_err(|error| error.to_string())
+        crate::files::write_atomic(&saved, bytes.as_bytes()).or_message()
     })
     .await;
     Ok(text(result))

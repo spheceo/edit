@@ -4,6 +4,7 @@
 //! in a frozen review snapshot. It checks again when its timer ticks, until the files are ready or it is cancelled.
 
 use super::*;
+use crate::ResultMessage;
 use futures_util::{stream, StreamExt};
 
 const ASK_AGAIN: Duration = Duration::from_secs(3600);
@@ -105,7 +106,7 @@ async fn remember_ask(app: &App, id: &str) -> Result<Option<Duration>, String> {
     crate::blocking(move || {
         let now = now_ms();
         let previous = match std::fs::read_to_string(&file) {
-            Ok(text) => text.parse::<u64>().map_err(|error| error.to_string())?,
+            Ok(text) => text.parse::<u64>().or_message()?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
             Err(error) => return Err(error.to_string()),
         };
@@ -116,8 +117,8 @@ async fn remember_ask(app: &App, id: &str) -> Result<Option<Duration>, String> {
                 return Ok(Some(left));
             }
         }
-        std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
-        write_atomic(&file, now.to_string().as_bytes()).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(&folder).or_message()?;
+        write_atomic(&file, now.to_string().as_bytes()).or_message()?;
         Ok(None)
     })
     .await?
@@ -342,7 +343,7 @@ pub(super) async fn leave_copy(
     media: &Media,
     copy: &CloudCopy,
 ) -> Result<(), String> {
-    let bytes = serde_json::to_vec(copy).map_err(|error| error.to_string())?;
+    let bytes = serde_json::to_vec(copy).or_message()?;
     app.cloud
         .upload_bytes(bytes, &receipt(id, media))
         .await

@@ -2,6 +2,7 @@
 //! so importing a project again does not incur another model call.
 
 use crate::keyed_locks::KeyedLocks;
+use crate::ResultMessage;
 use crate::{
     ask_claude::{self, Question, OPUS},
     transcribe::Word,
@@ -175,12 +176,8 @@ async fn cases_of(app: &App, file: &str, words: &[Word], length: f64) -> Result<
         version: 2,
         cases: read_answer(&answer, &lines)?,
     };
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    crate::files::write_atomic(
-        &path,
-        &serde_json::to_vec(&saved).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir).or_message()?;
+    crate::files::write_atomic(&path, &serde_json::to_vec(&saved).or_message()?).or_message()?;
     Ok(saved.cases)
 }
 

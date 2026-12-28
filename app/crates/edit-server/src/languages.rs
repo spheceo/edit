@@ -43,7 +43,7 @@ use crate::in_language::{known, language_name, LANGUAGE_NAMES, ORIGINAL};
 use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::routes::{live_or_404, raw_json};
 use crate::voice::{speak_in, VoiceProject, Voices};
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 /// How far a take may be sped or slowed to fit its cut-in, as revoice_cut_in's.
 const SPEEDS: (f64, f64) = (0.85, 1.2);
@@ -1478,8 +1478,8 @@ async fn speak_line(
         "{} - {label} ({take}).mp3",
         voice.name.replace('/', "-")
     ));
-    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
-    std::fs::copy(voices.take_path(&voice.id, &take)?, &file).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&folder).or_message()?;
+    std::fs::copy(voices.take_path(&voice.id, &take)?, &file).or_message()?;
     let (app_for, id, path) = (
         Arc::clone(app),
         project.id.clone(),

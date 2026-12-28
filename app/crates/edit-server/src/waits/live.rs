@@ -1,6 +1,6 @@
 //! The same local sources the dialogs read. CLI and watch checks run on blocking workers.
 use super::*;
-use crate::{effects::render, reviews, script::store};
+use crate::{effects::render, reviews, script::store, ResultMessage};
 
 pub(super) struct Live<'a>(pub(super) &'a App);
 
@@ -288,7 +288,7 @@ impl Live<'_> {
         if !app.cloud.enabled() {
             return Ok(None);
         }
-        let runtime = tokio::runtime::Handle::try_current().map_err(|e| e.to_string())?;
+        let runtime = tokio::runtime::Handle::try_current().or_message()?;
         let review =
             runtime.block_on(app.cloud.query("reviews:get", &json!({"sourceId":project})))?;
         Ok(Some(CloudReview {
@@ -464,7 +464,7 @@ impl RenderStatus for Live<'_> {
 
     fn ensure_rendering(&self, project: &str, effect: Option<&str>) -> Result<(), String> {
         let app = self.0.waits.owner.upgrade().ok_or("server stopped")?;
-        let runtime = tokio::runtime::Handle::try_current().map_err(|e| e.to_string())?;
+        let runtime = tokio::runtime::Handle::try_current().or_message()?;
         // Wait only for admission, so a refused cloud lease ends the wait with its reason.
         runtime
             .block_on(render::start_renders(
@@ -474,7 +474,7 @@ impl RenderStatus for Live<'_> {
                 render::Trigger::Manual { force: false },
             ))
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .or_message()
     }
 }
 

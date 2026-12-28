@@ -33,7 +33,7 @@ use crate::files::write_atomic;
 use crate::http::error::bad;
 use crate::script::preview::{self, Parsed};
 use crate::script::store;
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
@@ -78,7 +78,7 @@ pub fn forget_project(home: &Path, project: &str) -> Result<Vec<String>, String>
         &imports_file(home),
         Value::Object(made).to_string().as_bytes(),
     )
-    .map_err(|error| error.to_string())?;
+    .or_message()?;
     Ok(gone)
 }
 
@@ -777,7 +777,7 @@ pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<St
         &imports_file(app.store.home()),
         Value::Object(made).to_string().as_bytes(),
     )
-    .map_err(|error| error.to_string())?;
+    .or_message()?;
     diag::info!(
         "script",
         "{title}: imported from script mode ({count} blocks)"

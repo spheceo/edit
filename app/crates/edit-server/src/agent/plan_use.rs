@@ -4,7 +4,7 @@
 //! copied to disk, sent to a service, or included in the report.
 use super::plan;
 use crate::fields::Fields as _;
-use crate::{claude, files};
+use crate::{claude, files, ResultMessage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -71,19 +71,19 @@ impl History {
         self.readings.sort_by_key(|r| r.at);
         files::write_atomic(
             &home.join("claude-plan.json"),
-            &serde_json::to_vec(self).map_err(|e| e.to_string())?,
+            &serde_json::to_vec(self).or_message()?,
         )
-        .map_err(|e| e.to_string())
+        .or_message()
     }
 }
 
 // Use only control messages. No user message or conversation is needed.
 async fn meter(binary: &Path, dir: &Path) -> Result<Option<Reading>, String> {
-    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(dir).or_message()?;
     let mut options = claude::base(binary, dir);
     options.persist_session = false;
     options.tools = Some(Vec::new());
-    let session = claude::Session::start(&options).map_err(|e| e.to_string())?;
+    let session = claude::Session::start(&options).or_message()?;
     let result = async {
         session
             .control(

@@ -21,6 +21,7 @@ use tokio::sync::oneshot;
 
 use crate::files::{now_ms, write_atomic};
 use crate::store::{compact, parse, valid_id};
+use crate::ResultMessage;
 
 // ---------------------------------------------------------------------------
 // Resets asked (reset.ts)
@@ -221,9 +222,9 @@ pub fn keep_now(home: &Path, id: &str, project: &Project) -> Result<PathBuf, Str
         return Err(format!("not a project id: {id:?}"));
     }
     let dir = home.join("projects").join("history").join(id);
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&dir).or_message()?;
     let path = dir.join(format!("{}.json", free_stem(&dir)));
-    write_atomic(&path, compact(project)?.as_bytes()).map_err(|error| error.to_string())?;
+    write_atomic(&path, compact(project)?.as_bytes()).or_message()?;
     Ok(path)
 }
 
@@ -242,13 +243,13 @@ pub fn keep_aside(
         return Err(format!("not a kept version's name: {name:?}"));
     }
     let dir = home.join("projects").join("kept").join(id);
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&dir).or_message()?;
     let stem = name.map_or_else(|| free_stem(&dir).to_string(), str::to_owned);
     write_atomic(
         &dir.join(format!("{stem}.json")),
         compact(project)?.as_bytes(),
     )
-    .map_err(|error| error.to_string())?;
+    .or_message()?;
     Ok(stem)
 }
 

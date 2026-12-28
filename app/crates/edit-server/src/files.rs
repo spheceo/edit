@@ -1,6 +1,7 @@
 //! Save server state through the engine's atomic writer. Set unreadable state
 //! aside before a new save can replace it.
 
+use crate::ResultMessage;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -62,9 +63,9 @@ impl FolderUpdate {
         }
         let dir = &self.destination;
         let old = self.scratch.path().join("previous");
-        let had = dir.try_exists().map_err(|e| e.to_string())?;
+        let had = dir.try_exists().or_message()?;
         if had {
-            std::fs::rename(dir, &old).map_err(|e| e.to_string())?;
+            std::fs::rename(dir, &old).or_message()?;
         }
         if let Err(error) = std::fs::rename(&self.next, dir) {
             if had && std::fs::rename(&old, dir).is_err() {

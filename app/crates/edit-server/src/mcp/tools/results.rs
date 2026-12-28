@@ -28,7 +28,7 @@ use crate::clean::Looked;
 use crate::clean_view::{covers_of, pieces_of, seen_rect, Rect};
 use crate::mcp::path_guard::{self, Want};
 use crate::mcp::registry::{text, Answer, ToolCall};
-use crate::App;
+use crate::{App, ResultMessage};
 
 // ---------------------------------------------------------------------------
 // Text left on screen
@@ -780,7 +780,7 @@ fn write_sound(samples: &[f32], path: &Path) -> Result<(), String> {
         .take()
         .ok_or("ffmpeg took no sound")?
         .write_all(&bytes);
-    let done = child.wait().map_err(|error| error.to_string())?;
+    let done = child.wait().or_message()?;
     if !done.success() || fed.is_err() {
         return Err("the stretch couldn't be written to be heard".to_owned());
     }
@@ -792,7 +792,7 @@ async fn words_in(app: &Arc<App>, samples: Vec<f32>, start: f64) -> Result<Strin
     let dir = tempfile::Builder::new()
         .prefix("edit-listen-")
         .tempdir()
-        .map_err(|error| error.to_string())?;
+        .or_message()?;
     let (sound, target) = (dir.path().join("mix.wav"), dir.path().join("heard.json"));
     let file = sound.clone();
     blocking(move || write_sound(&samples, &file)).await?;
@@ -859,10 +859,7 @@ pub async fn check_sound(call: ToolCall) -> Answer {
         path => Some(crate::files::expand_home(path)),
     };
     if let Some(file) = &file {
-        if !crate::drives::present(file)
-            .await
-            .map_err(|why| why.to_string())?
-        {
+        if !crate::drives::present(file).await.or_message()? {
             return Err(format!("{} isn't on this computer any more", file.display()).into());
         }
     }

@@ -10,7 +10,7 @@ use std::time::Duration;
 use edit_core::{Media, MediaKind};
 use tokio::time::{timeout, timeout_at, Instant};
 
-use crate::App;
+use crate::{App, ResultMessage};
 
 pub(super) const LOOK_WAIT: Duration = Duration::from_secs(60);
 /// Reading cached download progress must not keep an expired look waiting.
@@ -58,23 +58,17 @@ impl Footage {
     // from another machine can still name that machine's paths.
     pub async fn ready(&mut self, app: &Arc<App>, media: &mut Media) -> Result<(), String> {
         let path = Path::new(&media.path);
-        if crate::drives::present(path)
-            .await
-            .map_err(|why| why.to_string())?
-        {
+        if crate::drives::present(path).await.or_message()? {
             if crate::drives::drive_of(path).is_some() {
                 crate::drives::file(path, |path| std::fs::File::open(path).map(drop))
                     .await
-                    .map_err(|why| why.to_string())?;
+                    .or_message()?;
             }
             self.cloud = None;
         } else if let Some(cloud) = &self.cloud {
             let key = &cloud.key;
             let cached = crate::cloud_media::local_path(&app.store.cache_dir(), key);
-            if !crate::drives::present(&cached)
-                .await
-                .map_err(|why| why.to_string())?
-            {
+            if !crate::drives::present(&cached).await.or_message()? {
                 if media.kind == MediaKind::Image {
                     crate::cloud_media::fetch_key(app, key, &cached).await?;
                 } else {

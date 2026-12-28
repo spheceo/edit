@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 
 use crate::effect_tools::{text, Answer, Call};
 use crate::speaker_captions::{footage_framing, to_project, to_source};
-use crate::App;
+use crate::{App, ResultMessage};
 
 /// Footage longer than this is given only as a stretch the agent names.
 const WHOLE_FOOTAGE_S: f64 = 180.0;
@@ -342,7 +342,7 @@ pub async fn effect_footage(call: Call) -> Answer {
         ));
     }
     let dir = crate::effects::folder(&app.store, &call.project, &name)?;
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&dir).or_message()?;
     let stem = stem_of(as_given.unwrap_or(&media.name));
     let width = f64::from(project.settings.width);
     let fps = project.fps();
@@ -390,7 +390,7 @@ pub async fn effect_footage(call: Call) -> Answer {
         );
         args.push(partial.to_string_lossy().into_owned());
         ffmpeg(args).await?;
-        std::fs::rename(&partial, dir.join(&file)).map_err(|error| error.to_string())?;
+        std::fs::rename(&partial, dir.join(&file)).or_message()?;
         video = Some(file);
     }
     let (mut levels, mut wave) = (None, None);

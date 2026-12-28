@@ -16,8 +16,8 @@ use edit_core::{ClipContent, Marker, Media, Project};
 use regex::Regex;
 use serde_json::{json, Value};
 
-use crate::diag;
 use crate::files::is_file;
+use crate::{diag, ResultMessage};
 
 pub const SMOOTHED: &str = "smoothed slow motion";
 // Kept at v2 through the tie fix (bf527d34): only a frame exactly between two pictures changes, not worth smoothing every slowed clip again.
@@ -425,8 +425,8 @@ pub fn smooth_with_rife(rife: &Rife, ask: &Ask, work: &Path) -> Result<(), Strin
     let frames = work.join("in");
     let made = work.join("out");
     let _ = std::fs::remove_dir_all(work);
-    std::fs::create_dir_all(&frames).map_err(|error| error.to_string())?;
-    std::fs::create_dir_all(&made).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&frames).or_message()?;
+    std::fs::create_dir_all(&made).or_message()?;
     let result = (|| {
         let mut argv = vec![ffmpeg()];
         argv.extend(strings(&[
@@ -605,7 +605,7 @@ pub fn render(ask: &Ask) -> Result<&'static str, String> {
     let landed = |smoother: &'static str| {
         std::fs::rename(&partial, &ask.out)
             .map(|()| smoother)
-            .map_err(|error| error.to_string())
+            .or_message()
     };
     #[cfg(target_os = "macos")]
     if mac_supported() {

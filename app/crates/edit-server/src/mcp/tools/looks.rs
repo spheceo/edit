@@ -3,6 +3,7 @@
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 use super::{clip_from, clip_json, int_of};
 use crate::fields::Fields as _;
+use crate::ResultMessage;
 use edit_core::{ClipContent, Project, TrackKind};
 use serde_json::{json, Map, Value};
 
@@ -67,7 +68,7 @@ fn film(
         let style = json!({"font":"Geist Mono","weight":500,"size":22.*k,"color":[1,1,1,0.92],"align":"left","glow":{"enabled":true,"color":null,"radius":12.*k,"strength":0.35}});
         let width = crate::languages::width_of(
             &shown,
-            &serde_json::from_value(style.clone()).map_err(|e| e.to_string())?,
+            &serde_json::from_value(style.clone()).or_message()?,
         );
         add(
             p,
@@ -437,7 +438,7 @@ pub(super) fn shutter(app: &crate::App, p: &mut Project) -> Result<(String, f64)
     } else {
         let probe = edit_engine::media::probe(&path)?;
         let id = p.fresh_id("m");
-        p.media.push(serde_json::from_value(json!({"id":id,"path":file,"kind":"audio","name":"shutter.wav","duration":probe.duration,"has_audio":true,"markers":[{"name":crate::library::HIT,"time":0.085}]})).map_err(|e|e.to_string())?);
+        p.media.push(serde_json::from_value(json!({"id":id,"path":file,"kind":"audio","name":"shutter.wav","duration":probe.duration,"has_audio":true,"markers":[{"name":crate::library::HIT,"time":0.085}]})).or_message()?);
         id
     };
     let db = super::super::footage::footage_loudness(p)

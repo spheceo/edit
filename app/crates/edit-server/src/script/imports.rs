@@ -56,7 +56,7 @@ use crate::failure::{Failure, Kind};
 use crate::files::{now_ms, write_atomic};
 use crate::http::error::{bad, ApiError, ApiResult};
 use crate::jobs::{Resume, Resumers, State};
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 /// Imports that run side by side, each on its own script; the rest wait their turn.
 pub const MOST_AT_ONCE: usize = 3;
@@ -1869,7 +1869,7 @@ async fn piece_now(
 ) -> Result<Fetched, String> {
     // One at a time, as the pieces are made when the recordings are kept.
     static MAKING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-    let _turn = MAKING.acquire().await.map_err(|error| error.to_string())?;
+    let _turn = MAKING.acquire().await.or_message()?;
     let claimed = one.found.duration_ms;
     let held = media::playable_ms(&one.read, claimed).await;
     let piece = piece_of(dir, one.item.index);
@@ -1883,13 +1883,13 @@ async fn piece_now(
         let _ = std::fs::remove_file(&making);
         return Err(error);
     }
-    std::fs::rename(&making, &piece).map_err(|error| error.to_string())?;
+    std::fs::rename(&making, &piece).or_message()?;
     let kept = json!({"from": one.item.from, "video": one.found.video, "audio": one.found.audio, "durationMs": claimed, "heldMs": held});
     write_atomic(
         &piece.with_extension("json"),
         store::pretty(&kept).as_bytes(),
     )
-    .map_err(|error| error.to_string())?;
+    .or_message()?;
     // Only the import's own copy: a video read from Edit's originals or the cloud is theirs.
     if one.read.starts_with(dir) {
         let _ = std::fs::remove_file(&one.read);

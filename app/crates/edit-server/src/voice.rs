@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::files::{now_ms, write_atomic};
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 /// The team's narration voice: new voice-overs start with it.
 pub const HOUSE_VOICE: &str = crate::channels::HOUSE_VOICE;
@@ -201,9 +201,9 @@ impl Voices {
     pub fn save(&self, project: &mut VoiceProject) -> Result<(), String> {
         project.modified_ms = now_ms();
         let dir = self.dir(&project.id)?;
-        std::fs::create_dir_all(dir.join("takes")).map_err(|error| error.to_string())?;
-        let text = serde_json::to_vec_pretty(project).map_err(|error| error.to_string())?;
-        write_atomic(&dir.join("project.json"), &text).map_err(|error| error.to_string())
+        std::fs::create_dir_all(dir.join("takes")).or_message()?;
+        let text = serde_json::to_vec_pretty(project).or_message()?;
+        write_atomic(&dir.join("project.json"), &text).or_message()
     }
 
     /// Every voice-over, the most recently changed first.
@@ -275,7 +275,7 @@ impl Voices {
 
     /// Apply a voice-over edit. A supplied take must belong to that line.
     pub fn update(&self, id: &str, changes: Value) -> Result<VoiceProject, String> {
-        let changes: Changes = serde_json::from_value(changes).map_err(|e| e.to_string())?;
+        let changes: Changes = serde_json::from_value(changes).or_message()?;
         let _edit = EDIT.lock();
         let mut project = self.get(id)?;
         if !changes.name.trim().is_empty() {
@@ -370,9 +370,8 @@ impl Voices {
         let _edit = EDIT.lock();
         self.get(id)?;
         let bin = self.home.join("deleted");
-        std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
-        std::fs::rename(self.dir(id)?, bin.join(format!("{id}-{}", now_ms())))
-            .map_err(|e| e.to_string())
+        std::fs::create_dir_all(&bin).or_message()?;
+        std::fs::rename(self.dir(id)?, bin.join(format!("{id}-{}", now_ms()))).or_message()
     }
 
     pub fn chosen_takes(&self, id: &str) -> Result<Vec<(usize, Option<String>, PathBuf)>, String> {
@@ -397,15 +396,15 @@ impl Voices {
         let dir = self.dir(id)?;
         crate::blocking(move || {
             use std::io::Write;
-            let mut list = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
+            let mut list = tempfile::NamedTempFile::new_in(&dir).or_message()?;
             for (_, _, path) in takes {
                 let name = path
                     .file_name()
                     .and_then(|s| s.to_str())
                     .ok_or("no such take")?;
-                writeln!(list, "file 'takes/{name}'").map_err(|e| e.to_string())?;
+                writeln!(list, "file 'takes/{name}'").or_message()?;
             }
-            let tmp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
+            let tmp = tempfile::NamedTempFile::new_in(&dir).or_message()?;
             let done = crate::process::run(
                 &[
                     edit_engine::util::ffmpeg().to_string_lossy().into_owned(),
@@ -427,7 +426,7 @@ impl Voices {
                 ],
                 Duration::from_secs(3600),
             )
-            .map_err(|e| e.to_string())?;
+            .or_message()?;
             if !done.status.success() {
                 return Err(crate::process::last_line(
                     &done.stderr_text(),
@@ -435,7 +434,7 @@ impl Voices {
                 ));
             }
             let output = dir.join("full.mp3");
-            tmp.persist(&output).map_err(|e| e.to_string())?;
+            tmp.persist(&output).or_message()?;
             Ok(output)
         })
         .await?
@@ -508,7 +507,7 @@ impl Voices {
             format!("t{}", *last)
         };
         let path = self.take_path(id, &take_id)?;
-        crate::files::ensure_parent(&path).map_err(|error| error.to_string())?;
+        crate::files::ensure_parent(&path).or_message()?;
         let began = Instant::now();
         let request_id = speak(app, &body, &path).await?;
         diag::info!(
@@ -616,7 +615,7 @@ async fn speak(app: &App, body: &Value, path: &Path) -> Result<Option<String>, S
         .map(str::to_owned);
     crate::blocking(move || crate::files::write_cache(&path, &answer.body))
         .await?
-        .map_err(|error| error.to_string())?;
+        .or_message()?;
     Ok(request)
 }
 

@@ -1,6 +1,7 @@
 //! Cut at most four stretches concurrently. Measure decoded samples so
 //! encoder padding and short source tails never shift subsequent stretches.
 use super::*;
+use crate::ResultMessage;
 use tokio::io::AsyncWriteExt;
 
 const RATE: u64 = 32_000; // bytes/sec of mono 16 kHz s16le
@@ -19,7 +20,7 @@ async fn run(args: &[String], out: &Path) -> Result<(), String> {
     let done = tokio::time::timeout(Duration::from_secs(6 * 3600), command.output())
         .await
         .map_err(|_| "Cutting the sound took too long.")?
-        .map_err(|e| e.to_string())?;
+        .or_message()?;
     if !done.status.success() || file_size(out) == 0 {
         return Err(crate::process::last_line(
             &String::from_utf8_lossy(&done.stderr),
@@ -66,7 +67,7 @@ async fn cut(source: &str, [from, to]: [f64; 2], out: &Path) -> Result<(), Strin
 async fn recording(source: &str, spans: &[[f64; 2]], dir: &Path) -> Result<Vec<f64>, String> {
     let mut raw = tokio::fs::File::create(dir.join("joined.raw"))
         .await
-        .map_err(|e| e.to_string())?;
+        .or_message()?;
     let mut lengths = Vec::new();
     for batch in spans.chunks(4) {
         let cuts = futures_util::future::try_join_all(batch.iter().copied().enumerate().map(
@@ -79,20 +80,16 @@ async fn recording(source: &str, spans: &[[f64; 2]], dir: &Path) -> Result<Vec<f
         .await?;
         for path in cuts {
             if !lengths.is_empty() {
-                raw.write_all(&QUIET).await.map_err(|e| e.to_string())?;
+                raw.write_all(&QUIET).await.or_message()?;
             }
-            let mut file = tokio::fs::File::open(&path)
-                .await
-                .map_err(|e| e.to_string())?;
-            let bytes = tokio::io::copy(&mut file, &mut raw)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut file = tokio::fs::File::open(&path).await.or_message()?;
+            let bytes = tokio::io::copy(&mut file, &mut raw).await.or_message()?;
             lengths.push(bytes as f64 / RATE as f64);
             drop(file);
             let _ = tokio::fs::remove_file(&path).await;
         }
     }
-    raw.flush().await.map_err(|e| e.to_string())?;
+    raw.flush().await.or_message()?;
     Ok(lengths)
 }
 
@@ -101,7 +98,7 @@ async fn audio_of(
     spans: &[[f64; 2]],
     work: &Path,
 ) -> Result<(tempfile::TempDir, Vec<f64>), String> {
-    let dir = tempfile::tempdir_in(work).map_err(|e| e.to_string())?;
+    let dir = tempfile::tempdir_in(work).or_message()?;
     let lengths = recording(source, spans, dir.path()).await?;
     let raw = dir.path().join("joined.raw");
     let rate = format!("{KBPS}k");
@@ -152,7 +149,7 @@ pub(crate) async fn hear(
     let audio = dir.path().join("joined.ogg");
     let duration = lengths.iter().sum::<f64>() + lengths.len().saturating_sub(1) as f64;
     crate::files::write_atomic(&lengths_file, json!(lengths).to_string().as_bytes())
-        .map_err(|e| e.to_string())?;
+        .or_message()?;
     let heard = hear_file(
         app,
         &app.hearing.timing(),
@@ -164,8 +161,8 @@ pub(crate) async fn hear(
         false,
     )
     .await
-    .map_err(|e| e.to_string())?;
-    crate::files::write_atomic(&target, heard.serialize().as_bytes()).map_err(|e| e.to_string())?;
+    .or_message()?;
+    crate::files::write_atomic(&target, heard.serialize().as_bytes()).or_message()?;
     Ok((heard, lengths))
 }
 

@@ -67,7 +67,7 @@ use crate::cloud_media::{self, Record};
 use crate::failure::{self, Failure};
 use crate::files::{is_file, now_ms, write_atomic};
 use crate::jobs::{self, Resume, Resumers, State};
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 /// The durable job a live project's missing footage is fetched back in.
 pub const HEAL: &str = "heal";
@@ -391,10 +391,7 @@ async fn same_drive_file(app: &App, source: &str, whole: &Path) -> Result<bool, 
     else {
         return Ok(true);
     };
-    let got = tokio::fs::metadata(whole)
-        .await
-        .map_err(|why| why.to_string())?
-        .len();
+    let got = tokio::fs::metadata(whole).await.or_message()?.len();
     Ok(got == want)
 }
 
@@ -422,9 +419,7 @@ pub async fn bring(
 ) -> Result<Back, String> {
     let path = Path::new(&media.path);
     if crate::drives::drive_of(path).is_some() {
-        crate::drives::present(path)
-            .await
-            .map_err(|why| why.to_string())?;
+        crate::drives::present(path).await.or_message()?;
     }
     let cloud = media.cloud.clone().ok_or("it isn't in the cloud")?;
     let (cache, key) = (app.store.cache_dir(), cloud.original.clone());
@@ -540,9 +535,7 @@ async fn bring_now(
                 Some(hex) => hex,
                 None => cloud_media::sha256_file(&worker, &path)?,
             };
-            let size = crate::drives::metadata_blocking(&path)
-                .map_err(|why| why.to_string())?
-                .len();
+            let size = crate::drives::metadata_blocking(&path).or_message()?.len();
             Ok((probe, hex, size))
         })
         .await??

@@ -27,7 +27,7 @@ use crate::coming::{self, Kind};
 use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::mcp::stable_stringify;
 use crate::mcp::tools::common::{blocking, live};
-use crate::App;
+use crate::{App, ResultMessage};
 
 type Fields = Map<String, Value>;
 
@@ -51,12 +51,11 @@ pub fn keep(app: &App, project: &str, key: &str, value: Value) -> Result<(), Str
     static WRITING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     let _held = WRITING.lock();
     let path = broll_file(app, project);
-    crate::files::ensure_parent(&path).map_err(|error| error.to_string())?;
+    crate::files::ensure_parent(&path).or_message()?;
     let mut saved = kept(app, project);
     saved.insert(key.to_owned(), value);
-    let body =
-        serde_json::to_vec_pretty(&Value::Object(saved)).map_err(|error| error.to_string())?;
-    crate::files::write_atomic(&path, &body).map_err(|error| error.to_string())
+    let body = serde_json::to_vec_pretty(&Value::Object(saved)).or_message()?;
+    crate::files::write_atomic(&path, &body).or_message()
 }
 
 async fn keep_off(app: &Arc<App>, project: &str, key: String, value: Value) -> Result<(), String> {
@@ -194,9 +193,7 @@ fn caption_lines(track: &Value) -> Vec<Value> {
 /// A video's details, English captions and top comments, read once into `dir` (source.json) and from there after;
 /// whether it was read now.
 pub async fn source(app: &App, id: &str, dir: &Path) -> Result<(Value, bool), String> {
-    tokio::fs::create_dir_all(dir)
-        .await
-        .map_err(|error| error.to_string())?;
+    tokio::fs::create_dir_all(dir).await.or_message()?;
     let cached = dir.join("source.json");
     if let Some(kept) = tokio::fs::read(&cached)
         .await
@@ -274,10 +271,9 @@ pub async fn source(app: &App, id: &str, dir: &Path) -> Result<(Value, bool), St
         "lines": caption_lines(&track),
         "comments": comments,
     });
-    let body = serde_json::to_vec(&out).map_err(|error| error.to_string())?;
+    let body = serde_json::to_vec(&out).or_message()?;
     let (path, write) = (cached.clone(), body);
-    blocking(move || crate::files::write_atomic(&path, &write).map_err(|error| error.to_string()))
-        .await?;
+    blocking(move || crate::files::write_atomic(&path, &write).or_message()).await?;
     Ok((out, true))
 }
 
@@ -676,9 +672,7 @@ pub async fn capture_evidence(call: ToolCall) -> Answer {
     // Edit's maps are edit-map's 3D city, not a map site's picture.
     crate::links::map_allowed(app, project, &url, call.arg("asked"))?;
     let dir = research_dir(app, project).join("captures");
-    tokio::fs::create_dir_all(&dir)
-        .await
-        .map_err(|error| error.to_string())?;
+    tokio::fs::create_dir_all(&dir).await.or_message()?;
     let path = dir.join(format!("source-{}.png", crate::files::now_ms()));
     let asked = crate::browser::evidence::Asked {
         phrase: call.string("phrase").unwrap_or_default().to_owned(),

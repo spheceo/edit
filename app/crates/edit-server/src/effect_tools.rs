@@ -22,7 +22,7 @@ use serde_json::Value;
 
 use crate::agent_library as library;
 use crate::effects::{self, look, render};
-use crate::App;
+use crate::{App, ResultMessage};
 
 /// Part of a tool's answer.
 #[derive(Clone, Debug, PartialEq)]
@@ -445,20 +445,19 @@ async fn look_at_stretch(call: &Call, name: &str, fps: f64) -> Answer {
     let sheets = blocking(move || {
         let looked = look::look(&app, &project, &effect, Some(&times), SHEET_FRAME, false)
             .map_err(told_of_webgl)?;
-        let dir = effects::Scratch::new(&app.store.cache_dir(), "effect-frames-")
-            .map_err(|error| error.to_string())?;
+        let dir = effects::Scratch::new(&app.store.cache_dir(), "effect-frames-").or_message()?;
         let mut sheets = Vec::new();
         for (sheet, part) in looked.stills.chunks(PER_SHEET).enumerate() {
             for (index, still) in part.iter().enumerate() {
                 std::fs::write(dir.path().join(format!("f{index:03}.jpg")), &still.picture)
-                    .map_err(|error| error.to_string())?;
+                    .or_message()?;
             }
             let out = dir.path().join(format!("sheet-{sheet}.jpg"));
             let from = first + (sheet * PER_SHEET) as u64;
             tile(dir.path(), part.len(), &out, from)?;
             let to = from + part.len() as u64 - 1;
             sheets.push((
-                std::fs::read(&out).map_err(|error| error.to_string())?,
+                std::fs::read(&out).or_message()?,
                 format!(
                     "{effect}: every frame, {from}–{to} ({}–{} s), left-to-right then down",
                     fixed(from as f64 / fps, 2),
@@ -541,7 +540,7 @@ fn label_font(dir: &Path) -> Result<String, String> {
             &path,
             include_bytes!("../../../assets/thumbnails/fonts/Montserrat.ttf"),
         )
-        .map_err(|e| e.to_string())?;
+        .or_message()?;
     }
     // Escape drawtext's option value, then the enclosing quoted filter
     // graph. A single backslash cannot quote an apostrophe inside FFmpeg's
@@ -712,7 +711,7 @@ fn picture_into(
     if media.effect.is_some() {
         return Err(format!("{media_id} is an effect itself"));
     }
-    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(dir).or_message()?;
     let stem = stem_of(as_name.unwrap_or(&media.name));
     // The source's masks hide what the timeline hides: a still taken for a
     // graphic must never show a face or name the cut keeps covered.
@@ -729,7 +728,7 @@ fn picture_into(
             |extension| extension.to_string_lossy().to_lowercase(),
         );
         let file = format!("{stem}.{extension}");
-        std::fs::copy(&media.path, dir.join(&file)).map_err(|error| error.to_string())?;
+        std::fs::copy(&media.path, dir.join(&file)).or_message()?;
         return Ok((file, media.width, media.height));
     }
     let time = if media.kind == edit_core::MediaKind::Image {
@@ -806,7 +805,7 @@ fn size_text(bytes: u64) -> String {
 fn remove_files(dir: &Path, paths: &[String]) -> Result<Vec<String>, String> {
     use crate::library_tools::{GIVEN, SOUND_ENTRY, SOURCES};
     let all: std::collections::HashMap<_, _> = effects::files_in(dir)
-        .map_err(|e| e.to_string())?
+        .or_message()?
         .into_iter()
         .map(|(name, size, _)| (name, size))
         .collect();
@@ -844,7 +843,7 @@ fn remove_files(dir: &Path, paths: &[String]) -> Result<Vec<String>, String> {
     }
     let mut gone = Vec::new();
     for path in &selected {
-        std::fs::remove_file(dir.join(path)).map_err(|e| e.to_string())?;
+        std::fs::remove_file(dir.join(path)).or_message()?;
         let size = all.get(path).copied().unwrap_or_default();
         gone.push(format!("{path} ({})", size_text(size)));
     }
@@ -864,13 +863,10 @@ fn remove_files(dir: &Path, paths: &[String]) -> Result<Vec<String>, String> {
             continue;
         }
         if entries.is_empty() {
-            std::fs::remove_file(note).map_err(|e| e.to_string())?;
+            std::fs::remove_file(note).or_message()?;
         } else {
-            crate::files::write_atomic(
-                &note,
-                &serde_json::to_vec_pretty(&entries).map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| e.to_string())?;
+            crate::files::write_atomic(&note, &serde_json::to_vec_pretty(&entries).or_message()?)
+                .or_message()?;
         }
     }
     Ok(gone)

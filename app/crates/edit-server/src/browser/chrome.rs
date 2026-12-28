@@ -13,6 +13,7 @@
 //! frames are shot and written by that same thread (`capture`), so no relay process is needed as Bun's was.
 
 use crate::fields::Fields as _;
+use crate::ResultMessage;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -149,7 +150,7 @@ async fn fetch_newest_shell(browsers: &Browsers, root: &Path) -> Result<(), Stri
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30 * 60))
         .build()
-        .map_err(|error| error.to_string())?;
+        .or_message()?;
     let index: Value = client
         .get(SHELL_INDEX)
         .timeout(Duration::from_secs(30))
@@ -159,7 +160,7 @@ async fn fetch_newest_shell(browsers: &Browsers, root: &Path) -> Result<(), Stri
         .bytes()
         .await
         .map_err(crate::service::request_error)
-        .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|error| error.to_string()))?;
+        .and_then(|bytes| serde_json::from_slice(&bytes).or_message())?;
     let stable = index
         .pointer("/channels/Stable")
         .cloned()
@@ -181,7 +182,7 @@ async fn fetch_newest_shell(browsers: &Browsers, root: &Path) -> Result<(), Stri
             shell_platform()
         ));
     };
-    std::fs::create_dir_all(root).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(root).or_message()?;
     let dir = root.join(&version);
     if !shell_binary(&dir).exists() {
         unpack_shell(&client, &url, root, &dir).await?;
@@ -219,7 +220,7 @@ async fn unpack_shell(
     use md5::Digest;
     let part = root.join(format!(".part-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&part);
-    std::fs::create_dir_all(&part).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&part).or_message()?;
     let result = async {
         let mut response = client
             .get(url)
@@ -232,7 +233,7 @@ async fn unpack_shell(
             .ok_or("Google's storage gave no checksum for it")?;
         let length = response.content_length();
         let zip = part.join("shell.zip");
-        let mut file = std::fs::File::create(&zip).map_err(|error| error.to_string())?;
+        let mut file = std::fs::File::create(&zip).or_message()?;
         let mut hasher = md5::Md5::new();
         let mut bytes = 0_u64;
         while let Some(chunk) = response
@@ -241,10 +242,10 @@ async fn unpack_shell(
             .map_err(crate::service::request_error)?
         {
             hasher.update(&chunk);
-            file.write_all(&chunk).map_err(|error| error.to_string())?;
+            file.write_all(&chunk).or_message()?;
             bytes += chunk.len() as u64;
         }
-        file.flush().map_err(|error| error.to_string())?;
+        file.flush().or_message()?;
         if let Some(length) = length.filter(|length| *length > 0 && *length != bytes) {
             return Err(format!("the download stopped at {bytes} of {length} bytes"));
         }
@@ -271,7 +272,7 @@ async fn unpack_shell(
         };
         let done = crate::process::run_async(unzip, Duration::from_secs(600))
             .await
-            .map_err(|error| error.to_string())?;
+            .or_message()?;
         if !done.status.success() {
             return Err(format!("unpacking it: {}", done.stderr_text().trim()));
         }
@@ -282,7 +283,7 @@ async fn unpack_shell(
         verify_shell(&binary).await?;
         let _ = std::fs::remove_file(&zip);
         let _ = std::fs::remove_dir_all(dir);
-        std::fs::rename(&out, dir).map_err(|error| error.to_string())
+        std::fs::rename(&out, dir).or_message()
     }
     .await;
     let _ = std::fs::remove_dir_all(&part);
@@ -297,18 +298,14 @@ async fn verify_shell(binary: &Path) -> Result<(), String> {
         argv.push(path_text(binary));
         crate::process::run_async(argv, Duration::from_secs(30))
     };
-    let checked = codesign(&["--verify", "--strict"])
-        .await
-        .map_err(|error| error.to_string())?;
+    let checked = codesign(&["--verify", "--strict"]).await.or_message()?;
     if !checked.status.success() {
         return Err(format!(
             "its signature didn't verify ({})",
             checked.stderr_text().trim()
         ));
     }
-    let said = codesign(&["-dv"])
-        .await
-        .map_err(|error| error.to_string())?;
+    let said = codesign(&["-dv"]).await.or_message()?;
     if !said.stderr_text().contains("Identifier=headless_shell") {
         return Err("it isn't Chrome's headless shell".to_owned());
     }
@@ -317,7 +314,7 @@ async fn verify_shell(binary: &Path) -> Result<(), String> {
         Duration::from_secs(60),
     )
     .await
-    .map_err(|error| error.to_string())?;
+    .or_message()?;
     if ran.stdout_text().contains("Chrome") {
         Ok(())
     } else {

@@ -37,7 +37,7 @@ use sha2::{Digest, Sha256};
 use crate::channels::{self, key_of, title_of};
 use crate::files::now_ms;
 use crate::http::error::{bad, not_found, ApiResult};
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 /// The team's Watermarks folder (Drive): one picture per channel.
 pub const FOLDER: &str = "1E1I0ykeqXFqrjIcU8P6fQEXgNBwdS6OU";
@@ -421,7 +421,7 @@ pub fn with_watermark(
     } else {
         bounce(from[1], heading[1], reach[1], speed, total)
     };
-    let mut out = serde_json::to_value(project).map_err(|error| error.to_string())?;
+    let mut out = serde_json::to_value(project).or_message()?;
     let mut ids: std::collections::HashSet<String> = project
         .tracks
         .iter()
@@ -648,8 +648,8 @@ async fn logo_file(app: &App, picture: &DrivePicture) -> Result<PathBuf, String>
 }
 
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    crate::files::ensure_parent(path).map_err(|error| error.to_string())?;
-    crate::files::write_cache(path, bytes).map_err(|error| error.to_string())
+    crate::files::ensure_parent(path).or_message()?;
+    crate::files::write_cache(path, bytes).or_message()
 }
 
 /// A mark's picture on this computer and what it's called, from Drive or Edit's cloud.

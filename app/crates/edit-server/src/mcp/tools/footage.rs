@@ -29,7 +29,7 @@ use serde_json::{json, Map, Value};
 
 use super::common::{blocking, fixed, live, save, strings};
 use crate::mcp::registry::{text, Answer, ToolCall};
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 // ---------------------------------------------------------------------------
 // Shared readers
@@ -537,7 +537,7 @@ pub async fn preview_overlays(call: ToolCall) -> Answer {
 
 /// JSON as `JSON.stringify(value, null, 2)` writes it.
 fn pretty<T: Serialize>(value: &T) -> Result<String, String> {
-    serde_json::to_string_pretty(value).map_err(|error| error.to_string())
+    serde_json::to_string_pretty(value).or_message()
 }
 
 /// How long `clean_footage` waits for a clean to end before answering with its job (ms; tests shorten it).
@@ -1185,7 +1185,7 @@ async fn smooth_one(app: &Arc<App>, project_id: &str, clip_id: &str) -> Result<V
         }
     }
     let dir = app.store.uploads_dir(project_id).join("smooth");
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&dir).or_message()?;
     let stem = Path::new(&source.name).file_stem().map_or_else(
         || "clip".to_owned(),
         |stem| stem.to_string_lossy().into_owned(),
@@ -1208,10 +1208,7 @@ async fn smooth_one(app: &Arc<App>, project_id: &str, clip_id: &str) -> Result<V
     let key = crate::effects::fingerprint(&parts);
     let out = dir.join(format!("{stem}-{}x-{key}.mp4", fixed(speed, 2)));
     if !crate::files::is_file(&out) {
-        let _turn = SMOOTHING_SLOT
-            .acquire()
-            .await
-            .map_err(|error| error.to_string())?;
+        let _turn = SMOOTHING_SLOT.acquire().await.or_message()?;
         let job = crate::jobs::key_of("smooth", project_id, clip_id);
         app.jobs.beat(&job);
         if !crate::files::is_file(&out) {
@@ -1350,7 +1347,7 @@ async fn swap_in_smooth(
                         "fps": probe.fps,
                         "has_audio": probe.has_audio,
                     }))
-                    .map_err(|error| error.to_string())?;
+                    .or_message()?;
                     project.media.push(made);
                     id
                 }

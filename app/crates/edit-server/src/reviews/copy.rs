@@ -1,6 +1,7 @@
 // Cache video-only pieces by the exporter's frame hash. Join them with the
 // current export's audio so a sound-only fix never reuses an old soundtrack.
 use super::{ffmpeg, run_tool_reporting, Arc, AtomicBool, Path, TOOL_MOST};
+use crate::ResultMessage;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -104,7 +105,7 @@ pub(super) async fn finish(
     args.push(partial.to_string_lossy().into_owned());
     let result = run_tool_reporting(args, stop, TOOL_MOST, progress.cloned())
         .await
-        .and_then(|_| std::fs::rename(partial, output).map_err(|e| e.to_string()));
+        .and_then(|_| std::fs::rename(partial, output).or_message());
     if result.is_err() {
         let _ = std::fs::remove_file(partial);
     }
@@ -243,7 +244,7 @@ pub(super) async fn pieces(
         return Ok(false);
     }
     let dir = pieces_dir(folder);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).or_message()?;
     let mut list = String::new();
     let mut pieces = Vec::new();
     let mut at = 0i64;
@@ -286,7 +287,7 @@ pub(super) async fn pieces(
     let stopping = Arc::clone(stop);
     crate::blocking(move || check_pieces(&pieces, &stopping)).await??;
     let manifest = dir.join("pieces.txt");
-    std::fs::write(&manifest, list).map_err(|e| e.to_string())?;
+    std::fs::write(&manifest, list).or_message()?;
     let mut args = command();
     args.extend(
         [

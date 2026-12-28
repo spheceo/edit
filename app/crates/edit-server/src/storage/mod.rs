@@ -7,7 +7,7 @@ mod migration;
 #[cfg(all(test, unix))]
 mod tests;
 
-use crate::{cache_cleanup::disk_space, drives, update, App};
+use crate::{cache_cleanup::disk_space, drives, update, App, ResultMessage};
 use migration::{Journal, Phase};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -301,7 +301,7 @@ pub(crate) async fn select(app: &Arc<App>, key: &str) -> Result<Value, String> {
     let mut journal = storage.journal.lock().clone();
     if journal.moving.is_some() {
         match key {
-            "cancel" => journal.cancel(&storage.home).map_err(|e| e.to_string())?,
+            "cancel" => journal.cancel(&storage.home).or_message()?,
             "retry" => {}
             _ => return Err(
                 "A move is pending. Reconnect its drive and retry, or cancel before files switch."
@@ -314,7 +314,7 @@ pub(crate) async fn select(app: &Arc<App>, key: &str) -> Result<Value, String> {
         }
         let disk = disks(&storage.home)
             .await
-            .map_err(|e| e.to_string())?
+            .or_message()?
             .into_iter()
             .find(|d| d.key == key)
             .ok_or("choose a connected drive from list_drives")?;
@@ -336,8 +336,8 @@ pub(crate) async fn select(app: &Arc<App>, key: &str) -> Result<Value, String> {
                 }
             };
             idle()?;
-            update::restart_program().map_err(|e| e.to_string())?;
-            let to = disk.reserve(&home).map_err(|e| e.to_string())?;
+            update::restart_program().or_message()?;
+            let to = disk.reserve(&home).or_message()?;
             if let Err(error) = journal.begin(&home, to.clone(), disk.free) {
                 if journal.moving.is_none() && to.require(&home).is_ok() {
                     let _ = fs::remove_file(to.folder().join(MARK));
@@ -347,7 +347,7 @@ pub(crate) async fn select(app: &Arc<App>, key: &str) -> Result<Value, String> {
             }
             // Checking the size of the media folder may have taken a while.
             if let Err(reason) = idle() {
-                journal.cancel(&home).map_err(|e| e.to_string())?;
+                journal.cancel(&home).or_message()?;
                 return Err(reason);
             }
             Ok(journal)

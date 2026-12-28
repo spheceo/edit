@@ -3,7 +3,7 @@
 
 use super::{project_dir, read, Font, MANIFEST};
 use crate::fields::Fields as _;
-use crate::App;
+use crate::{App, ResultMessage};
 use futures_util::{stream, StreamExt, TryStreamExt};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -46,11 +46,11 @@ fn prefix(id: &str) -> String {
 fn manifest(dir: &Path) -> Result<Vec<u8>, String> {
     let path = dir.join(MANIFEST);
     crate::reject_if(!regular(&path), "missing font manifest")?;
-    std::fs::read(path).map_err(|e| e.to_string())
+    std::fs::read(path).or_message()
 }
 
 fn names(bytes: &[u8]) -> Result<BTreeSet<String>, String> {
-    let body: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let body: serde_json::Value = serde_json::from_slice(bytes).or_message()?;
     let list = body
         .array("faces")
         .filter(|v| !v.is_empty())
@@ -90,13 +90,13 @@ pub(crate) async fn send(app: &App, project: &str, font: &Font) -> Result<(), St
         app.cloud
             .upload_file(&path, &format!("{key}{file}"), None, None)
             .await
-            .map_err(|e| e.to_string())?;
+            .or_message()?;
     }
     if app.cloud_projects.holds_here(project) && manifest(&dir)? == bytes {
         app.cloud
             .upload_bytes(bytes, &format!("{key}{MANIFEST}"))
             .await
-            .map_err(|e| e.to_string())?;
+            .or_message()?;
     }
     Ok(())
 }
@@ -107,7 +107,7 @@ async fn bring(app: &App, id: &str, slug: &str, files: &BTreeSet<String>) -> Res
     if dest.exists() || !files.contains(MANIFEST) {
         return Ok(());
     }
-    let stage = crate::files::FolderUpdate::new(&dest, ".transfer-").map_err(|e| e.to_string())?;
+    let stage = crate::files::FolderUpdate::new(&dest, ".transfer-").or_message()?;
     let base = format!("{}{slug}/", prefix(id));
     app.cloud
         .download(
@@ -116,19 +116,14 @@ async fn bring(app: &App, id: &str, slug: &str, files: &BTreeSet<String>) -> Res
             None,
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .or_message()?;
     let wanted = names(&manifest(stage.path())?)?;
     crate::reject_if(!wanted.is_subset(files), "incomplete font in the cloud")?;
     stream::iter(wanted)
         .map(|name| {
             let file = stage.path().join(&name);
             let key = format!("{base}{name}");
-            async move {
-                app.cloud
-                    .download(&key, &file, None)
-                    .await
-                    .map_err(|e| e.to_string())
-            }
+            async move { app.cloud.download(&key, &file, None).await.or_message() }
         })
         .buffer_unordered(4)
         .try_collect::<Vec<_>>()
@@ -146,7 +141,7 @@ pub async fn sync_project(app: &App, id: &str) -> Result<(), String> {
     }
     let prefix = prefix(id);
     let mut folders = BTreeMap::<String, BTreeSet<String>>::new();
-    for item in app.cloud.list(&prefix).await.map_err(|e| e.to_string())? {
+    for item in app.cloud.list(&prefix).await.or_message()? {
         if let Some((name, file)) = item
             .key
             .strip_prefix(&prefix)

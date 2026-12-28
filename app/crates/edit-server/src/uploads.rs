@@ -10,9 +10,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::diag;
 use crate::files::write_atomic;
 use crate::media::{extension, is_image_path, is_media_path};
+use crate::{diag, ResultMessage};
 
 /// Pictures FFmpeg reads that Edit doesn't play: made PNGs (`sips` on a Mac).
 pub const PICTURES: &[&str] = &[
@@ -510,7 +510,7 @@ where
         .write(true)
         .create_new(true)
         .open(path)
-        .map_err(|error| error.to_string())?;
+        .or_message()?;
     // A few pieces in flight at most: a slow disk slows the upload instead of filling memory.
     let (send, receive) = std::sync::mpsc::sync_channel::<axum::body::Bytes>(8);
     let (done, written) = tokio::sync::oneshot::channel::<Result<(), String>>();
@@ -528,11 +528,11 @@ where
                 }
             }
             if result.is_ok() {
-                result = file.sync_all().map_err(|error| error.to_string());
+                result = file.sync_all().or_message();
             }
             let _ = done.send(result);
         })
-        .map_err(|error| error.to_string())?;
+        .or_message()?;
     let mut received: u64 = 0;
     let streamed: Result<(), String> = async {
         while size.is_none_or(|size| received < size) {

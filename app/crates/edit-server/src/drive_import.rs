@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 
 use crate::import::Imported;
 use crate::jobs::{self, Resume, Resumers};
-use crate::App;
+use crate::{App, ResultMessage};
 
 const API: &str = "https://www.googleapis.com/drive/v3";
 /// How long one file's download may take.
@@ -692,9 +692,7 @@ pub(crate) async fn download(
             return Ok(dest);
         }
     }
-    tokio::fs::create_dir_all(dir)
-        .await
-        .map_err(|e| e.to_string())?;
+    tokio::fs::create_dir_all(dir).await.or_message()?;
     if let Ok(meta) = tokio::fs::symlink_metadata(&partial).await {
         crate::reject_if(!meta.is_file(), "Drive partial is not a regular file")?;
         #[cfg(unix)]
@@ -707,9 +705,7 @@ pub(crate) async fn download(
         }
     }
     ranged::read(app, &partial, id, key, stop).await?;
-    tokio::fs::rename(&partial, &dest)
-        .await
-        .map_err(|e| e.to_string())?;
+    tokio::fs::rename(&partial, &dest).await.or_message()?;
     ranged::complete(&partial).await;
     ranged::complete(&dest).await;
     Ok(dest)

@@ -21,7 +21,7 @@ use super::{
     Path, PathBuf, Project, Sizes, Value, VecDeque,
 };
 use crate::fields::Fields as _;
-use crate::{cloud_media::local_first::any_coming, App};
+use crate::{cloud_media::local_first::any_coming, App, ResultMessage};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU64;
 
@@ -358,8 +358,8 @@ async fn send(app: &Arc<App>, edit: &Project, stop: &Arc<AtomicBool>) -> Result<
 }
 
 fn keep(app: &App, project: &str, kept: &Kept) -> Result<(), String> {
-    let text = serde_json::to_vec(kept).map_err(|error| error.to_string())?;
-    crate::files::write_atomic(&record(app, project), &text).map_err(|error| error.to_string())
+    let text = serde_json::to_vec(kept).or_message()?;
+    crate::files::write_atomic(&record(app, project), &text).or_message()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

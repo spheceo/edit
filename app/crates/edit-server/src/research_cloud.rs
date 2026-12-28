@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 
 use crate::files::write_atomic;
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 const LISTS: [&str; 3] = ["index.json", "articles.json", "names.json"];
 const FIRST: Duration = Duration::from_secs(3 * 60);
@@ -81,7 +81,7 @@ pub async fn push(app: &Arc<App>, project: &str) -> Result<usize, String> {
     let mut images: Vec<String> = sent_images;
     let mut count = 0;
     let mut names: Vec<String> = std::fs::read_dir(&folder)
-        .map_err(|error| error.to_string())?
+        .or_message()?
         .flatten()
         .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
         .collect();
@@ -91,16 +91,11 @@ pub async fn push(app: &Arc<App>, project: &str) -> Result<usize, String> {
             continue;
         }
         let key = image_key(&name);
-        if !app
-            .cloud
-            .has(&key)
-            .await
-            .map_err(|error| error.to_string())?
-        {
+        if !app.cloud.has(&key).await.or_message()? {
             app.cloud
                 .upload_file(&folder.join(&name), &key, None, None)
                 .await
-                .map_err(|error| error.to_string())?;
+                .or_message()?;
         }
         images.push(name);
         count += 1;
@@ -116,14 +111,13 @@ pub async fn push(app: &Arc<App>, project: &str) -> Result<usize, String> {
         app.cloud
             .upload_file(&path, &list_key(project, name), None, None)
             .await
-            .map_err(|error| error.to_string())?;
+            .or_message()?;
         lists.insert(name.to_owned(), json!(mtime));
         count += 1;
     }
     if count > 0 {
         let text = json!({ "lists": lists, "images": images }).to_string();
-        write_atomic(&sent_file(&home, project), text.as_bytes())
-            .map_err(|error| error.to_string())?;
+        write_atomic(&sent_file(&home, project), text.as_bytes()).or_message()?;
     }
     Ok(count)
 }
@@ -141,19 +135,14 @@ pub async fn pull(app: &Arc<App>, project: &str) -> Result<(), String> {
     let mut took = false;
     for name in LISTS {
         let key = list_key(project, name);
-        if !app
-            .cloud
-            .has(&key)
-            .await
-            .map_err(|error| error.to_string())?
-        {
+        if !app.cloud.has(&key).await.or_message()? {
             continue;
         }
-        std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(&folder).or_message()?;
         app.cloud
             .download(&key, &folder.join(name), None)
             .await
-            .map_err(|error| error.to_string())?;
+            .or_message()?;
         took = true;
     }
     if !took {
@@ -176,7 +165,7 @@ pub async fn pull(app: &Arc<App>, project: &str) -> Result<(), String> {
                 }
             }
             let text = serde_json::to_string_pretty(&items).unwrap_or_default();
-            write_atomic(&index, text.as_bytes()).map_err(|error| error.to_string())?;
+            write_atomic(&index, text.as_bytes()).or_message()?;
         }
     }
     let lists: Map<String, Value> = LISTS
@@ -184,7 +173,7 @@ pub async fn pull(app: &Arc<App>, project: &str) -> Result<(), String> {
         .filter_map(|name| Some(((*name).to_owned(), json!(mtime_ms(&folder.join(name))?))))
         .collect();
     let text = json!({ "lists": lists, "images": [] }).to_string();
-    write_atomic(&sent_file(&home, project), text.as_bytes()).map_err(|error| error.to_string())?;
+    write_atomic(&sent_file(&home, project), text.as_bytes()).or_message()?;
     diag::info!("research", "{project}: its research came from the cloud");
     Ok(())
 }
@@ -201,7 +190,7 @@ pub async fn image(app: &Arc<App>, file: &Path) -> Result<PathBuf, String> {
     app.cloud
         .download(&image_key(name), file, None)
         .await
-        .map_err(|error| error.to_string())?;
+        .or_message()?;
     Ok(file.to_path_buf())
 }
 

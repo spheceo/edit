@@ -38,7 +38,7 @@ use tokio::sync::Semaphore;
 
 use crate::effects::{self, hex, BENEATH, BENEATH_MARK, ENTRY};
 use crate::mcp::stable_stringify;
-use crate::App;
+use crate::{App, ResultMessage};
 
 /// How what's beneath is keyed now (effect_inputs.ts `KEY_VERSION`).
 const KEY_VERSION: u64 = 4;
@@ -625,10 +625,7 @@ pub async fn beneath(
     for_render: bool,
 ) -> Result<Beneath, String> {
     let slot = slot(project);
-    let _turn = slot
-        .acquire_owned()
-        .await
-        .map_err(|error| error.to_string())?;
+    let _turn = slot.acquire_owned().await.or_message()?;
     let (app, project, name) = (Arc::clone(app), project.to_owned(), name.to_owned());
     crate::spawn_blocking(move || beneath_now(&app, &project, &name, for_render))
         .await
@@ -721,7 +718,7 @@ fn beneath_now(app: &App, project: &str, name: &str, for_render: bool) -> Result
         });
     }
     let work = app.store.cache_dir().join("beneath");
-    std::fs::create_dir_all(&work).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&work).or_message()?;
     let exported = work.join(format!("{project}-{name}-{}.mp4", found.key));
     let partial = dir.join(format!("{BENEATH}.partial.mp4"));
     let result = (|| -> Result<(), String> {
@@ -738,8 +735,8 @@ fn beneath_now(app: &App, project: &str, name: &str, for_render: bool) -> Result
             if error.kind() != std::io::ErrorKind::CrossesDevices {
                 return Err(error.to_string());
             }
-            std::fs::copy(&exported, &partial).map_err(|error| error.to_string())?;
-            std::fs::rename(&partial, &dest).map_err(|error| error.to_string())?;
+            std::fs::copy(&exported, &partial).or_message()?;
+            std::fs::rename(&partial, &dest).or_message()?;
         }
         // The video alone when the mark still holds (it's never kept in the cloud: made again on each computer).
         if !holds || early {
@@ -749,8 +746,7 @@ fn beneath_now(app: &App, project: &str, name: &str, for_render: bool) -> Result
                 json!({ "key": found.key })
             }
             .to_string();
-            crate::files::write_atomic(&key_file, mark.as_bytes())
-                .map_err(|error| error.to_string())?;
+            crate::files::write_atomic(&key_file, mark.as_bytes()).or_message()?;
             own_mark(app, project, name, &mark, &found.key);
         }
         Ok(())

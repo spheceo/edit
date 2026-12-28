@@ -28,8 +28,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::diag;
 use crate::export_capacity::THIS_MACHINE;
+use crate::{diag, ResultMessage};
 
 mod choice;
 use choice::Choice;
@@ -125,8 +125,8 @@ fn signed_in(folder: &Path) -> bool {
         stamp()
     ));
     let counted = std::fs::copy(&file, &copy)
-        .map_err(|error| error.to_string())
-        .and_then(|_| count_signed_in(&copy).map_err(|error| error.to_string()));
+        .or_message()
+        .and_then(|_| count_signed_in(&copy).or_message());
     let _ = std::fs::remove_file(&copy);
     counted.map_or_else(
         |error| {
@@ -148,9 +148,9 @@ fn youtube_only(profile: &Path) -> Result<tempfile::TempDir, String> {
     let folder = tempfile::Builder::new()
         .prefix("edit-youtube-")
         .tempdir()
-        .map_err(|error| error.to_string())?;
+        .or_message()?;
     let copy = folder.path().join("Cookies");
-    std::fs::copy(&file, &copy).map_err(|error| error.to_string())?;
+    std::fs::copy(&file, &copy).or_message()?;
     rusqlite::Connection::open(&copy)
         .and_then(|db| {
             db.execute_batch(
@@ -159,7 +159,7 @@ fn youtube_only(profile: &Path) -> Result<tempfile::TempDir, String> {
                  VACUUM;",
             )
         })
-        .map_err(|error| error.to_string())?;
+        .or_message()?;
     Ok(folder)
 }
 
@@ -480,7 +480,7 @@ async fn freshen(own: &Path, force: bool) -> Result<(), String> {
         .timeout(Duration::from_secs(120))
         .https_only(true)
         .build()
-        .map_err(|e| e.to_string())?;
+        .or_message()?;
     let get = |name: &str| {
         let request = client.get(format!("{RELEASE}/{name}"));
         async move {
@@ -509,7 +509,7 @@ async fn freshen(own: &Path, force: bool) -> Result<(), String> {
     let target = own.to_owned();
     crate::blocking(move || install(&target, &binary, &expected))
         .await?
-        .map_err(|e| e.to_string())?;
+        .or_message()?;
     diag::info("youtube", "yt-dlp updated to the newest release");
     Ok(())
 }

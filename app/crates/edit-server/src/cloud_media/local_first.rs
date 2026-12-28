@@ -10,6 +10,7 @@
 //! that can't be made leaves the recording as the original, under its own key.
 use super::{local_path, masters, remember_local_original, Upload};
 use crate::fields::Fields as _;
+use crate::ResultMessage;
 use crate::{
     import::{Made, Preparation, Progress},
     App,
@@ -115,8 +116,7 @@ impl Prepared {
 }
 
 fn file_size(path: &Path) -> Result<u64, String> {
-    let meta = crate::drives::file_blocking(path, |path| path.symlink_metadata())
-        .map_err(|e| e.to_string())?;
+    let meta = crate::drives::file_blocking(path, |path| path.symlink_metadata()).or_message()?;
     if !meta.is_file() || meta.len() == 0 {
         return Err(format!("{} is not a complete local file", path.display()));
     }
@@ -124,7 +124,7 @@ fn file_size(path: &Path) -> Result<u64, String> {
 }
 fn parent(path: &Path) -> Result<&Path, String> {
     let dir = path.parent().ok_or("no cache folder")?;
-    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(dir).or_message()?;
     Ok(dir)
 }
 pub(super) fn room(app: &App, needed: u64) -> Result<(), String> {
@@ -175,7 +175,7 @@ fn snapshot(app: &App, source: &Path, at: &Path, hex: &str, working: u64) -> Res
         return Ok(());
     }
     let dir = parent(at)?;
-    let shares = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    let shares = tempfile::NamedTempFile::new_in(dir).or_message()?;
     if edit_engine::twin::share(source, shares.path()) {
         // The clone already exists and shares its blocks. Charging for the
         // entire source again here used to strand completed cleans on APFS.
@@ -183,32 +183,32 @@ fn snapshot(app: &App, source: &Path, at: &Path, hex: &str, working: u64) -> Res
         if super::sha256_file(app, source)? != hex {
             return Err("the source changed during import".to_owned());
         }
-        shares.persist_noclobber(at).map_err(|e| e.to_string())?;
+        shares.persist_noclobber(at).or_message()?;
         return Ok(());
     }
     admit(file_size(source)?)?;
-    let staging = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-    let mut input = crate::drives::file_blocking(source, |path| std::fs::File::open(path))
-        .map_err(|e| e.to_string())?;
+    let staging = tempfile::NamedTempFile::new_in(dir).or_message()?;
+    let mut input =
+        crate::drives::file_blocking(source, |path| std::fs::File::open(path)).or_message()?;
     let mut output = staging.as_file();
     use sha2::{Digest, Sha256};
     use std::io::{Read, Write};
     let mut hash = Sha256::new();
     let mut buffer = vec![0; 8 << 20];
     loop {
-        let count = input.read(&mut buffer).map_err(|e| e.to_string())?;
+        let count = input.read(&mut buffer).or_message()?;
         if count == 0 {
             break;
         }
         room(app, working.saturating_add(count as u64))?;
         let block = buffer.get(..count).ok_or("source read failed")?;
         hash.update(block);
-        output.write_all(block).map_err(|e| e.to_string())?;
+        output.write_all(block).or_message()?;
     }
     if format!("{:x}", hash.finalize()) != hex {
         return Err("the source changed during import".to_owned());
     }
-    staging.persist_noclobber(at).map_err(|e| e.to_string())?;
+    staging.persist_noclobber(at).or_message()?;
     Ok(())
 }
 fn original_upload(path: &Path, key: &str, source: &str, item: &Made) -> Result<Upload, String> {
@@ -236,7 +236,7 @@ pub(super) fn stand_in(path: &Path, original: &Path) -> bool {
 }
 fn publish(temp: &Path, dest: &Path) -> Result<(), String> {
     parent(dest)?;
-    fs::rename(temp, dest).map_err(|e| e.to_string())
+    fs::rename(temp, dest).or_message()
 }
 
 pub(crate) fn prepare(
@@ -312,7 +312,7 @@ fn video(
     };
     // Decode a stable, hash-checked source. A recording replaced while the
     // encoder runs must never populate another recording's cache keys.
-    let folder = tempfile::tempdir_in(super::scratch_dir(&cache)?).map_err(|e| e.to_string())?;
+    let folder = tempfile::tempdir_in(super::scratch_dir(&cache)?).or_message()?;
     let stable = if cached_source.is_file() {
         cached_source.clone()
     } else if raw.is_file() {
@@ -346,7 +346,7 @@ fn video(
         if dest != input {
             parent(dest)?;
             if !dest.exists() {
-                fs::hard_link(&input, dest).map_err(|e| e.to_string())?;
+                fs::hard_link(&input, dest).or_message()?;
             } else if super::sha256_file(app, dest)? != hex {
                 return Err("the cached source changed while importing".to_owned());
             }
@@ -454,7 +454,7 @@ fn video(
         // A link plays immediately. A quit leaves both the original and the
         // durable job intact. Never encode or download through the link.
         let link = folder.path().join("stand-in.mp4");
-        fs::hard_link(&path, &link).map_err(|e| e.to_string())?;
+        fs::hard_link(&path, &link).or_message()?;
         publish(&link, &at)?;
         deferred = serde_json::json!({
             "cache":cache, "working": working, "proxy":working, "source":source,
@@ -585,8 +585,7 @@ pub(super) fn resume(app: &Arc<App>, job: &crate::jobs::Job) -> Result<(), crate
                 || stand_in(&at, &input)
                 || !masters::reusable(&input, &at, false)
             {
-                let folder =
-                    tempfile::tempdir_in(super::scratch_dir(&cache)?).map_err(|e| e.to_string())?;
+                let folder = tempfile::tempdir_in(super::scratch_dir(&cache)?).or_message()?;
                 let proxy = folder.path().join("working.mp4");
                 // A verified copy on another computer avoids a second encode.
                 // Waiting for the relay must never delay the actual import.
@@ -763,8 +762,7 @@ impl Coming {
         let _pinned = crate::file_pins::pin([&from, &dest]);
         if !(file_size(&dest).is_ok() && masters::reusable(&from, &dest, true)) {
             room(app, file_size(&from)?)?;
-            let folder =
-                tempfile::tempdir_in(super::scratch_dir(&cache)?).map_err(|e| e.to_string())?;
+            let folder = tempfile::tempdir_in(super::scratch_dir(&cache)?).or_message()?;
             let video = folder.path().join("master.mp4");
             let kept = masters::converted(app, &from, Some(&video), None, None);
             // Out of room or stopping isn't the recording's doing: made another time.
@@ -789,7 +787,7 @@ impl Coming {
         let here = local_path(&app.store.cache_dir(), &self.raw);
         if !here.exists() {
             parent(&here)?;
-            fs::hard_link(from, &here).map_err(|e| e.to_string())?;
+            fs::hard_link(from, &here).or_message()?;
         }
         self.settle(app, job, &self.raw, &here)?;
         Ok(())
@@ -878,11 +876,8 @@ fn registered(
     // Earlier-video recovery can regenerate identical bytes before the
     // sweep's registry update is visible. Recheck the original in that case.
     let registered_ready = super::ready_original(Some(&record)).is_some();
-    let ready = registered_ready
-        && (!recovering
-            || runtime
-                .block_on(app.cloud.has(key))
-                .map_err(|e| e.to_string())?);
+    let ready =
+        registered_ready && (!recovering || runtime.block_on(app.cloud.has(key)).or_message()?);
     if key.ends_with(".master.mp4") {
         if !ready {
             return Err("the registered master is still uploading, try the import again".into());
@@ -915,8 +910,7 @@ fn registered(
             || stand_in(&local, &original)
             || !masters::reusable(&original, &local, false)
         {
-            let dir =
-                tempfile::tempdir_in(super::scratch_dir(&cache)?).map_err(|e| e.to_string())?;
+            let dir = tempfile::tempdir_in(super::scratch_dir(&cache)?).or_message()?;
             let pending = dir.path().join("preview.mp4");
             masters::converted(app, &original, None, Some(&pending), progress)?;
             publish(&pending, &local)?;

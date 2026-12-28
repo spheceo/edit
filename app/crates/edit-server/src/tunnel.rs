@@ -47,7 +47,7 @@ use tower_http::catch_panic::CatchPanicLayer;
 
 use crate::config::current_build;
 use crate::files::now_ms;
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 /// The release fetched, and each platform's file and SHA-256 (github.com/cloudflare/cloudflared).
 pub const CLOUDFLARED_VERSION: &str = "2026.11.2";
@@ -822,7 +822,7 @@ async fn fetch_cloudflared(app: &App, name: &str, sum: &str, kept: &Path) -> Res
 
 fn put_cloudflared(name: &str, bytes: &[u8], kept: &Path) -> Result<(), String> {
     let dir = kept.parent().ok_or("no folder for cloudflared")?;
-    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(dir).or_message()?;
     let part = dir.join(format!(
         "cloudflared-{CLOUDFLARED_VERSION}.part-{}",
         std::process::id()
@@ -830,9 +830,9 @@ fn put_cloudflared(name: &str, bytes: &[u8], kept: &Path) -> Result<(), String> 
     if name.ends_with(".tgz") {
         let unpack = dir.join(format!("cloudflared-unpack-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&unpack);
-        std::fs::create_dir_all(&unpack).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(&unpack).or_message()?;
         let archive = unpack.join(name);
-        std::fs::write(&archive, bytes).map_err(|error| error.to_string())?;
+        std::fs::write(&archive, bytes).or_message()?;
         let out = crate::process::run(
             &[
                 "tar".to_owned(),
@@ -843,25 +843,24 @@ fn put_cloudflared(name: &str, bytes: &[u8], kept: &Path) -> Result<(), String> 
             ],
             Duration::from_secs(120),
         )
-        .map_err(|error| error.to_string())?;
+        .or_message()?;
         if !out.status.success() {
             return Err(format!(
                 "unpacking it: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
-        std::fs::rename(unpack.join("cloudflared"), &part).map_err(|error| error.to_string())?;
+        std::fs::rename(unpack.join("cloudflared"), &part).or_message()?;
         let _ = std::fs::remove_dir_all(&unpack);
     } else {
-        std::fs::write(&part, bytes).map_err(|error| error.to_string())?;
+        std::fs::write(&part, bytes).or_message()?;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755))
-            .map_err(|error| error.to_string())?;
+        std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755)).or_message()?;
     }
-    std::fs::rename(&part, kept).map_err(|error| error.to_string())
+    std::fs::rename(&part, kept).or_message()
 }
 
 pub use crate::ids::hex;
@@ -1883,10 +1882,7 @@ async fn open_door(app: &Arc<App>) -> Result<u16, String> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|error| format!("opening the tunnel's door: {error}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|error| error.to_string())?
-        .port();
+    let port = listener.local_addr().or_message()?.port();
     let (closing, closed) = oneshot::channel::<()>();
     let router = door_router(Arc::clone(app));
     tokio::spawn(async move {

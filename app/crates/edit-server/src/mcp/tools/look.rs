@@ -26,7 +26,7 @@ use crate::mcp::look_wait::{until, Footage, LOOK_WAIT};
 use crate::mcp::path_guard::{self, Want};
 use crate::mcp::registry::{image, text, Answer, Content, ToolCall};
 use crate::store::Live;
-use crate::App;
+use crate::{App, ResultMessage};
 
 /// A picture for the model, and its caption.
 pub(crate) fn picture(found: &RgbaImage, caption: String) -> Result<Vec<Content>, String> {
@@ -659,16 +659,13 @@ pub async fn look_at_media(call: ToolCall) -> Answer {
             };
             let footage = [Footage::for_path(&file)];
             let probed = until(&call.app, deadline, &footage, async {
-                if !crate::drives::present(&file)
-                    .await
-                    .map_err(|why| why.to_string())?
-                {
+                if !crate::drives::present(&file).await.or_message()? {
                     return Err(format!("no file at {}", file.display()));
                 }
                 if crate::drives::drive_of(&file).is_some() {
                     crate::drives::file(&file, |path| std::fs::File::open(path).map(drop))
                         .await
-                        .map_err(|why| why.to_string())?;
+                        .or_message()?;
                 }
                 let probe_path = file.clone();
                 blocking(move || edit_engine::media::probe(&probe_path)).await
@@ -689,7 +686,7 @@ pub async fn look_at_media(call: ToolCall) -> Answer {
                 "fps": probed.fps,
                 "has_audio": probed.has_audio,
             }))
-            .map_err(|error| error.to_string())?;
+            .or_message()?;
             (media, name)
         }
         None => {

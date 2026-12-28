@@ -30,7 +30,7 @@ use crate::effects::ready;
 use crate::exports::{self, ExportRecord, Extra, Mark};
 use crate::files::{is_file, now_ms, write_atomic};
 use crate::jobs::{key_of, Job, Resume};
-use crate::App;
+use crate::{App, ResultMessage};
 
 /// What the in and out points are called as a marked stretch.
 pub const IN_OUT: &str = "In–out";
@@ -293,7 +293,7 @@ pub fn export_ranges(
     let kept = Kept {
         batch: true,
         mode,
-        options: serde_json::to_value(&options).map_err(|error| error.to_string())?,
+        options: serde_json::to_value(&options).or_message()?,
         watermark,
         ranges: None,
         made: Vec::new(),
@@ -420,11 +420,11 @@ fn finished(app: &App, id: &str, output: &Path, before: Option<std::time::System
 fn ffmpeg(args: &[&str], time: Duration, stop: &AtomicBool) -> Result<(), String> {
     let mut argv = vec![edit_engine::util::ffmpeg().to_string_lossy().into_owned()];
     argv.extend(args.iter().map(|arg| (*arg).to_owned()));
-    let mut command = crate::process::Group::command(&argv).map_err(|error| error.to_string())?;
+    let mut command = crate::process::Group::command(&argv).or_message()?;
     command
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    let mut group = crate::process::Group::spawn(command).map_err(|error| error.to_string())?;
+    let mut group = crate::process::Group::spawn(command).or_message()?;
     let stderr = group.child().stderr.take();
     let said = std::thread::spawn(move || {
         let mut out = String::new();
@@ -575,9 +575,9 @@ fn run_batch(
             }
         };
         let dir = exports::exports_dir(app.store.home());
-        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(&dir).or_message()?;
         if kept.mode == Mode::Joined {
-            std::fs::create_dir_all(&parts).map_err(|error| error.to_string())?;
+            std::fs::create_dir_all(&parts).or_message()?;
         }
         // Made before a restart: kept while their files are here, from the first that isn't on.
         if let Some(here) = kept.made.iter().position(|file| !is_file(Path::new(file))) {
@@ -684,7 +684,7 @@ fn run_batch(
                 .iter()
                 .map(|file| format!("file '{}'", file.replace('\'', "'\\''")))
                 .collect();
-            std::fs::write(&list, text.join("\n")).map_err(|error| error.to_string())?;
+            std::fs::write(&list, text.join("\n")).or_message()?;
             let file = format!("{} - {} marked.mp4", safe(&project.name), ranges.len());
             let output = dir.join(&file);
             // Beside it until whole: the last run's file under this name stays listed until this one is.
@@ -712,7 +712,7 @@ fn run_batch(
                 Duration::from_secs(30 * 60),
                 &held.stop,
             )
-            .and_then(|()| std::fs::rename(&partial, &output).map_err(|error| error.to_string()));
+            .and_then(|()| std::fs::rename(&partial, &output).or_message());
             let _ = std::fs::remove_file(&partial);
             joined?;
             let shown = output.to_string_lossy().into_owned();

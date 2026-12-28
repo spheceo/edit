@@ -13,6 +13,7 @@
 //! Dec 18: The Rust port still called ffprobe to inspect cloud masters after
 //! Edit stopped shipping it. Read the same fields with the engine probe.
 use crate::fields::Fields as _;
+use crate::ResultMessage;
 pub(super) mod checkpoints;
 
 use crate::import::{Preparation, Progress};
@@ -347,9 +348,7 @@ pub(super) fn converted(
             r
         }
     };
-    let bytes = crate::drives::metadata_blocking(input)
-        .map_err(|e| e.to_string())?
-        .len();
+    let bytes = crate::drives::metadata_blocking(input).or_message()?.len();
     let bps = ((bytes as f64 * 8. / info.length) - 128000.)
         .clamp(400000., 1800000.)
         .round() as u64;
@@ -475,7 +474,7 @@ pub(super) fn converted(
     }
     if let Some(master) = master {
         verify(&info, master, size, rate, true)?;
-        return Ok(resized || master.metadata().map_err(|e| e.to_string())?.len() < bytes);
+        return Ok(resized || master.metadata().or_message()?.len() < bytes);
     }
     Ok(false)
 }
@@ -531,19 +530,19 @@ fn run_encode(
     super::local_first::room(app, 0)?;
     // A wedged encoder must not keep the next import or a quit waiting.
     // Watch both files since FFmpeg can be moving the index for one of them.
-    let mut command = crate::process::Group::command(args).map_err(|e| e.to_string())?;
-    let log = tempfile::tempfile().map_err(|e| e.to_string())?;
+    let mut command = crate::process::Group::command(args).or_message()?;
+    let log = tempfile::tempfile().or_message()?;
     command
         .stdout(if progress.is_some() {
             std::process::Stdio::piped()
         } else {
             std::process::Stdio::null()
         })
-        .stderr(log.try_clone().map_err(|e| e.to_string())?);
-    let mut child = crate::process::Group::spawn(command).map_err(|e| e.to_string())?;
+        .stderr(log.try_clone().or_message()?);
+    let mut child = crate::process::Group::spawn(command).or_message()?;
     let updates =
         if let Some(((duration, report), pipe)) = progress.zip(child.child().stdout.take()) {
-            let updates = encode_percent(pipe, duration).map_err(|e| e.to_string())?;
+            let updates = encode_percent(pipe, duration).or_message()?;
             report(Preparation::Encoding(0));
             Some((updates, report))
         } else {
@@ -556,7 +555,7 @@ fn run_encode(
     loop {
         if let Some(status) = child
             .wait_until(std::time::Instant::now() + Duration::from_millis(500))
-            .map_err(|e| e.to_string())?
+            .or_message()?
         {
             if !status.success() {
                 use std::io::{Read, Seek};

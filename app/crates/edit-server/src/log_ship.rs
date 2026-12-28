@@ -28,7 +28,7 @@ use crate::config::current_build;
 use crate::files::now_ms;
 use crate::jobs::iso;
 use crate::problem_reports::slug;
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 /// `<mac>/<day>/<time>.log.gz` and `.timings.gz`: a chunk of that computer's log or timings, sent at that time (UTC).
 pub const LOGS: &str = "edit/reports/logs/";
@@ -535,10 +535,8 @@ async fn once(app: &App, here: &Place) -> Result<(), String> {
 
 fn gzip(text: &str) -> Result<Vec<u8>, String> {
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    encoder
-        .write_all(text.as_bytes())
-        .map_err(|error| error.to_string())?;
-    encoder.finish().map_err(|error| error.to_string())
+    encoder.write_all(text.as_bytes()).or_message()?;
+    encoder.finish().or_message()
 }
 
 async fn put(app: &App, key: &str, text: &str) -> Result<(), String> {
@@ -725,7 +723,7 @@ pub async fn pull_from(
 ) -> Result<Vec<PathBuf>, String> {
     let now = now_ms();
     let from = asked.max(now.saturating_sub(KEPT_DAYS * DAY));
-    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(dir).or_message()?;
     let mut keys = Vec::new();
     let mut at = from - from % DAY;
     while at <= now {
@@ -756,11 +754,11 @@ pub type Sent = (Vec<String>, Option<i64>, Vec<String>);
 
 /// A sent chunk or crash file, read back: its `# ` lines, its time zone (minutes east of UTC) and the rest.
 pub fn read_sent(path: &Path) -> Result<Sent, String> {
-    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    let bytes = std::fs::read(path).or_message()?;
     let mut text = String::new();
     flate2::read::GzDecoder::new(bytes.as_slice())
         .read_to_string(&mut text)
-        .map_err(|error| error.to_string())?;
+        .or_message()?;
     let mut lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
     let notes: Vec<String> = lines
         .iter()

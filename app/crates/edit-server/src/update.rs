@@ -37,7 +37,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::current_build;
 use crate::files::now_ms;
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 const REPO: &str = "spheceo/edit";
 /// How often a running release build looks for updates and refreshes its status.
@@ -372,7 +372,7 @@ async fn feed_tags(url: &str) -> Result<String, String> {
         return Err(format!("the releases feed answered {code}"));
     }
     let tag = regex::Regex::new(r#"<link\s+[^<>]*href="[^"<>]*/releases/tag/([a-zA-Z0-9._-]+)""#)
-        .map_err(|error| error.to_string())?;
+        .or_message()?;
     let tags: Vec<&str> = tag
         .captures_iter(&body)
         .filter_map(|found| found.get(1).map(|one| one.as_str()))
@@ -895,7 +895,7 @@ async fn install_release(
     }
     let swapped = crate::blocking(move || {
         let unpacked = staged.join("unpacked");
-        std::fs::create_dir_all(&unpacked).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(&unpacked).or_message()?;
         let out = crate::process::run(
             &[
                 "tar".to_owned(),
@@ -977,7 +977,7 @@ fn swap_app(zip: &Path, bundle: &Path, dir: &Path, unpacked: &Path) -> Result<()
     )
     .map_err(|said| format!("could not unpack the update: {said}"))?;
     let apps: Vec<PathBuf> = std::fs::read_dir(unpacked)
-        .map_err(|error| error.to_string())?
+        .or_message()?
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "app"))
@@ -1045,23 +1045,23 @@ async fn download(
     } else {
         size
     };
-    let mut file = std::fs::File::create(path).map_err(|error| error.to_string())?;
+    let mut file = std::fs::File::create(path).or_message()?;
     let mut have = 0_u64;
     let mut stream = answer.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk =
             chunk.map_err(|error| format!("download failed: {}", crate::service::words(&error)))?;
-        file.write_all(&chunk).map_err(|error| error.to_string())?;
+        file.write_all(&chunk).or_message()?;
         have += u64::try_from(chunk.len()).unwrap_or(0);
         progress((have as f64 / size.max(1) as f64).min(0.99));
     }
-    file.flush().map_err(|error| error.to_string())
+    file.flush().or_message()
 }
 
 fn sha256_of(path: &Path) -> Result<String, String> {
-    let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut file = std::fs::File::open(path).or_message()?;
     let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher).map_err(|error| error.to_string())?;
+    std::io::copy(&mut file, &mut hasher).or_message()?;
     Ok(crate::ids::hex(&hasher.finalize()))
 }
 
@@ -1069,8 +1069,8 @@ fn sha256_of(path: &Path) -> Result<String, String> {
 /// but silently skipping an unreadable entry in a new nightly could leave it with the old UI.
 fn programs(unpacked: &Path, server: &str) -> Result<Vec<String>, String> {
     let mut names = Vec::new();
-    for entry in std::fs::read_dir(unpacked).map_err(|error| error.to_string())? {
-        let entry = entry.map_err(|error| error.to_string())?;
+    for entry in std::fs::read_dir(unpacked).or_message()? {
+        let entry = entry.or_message()?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if name == server || name.starts_with('.') {
             continue;
@@ -1165,8 +1165,8 @@ pub fn swap_all(unpacked: &Path, running: &Path) -> Result<PathBuf, String> {
         let cli = dir.join("edit");
         let backup = dir.join("edit.prev");
         if cli.exists() {
-            std::fs::copy(&cli, dir.join(".edit-prev-update")).map_err(|e| e.to_string())?;
-            std::fs::rename(dir.join(".edit-prev-update"), &backup).map_err(|e| e.to_string())?;
+            std::fs::copy(&cli, dir.join(".edit-prev-update")).or_message()?;
+            std::fs::rename(dir.join(".edit-prev-update"), &backup).or_message()?;
         }
         swap_in(&binary, dir, &cli, "edit")?;
         if let Err(error) = std::fs::remove_file(running) {

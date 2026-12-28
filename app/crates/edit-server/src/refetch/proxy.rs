@@ -2,6 +2,7 @@
 //! Keep the project's object key. Never put a differently encoded download over its original.
 
 use super::*;
+use crate::ResultMessage;
 
 pub(super) async fn restore(
     app: &Arc<App>,
@@ -67,9 +68,7 @@ pub(super) async fn restore(
             Ok::<_, String>((
                 edit_engine::media::probe(&path)?,
                 cloud_media::sha256_file(&worker, &path)?,
-                std::fs::metadata(&path)
-                    .map_err(|err| err.to_string())?
-                    .len(),
+                std::fs::metadata(&path).or_message()?.len(),
             ))
         })
         .await??;
@@ -87,8 +86,7 @@ pub(super) async fn restore(
     let (worker, saved_key) = (Arc::clone(app), key.to_owned());
     let (scratch, proxy) = crate::blocking(move || {
         let _pin = crate::file_pins::pin([&from]);
-        let dir = tempfile::tempdir_in(cloud_media::scratch_dir(&cache)?)
-            .map_err(|err| err.to_string())?;
+        let dir = tempfile::tempdir_in(cloud_media::scratch_dir(&cache)?).or_message()?;
         let proxy = dir.path().join("proxy.mp4");
         cloud_media::encode_restored_proxy(&worker, &saved_key, &from, &proxy)?;
         Ok::<_, String>((dir, proxy))
@@ -107,10 +105,7 @@ pub(super) async fn restore(
         app.cloud
             .upload_behind(&proxy, key, None, Some(&app.cloud_media.stopping))
             .await?;
-        let size = tokio::fs::metadata(&proxy)
-            .await
-            .map_err(|err| err.to_string())?
-            .len();
+        let size = tokio::fs::metadata(&proxy).await.or_message()?.len();
         if !head_at(app, key, size).await? {
             return Err("R2 did not confirm the restored proxy".into());
         }

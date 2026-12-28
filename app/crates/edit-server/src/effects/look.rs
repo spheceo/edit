@@ -20,7 +20,7 @@ use serde_json::json;
 
 use super::{folder, Frame, ENTRY, FAST_ENTRY};
 use crate::browser::{self, Opening, Page, Stuck, WAITS};
-use crate::App;
+use crate::{App, ResultMessage};
 
 /// How long a kept page nobody uses stays open.
 const IDLE: Duration = Duration::from_secs(5 * 60);
@@ -702,7 +702,7 @@ pub fn draw_frames(
         return Ok((key, files));
     }
     sweep_drawn(app, project, name, &key);
-    std::fs::create_dir_all(&out).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&out).or_message()?;
     // A fast effect: Edit's compositor draws its frames, no browser at all.
     if let Ok(scene) = super::fast_scene(&dir) {
         if !dir.join(ENTRY).exists() {
@@ -749,7 +749,7 @@ pub fn draw_frames(
                         .shot(frame.width, frame.height, 1.0, Duration::from_secs(60))
                         .map_err(|_| format!("it drew nothing at {time:.2} s"))?;
                     let path = out.join(crate::browser::capture::frame_name(index));
-                    crate::files::write_atomic(&path, &png).map_err(|error| error.to_string())?;
+                    crate::files::write_atomic(&path, &png).or_message()?;
                     files.push((index, path));
                 }
                 Ok(((), Some(warm)))
@@ -891,11 +891,11 @@ pub fn clear_still(app: &App, project: &str, name: &str) -> Result<PathBuf, Stri
     let dir = app.store.uploads_dir(project).join("effect-stills");
     let path = dir.join(format!("{name}.clear.png"));
     if !path.exists() {
-        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(&dir).or_message()?;
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(CLEAR_PNG)
-            .map_err(|error| error.to_string())?;
-        crate::files::write_atomic(&path, &bytes).map_err(|error| error.to_string())?;
+            .or_message()?;
+        crate::files::write_atomic(&path, &bytes).or_message()?;
     }
     Ok(path)
 }
@@ -986,7 +986,7 @@ pub async fn add(app: &Arc<App>, project: &str, name: &str) -> Result<(String, f
             }
             Ok(())
         })
-        .map_err(|error| error.to_string())?;
+        .or_message()?;
     Ok((id, duration))
 }
 

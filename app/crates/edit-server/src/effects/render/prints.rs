@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::effects::{code_name, fingerprint, Effects, Frame, RENDERER};
 use crate::store::Store;
-use crate::App;
+use crate::{App, ResultMessage};
 
 const SCRIPT: &str = include_str!("../effect_prints.html");
 /// A frame's name; 0 is a frame that couldn't be named, which is like no other.
@@ -297,8 +297,7 @@ pub(super) fn cut(
     ));
     argv.extend(["-movflags", "+faststart", "-f", "mp4"].map(str::to_owned));
     argv.push(out.to_string_lossy().into_owned());
-    let done =
-        crate::process::run(&argv, Duration::from_secs(120)).map_err(|error| error.to_string())?;
+    let done = crate::process::run(&argv, Duration::from_secs(120)).or_message()?;
     if !done.status.success() || !super::chunks::complete(out, count) {
         let _ = std::fs::remove_file(out);
         return Err(crate::process::last_line(
@@ -346,8 +345,7 @@ pub(super) fn looks_like(
         "scale={width}:{down}:in_color_matrix=bt709:in_range=tv,format=rgb24"
     ));
     argv.extend(["-f", "rawvideo", "-"].map(str::to_owned));
-    let shown =
-        crate::process::run(&argv, Duration::from_secs(60)).map_err(|error| error.to_string())?;
+    let shown = crate::process::run(&argv, Duration::from_secs(60)).or_message()?;
     if !shown.status.success() || shown.stdout.len() != drawn.len() {
         return Err(crate::process::last_line(
             &shown.stderr_text(),

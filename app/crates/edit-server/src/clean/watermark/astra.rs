@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::codex::{self, media};
+use crate::ResultMessage;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
@@ -88,7 +89,7 @@ impl Trial {
         struct Request {
             guides: Vec<overlays::Guide>,
         }
-        let Request { guides } = serde_json::from_value(args).map_err(|e| e.to_string())?;
+        let Request { guides } = serde_json::from_value(args).or_message()?;
         let scan = self.scan.clone().ok_or("This is a fixed watermark trial")?;
         let options = overlays::Options {
             guides,
@@ -218,7 +219,7 @@ impl Trial {
         argv.push("pipe:1".into());
         let out = crate::process::run_async(argv, Duration::from_secs(30))
             .await
-            .map_err(|e| e.to_string())?;
+            .or_message()?;
         if !out.status.success() || out.stdout.is_empty() {
             return Err("No media at that time".into());
         }
@@ -373,8 +374,8 @@ pub(super) async fn run(
         audit: Mutex::default(),
     });
     let start = Instant::now();
-    let session = codex::Session::start_media(&binary, &cwd, &instructions, trial.clone())
-        .map_err(|e| e.to_string())?;
+    let session =
+        codex::Session::start_media(&binary, &cwd, &instructions, trial.clone()).or_message()?;
     let turn = async {
         session.send(&ask).await?;
         while let Some(event) = session.next().await {

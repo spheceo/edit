@@ -49,7 +49,7 @@ use crate::browser::{self, Opening, Page, Stuck};
 use crate::cloud_media::RenderUpload;
 use crate::effect_cloud::{self, names_render};
 use crate::events::Severity;
-use crate::App;
+use crate::{App, ResultMessage};
 
 /// How long an effect's code stays unchanged before it's rendered: the agent saves a page several times a minute.
 pub const SETTLE: Duration = Duration::from_secs(6);
@@ -1447,7 +1447,7 @@ pub fn fast_frames(
             pixels,
         })?;
         let path = out.join(crate::browser::capture::frame_name(index));
-        crate::files::write_atomic(&path, &png).map_err(|error| error.to_string())?;
+        crate::files::write_atomic(&path, &png).or_message()?;
         files.push((index, path));
     }
     Ok(files)
@@ -1470,7 +1470,7 @@ fn draw(
     if render.replacing() {
         renders = renders.join(format!(".{}-{}.replacing", render.name, render.key));
     }
-    std::fs::create_dir_all(&renders).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&renders).or_message()?;
     let out = renders.join(format!("{}-{}.mp4", render.name, render.key));
     // Made already (drawn here before, the same code at the same size).
     if out.exists() {
@@ -1614,8 +1614,7 @@ fn in_browser(
         card
     };
     render.check_running(app)?;
-    let page = browser::open_on(&app.effects.browsers, &opening, card)
-        .map_err(|error| error.to_string())?;
+    let page = browser::open_on(&app.effects.browsers, &opening, card).or_message()?;
     if webkit && page.webkit().is_none() {
         return Err(NO_WEBKIT.to_owned());
     }

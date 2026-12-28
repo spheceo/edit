@@ -3,6 +3,7 @@
 //! A replacement keeps the breath either side of the voice and one continuous push across shots.
 
 use crate::fields::Fields as _;
+use crate::ResultMessage;
 use edit_core::{ClipColor, Media, MediaKind, Project, ScriptBlock, SectionKind, TrackKind};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -132,9 +133,8 @@ pub(crate) async fn scan(media: &Media, start: f64) -> Option<f64> {
             let _guard = lock.lock();
             let mut all = openings(&file);
             all.insert(key, cut);
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            edit_engine::util::write_atomic(&file, json!(all).to_string().as_bytes())
-                .map_err(|e| e.to_string())
+            std::fs::create_dir_all(dir).or_message()?;
+            edit_engine::util::write_atomic(&file, json!(all).to_string().as_bytes()).or_message()
         })
         .await;
     }

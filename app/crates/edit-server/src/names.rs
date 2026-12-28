@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 
 use crate::ask_claude::{ask_json, Question, OPUS};
 use crate::mcp::stable_stringify;
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 /// Scribe bills a request with more than 100 key terms for at least 20 seconds.
 pub const MOST_TERMS: usize = 100;
@@ -124,9 +124,9 @@ pub fn keep(app: &App, project: &Project, names: &[String]) -> Result<(), String
 }
 
 fn write(path: &Path, hash: &str, names: &[String]) -> Result<(), String> {
-    crate::files::ensure_parent(path).map_err(|error| error.to_string())?;
+    crate::files::ensure_parent(path).or_message()?;
     let text = json!({"hash": hash, "names": names}).to_string();
-    crate::files::write_atomic(path, text.as_bytes()).map_err(|error| error.to_string())
+    crate::files::write_atomic(path, text.as_bytes()).or_message()
 }
 
 /// The case's names (at most 100), asked of Claude when the sources changed since they were last listed. Nothing

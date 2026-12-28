@@ -17,7 +17,7 @@ use edit_engine::twin::{merge, Merged};
 
 use crate::files::now_ms;
 use crate::ledger::{Entry, Ledger, Twins};
-use crate::App;
+use crate::{App, ResultMessage};
 
 /// Smaller ones wouldn't give back what looking for them costs.
 const LEAST: u64 = 1 << 20;
@@ -155,12 +155,9 @@ fn pass(ledger: &Ledger, cache: &Path, now: u64, go_on: &dyn Fn() -> bool) -> Op
         }
     }
     if known != before {
-        let kept = serde_json::to_vec(&known)
-            .map_err(|error| error.to_string())
-            .and_then(|text| {
-                crate::files::write_atomic(&cache.join("twins.json"), &text)
-                    .map_err(|error| error.to_string())
-            });
+        let kept = serde_json::to_vec(&known).or_message().and_then(|text| {
+            crate::files::write_atomic(&cache.join("twins.json"), &text).or_message()
+        });
         if let Err(error) = kept {
             crate::diag::warn!("cache", "keeping which files are the same: {error}");
         }

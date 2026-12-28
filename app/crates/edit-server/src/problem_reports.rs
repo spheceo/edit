@@ -14,7 +14,7 @@ use serde::Serialize;
 use crate::config::current_build;
 use crate::files::now_ms;
 use crate::jobs::iso;
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 const PREFIX: &str = "edit/reports/";
 const LATEST: &str = "edit/reports/latest/";
@@ -193,7 +193,7 @@ pub async fn latest(app: &App) -> Result<Vec<Pulled>, String> {
 /// Every computer's latest report, fetched fresh into `<inbox>/latest/` (`edit-server remote latest`).
 pub async fn latest_into(cloud: &crate::cloud::Cloud, inbox: &Path) -> Result<Vec<Pulled>, String> {
     let inbox = inbox.join("latest");
-    std::fs::create_dir_all(&inbox).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&inbox).or_message()?;
     let mut out = Vec::new();
     for object in cloud.list(LATEST).await? {
         let name = object
@@ -223,7 +223,7 @@ pub async fn pull_into(
     inbox: &Path,
     days: u64,
 ) -> Result<Vec<Pulled>, String> {
-    std::fs::create_dir_all(inbox).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(inbox).or_message()?;
     let mut out = Vec::new();
     let now = now_ms();
     for back in 0..days.clamp(1, 60) {

@@ -35,7 +35,7 @@ use super::scripting::{self, Message, Revision};
 use super::{media, speech, store, streamed, tidy, work};
 use crate::links::Link;
 use crate::transcribe::Transcript;
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 /// Where the work in progress is kept, in the script's folder: a dot folder, so never synced.
 const WORK: &str = ".added";
@@ -653,7 +653,7 @@ async fn prepare(
         let making = segment.with_extension("making.mp4");
         let made = media::encode_piece(&got.read, &making, &found, Some(job.flag())).await;
         if made.is_ok() {
-            std::fs::rename(&making, &segment).map_err(|error| error.to_string())?;
+            std::fs::rename(&making, &segment).or_message()?;
         }
         let _ = std::fs::remove_file(&making);
         made?;
@@ -945,7 +945,7 @@ async fn join_on(
             let making = base.with_extension("making.mp4");
             let made = media::encode_piece(&proxy, &making, &found, Some(job.flag())).await;
             if made.is_ok() {
-                std::fs::rename(&making, &base).map_err(|error| error.to_string())?;
+                std::fs::rename(&making, &base).or_message()?;
             }
             let _ = std::fs::remove_file(&making);
             made?;

@@ -7,6 +7,7 @@
 //! they're `\s` again here).
 
 use crate::fields::Fields as _;
+use crate::ResultMessage;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -316,8 +317,8 @@ fn in_chrome(
             .ok_or("Chrome returned no screenshot")?;
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(data)
-            .map_err(|error| error.to_string())?;
-        std::fs::write(path, bytes).map_err(|error| error.to_string())
+            .or_message()?;
+        std::fs::write(path, bytes).or_message()
     };
     let rects = |value: Option<&Value>| -> Vec<Rect> {
         value

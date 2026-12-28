@@ -22,7 +22,7 @@ use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 
 use crate::files::now_ms;
-use crate::App;
+use crate::{App, ResultMessage};
 
 /// "Subtitles" (My Drive / [03] Media / Repack / Subtitles): subtitled videos.
 const SUBTITLES_FOLDER: &str = "12q4jbYhXI53BYZtTwOxzFEOJV2d1wJTk";
@@ -362,7 +362,7 @@ pub async fn upload(
                     "uploading {name}: carrying on from {from} of {size} bytes"
                 );
             }
-            let current_file = tokio::fs::metadata(path).await.map_err(|e| e.to_string())?;
+            let current_file = tokio::fs::metadata(path).await.or_message()?;
             if current_file.len() != size || current_file.modified().ok() != meta.modified().ok() {
                 return Err("fatal:the export changed while sending it to Drive".into());
             }
@@ -481,7 +481,7 @@ async fn put(
         .map_err(|error| format!("can't read {}: {error}", path.display()))?;
     file.seek(std::io::SeekFrom::Start(from))
         .await
-        .map_err(|error| error.to_string())?;
+        .or_message()?;
     let sent = Arc::new(std::sync::atomic::AtomicU64::new(from));
     let counted = Arc::clone(&sent);
     let last = Arc::new(Mutex::new(-1.0_f64));
@@ -810,7 +810,7 @@ pub async fn checked(app: &App, id: &str) -> Result<Option<DriveFile>, String> {
                     }
                     Ok(())
                 })
-                .map_err(|error| error.to_string())?;
+                .or_message()?;
             Ok(None)
         }
     }

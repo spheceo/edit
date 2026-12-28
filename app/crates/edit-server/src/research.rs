@@ -22,7 +22,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::files::write_atomic;
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 /// Smaller than this on its short side isn't worth a look (thumbnails, icons).
 const MIN_SIDE: u32 = 360;
@@ -139,10 +139,10 @@ pub fn items(home: &Path, project: &str) -> Vec<Value> {
 
 fn write_index(home: &Path, project: &str, found: &[Value]) -> Result<(), String> {
     let shown: Vec<Value> = found.iter().map(shown_item).collect();
-    let text = serde_json::to_string_pretty(&shown).map_err(|error| error.to_string())?;
+    let text = serde_json::to_string_pretty(&shown).or_message()?;
     let folder = dir(home, project);
-    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
-    write_atomic(&folder.join("index.json"), text.as_bytes()).map_err(|error| error.to_string())
+    std::fs::create_dir_all(&folder).or_message()?;
+    write_atomic(&folder.join("index.json"), text.as_bytes()).or_message()
 }
 
 fn is_article(article: &Value) -> bool {
@@ -259,7 +259,7 @@ pub(crate) async fn public_client(url: &reqwest::Url) -> Result<reqwest::Client,
         .redirect(reqwest::redirect::Policy::none());
     let host = url.host_str().ok_or("that address has no host")?;
     if mock_origin(url) {
-        return client.build().map_err(|error| error.to_string());
+        return client.build().or_message();
     }
     if !matches!(url.port(), None | Some(80 | 443)) {
         return Err("only the usual web ports can be read".to_owned());
@@ -282,10 +282,7 @@ pub(crate) async fn public_client(url: &reqwest::Url) -> Result<reqwest::Client,
     if found.is_empty() || found.iter().any(|address| is_private(address.ip())) {
         return Err(format!("{host} isn't a public address"));
     }
-    client
-        .resolve_to_addrs(host, &found)
-        .build()
-        .map_err(|error| error.to_string())
+    client.resolve_to_addrs(host, &found).build().or_message()
 }
 
 /// GETs a public address, each redirect checked.
@@ -294,7 +291,7 @@ pub(crate) async fn fetch(
     referer: Option<&str>,
     wait: Duration,
 ) -> Result<reqwest::Response, String> {
-    let mut current = reqwest::Url::parse(url).map_err(|error| error.to_string())?;
+    let mut current = reqwest::Url::parse(url).or_message()?;
     for _ in 0..=MAX_REDIRECTS {
         let client = tokio::time::timeout(wait, public_client(&current))
             .await
@@ -314,7 +311,7 @@ pub(crate) async fn fetch(
             .map(str::to_owned);
         match location {
             Some(next) if answer.status().is_redirection() => {
-                current = current.join(&next).map_err(|error| error.to_string())?;
+                current = current.join(&next).or_message()?;
             }
             _ => return Ok(answer),
         }
@@ -663,7 +660,7 @@ pub(crate) async fn store_hits(
     hits: Vec<Hit>,
 ) -> Result<(usize, usize, usize), String> {
     let folder = dir(home, project);
-    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&folder).or_message()?;
     let (mut added, mut had, mut failed) = (0, 0, 0);
     for batch in hits.chunks(8) {
         let found =

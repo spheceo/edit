@@ -27,7 +27,7 @@ use crate::house_rules::{covers, gaps, merged, MUSIC_REMOVED as MARK};
 use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::mcp::tools::common::save;
 use crate::transcribe::Word;
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 /// Seconds of source cleaned past each end of a sound: room for a small trim or a crossfade.
 const HANDLE: f64 = 1.0;
@@ -485,7 +485,7 @@ fn refused_input(input: &RemovalInput, refreshed: bool) -> String {
 async fn run_ffmpeg(argv: Vec<String>) -> Result<(), String> {
     let done = crate::process::run_async(argv, Duration::from_secs(3600))
         .await
-        .map_err(|error| error.to_string())?;
+        .or_message()?;
     if done.status.success() {
         Ok(())
     } else {
@@ -588,12 +588,8 @@ async fn send_piece(
             }
         };
         if (200..300).contains(&answer.status) {
-            tokio::fs::write(partial, &answer.body)
-                .await
-                .map_err(|error| error.to_string())?;
-            tokio::fs::rename(partial, out)
-                .await
-                .map_err(|error| error.to_string())?;
+            tokio::fs::write(partial, &answer.body).await.or_message()?;
+            tokio::fs::rename(partial, out).await.or_message()?;
             return Ok(());
         }
         if ![429, 502, 503, 504].contains(&answer.status) || attempt >= 2 {
@@ -967,7 +963,7 @@ async fn clean_source(
         // Its words first: the cleaned file shares them, so nothing is heard twice.
         crate::captions_core::transcript_of(app, &original, Some(&project)).await?;
         let dir = app.store.cache_dir().join("music-removed").join(key);
-        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(&dir).or_message()?;
         let input = removal_input(app, &original).await?;
         let sent = requests(&need, original.duration, MOST_SECONDS, LEAST_SECONDS)?;
         let mut pieces: Vec<(PathBuf, f64, f64)> = Vec::with_capacity(sent.len());
@@ -985,7 +981,7 @@ async fn clean_source(
             }
         }
         let folder = app.store.uploads_dir(id).join("music-removed");
-        std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(&folder).or_message()?;
         let out = folder.join(format!(
             "{} (music removed {}).flac",
             file_stem(&original.name),
@@ -1066,7 +1062,7 @@ async fn clean_source(
                 last,
             ))
         })
-        .map_err(|error| error.to_string())?;
+        .or_message()?;
     Ok((paid_seconds, changed))
 }
 

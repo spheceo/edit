@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::browser::{self, Opening, Page, Settling, Stuck, WAITS};
 use crate::effects::{self, hex, look};
-use crate::App;
+use crate::{App, ResultMessage};
 
 /// A sound's page.
 pub const SOUND_ENTRY: &str = "sound.html";
@@ -204,17 +204,17 @@ pub fn make_sound(app: &Arc<App>, project: &str, name: &str) -> Result<Made, Str
             spare: false,
         },
     )
-    .map_err(|error| error.to_string())?;
+    .or_message()?;
     let channels = samples(app, &page, project, name).map_err(|error| format!("{name}: {error}"));
     drop(page);
     let wav = wav(&channels?);
     let folder = app.store.uploads_dir(project).join(SOUNDS);
-    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&folder).or_message()?;
     let out = folder.join(format!(
         "{name}-{}.wav",
         hex(Sha256::digest(&wav).get(..6).unwrap_or_default())
     ));
-    crate::files::write_atomic(&out, &wav).map_err(|error| error.to_string())?;
+    crate::files::write_atomic(&out, &wav).or_message()?;
     place(app, project, name, &live.project, &out)
 }
 

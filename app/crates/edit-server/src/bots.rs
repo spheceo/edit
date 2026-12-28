@@ -68,7 +68,7 @@ use crate::http::body::Body;
 use crate::http::error::{bad, failed, ApiResult};
 use crate::routes::{blocking, live_or_404};
 use crate::window::Notice;
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 /// The bot a token was made for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -813,7 +813,7 @@ async fn clip(Target(app, id): Target, request: axum::extract::Request) -> Reply
             let dir = tempfile::Builder::new()
                 .prefix("edit-clip-")
                 .tempdir()
-                .map_err(|error| error.to_string())?;
+                .or_message()?;
             let project = crate::missing_media::playable(worker.store.home(), &project);
             let project = crate::cloud_media::for_export_checked(&worker, &project)?;
             let plan = edit_engine::render::export_plan(&project, &options)?;
@@ -831,9 +831,7 @@ async fn clip(Target(app, id): Target, request: axum::extract::Request) -> Reply
                     |_| {},
                 )
             })?;
-            let bytes = std::fs::metadata(&out)
-                .map_err(|error| error.to_string())?
-                .len();
+            let bytes = std::fs::metadata(&out).or_message()?.len();
             Ok((dir, bytes))
         }),
     )

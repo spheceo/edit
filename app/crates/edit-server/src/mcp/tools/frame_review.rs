@@ -3,13 +3,14 @@
 use super::common::{blocking, live};
 use crate::fields::Fields as _;
 use crate::mcp::registry::{text, Answer, ToolCall};
+use crate::ResultMessage;
 use edit_core::Project;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::time::Duration;
 
 fn print_url(url: &str) -> Result<String, String> {
-    let pattern=Regex::new(r"^https://next\.frame\.io/share/([0-9a-f-]{36})/(?:view|print/comments)/([0-9a-f-]{36})(?:[/?#]|$)").map_err(|e|e.to_string())?;
+    let pattern=Regex::new(r"^https://next\.frame\.io/share/([0-9a-f-]{36})/(?:view|print/comments)/([0-9a-f-]{36})(?:[/?#]|$)").or_message()?;
     let Some((_, [share, asset])) = pattern.captures(url.trim()).map(|m| m.extract()) else {
         return Err("give a Frame.io share link to one video (https://next.frame.io/share/<id>/view/<asset>)".into());
     };
@@ -19,7 +20,7 @@ fn print_url(url: &str) -> Result<String, String> {
 }
 #[allow(clippy::cast_possible_truncation)]
 fn placed(page: &str, project: &Project) -> Result<Vec<Value>, String> {
-    let re = |p: &str| Regex::new(p).map_err(|e| e.to_string());
+    let re = |p: &str| Regex::new(p).or_message();
     let rate = re(r#""fps":\s*([0-9.]+)"#)?
         .captures(&page.replace("\\\"", "\""))
         .and_then(|c| c.get(1)?.as_str().parse::<f64>().ok())
@@ -131,7 +132,7 @@ pub(super) async fn read(call: ToolCall) -> Answer {
     let comments = blocking(move || {
         let binary = crate::browser::chrome::headless_binary(&browsers)
             .ok_or("Chrome is needed to read Frame.io comments")?;
-        let profile = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let profile = tempfile::tempdir().or_message()?;
         let mut argv = vec![binary.display().to_string()];
         if !crate::browser::chrome::is_shell(&binary) {
             argv.push("--headless=new".into());
@@ -143,8 +144,7 @@ pub(super) async fn read(call: ToolCall) -> Answer {
             "--virtual-time-budget=25000".into(),
             url,
         ]);
-        let page =
-            crate::process::run(&argv, Duration::from_secs(50)).map_err(|e| e.to_string())?;
+        let page = crate::process::run(&argv, Duration::from_secs(50)).or_message()?;
         if !page.status.success() {
             return Err("Chrome couldn't load the Frame.io review".into());
         }

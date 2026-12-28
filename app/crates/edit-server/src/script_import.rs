@@ -42,7 +42,7 @@ use crate::jobs::{Resume, Resumers, Settled, State, Until};
 use crate::project_script::{laid_out, missing_files, pending_case, placed};
 use crate::script::preview;
 use crate::transcribe::Word;
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 /// The durable job kind of a script's import (Bun's `keyOf("case", id)`).
 pub const KIND: &str = "case";
@@ -834,9 +834,7 @@ async fn shared_original(
         }
         return Err("The shared original's cache path is not a complete file.".to_owned());
     }
-    tokio::fs::create_dir_all(dir)
-        .await
-        .map_err(|error| error.to_string())?;
+    tokio::fs::create_dir_all(dir).await.or_message()?;
     let url = crate::script::cloud::presign(app, original, "GET").await?;
     let answer = app
         .relay
@@ -859,8 +857,8 @@ async fn shared_original(
     }
     let expected = answer.content_length();
     let mut received = 0u64;
-    let partial = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-    let mut out = tokio::fs::File::from_std(partial.reopen().map_err(|e| e.to_string())?);
+    let partial = tempfile::NamedTempFile::new_in(dir).or_message()?;
+    let mut out = tokio::fs::File::from_std(partial.reopen().or_message()?);
     let mut pieces = answer.bytes_stream();
     let mut beat = Instant::now();
     while let Some(piece) = tokio::time::timeout(Duration::from_secs(300), pieces.next())
@@ -869,16 +867,14 @@ async fn shared_original(
     {
         let piece = piece
             .map_err(|error| format!("Download stopped: {}", crate::service::words(&error)))?;
-        out.write_all(&piece)
-            .await
-            .map_err(|error| error.to_string())?;
+        out.write_all(&piece).await.or_message()?;
         received = received.saturating_add(piece.len() as u64);
         if beat.elapsed() > Duration::from_secs(30) {
             app.jobs.beat(key);
             beat = Instant::now();
         }
     }
-    out.flush().await.map_err(|error| error.to_string())?;
+    out.flush().await.or_message()?;
     drop(out);
     if received == 0 || expected.is_some_and(|bytes| received != bytes) {
         return Err("The shared recording download stopped early.".into());
@@ -1134,9 +1130,7 @@ async fn cut_into(
     copy: bool,
 ) -> Result<(), String> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    tokio::fs::create_dir_all(dir)
-        .await
-        .map_err(|error| error.to_string())?;
+    tokio::fs::create_dir_all(dir).await.or_message()?;
     let ext = path
         .extension()
         .map(|ext| ext.to_string_lossy().into_owned())
@@ -1156,7 +1150,7 @@ async fn cut_into(
         let _ = std::fs::remove_file(&partial);
         return Err(error);
     }
-    std::fs::rename(&partial, path).map_err(|error| error.to_string())
+    std::fs::rename(&partial, path).or_message()
 }
 
 /// The excerpt of `source` from `from` to `to` seconds cut again (refetch.rs), as `excerpts` cut it for the import:

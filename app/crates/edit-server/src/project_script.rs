@@ -25,7 +25,7 @@ use serde_json::{json, Map, Value};
 
 use crate::files::{now_ms, write_atomic};
 use crate::script::preview::{self, Parsed};
-use crate::{diag, App};
+use crate::{diag, App, ResultMessage};
 
 pub(crate) mod refill;
 
@@ -420,9 +420,8 @@ fn hold_error(reason: &str) -> Value {
 }
 
 fn write_holds(home: &Path, holds: &Map<String, Value>) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(&Value::Object(holds.clone()))
-        .map_err(|error| error.to_string())?;
-    write_atomic(&holds_file(home), text.as_bytes()).map_err(|error| error.to_string())
+    let text = serde_json::to_string_pretty(&Value::Object(holds.clone())).or_message()?;
+    write_atomic(&holds_file(home), text.as_bytes()).or_message()
 }
 
 /// Project `project`'s hold while it's on.

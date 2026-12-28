@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::{ideas::youtube, App};
+use crate::{ideas::youtube, App, ResultMessage};
 use serde_json::Value;
 
 use crate::links::start_seconds;
@@ -272,7 +272,7 @@ pub(super) async fn probe(app: &App, url: &str) -> Result<Details, String> {
     argv.push(format!("https://www.youtube.com/watch?v={id}"));
     let result = crate::process::run_async(argv, Duration::from_secs(90))
         .await
-        .map_err(|e| e.to_string())?;
+        .or_message()?;
     if !result.status.success() {
         return Err("Check this video's access in Chrome and Settings → YouTube.".into());
     }
@@ -603,9 +603,7 @@ async fn fetch_through(
         return Ok(());
     }
     if let Some(parent) = dest.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|error| error.to_string())?;
+        tokio::fs::create_dir_all(parent).await.or_message()?;
     }
     // A changed source or format must not resume an unrelated partial file.
     use sha2::{Digest, Sha256};
@@ -723,10 +721,10 @@ async fn download_once(
     let log = partial.with_extension("log");
     let file = tokio::fs::File::create(&log)
         .await
-        .map_err(|error| error.to_string())?
+        .or_message()?
         .into_std()
         .await;
-    let errors = file.try_clone().map_err(|error| error.to_string())?;
+    let errors = file.try_clone().or_message()?;
     command.stdout(file).stderr(errors);
     let mut child =
         crate::process::Group::spawn(command).map_err(|error| format!("yt-dlp: {error}"))?;
@@ -777,9 +775,7 @@ async fn download_once(
             if status.success()
                 && std::fs::metadata(partial).is_ok_and(|m| m.is_file() && m.len() > 0) =>
         {
-            tokio::fs::rename(partial, dest)
-                .await
-                .map_err(|error| error.to_string())
+            tokio::fs::rename(partial, dest).await.or_message()
         }
         Ok(status) if status.success() => Err("yt-dlp did not produce a media file".to_owned()),
         Ok(_) => {

@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::files::write_atomic;
-use crate::App;
+use crate::{App, ResultMessage};
 
 /// A sheet's frames across and down.
 pub const COLUMNS: u32 = 10;
@@ -69,7 +69,7 @@ pub fn folder(path: &Path, stamp: &str) -> PathBuf {
 /// Cuts the sheets of `path` into its folder: the keyframes' times, then the frames, then the index that says it's done.
 fn make(id: &str, path: &Path, stamp: &str, width: u32, height: u32) -> Result<(), String> {
     let into = folder(path, stamp);
-    std::fs::create_dir_all(&into).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&into).or_message()?;
     let cut = (|| -> Result<usize, String> {
         let mut times: Vec<f64> = edit_engine::probe::packets(path, "v", TOOL_TIME)?
             .into_iter()
@@ -99,7 +99,7 @@ fn make(id: &str, path: &Path, stamp: &str, width: u32, height: u32) -> Result<(
         .iter()
         .map(|arg| (*arg).to_owned())
         .collect();
-        let output = crate::process::run(&argv, TOOL_TIME).map_err(|error| error.to_string())?;
+        let output = crate::process::run(&argv, TOOL_TIME).or_message()?;
         if !output.status.success() {
             return Err(crate::process::last_line(
                 &output.stderr_text(),
@@ -119,7 +119,7 @@ fn make(id: &str, path: &Path, stamp: &str, width: u32, height: u32) -> Result<(
             &into.join("board.json"),
             &serde_json::to_vec(&board).unwrap_or_default(),
         )
-        .map_err(|error| error.to_string())?;
+        .or_message()?;
         Ok(count)
     })();
     let count = match cut {

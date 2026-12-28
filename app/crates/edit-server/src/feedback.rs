@@ -35,7 +35,7 @@ use crate::mcp::registry::{text, Answer, Caller, ToolCall};
 use crate::mcp::stable_stringify;
 use crate::mcp::tools::project::js_number;
 use crate::review_notes::{all as notes_in, from_app, is_root, Replies};
-use crate::{diag, reviews, App};
+use crate::{diag, reviews, App, ResultMessage};
 
 /// The team's own notes are `app:<id>` to the agent.
 pub const PREFIX: &str = "app:";
@@ -1211,9 +1211,8 @@ pub async fn box_stills(
                 ];
                 let folder = folder.clone();
                 crate::blocking(move || {
-                    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
-                    let done = crate::process::run(&argv, Duration::from_secs(120))
-                        .map_err(|error| error.to_string())?;
+                    std::fs::create_dir_all(&folder).or_message()?;
+                    let done = crate::process::run(&argv, Duration::from_secs(120)).or_message()?;
                     if done.status.success() {
                         Ok(())
                     } else {

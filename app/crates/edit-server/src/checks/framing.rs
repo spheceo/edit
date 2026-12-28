@@ -11,6 +11,7 @@
 
 use crate::fields::Fields as _;
 use crate::patterns::PatternExt as _;
+use crate::ResultMessage;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -170,10 +171,9 @@ fn find(media: &Media, file: &Path) -> Result<(), String> {
     }
     let found = borders_of(&frames, READ_WIDTH, height);
     KNOWN.lock().insert(media.path.clone(), found);
-    crate::files::ensure_parent(file).map_err(|error| error.to_string())?;
+    crate::files::ensure_parent(file).or_message()?;
     let kept = json!({ "left": found.left, "right": found.right, "top": found.top, "bottom": found.bottom });
-    edit_engine::util::write_atomic(file, kept.to_string().as_bytes())
-        .map_err(|error| error.to_string())
+    edit_engine::util::write_atomic(file, kept.to_string().as_bytes()).or_message()
 }
 
 /// A picture over its alpha (a cleaned strip, an effect's subtitles) is see-through round what it draws.

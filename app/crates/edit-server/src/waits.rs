@@ -32,7 +32,7 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::events::{EditEvent, Severity};
 use crate::files::now_ms;
 use crate::jobs::{self, key_of, Job, State, Until};
-use crate::App;
+use crate::{App, ResultMessage};
 
 /// What a wait can be on.
 pub const WHATS: [&str; 14] = [
@@ -1542,12 +1542,9 @@ fn write_watches(home: &Path, watches: &[Watch]) {
     );
     let written = watches
         .serialize(&mut writer)
-        .map_err(|error| error.to_string())
-        .and_then(|()| std::fs::create_dir_all(home).map_err(|error| error.to_string()))
-        .and_then(|()| {
-            crate::files::write_atomic(&watches_file(home), &text)
-                .map_err(|error| error.to_string())
-        });
+        .or_message()
+        .and_then(|()| std::fs::create_dir_all(home).or_message())
+        .and_then(|()| crate::files::write_atomic(&watches_file(home), &text).or_message());
     if let Err(error) = written {
         crate::diag::warn!("events", "couldn't keep the watches: {error}");
     }

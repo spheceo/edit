@@ -22,6 +22,7 @@
 //!   --version
 
 use crate::fields::Fields as _;
+use crate::ResultMessage;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -484,8 +485,7 @@ pub fn support_url(value: &str) -> Result<String, String> {
         .strip_prefix("https://")
         .ok_or("--url must be the owner's HTTPS Tailscale endpoint")?;
     let host = rest.strip_suffix('/').unwrap_or(rest);
-    let label =
-        regex::Regex::new(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$").map_err(|e| e.to_string())?;
+    let label = regex::Regex::new(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$").or_message()?;
     let parts: Vec<String> = host.split('.').map(str::to_lowercase).collect();
     let [device, tailnet, ts, net] = parts.as_slice() else {
         return Err(wrong.to_owned());
@@ -563,7 +563,7 @@ async fn support(args: Vec<String>) -> Result<(), String> {
     }
     let needs_project = matches!(command.as_str(), "chat" | "ask" | "stop");
     let project = if needs_project { rest.next() } else { None };
-    let id_shape = regex::Regex::new(r"^[a-zA-Z0-9_-]{1,120}$").map_err(|e| e.to_string())?;
+    let id_shape = regex::Regex::new(r"^[a-zA-Z0-9_-]{1,120}$").or_message()?;
     if needs_project && !project.as_deref().is_some_and(|id| id_shape.is_match(id)) {
         return Err("give the exact project id from support projects".to_owned());
     }
@@ -615,7 +615,7 @@ async fn support(args: Vec<String>) -> Result<(), String> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()
-        .map_err(|error| error.to_string())?;
+        .or_message()?;
     // The owner's shared UI sets the same HttpOnly session used by Edit's
     // own page. Stay on the one validated HTTPS host; never follow redirects.
     let page = client.head(format!("{url}/")).send().await.map_err(|_| {

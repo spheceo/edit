@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::files::write_atomic;
-use crate::research;
+use crate::{research, ResultMessage};
 
 static WEB: LazyLock<RwLock<Option<String>>> = LazyLock::new(RwLock::default);
 
@@ -173,8 +173,7 @@ async fn claude_search(app: &crate::App, query: &str) -> Result<Vec<Found>, Stri
     question.web_search = true;
     let value = ask_claude::ask_json(app, question).await?;
     let mut rows: Vec<Found> =
-        serde_json::from_value(value.get("results").cloned().unwrap_or_default())
-            .map_err(|error| error.to_string())?;
+        serde_json::from_value(value.get("results").cloned().unwrap_or_default()).or_message()?;
     rows.retain(|row| {
         !row.title.trim().is_empty()
             && reqwest::Url::parse(&row.url)
@@ -387,15 +386,14 @@ pub async fn add_article(
         fields.insert("published".to_owned(), json!(published));
     }
     let folder = research::dir(home, project);
-    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&folder).or_message()?;
     let mut all: Vec<Value> = research::articles(home, project)
         .into_iter()
         .filter(|known| known.string("url") != Some(url))
         .collect();
     all.push(article.clone());
-    let text = serde_json::to_string_pretty(&all).map_err(|error| error.to_string())?;
-    write_atomic(&folder.join("articles.json"), text.as_bytes())
-        .map_err(|error| error.to_string())?;
+    let text = serde_json::to_string_pretty(&all).or_message()?;
+    write_atomic(&folder.join("articles.json"), text.as_bytes()).or_message()?;
     let hits: Vec<research::Hit> = page
         .images
         .iter()

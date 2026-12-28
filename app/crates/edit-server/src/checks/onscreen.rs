@@ -13,6 +13,7 @@
 //! (`cuts-v1.json`) and the censor boxes (`source-censor-v1.json`) are found here, each once a file.
 
 use crate::patterns::PatternExt as _;
+use crate::ResultMessage;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
@@ -122,9 +123,8 @@ fn kept<T: serde::de::DeserializeOwned>(source: &Path, file: &str) -> Option<T> 
 
 fn keep(source: &Path, file: &str, value: &Value) -> Result<(), String> {
     let dir = edit_engine::util::media_cache(source).ok_or("no media cache")?;
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    edit_engine::util::write_atomic(&dir.join(file), value.to_string().as_bytes())
-        .map_err(|error| error.to_string())
+    std::fs::create_dir_all(&dir).or_message()?;
+    edit_engine::util::write_atomic(&dir.join(file), value.to_string().as_bytes()).or_message()
 }
 
 #[derive(serde::Deserialize)]

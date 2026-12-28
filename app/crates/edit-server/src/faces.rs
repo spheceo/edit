@@ -285,53 +285,132 @@ pub(crate) enum Picture<'a> {
     Under(&'a Clip),
 }
 
-/// Resolve tracks just for clips under the playhead. Like the renderer, never fall
-/// back to hidden or detached clips. A follower can track a graphic below it,
-/// while effects and captions need real footage.
+/// A batch of captions may need thousands of independent playhead lookups.
+/// Order by start and track the latest end reached so far, so a long clip
+/// beneath short overlays remains a candidate. Keep the project order for ties.
+pub(crate) struct Pictures<'a> {
+    project: &'a Project,
+    shots: Vec<(usize, &'a Clip, i64)>,
+    files: HashMap<&'a str, &'a Media>,
+}
+
+impl<'a> Pictures<'a> {
+    pub fn new(project: &'a Project) -> Self {
+        let mut shots: Vec<_> = project
+            .clips
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.is_video())
+            .map(|(order, c)| (order, c, c.end()))
+            .collect();
+        shots.sort_unstable_by_key(|(_, c, _)| c.start);
+        let mut until = i64::MIN;
+        for (_, _, end) in &mut shots {
+            until = until.max(*end);
+            *end = until;
+        }
+        Self {
+            project,
+            shots,
+            files: crate::media::by_id(&project.media),
+        }
+    }
+
+    pub fn covering(&self, at: i64, latest: i64) -> impl Iterator<Item = (usize, &'a Clip)> + '_ {
+        let first = self.shots.partition_point(|(_, _, until)| *until <= at);
+        self.shots
+            .iter()
+            .skip(first)
+            .take_while(move |(_, clip, _)| clip.start <= latest)
+            .filter(move |(_, clip, _)| clip.end() > at)
+            .map(|&(i, clip, _)| (i, clip))
+    }
+
+    fn media(&self, clip: &Clip) -> Option<&'a Media> {
+        self.files.get(clip.video_id()?).copied()
+    }
+
+    pub fn caption(&self, at: i64) -> Option<(&'a Clip, &'a Media)> {
+        let clip = top(self.project, self.covering(at, at), Picture::Caption, |c| {
+            self.media(c)
+        })?;
+        Some((clip, self.media(clip)?))
+    }
+
+    /// Prefer the recording heard (including its cleaned copy), then
+    /// the first real footage in project order. A cut may round one frame up.
+    pub fn speaker(&self, at: f64, source: &str, heard: &str) -> Option<(&'a Clip, &'a Media)> {
+        if !at.is_finite() {
+            return None;
+        }
+        let (_, _, clip) = self
+            .covering(at.floor() as i64, (at + 1.).floor() as i64)
+            .filter_map(|(order, clip)| {
+                let id = clip.video_id()?;
+                layer(self.project, &clip.track)?;
+                let fallback = id != source && id != heard;
+                if fallback && !self.media(clip).is_some_and(footage) {
+                    return None;
+                }
+                Some((fallback, order, clip))
+            })
+            .min_by_key(|&(fallback, order, _)| (fallback, order))?;
+        Some((clip, self.media(clip)?))
+    }
+}
+
+fn footage(media: &Media) -> bool {
+    media.kind == MediaKind::Video && media.effect.is_none()
+}
+
+fn layer(project: &Project, id: &str) -> Option<usize> {
+    project
+        .tracks
+        .iter()
+        .position(|t| t.id == id && t.kind == TrackKind::Video && !t.hidden)
+}
+
 pub(crate) fn video_at<'p>(
     project: &'p Project,
     at: i64,
     purpose: Picture<'_>,
 ) -> Option<&'p Clip> {
-    let rank = |id: &str| {
-        project
-            .tracks
-            .iter()
-            .position(|t| t.id == id && t.kind == TrackKind::Video && !t.hidden)
-    };
-    let ceiling = match purpose {
-        Picture::Under(target) => rank(&target.track),
-        _ => None,
-    };
-    project
+    let playing = project
         .clips
         .iter()
-        .filter_map(|clip| {
-            if !clip.contains(at) {
-                return None;
-            }
-            let id = clip.video_id()?;
-            let layer = rank(&clip.track)?;
-            match purpose {
+        .enumerate()
+        .filter(|(_, c)| c.contains(at) && c.is_video());
+    top(project, playing, purpose, |c| project.media(c.video_id()?))
+}
+
+/// Followers may track a graphic underneath them. Captions and effects
+/// need real footage. At equal layer, the last clip in project order wins.
+fn top<'p>(
+    project: &'p Project,
+    playing: impl Iterator<Item = (usize, &'p Clip)>,
+    purpose: Picture<'_>,
+    media: impl Fn(&Clip) -> Option<&'p Media>,
+) -> Option<&'p Clip> {
+    let ceiling = match purpose {
+        Picture::Under(target) => layer(project, &target.track),
+        _ => None,
+    };
+    playing
+        .filter_map(|(order, clip)| {
+            let rank = layer(project, &clip.track)?;
+            let take = match purpose {
                 Picture::Under(target) => {
-                    if target.id == clip.id || ceiling.is_some_and(|top| layer > top) {
-                        return None;
-                    }
+                    target.id != clip.id && ceiling.is_none_or(|max| rank <= max)
                 }
-                Picture::Effect | Picture::Caption => {
-                    if matches!(purpose, Picture::Caption) && project.tracks.get(layer)?.subtitles {
-                        return None;
-                    }
-                    let media = project.media(id)?;
-                    if media.kind != MediaKind::Video || media.effect.is_some() {
-                        return None;
-                    }
+                Picture::Caption => {
+                    !project.tracks.get(rank)?.subtitles && media(clip).is_some_and(footage)
                 }
-            }
-            Some((layer, clip))
+                Picture::Effect => media(clip).is_some_and(footage),
+            };
+            take.then_some((rank, order, clip))
         })
-        .max_by_key(|(layer, _)| *layer)
-        .map(|(_, clip)| clip)
+        .max_by_key(|&(rank, order, _)| (rank, order))
+        .map(|(_, _, clip)| clip)
 }
 
 // ── Where a subtitle goes ──
@@ -450,8 +529,12 @@ struct Under<'a> {
 }
 
 impl<'a> Under<'a> {
-    fn of(project: &'a Project, clip: &Clip, from: i64, to: i64) -> Option<Self> {
-        let media = project.media(clip.video_id()?)?;
+    fn of(
+        project: &Project,
+        (clip, media): (&Clip, &'a Media),
+        from: i64,
+        to: i64,
+    ) -> Option<Self> {
         let (source_in, speed) = clip.source_timing()?;
         let a_frame = speed / project.fps();
         let source = |frame: i64| source_in + (frame - clip.start) as f64 * a_frame;
@@ -490,6 +573,7 @@ pub async fn place_subtitles(app: &App, id: &str, from: i64, to: i64) -> Result<
     let (width, height) = (project.settings.width, project.settings.height);
     let frame = (f64::from(width), f64::from(height));
     let house = crate::captions_core::subtitle_row((width as f32, height as f32));
+    let pictures = Pictures::new(&project);
     let mut lines: Vec<Line> = Vec::new();
     let mut by_hand = 0;
     for clip in project
@@ -515,7 +599,8 @@ pub async fn place_subtitles(app: &App, id: &str, from: i64, to: i64) -> Result<
             size: subtitle_size(text, style, height),
             label: label_room(style, height),
             at: *transform,
-            under: picture_at(&project, clip.start + clip.duration / 2)
+            under: pictures
+                .caption(clip.start + clip.duration / 2)
                 .and_then(|picture| Under::of(&project, picture, clip.start, clip.end())),
         });
     }
@@ -658,6 +743,46 @@ mod tests {
             Some(&((1280, 720), BTreeSet::from([1, 2, 3])))
         );
         assert_eq!(wanted.get("b"), Some(&((640, 720), BTreeSet::from([0, 1]))));
+    }
+
+    #[test]
+    fn a_picture_lookup_keeps_overlaps_cut_rounding_and_each_tie_breaker() {
+        let mut p = Project::new("p".into(), "test".into(), Default::default());
+        p.media = serde_json::from_value(json!([
+            {"id":"a","name":"a","path":"a","kind":"video","duration":30},
+            {"id":"b","name":"b","path":"b","kind":"video","duration":30}
+        ]))
+        .expect("movies");
+        p.clips = serde_json::from_value(json!([
+            {"type":"video","track":"v2","id":"later","media":"b","start":6,"duration":2},
+            {"type":"video","track":"v1","id":"base","media":"a","start":0,"duration":60},
+            {"type":"video","track":"v2","id":"earlier","media":"b","start":4,"duration":6},
+            {"type":"video","track":"v3","id":"hidden","media":"a","start":8,"duration":70},
+            {"type":"video","track":"gone","id":"lost","media":"a","start":5,"duration":60}
+        ]))
+        .expect("clips");
+        for track in &mut p.tracks {
+            track.hidden = track.id == "v3";
+        }
+        let pics = Pictures::new(&p);
+        for at in -2..80 {
+            assert_eq!(
+                pics.caption(at).map(|(c, _)| c),
+                picture_at(&p, at),
+                "frame {at}"
+            );
+        }
+        let speaker = |at, source| {
+            pics.speaker(at, source, "clean")
+                .map(|(c, _)| c.id.as_str())
+        };
+        assert_eq!(speaker(2.9, "b"), Some("base"));
+        assert_eq!(speaker(3.0, "b"), Some("earlier"));
+        assert_eq!(speaker(5.25, "b"), Some("later"));
+        assert_eq!(speaker(6.5, "a"), Some("base"));
+        assert_eq!(speaker(8.0, "b"), Some("earlier"));
+        assert_eq!(speaker(11.0, "b"), Some("base"));
+        assert_eq!(speaker(60.0, "a"), None);
     }
 
     #[test]

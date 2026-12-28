@@ -34,7 +34,7 @@ use serde_json::{json, Value};
 
 use crate::captions::{self, Line};
 use crate::captions_core::{caption_size, hex};
-use crate::faces::{box_shares, picture_at, requested, still};
+use crate::faces::{box_shares, requested, still, Pictures};
 pub use crate::faces::{
     clearly_visible, faces_in, follow, grown, in_frame, indexes_between, overlap, pick, place_from,
     smooth, Face, Found, RATE,
@@ -647,54 +647,29 @@ pub async fn caption_speakers(
         f64::from(project.settings.width),
         f64::from(project.settings.height),
     );
-    let shown: Vec<&str> = project
-        .tracks
-        .iter()
-        .filter(|track| track.kind == TrackKind::Video && !track.hidden)
-        .map(|track| track.id.as_str())
-        .collect();
     let mut sound = crate::subtitles::footage_sound(&project, from, to);
     sound.sort_by_key(|clip| clip.start);
     let spoken = captions::spoken_lines(app, &project, &sound, from, to).await?;
+    let pictures = Pictures::new(&project);
+    let sounds: HashMap<_, _> = sound
+        .into_iter()
+        .rev()
+        .filter_map(|clip| {
+            let played = clip.audio_id()?;
+            let source = crate::captions_core::sound_source_id(&project, played);
+            Some((clip.id.as_str(), (clip, played, source)))
+        })
+        .collect();
     let mut lines: Vec<Spoken> = Vec::new();
     for (line, speaker) in spoken.iter().zip(captions::held_speakers(&spoken)) {
         if captions::throwaway(line) || speaker.hidden {
             continue;
         }
-        let Some(heard) = sound.iter().find(|clip| clip.id == line.clip) else {
-            continue;
-        };
-        let Some(heard_media) = heard.audio_id() else {
+        let Some((heard, played, source)) = sounds.get(line.clip.as_str()) else {
             continue;
         };
         let at = timeline_frame(heard, line.start(), fps);
-        let source = crate::captions_core::sound_source_id(&project, heard_media);
-        let covering = |clip: &&Clip| {
-            shown.contains(&clip.track.as_str())
-                && (clip.start as f64) <= at + 1.0
-                && (clip.end() as f64) > at
-        };
-        let video = project
-            .clips
-            .iter()
-            .filter(covering)
-            .find(|clip| {
-                clip.video_id()
-                    .is_some_and(|media| media == source || media == heard_media)
-            })
-            .or_else(|| {
-                project.clips.iter().filter(covering).find(|clip| {
-                    clip.video_id()
-                        .and_then(|media| project.media(media))
-                        .is_some_and(|media| {
-                            media.kind == MediaKind::Video && media.effect.is_none()
-                        })
-                })
-            });
-        let Some(video) = video else {
-            continue;
-        };
-        let Some(media) = video.video_id().and_then(|media| project.media(media)) else {
+        let Some((video, media)) = pictures.speaker(at, source, played) else {
             continue;
         };
         lines.push(Spoken {
@@ -1159,6 +1134,7 @@ pub async fn place_captions(
         indexes: Vec<i64>,
         under: Under,
     }
+    let pictures = Pictures::new(&project);
     let mut jobs: Vec<Job> = Vec::new();
     for clip in &project.clips {
         let ClipContent::Text {
@@ -1182,10 +1158,7 @@ pub async fn place_captions(
         let middle = clip.start + clip.duration / 2;
         let local = (middle - clip.start) as f32;
         let at = |param: &str, base: f32| edit_core::animated(clip, param, local, base);
-        let footage = picture_at(&project, middle).and_then(|picture| {
-            let media = project.media(picture.video_id()?)?;
-            Some((picture, media))
-        });
+        let footage = pictures.caption(middle);
         let indexes = footage.map_or_else(Vec::new, |(picture, _)| {
             let source = |at| source_seconds(picture, at, fps);
             indexes_between(source(clip.start), source(clip.end()))

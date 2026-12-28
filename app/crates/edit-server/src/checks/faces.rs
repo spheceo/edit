@@ -50,6 +50,7 @@ pub fn issues(view: &View, files: &Files) -> Vec<Value> {
     let mut issues = vec![];
     let (w, h) = view.frame();
     let sections = edit_core::sections(view.project);
+    let pictures = faces::Pictures::new(view.project);
     for clip in view.shown() {
         let middle = clip.start + clip.duration / 2;
         let (x, y, scale) = View::framing(clip, clip.duration / 2);
@@ -62,7 +63,7 @@ pub fn issues(view: &View, files: &Files) -> Vec<Value> {
             {
                 continue;
             }
-            let Some(frame) = faces::picture_at(view.project, middle) else {
+            let Some((frame, _)) = pictures.caption(middle) else {
                 continue;
             };
             let Some(seen) = samples(view, files, frame, middle, 0) else {
@@ -97,17 +98,15 @@ pub fn issues(view: &View, files: &Files) -> Vec<Value> {
             let Some(media) = view.media(clip) else {
                 continue;
             };
-            let Some(frame) = view
-                .shown()
-                .filter(|c| {
-                    c.is_video()
+            let Some((_, frame)) = pictures
+                .covering(middle, middle)
+                .filter(|(_, c)| {
+                    view.visible(c)
                         && !inset(c)
                         && view.level(c) < view.level(clip)
-                        && c.start <= middle
-                        && middle < c.end()
                         && view.media(c).is_some_and(|m| m.kind == MediaKind::Video)
                 })
-                .max_by_key(|c| view.level(c))
+                .max_by_key(|&(order, c)| (view.level(c), order))
             else {
                 continue;
             };

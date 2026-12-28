@@ -492,25 +492,10 @@ pub async fn fetch_script(app: &App, id: &str) -> Result<Value, String> {
     let key = row
         .string("bodyKey")
         .ok_or("no such script in script mode's cloud")?;
-    let url = crate::script::cloud::presign(app, key, "GET")
+    let bytes = crate::script::cloud::get_bytes(app, key)
         .await
-        .map_err(|problem| problem.message)?;
-    let answer = app.relay.http().get(url).send().await.map_err(|error| {
-        format!(
-            "The script didn't download: {}",
-            crate::service::words(&error)
-        )
-    })?;
-    if !answer.status().is_success() {
-        return Err(format!(
-            "The script didn't download (HTTP {})",
-            answer.status().as_u16()
-        ));
-    }
-    let bytes = answer
-        .bytes()
-        .await
-        .map_err(|error| crate::service::words(&error))?;
+        .map_err(|e| e.message)?
+        .ok_or("The script didn't download (HTTP 404)")?;
     serde_json::from_slice(&bytes).map_err(|_| "The script in the cloud isn't readable".to_owned())
 }
 
@@ -671,9 +656,7 @@ async fn folder_masters(app: &Arc<App>, dir: &Path, script: &mut Value) -> Resul
 /// Makes an Edit project from script `id` and starts its import: the project's id.
 pub async fn import_script(app: &Arc<App>, id: &str, asked: &Value) -> Result<String, String> {
     crate::channels::check_form(asked.get("form"))?;
-    if !store::id_ok(id) {
-        return Err("no such script".to_owned());
-    }
+    crate::reject_if(!store::id_ok(id), "no such script")?;
     let data = crate::script::data_of(app);
     if app.script.working(id) {
         return Err("The script is still being worked on. Start the edit once it finishes.".into());

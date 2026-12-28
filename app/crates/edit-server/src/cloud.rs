@@ -56,7 +56,7 @@ pub const FILE_PARALLEL: usize = 8;
 /// S3's most parts in one upload.
 pub const MAX_PARTS: u64 = 10_000;
 /// Tries of one request (a part, a download) after temporary failures.
-const ATTEMPTS: u32 = 4;
+const RETRY: &[u32] = &[2, 4, 8];
 /// Keys the relay deletes at once.
 const DELETE_BATCH: usize = 40;
 const STALL_BYTES_PER_SECOND: u64 = 1024;
@@ -1097,28 +1097,121 @@ impl Cloud {
         }
     }
 
-    /// Runs `attempt` up to four times, 2, 4, 8 units apart, asking again only after a temporary failure.
-    async fn retry<T, F, Fut>(&self, what: &str, mut attempt: F) -> Result<T, CloudError>
+    /// Send the signed request directly to R2. Report the same outage for a
+    /// read or a write, without exposing the signed address in an error.
+    pub(crate) async fn send_r2(
+        &self,
+        request: reqwest::RequestBuilder,
+        action: &str,
+    ) -> Result<reqwest::Response, ServiceError> {
+        use crate::outages::Destination::R2;
+        match request.send().await {
+            Ok(response) => {
+                self.relay.outages.answered(R2);
+                Ok(response)
+            }
+            Err(e) => {
+                let why = service::words(&e);
+                self.relay.outages.failed(R2, &why);
+                Err(ServiceError::Unreachable {
+                    service: "R2".into(),
+                    message: format!("{action}: {why}"),
+                })
+            }
+        }
+    }
+
+    /// The script route issues URLs only for the writer namespace. Other
+    /// keys must go through Edit's checks, including create-only originals.
+    async fn upload_url(&self, key: &str) -> Result<String, CloudError> {
+        if !key.starts_with(SCRIPT_KEYS) {
+            return self.presign(key, Verb::Put, None, false).await;
+        }
+        check_upload_key(key)?;
+        self.relay_json("scripts/r2/url", &json!({"key":key,"method":"PUT"}))
+            .await?
+            .owned_string("url")
+            .ok_or_else(|| CloudError::lacking("the relay gave no URL"))
+    }
+
+    /// Small, already-encoded documents, never arbitrary media. Only a
+    /// content-addressed picture can be safely repeated here. Script
+    /// revisions belong to the sync loop, which checks their revision.
+    pub(crate) async fn put_document(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        kind: &str,
+    ) -> Result<(), CloudError> {
+        let data = axum::body::Bytes::from(data);
+        let (waits, timeout, what): (&[u32], _, _) = if key.starts_with(SCRIPT_KEYS) {
+            (
+                &[],
+                Duration::from_millis((data.len() as u64 / 50).max(60_000)),
+                key.rsplit('/').next().unwrap_or("file"),
+            )
+        } else {
+            (&[2, 8, 30], Duration::from_secs(120), "the picture")
+        };
+        let owner = self.relay.accounts.who();
+        let check = || {
+            crate::reject_if(
+                owner != self.relay.accounts.who(),
+                "Reopen the project to upload this file.",
+            )
+            .map_err(CloudError::Local)
+        };
+        self.retry(waits, &format!("upload of {key}"), || async {
+            check()?;
+            let url = self.upload_url(key).await?;
+            check()?;
+            let request = self
+                .relay
+                .http()
+                .put(url)
+                .header("content-type", kind)
+                .timeout(timeout)
+                .body(data.clone());
+            let answer = self.send_r2(request, "could not reach R2").await?;
+            if answer.status().is_success() {
+                return Ok(());
+            }
+            let status = answer.status().as_u16();
+            Err(ServiceError::Refused {
+                service: "R2".into(),
+                status,
+                retry_after_ms: service::retry_after_of(answer.headers()),
+                message: format!("The cloud refused {what} ({status})."),
+            }
+            .into())
+        })
+        .await
+    }
+
+    /// Only temporary failures use a retry from this operation’s schedule.
+    async fn retry<T, F, Fut>(
+        &self,
+        waits: &[u32],
+        what: &str,
+        mut attempt: F,
+    ) -> Result<T, CloudError>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<T, CloudError>>,
     {
         let unit = self.timing().retry_unit;
-        let mut tries = 0_u32;
-        loop {
-            tries += 1;
+        for (i, delay) in waits.iter().enumerate() {
             match attempt().await {
-                Ok(done) => return Ok(done),
-                Err(error) if tries < ATTEMPTS && error.temporary() && !error.cancelled() => {
-                    diag::warn!("cloud", "{what} failed (try {tries}): {}", error.message());
-                    tokio::time::sleep(unit * (1_u32 << tries)).await;
+                Err(e) if e.temporary() && !e.cancelled() => {
+                    diag::warn!("cloud", "{what} failed (try {}): {}", i + 1, e.message());
+                    tokio::time::sleep(unit * *delay).await;
                 }
-                Err(error) => return Err(error),
+                other => return other,
             }
         }
+        attempt().await
     }
 
-    /// PUTs `data` to a presigned URL with an exact Content-Length (S3 wants it, never chunked); R2's ETag.
     async fn put(
         &self,
         url: &str,
@@ -1165,17 +1258,15 @@ impl Cloud {
             .client()
             .put(url)
             .headers(headers)
-            .body(reqwest::Body::wrap_stream(body))
-            .send();
+            .body(reqwest::Body::wrap_stream(body));
         let window = self.timing().stall;
-        let sent = watched(
+        let (status, headers, text) = watched(
             async {
-                let response = asked.await?;
-                self.relay.outages.answered(crate::outages::Destination::R2);
+                let response = self.send_r2(asked, "could not reach R2").await?;
                 let status = response.status().as_u16();
                 let headers = response.headers().clone();
                 let text = response.text().await.unwrap_or_default();
-                Ok::<_, reqwest::Error>((status, headers, text))
+                Ok::<_, ServiceError>((status, headers, text))
             },
             &moved,
             &handed,
@@ -1183,21 +1274,7 @@ impl Cloud {
             window,
             "R2",
         )
-        .await;
-        let (status, headers, text) = match sent {
-            Ok(Ok(answer)) => answer,
-            Ok(Err(error)) => {
-                self.relay
-                    .outages
-                    .failed(crate::outages::Destination::R2, &service::words(&error));
-                return Err(ServiceError::Unreachable {
-                    service: "R2".to_owned(),
-                    message: format!("could not reach R2: {}", service::words(&error)),
-                }
-                .into());
-            }
-            Err(stalled) => return Err(stalled.into()),
-        };
+        .await??;
         if status != 200 {
             return Err(ServiceError::Refused {
                 service: "R2".to_owned(),
@@ -1231,7 +1308,7 @@ impl Cloud {
             progress.add(length);
             return Ok(etag);
         }
-        self.retry(&format!("part {number} of {key}"), || {
+        self.retry(RETRY, &format!("part {number} of {key}"), || {
             let data = Arc::clone(&data);
             async move {
                 let answer = self
@@ -1453,20 +1530,10 @@ impl Cloud {
             }
             let kind = content_type(key);
             return self
-                .retry(&format!("upload of {key}"), || {
+                .retry(RETRY, &format!("upload of {key}"), || {
                     let data = Arc::clone(&data);
                     async move {
-                        let url = if key.starts_with(SCRIPT_KEYS) {
-                            self.relay_json(
-                                &r2(key, "url"),
-                                &json!({ "key": key, "method": "PUT" }),
-                            )
-                            .await?
-                            .owned_string("url")
-                            .ok_or_else(|| CloudError::lacking("the relay gave no URL"))?
-                        } else {
-                            self.presign(key, Verb::Put, None, false).await?
-                        };
+                        let url = self.upload_url(key).await?;
                         self.put(&url, data, Some(kind), progress, import_master_key(key))
                             .await
                             .map(|_| ())
@@ -1875,7 +1942,7 @@ impl Cloud {
             None
         };
         let got = Mutex::new(Vec::new());
-        self.retry(&format!("download of {key}"), || {
+        self.retry(RETRY, &format!("download of {key}"), || {
             self.piece_once(key, object, signed, from, length, &got)
         })
         .await?;
@@ -1918,33 +1985,21 @@ impl Cloud {
                 .into()
             }
         };
-        let mut headers = HeaderMap::new();
-        if let Ok(range) = HeaderValue::from_str(&format!("bytes={begins}-{last}")) {
-            headers.insert("range", range);
-        }
-        // A server can accept a connection without sending even the headers.
-        // Bound that wait too, without a wall-clock limit on a moving download.
-        let request = self.line.client().get(&url).headers(headers).send();
-        let response = match tokio::time::timeout(window, request).await.map_err(|_| {
-            unreached(
-                format!("downloading {key}: timed out waiting for headers"),
-                true,
-            )
-        })? {
-            Ok(response) => {
-                self.relay.outages.answered(crate::outages::Destination::R2);
-                response
-            }
-            Err(error) => {
-                self.relay
-                    .outages
-                    .failed(crate::outages::Destination::R2, &service::words(&error));
-                return Err(unreached(
-                    format!("downloading {key} (000): {}", service::words(&error)),
-                    false,
-                ));
-            }
-        };
+        // A peer can accept the connection but never send the headers.
+        let request = self
+            .line
+            .client()
+            .get(&url)
+            .header("range", format!("bytes={begins}-{last}"));
+        let action = format!("downloading {key} (000)");
+        let response = tokio::time::timeout(window, self.send_r2(request, &action))
+            .await
+            .map_err(|_| {
+                unreached(
+                    format!("downloading {key}: timed out waiting for headers"),
+                    true,
+                )
+            })??;
         let status = response.status().as_u16();
         let header = |name: &str| {
             let value = response.headers().get(name)?;

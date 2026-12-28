@@ -76,6 +76,8 @@ struct Lock {
 struct World {
     base: String,
     objects: HashMap<String, Vec<u8>>,
+    refuse_put: Option<StatusCode>,
+    interrupt_read: bool,
     uploads: HashMap<String, HashMap<u64, Vec<u8>>>,
     creates: u32,
     locks: HashMap<String, Lock>,
@@ -254,6 +256,9 @@ async fn r2(
     let key = body["key"].as_str().unwrap_or_default().to_owned();
     let base = world.base.clone();
     let answer = match route.as_str() {
+        "url" if world.interrupt_read => {
+            json!({"url":format!("{base}/r2/{}?signed=private-token",escaped(&key))})
+        }
         "url" => json!({ "url": format!("{base}/r2/{}", escaped(&key)) }),
         "head" => match world.objects.get(&key) {
             Some(bytes) => {
@@ -322,6 +327,9 @@ async fn object_put(
     Path(key): Path<String>,
     bytes: Bytes,
 ) -> Response {
+    if let Some(status) = world.lock().unwrap().refuse_put.take() {
+        return status.into_response();
+    }
     let etag = format!("\"e{}\"", bytes.len());
     world.lock().unwrap().objects.insert(key, bytes.to_vec());
     ([(header::ETAG, etag)], "").into_response()
@@ -334,6 +342,13 @@ async fn object_get(
     headers: HeaderMap,
 ) -> Response {
     let world = world.lock().unwrap();
+    if world.interrupt_read {
+        let broken = futures_util::stream::iter([
+            Ok(Bytes::from_static(b"partial")),
+            Err(std::io::Error::other("dropped")),
+        ]);
+        return Body::from_stream(broken).into_response();
+    }
     let Some(bytes) = world.objects.get(&key).cloned() else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -1575,6 +1590,54 @@ async fn missing_script_body_waits_but_a_replacement_is_read_immediately() {
     }
     script_cloud::sync_round(&client.app, true).await;
     assert!(script_dir(&client, SCRIPT).join("script.json").is_file());
+}
+
+#[tokio::test]
+async fn script_transfers_retry_small_files_and_keep_link_secrets_out_of_errors() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let app = &client.app;
+    let path = home.path().join("words.json");
+    let contents = br#"{"text":"the entire file"}"#;
+    std::fs::write(&path, contents).unwrap();
+    let key = format!("{SCRIPT_KEYS}scripts/{SCRIPT}/words.json");
+    assert!(script_cloud::get_bytes(app, &key).await.unwrap().is_none());
+    world.lock().unwrap().refuse_put = Some(StatusCode::SERVICE_UNAVAILABLE);
+    let saved = script_cloud::put_file(app, SCRIPT, &key, &path, None)
+        .await
+        .unwrap();
+    assert_eq!(saved, contents.len() as u64);
+    assert_eq!(world.lock().unwrap().objects[&key], contents);
+    world.lock().unwrap().interrupt_read = true;
+    let err = script_cloud::get_bytes(app, &key).await.unwrap_err();
+    assert!(err.temporary && err.offline, "{err}");
+    assert!(!err.message.contains("private-token"), "{err}");
+    world.lock().unwrap().interrupt_read = false;
+    assert_eq!(
+        script_cloud::get_bytes(app, &key).await.unwrap().unwrap(),
+        contents
+    );
+    world.lock().unwrap().refuse_put = Some(StatusCode::FORBIDDEN);
+    let denied = script_cloud::put_file(app, SCRIPT, &key, &path, None)
+        .await
+        .unwrap_err();
+    assert!(
+        !denied.temporary && denied.message.contains("403"),
+        "{denied}"
+    );
+    assert!(
+        script_cloud::put_file(app, SCRIPT, "edit/footage", &path, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        script_cloud::put_bytes(app, "edit/footage", vec![], "text/plain")
+            .await
+            .is_err()
+    );
+    assert!(!world.lock().unwrap().objects.contains_key("edit/footage"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

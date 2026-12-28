@@ -2,7 +2,6 @@
 //! bytes with a fresh URL. A permanent refusal is shown immediately.
 use crate::cloud::Verb;
 use crate::App;
-use axum::body::Bytes;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
@@ -24,58 +23,12 @@ pub(crate) async fn put(
     extension: &str,
 ) -> Result<String, String> {
     let key = key_of(folder, &bytes, extension);
-    // Bytes shares the upload buffer across retries, even for a full-size picture.
-    let bytes = Bytes::from(bytes);
-    let waits = [2, 8, 30];
-    let unit = app.cloud.timing().retry_unit;
-    let owner = app.accounts.who();
-    let mut attempt = 0;
-    loop {
-        if owner != app.accounts.who() {
-            return Err("Reopen the project to upload this picture.".to_owned());
-        }
-        let failure = match app.cloud.presign(&key, Verb::Put, None, false).await {
-            Err(error) if !error.temporary() => return Err(error.message().to_owned()),
-            Err(error) => error.message().to_owned(),
-            Ok(url) => {
-                if owner != app.accounts.who() {
-                    return Err("Reopen the project to upload this picture.".to_owned());
-                }
-                let sent = app
-                    .relay
-                    .http()
-                    .put(url)
-                    .header("content-type", content_type)
-                    .body(bytes.clone())
-                    .timeout(Duration::from_secs(120))
-                    .send()
-                    .await;
-                match sent {
-                    Ok(answer) if answer.status().is_success() => return Ok(key),
-                    Ok(answer) => {
-                        let status = answer.status().as_u16();
-                        let said = format!("the cloud refused the picture ({status})");
-                        // A refusal that isn't passing (a bad address, no access) won't change on asking again.
-                        if status < 500 && status != 408 && status != 429 {
-                            return Err(said);
-                        }
-                        said
-                    }
-                    Err(error) => error.to_string(),
-                }
-            }
-        };
-        let Some(wait) = waits.get(attempt).copied() else {
-            return Err(format!("{failure}; tried {} times", attempt + 1));
-        };
-        crate::diag::warn!(
-            "pictures",
-            "putting {key} up: {failure}; trying again in {} s",
-            (unit * wait).as_secs()
-        );
-        tokio::time::sleep(unit * wait).await;
-        attempt += 1;
-    }
+    crate::reject_if(!key.starts_with("edit/"), "Not an Edit picture key.")?;
+    app.cloud
+        .put_document(&key, bytes, content_type)
+        .await
+        .map_err(|e| e.message().to_owned())?;
+    Ok(key)
 }
 
 pub(crate) async fn fetch(
@@ -88,11 +41,11 @@ pub(crate) async fn fetch(
         .presign(key, Verb::Get, None, false)
         .await
         .map_err(|error| error.message().to_owned())?;
-    app.relay
-        .http()
-        .get(url)
-        .timeout(timeout)
-        .send()
+    app.cloud
+        .send_r2(
+            app.relay.http().get(url).timeout(timeout),
+            "could not reach R2",
+        )
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|e| e.message().to_owned())
 }

@@ -24,7 +24,6 @@ use std::time::Duration;
 
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::response::Response;
-use futures_util::StreamExt;
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -39,8 +38,6 @@ use crate::files::{now_ms, write_atomic};
 use crate::service::ServiceError;
 use crate::{diag, App};
 
-/// The least a slow line moves (bytes a millisecond, 400 kbit/s): what a script.json is given to go up or down.
-const SLOW_BYTES_PER_MS: u64 = 50;
 const BACKOFF_FIRST: u64 = 30_000;
 const BACKOFF_MAX: u64 = 3_600_000;
 /// The library row's shape: 1 added `kind`, 2 `runFailed`. A script whose cloud row is older is pushed again.
@@ -951,8 +948,14 @@ pub async fn remove_under(app: &App, prefix: &str, keys: &[String]) -> Result<us
     Ok(count)
 }
 
-fn transfer_problem(error: &dyn std::fmt::Display, name: &str) -> Problem {
-    Problem::offline(format!("{name} didn't get through ({error})."))
+fn transfer_problem(error: crate::cloud::CloudError, name: &str) -> Problem {
+    match error {
+        crate::cloud::CloudError::Service(error) => Problem {
+            message: format!("{name} didn't get through ({}).", error.message()),
+            ..Problem::of_service(&error)
+        },
+        crate::cloud::CloudError::Local(message) => Problem::new(format!("{name}: {message}")),
+    }
 }
 
 /// Uploads a file, its progress shown as it goes: one past the resumable size goes up as Edit's own footage does
@@ -965,9 +968,10 @@ async fn upload(
     key: &str,
     on_progress: Option<crate::cloud::Report>,
 ) -> Result<u64, Problem> {
-    let size = std::fs::metadata(path)
-        .map(|meta| meta.len())
-        .map_err(|error| Problem::new(format!("{name}: {error}")))?;
+    let size = crate::drives::metadata(path)
+        .await
+        .map_err(|error| Problem::new(format!("{name}: {error}")))?
+        .len();
     let sync = &app.script.sync;
     let shown: crate::cloud::Report = {
         let app = Arc::clone(app);
@@ -981,77 +985,20 @@ async fn upload(
             }
         })
     };
-    let result = if size < app.cloud.timing().resumable_from {
-        async {
-            let url = presign(app, key, "PUT").await?;
-            let bytes = tokio::fs::read(path)
-                .await
-                .map_err(|error| Problem::new(format!("{name}: {error}")))?;
-            let answer = app
-                .relay
-                .http()
-                .put(&url)
-                .header(header::CONTENT_LENGTH, size)
-                .timeout(Duration::from_secs(600))
-                .body(bytes)
-                .send()
-                .await
-                .map_err(|error| transfer_problem(&error, name))?;
-            if !answer.status().is_success() {
-                return Err(Problem::new(format!(
-                    "The cloud refused {name} ({}).",
-                    answer.status().as_u16()
-                )));
-            }
-            shown(size, size);
-            Ok(size)
-        }
+    require_script_key(key)?;
+    let result = app
+        .cloud
+        .upload_file(path, key, Some(shown), None)
         .await
-    } else {
-        app.cloud
-            .upload_file(path, key, Some(Arc::clone(&shown)), None)
-            .await
-            .map(|()| size)
-            .map_err(|error| {
-                let temporary = error.temporary();
-                Problem {
-                    message: format!("{name} didn't get through ({}).", error.message()),
-                    offline: temporary,
-                    temporary,
-                    gone: false,
-                }
-            })
-    };
+        .map(|()| size)
+        .map_err(|error| transfer_problem(error, name));
     *sync.sending.lock() = None;
     result
 }
 
-async fn upload_bytes(
-    app: &App,
-    key: &str,
-    bytes: Vec<u8>,
-    content_type: &str,
-) -> Result<(), Problem> {
-    let size = bytes.len() as u64;
-    let name = key.rsplit('/').next().unwrap_or("file").to_owned();
-    let url = presign(app, key, "PUT").await?;
-    let answer = app
-        .relay
-        .http()
-        .put(&url)
-        .header(header::CONTENT_TYPE, content_type)
-        .timeout(Duration::from_millis(
-            (size / SLOW_BYTES_PER_MS).max(60_000),
-        ))
-        .body(bytes)
-        .send()
-        .await
-        .map_err(|error| transfer_problem(&error, &name))?;
-    if !answer.status().is_success() {
-        return Err(Problem::new(format!(
-            "The cloud refused {name} ({}).",
-            answer.status().as_u16()
-        )));
+fn require_script_key(key: &str) -> Result<(), Problem> {
+    if !key.starts_with(SCRIPT_KEYS) {
+        return Err(Problem::new("Not a Script mode storage key."));
     }
     Ok(())
 }
@@ -1078,35 +1025,67 @@ pub async fn put_bytes(
     bytes: Vec<u8>,
     content_type: &str,
 ) -> Result<(), Problem> {
-    upload_bytes(app, key, bytes, content_type).await
+    require_script_key(key)?;
+    let name = key.rsplit('/').next().unwrap_or("file");
+    app.cloud
+        .put_document(key, bytes, content_type)
+        .await
+        .map_err(|error| transfer_problem(error, name))
 }
 
-/// What's at a key, or `None` when nothing is: a minute to answer, then a minute for each chunk.
-pub async fn get_bytes(app: &App, key: &str) -> Result<Option<Vec<u8>>, Problem> {
-    let name = key.rsplit('/').next().unwrap_or("file").to_owned();
+// Wait for headers or the next chunk. A download making progress has
+// no wall-clock deadline. An absent revision and a failed read differ.
+const READ_WINDOW: Duration = Duration::from_secs(60);
+async fn open_download(
+    app: &App,
+    key: &str,
+    name: &str,
+) -> Result<Option<reqwest::Response>, Problem> {
     let url = presign(app, key, "GET").await?;
-    let answer = tokio::time::timeout(Duration::from_secs(60), app.relay.http().get(&url).send())
+    let request = app
+        .cloud
+        .send_r2(app.relay.http().get(url), "could not reach R2");
+    let response = tokio::time::timeout(READ_WINDOW, request)
         .await
-        .map_err(|_| transfer_problem(&"no data for a minute", &name))?
-        .map_err(|error| transfer_problem(&error, &name))?;
-    if answer.status() == StatusCode::NOT_FOUND {
+        .map_err(|_| stopped(name, "no data for a minute"))?
+        .map_err(|e| stopped(name, e.message()))?;
+    let status = response.status();
+    if status == StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    if !answer.status().is_success() {
-        return Err(Problem::new(format!(
-            "The cloud refused {name} ({}).",
-            answer.status().as_u16()
-        )));
+    if !status.is_success() {
+        return Err(Problem::of_service(&ServiceError::Refused {
+            service: "R2".into(),
+            status: status.as_u16(),
+            retry_after_ms: crate::service::retry_after_of(response.headers()),
+            message: format!("The cloud refused {name} ({}).", status.as_u16()),
+        }));
     }
-    let mut stream = answer.bytes_stream();
+    Ok(Some(response))
+}
+
+fn stopped(name: &str, why: &str) -> Problem {
+    Problem::offline(format!("{name} stopped coming down ({why})."))
+}
+
+async fn next_chunk(
+    body: &mut reqwest::Response,
+    name: &str,
+) -> Result<Option<axum::body::Bytes>, Problem> {
+    tokio::time::timeout(READ_WINDOW, body.chunk())
+        .await
+        .map_err(|_| stopped(name, "no data for a minute"))?
+        .map_err(|e| stopped(name, &crate::service::words(&e)))
+}
+
+pub async fn get_bytes(app: &App, key: &str) -> Result<Option<Vec<u8>>, Problem> {
+    let name = key.rsplit('/').next().unwrap_or("file");
+    let Some(mut body) = open_download(app, key, name).await? else {
+        return Ok(None);
+    };
     let mut out = Vec::new();
-    loop {
-        match tokio::time::timeout(Duration::from_secs(60), stream.next()).await {
-            Err(_) => return Err(transfer_problem(&"no data for a minute", &name)),
-            Ok(None) => break,
-            Ok(Some(Err(error))) => return Err(transfer_problem(&error, &name)),
-            Ok(Some(Ok(chunk))) => out.extend_from_slice(&chunk),
-        }
+    while let Some(chunk) = next_chunk(&mut body, name).await? {
+        out.extend_from_slice(&chunk)
     }
     Ok(Some(out))
 }
@@ -1126,29 +1105,16 @@ async fn download(
     size: u64,
     path: &Path,
 ) -> Result<(), Problem> {
-    let url = presign(app, key, "GET").await?;
-    let answer = tokio::time::timeout(Duration::from_secs(60), app.relay.http().get(&url).send())
-        .await
-        .map_err(|_| transfer_problem(&"no data for a minute", name))?
-        .map_err(|error| transfer_problem(&error, name))?;
-    if answer.status() == StatusCode::NOT_FOUND {
-        return Err(Problem::gone(format!("{name} isn't in the cloud.")));
-    }
-    if !answer.status().is_success() {
-        return Err(Problem::new(format!(
-            "The cloud refused {name} ({}).",
-            answer.status().as_u16()
-        )));
-    }
-    if let Some(parent) = path.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
-    }
-    // Different callers (opening, playback, and sync) can fetch one file
-    // together. Never share a writer or expose a short body as a finished file.
+    let mut body = open_download(app, key, name)
+        .await?
+        .ok_or_else(|| Problem::gone(format!("{name} isn't in the cloud.")))?;
     let _hold = crate::file_pins::pin([path]);
     let folder = path
         .parent()
         .ok_or_else(|| Problem::new("missing script folder"))?;
+    tokio::fs::create_dir_all(folder)
+        .await
+        .map_err(|e| Problem::new(e.to_string()))?;
     let partial = tempfile::Builder::new()
         .prefix(".download-")
         .suffix(".partial")
@@ -1156,40 +1122,26 @@ async fn download(
         .map_err(|e| Problem::new(e.to_string()))?;
     let (file, partial) = partial.into_parts();
     let mut out = tokio::fs::File::from_std(file);
-    let mut stream = answer.bytes_stream();
     let mut done = 0_u64;
-    let stopped = loop {
-        match tokio::time::timeout(Duration::from_secs(60), stream.next()).await {
-            Err(_) => break Some("no data for a minute".to_owned()),
-            Ok(None) => break None,
-            Ok(Some(Err(error))) => break Some(error.to_string()),
-            Ok(Some(Ok(chunk))) => {
-                if size > 0 && done.saturating_add(chunk.len() as u64) > size {
-                    break Some("more bytes than the saved file".into());
-                }
-                if let Err(error) = out.write_all(&chunk).await {
-                    break Some(error.to_string());
-                }
-                done += chunk.len() as u64;
-                if name == "proxy.mp4" {
-                    crate::playback::cut::progress(app, script, done, size);
-                }
-
-                set(
-                    &mut app.script.sync.status.lock(),
-                    "transfer",
-                    json!({"script": script, "name": name, "up": false, "done": done, "total": size}),
-                );
-            }
+    while let Some(chunk) = next_chunk(&mut body, name).await? {
+        done = done.saturating_add(chunk.len() as u64);
+        if size > 0 && done > size {
+            return Err(stopped(name, "more bytes than the saved file"));
         }
-    };
+        out.write_all(&chunk)
+            .await
+            .map_err(|e| Problem::new(format!("{name}: {e}")))?;
+        if name == "proxy.mp4" {
+            crate::playback::cut::progress(app, script, done, size);
+        }
+        set(
+            &mut app.script.sync.status.lock(),
+            "transfer",
+            json!({"script":script,"name":name,"up":false,"done":done,"total":size}),
+        );
+    }
     out.flush().await.map_err(|e| Problem::new(e.to_string()))?;
     drop(out);
-    if let Some(why) = stopped {
-        return Err(Problem::offline(format!(
-            "{name} stopped coming down ({why})."
-        )));
-    }
     if (size > 0 && done != size) || (name == "proxy.mp4" && done == 0) {
         return Err(Problem::offline(format!(
             "{name} stopped at {done} of {size} bytes."
@@ -3063,7 +3015,7 @@ async fn push(app: &Arc<App>, data: &Path, one: &Changed) -> Result<Pushed, Prob
         base + 1,
         digest.chars().take(12).collect::<String>()
     );
-    upload_bytes(app, &body_key, one.body.clone(), "application/json").await?;
+    put_bytes(app, &body_key, one.body.clone(), "application/json").await?;
     // Written down before it goes: an answer lost on the way back is known as this Mac's.
     let known_after = Known {
         rev: base + 1,

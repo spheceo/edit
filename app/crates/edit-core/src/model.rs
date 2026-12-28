@@ -918,6 +918,14 @@ impl Clip {
     pub fn is_audio(&self) -> bool {
         matches!(self.content, ClipContent::Audio { .. })
     }
+    /// The audio clip's set gain before automation, in decibels.
+    pub fn volume_db(&self) -> f32 {
+        match &self.content {
+            ClipContent::Audio { volume_db, .. } => *volume_db,
+            _ => 0.0,
+        }
+    }
+
     pub fn is_text(&self) -> bool {
         matches!(self.content, ClipContent::Text { .. })
     }

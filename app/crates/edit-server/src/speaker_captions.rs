@@ -310,20 +310,7 @@ pub fn speaker_track(found: &Found, indexes: &[i64], at: i64, target: &Face) -> 
 
 /// A footage clip's framing at timeline `frame`: its transform with its x, y and scale keyframes applied.
 pub fn footage_framing(footage: &Clip, transform: &Transform, frame: i64) -> Transform {
-    let local = (frame - footage.start) as f32;
-    let keyed = |name: &str, base: f32| {
-        footage
-            .keyframes
-            .get(name)
-            .and_then(|keys| edit_core::sample(keys, local))
-            .unwrap_or(base)
-    };
-    Transform {
-        x: keyed("x", transform.x),
-        y: keyed("y", transform.y),
-        scale: keyed("scale", transform.scale),
-        ..*transform
-    }
+    edit_core::keyed_framing(footage, transform, (frame - footage.start) as f32)
 }
 
 /// Source pixels → project pixels from the frame's centre, through the clip's fit and transform.
@@ -1296,12 +1283,7 @@ pub async fn place_captions(
         }
         let middle = clip.start + clip.duration / 2;
         let local = (middle - clip.start) as f32;
-        let at = |param: &str, base: f32| {
-            clip.keyframes
-                .get(param)
-                .and_then(|keys| edit_core::sample(keys, local))
-                .unwrap_or(base)
-        };
+        let at = |param: &str, base: f32| edit_core::animated(clip, param, local, base);
         let footage = picture_at(&project, middle).and_then(|picture| {
             let media = project.media(picture.video_id()?)?.clone();
             Some((picture.clone(), media))

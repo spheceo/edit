@@ -85,8 +85,12 @@ pub fn kind_of(issue: &Value) -> &str {
 
 /// The checks that read only the project: what a plan's unsaved copy and a test can ask without an app.
 pub fn of_project(project: &Project, heard: &Heard) -> Vec<Value> {
+    project_issues(&View::new(project), heard)
+}
+
+fn project_issues(view: &View, heard: &Heard) -> Vec<Value> {
+    let project = view.project;
     let has = |name: &str| crate::addons::has(project, name);
-    let view = View::new(project);
     let sections = edit_core::sections(project);
     let teasers: Vec<(i64, i64)> = sections
         .parts
@@ -94,29 +98,29 @@ pub fn of_project(project: &Project, heard: &Heard) -> Vec<Value> {
         .filter(|part| part.kind == SectionKind::Intro)
         .map(|part| (part.start, part.end))
         .collect();
-    let mut issues = picture::basics(&view);
+    let mut issues = picture::basics(view);
     issues.extend(crate::sharpness::zoom_past_source_issues(project));
     if project.style != edit_core::Style::Shorts {
         let any_transition = crate::addons::setting(project, "transitions", "kinds")
             .and_then(|kinds| kinds.as_array().map(Vec::is_empty))
             .unwrap_or(true);
-        issues.extend(picture::issues(&view, any_transition, has("held-broll")));
-        issues.extend(sounds::issues(&view, has("interrogation-music")));
-        issues.extend(framing::issues(&view));
-        issues.extend(vignettes::issues(&view));
+        issues.extend(picture::issues(view, any_transition, has("held-broll")));
+        issues.extend(sounds::issues(view, has("interrogation-music")));
+        issues.extend(framing::issues(view));
+        issues.extend(vignettes::issues(view));
         if has("interrogation-structure") {
-            issues.extend(sounds::tape(&view));
-            issues.extend(framing::interrogation(&view, &sections.parts));
+            issues.extend(sounds::tape(view));
+            issues.extend(framing::interrogation(view, &sections.parts));
         }
     }
-    issues.extend(sounds::beds(&view));
-    issues.extend(sounds::effects(&view));
-    issues.extend(sounds::risers(&view));
-    issues.extend(sounds::typing_off(&view));
-    issues.extend(blurs::off_shot(&view));
-    issues.extend(scan::under_footage(&view));
-    issues.extend(words::issues(&view, &teasers, sections.outro));
-    issues.extend(speech::issues(&view, heard, &teasers, has("bodycam-intro")));
+    issues.extend(sounds::beds(view));
+    issues.extend(sounds::effects(view));
+    issues.extend(sounds::risers(view));
+    issues.extend(sounds::typing_off(view));
+    issues.extend(blurs::off_shot(view));
+    issues.extend(scan::under_footage(view));
+    issues.extend(words::issues(view, &teasers, sections.outro));
+    issues.extend(speech::issues(view, heard, &teasers, has("bodycam-intro")));
     issues
 }
 
@@ -136,7 +140,7 @@ fn run(app: &Arc<App>, project: &Project, heard: &Heard, live: Option<&Live>) ->
     let view = View::new(project);
     let borders = framing::pending(&view, |path| app.media.media_dir(path));
     let mut found = Found {
-        issues: of_project(project, heard),
+        issues: project_issues(&view, heard),
         pictures: borders,
         ..Found::default()
     };

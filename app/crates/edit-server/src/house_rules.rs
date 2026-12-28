@@ -439,18 +439,8 @@ pub fn is_pointer(clip: &Clip) -> bool {
 
 /// A picture clip's framing (x, y, scale) at a frame of it, its keyframes applied.
 pub(crate) fn framing_at(clip: &Clip, transform: &Transform, frame: f32) -> (f64, f64, f64) {
-    let at = |param: &str, base: f32| {
-        clip.keyframes
-            .get(param)
-            .filter(|keys| !keys.is_empty())
-            .and_then(|keys| edit_core::sample(keys, frame))
-            .unwrap_or(base)
-    };
-    (
-        f64::from(at("x", transform.x)),
-        f64::from(at("y", transform.y)),
-        f64::from(at("scale", transform.scale)),
-    )
+    let framed = edit_core::keyed_framing(clip, transform, frame);
+    (framed.x.into(), framed.y.into(), framed.scale.into())
 }
 
 /// Whether a picture clip covers the whole frame (footage or a photo filled, a solid).

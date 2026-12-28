@@ -72,29 +72,16 @@ pub fn named(view: &View, clip: &Clip) -> String {
     )
 }
 
-fn volume(clip: &Clip) -> f32 {
-    match &clip.content {
-        ClipContent::Audio { volume_db, .. } => *volume_db,
-        _ => 0.0,
-    }
-}
-
 /// The edit's sound effects and music as heard: audio files, never footage's own sound, on a track that plays and not
 /// turned down to nothing.
 fn placed<'a>(view: &'a View<'a>) -> impl Iterator<Item = (&'a Clip, &'a Media)> + 'a {
     view.clips()
-        .filter(|clip| clip.is_audio() && volume(clip) > -40.0 && view.heard(clip))
+        .filter(|clip| clip.is_audio() && clip.volume_db() > -40.0 && view.heard(clip))
         .filter(|clip| {
             view.source(clip)
                 .is_some_and(|media| media.kind == MediaKind::Audio)
         })
         .filter_map(|clip| Some((clip, view.media(clip)?)))
-}
-
-/// Source seconds a clip plays: from, to.
-fn played(view: &View, clip: &Clip) -> (f64, f64, f64) {
-    let (from, speed) = clip.source_timing().unwrap_or((0.0, 1.0));
-    (from, from + view.seconds(clip.duration) * speed, speed)
 }
 
 /// What a cut is missing to be heard as a section starting: a hit on it, a riser building into it.
@@ -164,7 +151,7 @@ fn unheard(view: &View, issues: &mut Vec<Value>) {
             {
                 continue;
             }
-            let (from, to, speed) = played(view, sound);
+            let (from, to, speed) = view.played(sound);
             let hit = media.markers.iter().find(|marker| marker.name == HIT);
             let cut_short = hit.is_some_and(|marker| {
                 marker.time < from - 0.03
@@ -219,8 +206,8 @@ fn continues(view: &View, before: &Clip, next: &Clip) -> bool {
     if (next.start - before.end()).abs() > whole(view.fps / 2.0).max(2) || media.duration <= 0.0 {
         return false;
     }
-    let expected = played(view, before).1 % media.duration;
-    let from = played(view, next).0;
+    let expected = view.played(before).1 % media.duration;
+    let from = view.played(next).0;
     (expected - from).abs() <= 0.75 || (expected + media.duration - from).abs() <= 0.75
 }
 
@@ -234,7 +221,7 @@ fn music(view: &View, section_beds: bool, issues: &mut Vec<Value>) {
     };
     let grace = view.frames(2.5);
     for clip in &music {
-        let (from, to, _) = played(view, clip);
+        let (from, to, _) = view.played(clip);
         // A bed over one long narration and no more can't be shorter without stopping or changing in it.
         let one_narration = narrations
             .iter()
@@ -263,7 +250,7 @@ fn music(view: &View, section_beds: bool, issues: &mut Vec<Value>) {
             last = Some(clip);
         }
         if starts.len() >= often {
-            let named = view.project.media(media).map_or(media, |own| &own.name);
+            let named = view.file(media).map_or(media, |own| &own.name);
             issues.push(json!({ "kind": "music_repeated", "media": media, "name": named, "start": starts.get(often - 1), "starts": starts }));
         }
     }
@@ -340,10 +327,10 @@ pub fn beds(view: &View) -> Vec<Value> {
             continue;
         };
         let apart = view.seconds(next.start - before.start);
-        if played(view, next).0 > 0.5
+        if view.played(next).0 > 0.5
             || apart > 15.0
             || view.seconds(next.start - before.end()) > 1.5
-            || played(view, before).1 >= media.duration - 0.75
+            || view.played(before).1 >= media.duration - 0.75
             || continues(view, before, next)
         {
             continue;
@@ -366,7 +353,7 @@ pub fn effects(view: &View) -> Vec<Value> {
     let mut issues = Vec::new();
     for (clip, media) in placed(view) {
         let called = named(view, clip);
-        let (from, to, speed) = played(view, clip);
+        let (from, to, speed) = view.played(clip);
         if MOMENT.is(&called) && !BED.is(&called) && to - from > LONG_MOMENT {
             issues.push(json!({
                 "kind": "sfx_long",
@@ -430,7 +417,7 @@ pub fn risers(view: &View) -> Vec<Value> {
     cuts.sort_unstable();
     let mut issues = Vec::new();
     for (clip, media) in placed(view) {
-        let (from, to, speed) = played(view, clip);
+        let (from, to, speed) = view.played(clip);
         if !RISER.is(&named(view, clip)) || media.duration >= 45.0 || to - from > 6.0 {
             continue;
         }
@@ -783,7 +770,7 @@ pub fn silent(app: &App, view: &View, only: Option<&[String]>) -> Vec<Value> {
         else {
             continue;
         };
-        let (from, to, _) = played(view, clip);
+        let (from, to, _) = view.played(clip);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let (first, last) = (
             (from * per_second).floor().max(0.0) as usize,

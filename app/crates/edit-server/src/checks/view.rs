@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use edit_core::{Clip, ClipContent, LibraryKind, Media, MediaKind, Project, TrackKind, Transform};
+use edit_core::{Clip, ClipContent, LibraryKind, Media, MediaKind, Project, Track, TrackKind};
 
 pub(crate) use crate::{patterns::Pattern, re as pattern};
 
@@ -12,7 +12,9 @@ pub struct View<'a> {
     pub project: &'a Project,
     pub fps: f64,
     pub total: i64,
-    levels: HashMap<&'a str, i64>,
+    tracks: HashMap<&'a str, (&'a Track, i64)>,
+    files: HashMap<&'a str, &'a Media>,
+    base: Option<&'a str>,
 }
 
 pub fn name(clip: &Clip) -> &str {
@@ -75,16 +77,44 @@ pub fn head(text: &str, count: usize) -> String {
 
 impl<'a> View<'a> {
     pub fn new(project: &'a Project) -> Self {
+        let mut tracks = HashMap::with_capacity(project.tracks.len());
+        for (track, level) in project.tracks.iter().zip(0..) {
+            // A plan can still have duplicate ids: use the first track, as
+            // Project::track does, and the last drawing level as before.
+            tracks.entry(track.id.as_str()).or_insert((track, level)).1 = level;
+        }
         Self {
             project,
             fps: project.fps(),
             total: project.duration(),
-            levels: project
+            tracks,
+            // On a small project looking directly is faster than hashing each id.
+            files: if project.media.len() <= 8 {
+                HashMap::new()
+            } else {
+                crate::media::by_id(&project.media)
+            },
+            base: project
                 .tracks
                 .iter()
-                .zip(0..)
-                .map(|(track, at)| (track.id.as_str(), at))
-                .collect(),
+                .find(|t| t.kind == TrackKind::Video)
+                .map(|t| t.id.as_str()),
+        }
+    }
+
+    fn track(&self, clip: &Clip) -> Option<&'a Track> {
+        if self.tracks.len() <= 8 {
+            return self.project.track(&clip.track);
+        }
+        self.tracks
+            .get(clip.track.as_str())
+            .map(|(track, _)| *track)
+    }
+    pub fn file(&self, id: &str) -> Option<&'a Media> {
+        if self.files.is_empty() {
+            self.project.media(id)
+        } else {
+            self.files.get(id).copied()
         }
     }
 
@@ -97,14 +127,18 @@ impl<'a> View<'a> {
         float(frames) / self.fps
     }
 
+    /// Source seconds from the clip's first frame to its end, and playback speed.
+    pub fn played(&self, clip: &Clip) -> (f64, f64, f64) {
+        let (from, speed) = clip.source_timing().unwrap_or((0.0, 1.0));
+        (from, from + self.seconds(clip.duration) * speed, speed)
+    }
+
     pub fn clips(&self) -> impl Iterator<Item = &'a Clip> {
         self.project.clips.iter()
     }
 
     pub fn visible(&self, clip: &Clip) -> bool {
-        self.project
-            .track(&clip.track)
-            .is_some_and(|track| !track.hidden)
+        self.track(clip).is_some_and(|track| !track.hidden)
     }
 
     pub fn shown(&self) -> impl Iterator<Item = &'a Clip> + '_ {
@@ -115,28 +149,22 @@ impl<'a> View<'a> {
     }
 
     pub fn heard(&self, clip: &Clip) -> bool {
-        self.project
-            .track(&clip.track)
-            .is_some_and(|track| !track.muted)
+        self.track(clip).is_some_and(|track| !track.muted)
     }
 
     pub fn on_subtitles(&self, clip: &Clip) -> bool {
-        self.project
-            .track(&clip.track)
-            .is_some_and(|track| track.subtitles)
+        self.track(clip).is_some_and(|track| track.subtitles)
     }
 
     pub fn level(&self, clip: &Clip) -> i64 {
-        self.levels.get(clip.track.as_str()).copied().unwrap_or(-1)
+        self.tracks
+            .get(clip.track.as_str())
+            .map_or(-1, |(_, level)| *level)
     }
 
     /// The bottom video track: the cut itself.
     pub fn base(&self) -> Option<&'a str> {
-        self.project
-            .tracks
-            .iter()
-            .find(|track| track.kind == TrackKind::Video)
-            .map(|track| track.id.as_str())
+        self.base
     }
 
     pub fn on_base(&self, clip: &Clip) -> bool {
@@ -144,7 +172,7 @@ impl<'a> View<'a> {
     }
 
     pub fn media(&self, clip: &Clip) -> Option<&'a Media> {
-        self.project.media(clip.media_id()?)
+        self.file(clip.media_id()?)
     }
 
     /// The media a clip's sound came from: a file with its music taken out is still its footage's.
@@ -170,26 +198,14 @@ impl<'a> View<'a> {
 
     /// A clip's value for an animated parameter at `frame` of it.
     pub fn keyed(clip: &Clip, param: &str, frame: f32, base: f32) -> f64 {
-        f64::from(
-            clip.keyframes
-                .get(param)
-                .filter(|keys| !keys.is_empty())
-                .and_then(|keys| edit_core::sample(keys, frame))
-                .unwrap_or(base),
-        )
+        f64::from(edit_core::animated(clip, param, frame, base))
     }
 
     /// A clip's framing at `frame` of it: x, y, scale.
     #[allow(clippy::cast_precision_loss)]
     pub fn framing(clip: &Clip, frame: i64) -> (f64, f64, f64) {
         let own = clip.transform().copied().unwrap_or_default();
-        let Transform { x, y, scale, .. } = own;
-        let at = frame as f32;
-        (
-            Self::keyed(clip, "x", at, x),
-            Self::keyed(clip, "y", at, y),
-            Self::keyed(clip, "scale", at, scale),
-        )
+        crate::house_rules::framing_at(clip, &own, frame as f32)
     }
 
     /// The scale that fits a media whole in the frame (what a clip's scale 1 is), and its size.
@@ -240,8 +256,7 @@ impl<'a> View<'a> {
     where
         'a: 'b,
     {
-        self.project
-            .media(id)
+        self.file(id)
             .and_then(|media| media.cleaned_from.as_deref())
             .unwrap_or(id)
     }

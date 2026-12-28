@@ -1579,7 +1579,7 @@ async fn place(
     set_state(app, id, "transcribing");
     app.jobs.step(key, "transcribing", Map::new());
     let mut heard = Heard::default();
-    let files = media_by_id(&live.project.media);
+    let files = crate::media::by_id(&live.project.media);
     let inserting = pending_case(&live.project);
     let wanted: HashSet<String> = live
         .project
@@ -1768,15 +1768,6 @@ pub async fn realign(app: &Arc<App>, id: &str) -> Result<Vec<Value>, String> {
     Ok(changed)
 }
 
-fn media_by_id(items: &[edit_core::Media]) -> HashMap<&str, &edit_core::Media> {
-    // Project::media returns the first match, even before validation.
-    items
-        .iter()
-        .rev()
-        .map(|item| (item.id.as_str(), item))
-        .collect()
-}
-
 /// The words under the project's placed ranges, or under `only` these clips' (transcribed now if they weren't).
 pub(crate) async fn hear(
     app: &Arc<App>,
@@ -1784,7 +1775,7 @@ pub(crate) async fn hear(
     only: Option<&HashSet<String>>,
 ) -> Heard {
     let mut heard = Heard::default();
-    let files = media_by_id(&project.media);
+    let files = crate::media::by_id(&project.media);
     let began = Instant::now();
     let mut checked = HashSet::new();
     for block in project.script_blocks() {
@@ -1826,7 +1817,7 @@ pub(crate) fn recut(
     let Some(script) = project.script.as_mut() else {
         return Vec::new();
     };
-    let files = media_by_id(&project.media);
+    let files = crate::media::by_id(&project.media);
     // Rippling changes times and durations but keeps clip ids and positions.
     let positions: HashMap<_, _> = project
         .clips

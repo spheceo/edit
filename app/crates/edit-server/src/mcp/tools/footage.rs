@@ -382,11 +382,6 @@ fn level_footage_of(
         })
         .collect();
     // Nothing said: the nearest clip of the same file's gain, else as it was.
-    let end = |clip: &Clip| clip.start + clip.duration;
-    let volume = |clip: &Clip| match &clip.content {
-        ClipContent::Audio { volume_db, .. } => f64::from(*volume_db),
-        _ => 0.0,
-    };
     let measured = levels_of.clone();
     for (slot, one) in levels_of.iter_mut().zip(&clips) {
         if slot.1.is_some() {
@@ -400,20 +395,20 @@ fn level_footage_of(
             if other.0.is_none() || clip.media_id() != own.media_id() {
                 continue;
             }
-            let away = (clip.start - end(own))
+            let away = (clip.start - own.end())
                 .abs()
-                .min((own.start - end(clip)).abs());
+                .min((own.start - clip.end()).abs());
             if away < distance {
                 best = other.1;
                 distance = away;
             }
         }
-        slot.1 = Some(best.unwrap_or_else(|| volume(own)));
+        slot.1 = Some(best.unwrap_or_else(|| f64::from(own.volume_db())));
     }
     let levels = clips
         .iter()
         .zip(levels_of)
-        .filter(|(one, _)| !untouched || volume(&one.clip) == 0.0)
+        .filter(|(one, _)| !untouched || one.clip.volume_db() == 0.0)
         .map(|(one, (speech, gain))| Levelled {
             clip: one.clip.id.clone(),
             speech,

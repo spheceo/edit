@@ -90,8 +90,8 @@ pub type Files = HashMap<String, File>;
 
 /// The source seconds a clip plays.
 fn played(view: &View, clip: &Clip) -> (f64, f64) {
-    let (from, speed) = clip.source_timing().unwrap_or((0.0, 1.0));
-    (from, from + view.seconds(clip.duration) * speed)
+    let (from, to, _) = view.played(clip);
+    (from, to)
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -162,7 +162,7 @@ pub fn files(app: &crate::App, view: &View) -> (Files, Vec<String>, Vec<String>)
             looked: media
                 .cleaned_from
                 .as_deref()
-                .and_then(|id| view.project.media(id))
+                .and_then(|id| view.file(id))
                 .map(|original| crate::clean::looked_for(app, &view.project.id, original))
                 .unwrap_or_default(),
             text: edit_engine::screen_text::cached(source).unwrap_or_default(),
@@ -837,7 +837,7 @@ pub fn issues(view: &View, files: &Files, held: bool) -> Vec<Value> {
     }
     issues.extend(subtitled.into_iter().map(|(media,kind, found, clips)| {
         json!({
-            "kind": kind, "media": view.project.media(media).map(|media| &media.name),
+            "kind": kind, "media": view.file(media).map(|media| &media.name),
             "start": found.start, "end": found.end, "seconds": found.seconds, "band_top": found.top, "clips": clips,
             "fix": "Call clean_footage on the played footage. Check the transitions. If any burned-in subtitles remain, verify a tight subtitle guide with preview_overlays in excerpt seconds, then pass it to clean_footage on that media in source seconds. Preserve the camera stamp. Avoid blurring a band, zooming or cropping.",
         })

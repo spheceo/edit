@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use edit_core::{Clip, ClipContent, LibraryKind, Media, MediaKind, Project};
+use edit_core::{Clip, LibraryKind, Media, MediaKind, Project};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
@@ -96,13 +96,6 @@ pub(crate) fn measure(project: &Project, wanted: Vec<Stretch>) -> usize {
     waiting
 }
 
-fn volume(clip: &Clip) -> f64 {
-    match &clip.content {
-        ClipContent::Audio { volume_db, .. } => f64::from(*volume_db),
-        _ => 0.0,
-    }
-}
-
 /// The source `clip` plays over timeline frames [from, to).
 fn stretch(view: &View, clip: &Clip, media: &Media, (from, to): (i64, i64)) -> Stretch {
     let (source_in, speed) = clip.source_timing().unwrap_or((0.0, 1.0));
@@ -139,7 +132,7 @@ pub(crate) fn issues(
         };
         let length = view.seconds(clip.duration);
         if let Some(lufs) = heard(stretch(view, clip, media, (clip.start, clip.end()))) {
-            energy += length * 10_f64.powf((lufs + volume(clip)) / 10.0);
+            energy += length * 10_f64.powf((lufs + f64::from(clip.volume_db())) / 10.0);
             seconds += length;
         }
     }
@@ -148,7 +141,7 @@ pub(crate) fn issues(
     for own in footage {
         let lufs = own.speech.clone().and_then(&mut heard);
         if let Some((lufs, narrated)) = lufs.zip(narrated) {
-            off.push((&own.clip, lufs + volume(&own.clip) - narrated));
+            off.push((&own.clip, lufs + f64::from(own.clip.volume_db()) - narrated));
         }
     }
     let mut issues = Vec::new();
@@ -225,9 +218,9 @@ fn music(
         let Some((lufs, narrated)) = lufs.zip(narrated) else {
             continue;
         };
-        let under = narrated - (lufs + volume(clip));
+        let under = narrated - (lufs + f64::from(clip.volume_db()));
         if under < MUSIC_CLOSEST {
-            let to = one(volume(clip) - (MUSIC_UNDER - under));
+            let to = one(f64::from(clip.volume_db()) - (MUSIC_UNDER - under));
             return Some(json!({
                 "kind": "music_loud", "clip": clip.id, "at": from, "lu_under_voiceover": one(under),
                 "fix": format!("volume_db {to} (~{MUSIC_UNDER} LU under the narration)"),
@@ -245,14 +238,14 @@ fn effect(
     heard: &mut impl FnMut(Stretch) -> Option<f64>,
 ) -> Option<Value> {
     let named = named(view, clip);
-    if volume(clip) <= -40.0 || !(is_moment(&named) || is_typing(&named)) {
+    if f64::from(clip.volume_db()) <= -40.0 || !(is_moment(&named) || is_typing(&named)) {
         return None;
     }
     let mut played = stretch(view, clip, media, (clip.start, clip.end()));
     played.seconds = played.seconds.min((media.duration - played.from).max(0.1));
-    let over = heard(played)? + volume(clip) - narrated?;
+    let over = heard(played)? + f64::from(clip.volume_db()) - narrated?;
     (over > -SFX_CLOSEST).then(|| {
-        let to = one(volume(clip) - over - SFX_UNDER);
+        let to = one(f64::from(clip.volume_db()) - over - SFX_UNDER);
         json!({
             "kind": "sfx_loud", "clip": clip.id, "at": clip.start, "lu_over_narration": one(over),
             "fix": format!("volume_db {to} (~{SFX_UNDER} LU under the narration; add_from_library's under_speech does it when placing)"),

@@ -1207,3 +1207,38 @@ fn a_transition_needs_a_change_in_the_picture_and_an_audible_effect() {
     assert!(edit.kinds("transition_glitch").is_empty());
     assert!(edit.kinds("transition_sound_glitch").is_empty());
 }
+
+#[test]
+fn the_checks_keep_first_matches_in_small_and_large_unvalidated_plans() {
+    for count in [0, 16] {
+        let mut edit = Edit::new("bodycam");
+        for i in 0..count {
+            let id = format!("extra{i}");
+            edit.media(&id, "audio", "voice.wav", 10.0, json!({}));
+            edit.push("tracks", json!({"id":id,"kind":"audio"}), &Value::Null);
+        }
+        edit.media("m1", "audio", "other.wav", 5.0, json!({}));
+        edit.push(
+            "tracks",
+            json!({"id":"v1","kind":"audio","muted":true,"hidden":true}),
+            &Value::Null,
+        );
+        edit.clip(
+            "video",
+            "c",
+            "v1",
+            (0, 60),
+            json!({"media":"m1","source_in":1.25,"speed":2.0}),
+        );
+        let project = edit.project();
+        let view = super::view::View::new(&project);
+        let clip = project.clip("c").unwrap();
+        assert_eq!(view.media(clip).map(|m| m.name.as_str()), Some("f.mp4"));
+        assert!(
+            view.is_footage(clip) && view.visible(clip) && view.heard(clip) && view.on_base(clip)
+        );
+        assert_eq!(view.level(clip), 5 + count);
+        assert_eq!(view.played(clip), (1.25, 5.25, 2.0));
+        assert!(view.file("missing").is_none());
+    }
+}

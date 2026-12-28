@@ -22,8 +22,8 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use edit_core::{
-    sample, Blur, BlurShape, Clip, ClipColor, ClipContent, Ease, Grade, Keyframe, Media, MediaKind,
-    Project, TrackKind,
+    animated, Blur, BlurShape, Clip, ClipColor, ClipContent, Ease, Grade, Keyframe, Media,
+    MediaKind, Project, TrackKind,
 };
 use edit_engine::screen_text::{Seen, Texts};
 use parking_lot::Mutex;
@@ -652,14 +652,7 @@ fn blurred_at(project: &Project, [x, y, w, h]: Box4, frame: i64) -> bool {
             return true;
         }
         let into = (frame - clip.start) as f32;
-        let at = |param: &str, still: f32| {
-            f64::from(
-                clip.keyframes
-                    .get(param)
-                    .and_then(|keys| sample(keys, into))
-                    .unwrap_or(still),
-            )
-        };
+        let at = |param: &str, still: f32| f64::from(animated(clip, param, into, still));
         let (bx, by) = (at("blur.x", blur.x), at("blur.y", blur.y));
         let (bw, bh) = (at("blur.width", blur.width), at("blur.height", blur.height));
         (x - bx).abs() + w / 2.0 <= bw / 2.0 + 8.0 && (y - by).abs() + h / 2.0 <= bh / 2.0 + 8.0
@@ -871,12 +864,7 @@ fn own_alpha(clip: &Clip, frame: i64) -> f64 {
         ClipContent::Video { opacity, .. } | ClipContent::Solid { opacity, .. } => *opacity,
         _ => 1.0,
     };
-    let mut alpha = f64::from(
-        clip.keyframes
-            .get("opacity")
-            .and_then(|keys| sample(keys, into as f32))
-            .unwrap_or(still),
-    );
+    let mut alpha = f64::from(animated(clip, "opacity", into as f32, still));
     if clip.fade_in > 0 && into < clip.fade_in {
         alpha *= into as f64 / clip.fade_in as f64;
     }

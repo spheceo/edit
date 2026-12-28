@@ -9,7 +9,7 @@ use edit_formats::JoinText as _;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use edit_core::{Clip, ClipContent, MediaKind, ScriptBlock};
+use edit_core::{Clip, MediaKind, ScriptBlock};
 use serde_json::{json, Value};
 
 use super::view::{
@@ -178,15 +178,9 @@ fn middle(word: &Word) -> f64 {
     (word.start + word.end) / 2.0
 }
 
-/// The source seconds a clip plays.
-fn span(view: &View, clip: &Clip) -> (f64, f64, f64) {
-    let (from, speed) = clip.source_timing().unwrap_or((0.0, 1.0));
-    (from, from + view.seconds(clip.duration) * speed, speed)
-}
-
 /// The timeline frame a second of a clip's source plays at.
 fn frame_at(view: &View, clip: &Clip, at: f64) -> i64 {
-    let (from, _, speed) = span(view, clip);
+    let (from, _, speed) = view.played(clip);
     clip.start + whole((at - from) / speed * view.fps)
 }
 
@@ -208,7 +202,7 @@ fn words_heard(view: &View, heard: &Heard, footage: bool, begun: bool) -> Vec<(i
         let Some(transcript) = clip.media_id().and_then(|id| heard.get(id)) else {
             continue;
         };
-        let (from, to, _) = span(view, clip);
+        let (from, to, _) = view.played(clip);
         for word in &transcript.words {
             let at = middle(word);
             if at >= from && at < to {
@@ -421,7 +415,7 @@ fn uncaptioned<'a>(view: &View<'a>, heard: &'a Heard) -> Coverage<'a> {
             unavailable.insert(media.to_owned());
             continue;
         };
-        let (from, to, speed) = span(view, clip);
+        let (from, to, speed) = view.played(clip);
         let base = view.seconds(clip.start);
         let calls = calls
             .entry(media)
@@ -546,7 +540,7 @@ fn unsubtitled(view: &View, heard: &Heard) -> Vec<Value> {
         if real < 2 {
             continue;
         }
-        let (source, _, speed) = span(view, gap.clip);
+        let (source, _, speed) = view.played(gap.clip);
         let at = |seconds: f64| source + (seconds - view.seconds(gap.clip.start)) * speed;
         let (from, to) = (at(gap.start), at(gap.end));
         let low = gap
@@ -710,19 +704,12 @@ fn text_not_said(view: &View, heard: &Heard) -> Vec<Value> {
     issues
 }
 
-fn volume(clip: &Clip) -> f32 {
-    match &clip.content {
-        ClipContent::Audio { volume_db, .. } => *volume_db,
-        _ => 0.0,
-    }
-}
-
 /// Footage cut inside a word that goes on past the cut, unless the next clip carries the same moment on.
 fn cut_mid_word(view: &View, heard: &Heard) -> Vec<Value> {
     const MARGIN: f64 = 0.06;
     let sounds: Vec<&Clip> = view
         .footage_sound()
-        .filter(|clip| volume(clip) > -40.0)
+        .filter(|clip| clip.volume_db() > -40.0)
         .collect();
     let narrations: Vec<&Clip> = view.clips().filter(|clip| is_narration(clip)).collect();
     let second = view.frames(1.0);
@@ -732,10 +719,10 @@ fn cut_mid_word(view: &View, heard: &Heard) -> Vec<Value> {
             continue;
         };
         let own = view.source(clip).map(|media| &media.id);
-        let (from, to, _) = span(view, clip);
+        let (from, to, _) = view.played(clip);
         let carried = |at: f64, frame: i64, into: bool| {
             sounds.iter().any(|other| {
-                let (starts, stops, _) = span(view, other);
+                let (starts, stops, _) = view.played(other);
                 let (meets, picks) = if into {
                     (other.end(), stops)
                 } else {
@@ -822,10 +809,10 @@ fn narration_cut_off(view: &View, heard: &Heard) -> Vec<Value> {
             continue;
         };
         let words = &transcript.words;
-        let (from, to, _) = span(view, clip);
+        let (from, to, _) = view.played(clip);
         let played = |word: &Word| {
             voices.iter().any(|other| {
-                let (a, b, _) = span(view, other);
+                let (a, b, _) = view.played(other);
                 other.media_id() == clip.media_id()
                     && a <= word.start + 0.02
                     && b >= word.end - 0.02
@@ -1016,16 +1003,16 @@ fn off_script(view: &View, heard: &Heard) -> Vec<Value> {
             played.extend(
                 footage
                     .iter()
-                    .map(|clip| span(view, clip))
+                    .map(|clip| view.played(clip))
                     .filter(|(a, b, _)| *b > from && *a < to)
                     .map(|(a, b, _)| (a, b)),
             );
         }
         while let Some(clip) = current {
-            let (a, ends, _) = span(view, clip);
+            let (a, ends, _) = view.played(clip);
             played.push((a, ends));
             current = footage.iter().copied().find(|next| {
-                let picks = span(view, next).0;
+                let picks = view.played(next).0;
                 next.start == clip.end()
                     && next.id != clip.id
                     && ((picks - ends).abs() < 1.0
@@ -1152,7 +1139,7 @@ fn playing<'a, 'v>(
 ) -> impl Iterator<Item = &'a Clip> + 'v {
     let own = view.footage_id(range.media);
     view.clips().filter(move |clip| {
-        let (from, to, _) = span(view, clip);
+        let (from, to, _) = view.played(clip);
         clip.is_video()
             && view.on_base(clip)
             && clip.media_id().is_some_and(|id| view.footage_id(id) == own)
@@ -1168,13 +1155,13 @@ fn narration_in_footage(view: &View, heard: &Heard) -> Vec<Value> {
     let (one_second, three) = (view.frames(1.0), view.frames(3.0));
     let footage: Vec<&Clip> = view
         .footage_sound()
-        .filter(|clip| volume(clip) > -30.0)
+        .filter(|clip| clip.volume_db() > -30.0)
         .collect();
     let narrations: Vec<&Clip> = view
         .clips()
         .filter(|clip| {
             clip.is_audio()
-                && volume(clip) > -30.0
+                && clip.volume_db() > -30.0
                 && view.heard(clip)
                 && crate::mcp::tools::footage::is_voiceover(view.project, clip)
         })
@@ -1184,7 +1171,7 @@ fn narration_in_footage(view: &View, heard: &Heard) -> Vec<Value> {
     }
     let mut spoken: Vec<(i64, i64)> = Vec::new();
     for sound in &footage {
-        let (from, to, _) = span(view, sound);
+        let (from, to, _) = view.played(sound);
         let Some(transcript) = sound.media_id().and_then(|id| heard.get(id)) else {
             continue;
         };
@@ -1259,7 +1246,7 @@ pub(crate) fn footage_ahead(view: &View, intro_end: i64) -> Vec<Value> {
     let ranges = ranges(view);
     let sounds: Vec<&Clip> = view
         .clips()
-        .filter(|clip| clip.is_audio() && volume(clip) > -30.0)
+        .filter(|clip| clip.is_audio() && clip.volume_db() > -30.0)
         .collect();
     // Where each range first plays, with its sound.
     let placed: Vec<(&Range, &str, i64)> = ranges
@@ -1288,7 +1275,7 @@ pub(crate) fn footage_ahead(view: &View, intro_end: i64) -> Vec<Value> {
         let Some(own) = clip.media_id().map(|id| view.footage_id(id)) else {
             continue;
         };
-        let (from, to, _) = span(view, clip);
+        let (from, to, _) = view.played(clip);
         // Every range that has this moment: the first to play decides.
         let later = placed
             .iter()
@@ -1309,7 +1296,7 @@ pub(crate) fn footage_ahead(view: &View, intro_end: i64) -> Vec<Value> {
 fn dead_air(view: &View, heard: &Heard, teasers: &[(i64, i64)]) -> Vec<Value> {
     let mut issues = Vec::new();
     for clip in view.footage_sound().filter(|clip| {
-        volume(clip) > -40.0
+        clip.volume_db() > -40.0
             && teasers
                 .iter()
                 .any(|(start, end)| clip.start >= *start && clip.end() <= *end)
@@ -1317,7 +1304,7 @@ fn dead_air(view: &View, heard: &Heard, teasers: &[(i64, i64)]) -> Vec<Value> {
         let Some(transcript) = clip.media_id().and_then(|id| heard.get(id)) else {
             continue;
         };
-        let (from, to, _) = span(view, clip);
+        let (from, to, _) = view.played(clip);
         let words: Vec<&Word> = transcript
             .words
             .iter()
@@ -1382,7 +1369,7 @@ fn no_arrest(view: &View, heard: &Heard, teasers: &[(i64, i64)]) -> Vec<Value> {
         .clips()
         .filter(|clip| clip.is_audio() && clip.end() > window && clip.start < end)
     {
-        let (source, _, speed) = span(view, clip);
+        let (source, _, speed) = view.played(clip);
         let at = |frame: i64| source + view.seconds(frame - clip.start) * speed;
         let (from, to) = (at(window.max(clip.start)), at(end.min(clip.end())));
         if let Some(transcript) = clip.media_id().and_then(|id| heard.get(id)) {

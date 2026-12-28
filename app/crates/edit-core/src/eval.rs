@@ -620,6 +620,16 @@ fn fade_factor(clip: &Clip, local: f32) -> f32 {
     factor
 }
 
+/// Framing before handheld shake or rotation, shared with caption placement and quality checks.
+pub fn keyed_framing(clip: &Clip, transform: &Transform, local: f32) -> Transform {
+    Transform {
+        x: animated(clip, "x", local, transform.x),
+        y: animated(clip, "y", local, transform.y),
+        scale: animated(clip, "scale", local, transform.scale),
+        ..*transform
+    }
+}
+
 /// A clip's transform as it moves at timeline `frame`: its keyframes and
 /// its handheld shake on what's set.
 fn moved(clip: &Clip, transform: &Transform, frame: i64, fps: f64) -> Transform {
@@ -631,10 +641,11 @@ fn moved(clip: &Clip, transform: &Transform, frame: i64, fps: f64) -> Transform 
     } else {
         [0.0; 3]
     };
+    let framing = keyed_framing(clip, transform, local);
     Transform {
-        x: anim("x", transform.x) + dx * shake,
-        y: anim("y", transform.y) + dy * shake,
-        scale: anim("scale", transform.scale),
+        x: framing.x + dx * shake,
+        y: framing.y + dy * shake,
+        scale: framing.scale,
         // A degree of tilt for every 40 px of shake: barely there.
         rotation: anim("rotation", transform.rotation) + turn * shake / 40.0,
         shake,
@@ -757,7 +768,9 @@ pub fn following(project: &Project, clip: &Clip, frame: i64, depth: u32) -> Foll
     own.then(following(project, parent, frame, depth + 1))
 }
 
-fn animated(clip: &Clip, param: &str, local: f32, base: f32) -> f32 {
+/// A keyed parameter at a frame relative to the clip's start, falling back
+/// to the value set on the clip when the track is missing or empty.
+pub fn animated(clip: &Clip, param: &str, local: f32, base: f32) -> f32 {
     clip.keyframes
         .get(param)
         .and_then(|keys| sample(keys, local))

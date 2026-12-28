@@ -9,7 +9,7 @@
 use crate::fields::Fields as _;
 use edit_formats::JoinText as _;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -269,11 +269,6 @@ fn kept_in(app: &App, channel: &str, given: Option<&Value>) -> Result<(String, S
     ))
 }
 
-fn remade(dir: &Path) -> Result<(), String> {
-    let _ = std::fs::remove_dir_all(dir);
-    std::fs::create_dir_all(dir).or_message()
-}
-
 /// One of the graphics tools, answered in words.
 pub async fn call(
     app: &Arc<App>,
@@ -417,8 +412,8 @@ pub async fn call(
                 },
                 |one| one.key.clone(),
             );
-            let dir = turn.folder.join(format!("graphic-{wanted}"));
-            let _ = std::fs::remove_dir_all(&dir);
+            let work = crate::files::Scratch::new(&turn.folder, "graphic-").or_message()?;
+            let dir = work.path().join("source");
             // The version in use as just listed: held once read.
             let version =
                 agent_library::fetch_into(app, &key, taught.as_ref().map(|one| one.current), &dir)
@@ -467,8 +462,8 @@ pub async fn call(
                         .to_owned(),
                 );
             }
-            let dir = turn.folder.join(format!("teach-{wanted}"));
-            remade(&dir)?;
+            let work = crate::files::Scratch::new(&turn.folder, "teach-").or_message()?;
+            let dir = work.path();
             std::fs::write(dir.join(CODE), code_of(app, &found).await?).or_message()?;
             std::fs::write(
                 dir.join(SIZE),
@@ -493,7 +488,7 @@ pub async fn call(
                 brief: None,
                 category: text("category").map(|one| one.chars().take(40).collect()),
             };
-            let (n, made) = agent_library::save(app, &key, wanted, &dir, saving, None).await?;
+            let (n, made) = agent_library::save(app, &key, wanted, dir, saving, None).await?;
             let whose = if turn.channel.is_none() {
                 "every thumbnail of no channel"
             } else {

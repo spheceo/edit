@@ -720,8 +720,9 @@ pub async fn caption_speakers(
         .join("workspace")
         .join("captions")
         .join(id);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    // Two passes on the same project must not overwrite each other's stills.
+    let stage = crate::files::FolderUpdate::begin(dir, ".captions-").await?;
+    let dir = stage.path();
     let mut grabs = Vec::new();
     let mut stills: Vec<(usize, f64)> = Vec::new();
     let mut images: Vec<PathBuf> = Vec::new();
@@ -782,9 +783,12 @@ pub async fn caption_speakers(
     .with_schema(schema())
     .with_images(images);
     let answer = crate::ask_claude::ask_json(app, question).await?;
-    let _ = std::fs::write(dir.join("answer.json"), answer.to_string());
-    let watched = read_watched(&answer)
-        .map_err(|error| format!("Claude answered in an unexpected shape: {error}"))?;
+    let watched = read_watched(&answer);
+    // Preserve the diagnostic set even for an unexpected response. A write
+    // failure here should leave the previous set intact and allow captioning.
+    let _ = stage.install_json("answer.json", answer).await;
+    let watched =
+        watched.map_err(|error| format!("Claude answered in an unexpected shape: {error}"))?;
 
     // Keep the continuous speaker unless the original voice alone is seen in the line.
     for (n, one) in lines.iter_mut().enumerate() {

@@ -555,11 +555,7 @@ pub async fn fetch_google(
     }
     let slug = slug_of(&name);
     let dir = project_dir(store, project).join(&slug);
-    let destination = dir.clone();
-    let stage =
-        crate::blocking(move || crate::files::FolderUpdate::new(&destination, ".download-"))
-            .await?
-            .or_message()?;
+    let stage = crate::files::FolderUpdate::begin(dir.clone(), ".download-").await?;
     let mut faces = Vec::new();
     for (weight, style, url) in found {
         let got = fetch(&url).await?;
@@ -588,11 +584,7 @@ pub async fn fetch_google(
     }
     let source = "Google Fonts (open licence: free to use in videos)".to_owned();
     let manifest = json!({ "family": name, "faces": faces, "source": source });
-    crate::tool_work(move || {
-        crate::files::write_json(&stage.path().join(MANIFEST), &manifest).or_message()?;
-        stage.install_if(|_| true)
-    })
-    .await?;
+    stage.install_json(MANIFEST, manifest).await?;
     Ok(Font {
         slug,
         family: name,

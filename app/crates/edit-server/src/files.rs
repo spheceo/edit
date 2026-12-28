@@ -79,6 +79,20 @@ pub(crate) struct FolderUpdate {
 }
 
 impl FolderUpdate {
+    pub(crate) async fn begin(path: PathBuf, prefix: &'static str) -> Result<Self, String> {
+        crate::blocking(move || Self::new(&path, prefix))
+            .await?
+            .or_message()
+    }
+
+    pub(crate) async fn install_json(self, name: &'static str, value: Value) -> Result<(), String> {
+        crate::tool_work(move || {
+            write_json(&self.path().join(name), &value).or_message()?;
+            self.install_if(|_| true).map(|_| ())
+        })
+        .await
+    }
+
     pub(crate) fn new(destination: &Path, prefix: &str) -> std::io::Result<Self> {
         let parent = destination
             .parent()
@@ -123,6 +137,36 @@ impl FolderUpdate {
         }
         Ok(true)
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn parallel_caption_sets_always_publish_their_own_stills_and_answer() {
+    let home = tempfile::tempdir().unwrap();
+    let target = home.path().join("captions/p");
+    let begin = || FolderUpdate::begin(target.clone(), ".captions-");
+    let a = begin().await.unwrap();
+    let b = begin().await.unwrap();
+    for (stage, name) in [(&a, "first"), (&b, "second")] {
+        std::fs::write(stage.path().join("still-0.jpg"), name).unwrap();
+    }
+    let (a, b) = tokio::join!(
+        a.install_json("answer.json", Value::from("first")),
+        b.install_json("answer.json", Value::from("second"))
+    );
+    a.unwrap();
+    b.unwrap();
+    let answer = read_json(&target.join("answer.json")).unwrap();
+    let still = std::fs::read_to_string(target.join("still-0.jpg")).unwrap();
+    assert_eq!(answer, still);
+    let bad = begin().await.unwrap();
+    std::fs::create_dir(bad.path().join("answer.json")).unwrap();
+    assert!(bad.install_json("answer.json", Value::Null).await.is_err());
+    assert_eq!(read_json(&target.join("answer.json")), Some(answer));
+    assert_eq!(
+        std::fs::read_to_string(target.join("still-0.jpg")).unwrap(),
+        still
+    );
 }
 
 #[cfg(test)]

@@ -824,9 +824,11 @@ pub fn make_thumbs(
 ) -> Result<u32, String> {
     let wanted = ((probe.duration / 2.0).ceil().max(1.0) as usize).min(120);
     let interval = (probe.duration / wanted as f64).max(0.05);
-    let frames_dir = paths.thumbs.with_extension("frames");
-    let _ = std::fs::remove_dir_all(&frames_dir);
-    std::fs::create_dir_all(&frames_dir).or_message()?;
+    // A replacement and a cancelled worker can briefly overlap. Own only this
+    // strip's inputs and publish a complete JPEG on the same filesystem.
+    let cache = paths.thumbs.parent().unwrap_or(Path::new("."));
+    let scratch = crate::files::Scratch::new(cache, ".thumbs-").or_message()?;
+    let frames_dir = scratch.path();
     let read = |extra: &[String], out: &Path, frames: usize| -> Result<(), String> {
         let filter = if frames == 1 {
             format!("scale=-2:{THUMB_HEIGHT}")
@@ -876,7 +878,6 @@ pub fn make_thumbs(
             }
         });
         if stopped() {
-            let _ = std::fs::remove_dir_all(&frames_dir);
             return Err("aborted".to_owned());
         }
         // One that couldn't be read (past a file's real end) is its neighbour's, so each stays at its time.
@@ -899,14 +900,13 @@ pub fn make_thumbs(
             diag::scrub(&source.to_string_lossy())
         );
     }
-    let count = std::fs::read_dir(&frames_dir)
+    let count = std::fs::read_dir(frames_dir)
         .map(|entries| entries.flatten().count())
         .unwrap_or(0);
     if count == 0 {
-        let _ = std::fs::remove_dir_all(&frames_dir);
         return Err("no thumbnails could be decoded".to_owned());
     }
-    let tmp = paths.thumbs.with_extension("partial.jpg");
+    let tmp = frames_dir.join("strip.jpg");
     let mut command = edit_engine::util::ffmpeg_command();
     command
         .args([
@@ -931,9 +931,7 @@ pub fn make_thumbs(
         ])
         .arg(&tmp);
     edit_engine::util::background_command(&mut command);
-    let tiled = engine::run_background(&mut command);
-    let _ = std::fs::remove_dir_all(&frames_dir);
-    tiled?;
+    engine::run_background(&mut command)?;
     std::fs::rename(&tmp, &paths.thumbs).or_message()?;
     let meta = json!({ "count": count, "interval": interval });
     edit_engine::util::write_atomic(&paths.thumbs_meta, meta.to_string().as_bytes())
@@ -980,6 +978,34 @@ pub fn statuses_of(processor: &Processor, project: &Project) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelling_a_strip_never_deletes_another_decoders_frames() {
+        let home = tempfile::tempdir().unwrap();
+        let media = Processor::new(home.path().to_owned(), Events::default());
+        let paths = media.paths_for_key("same");
+        let other = paths.thumbs.with_extension("frames");
+        std::fs::create_dir_all(&other).unwrap();
+        let frame = other.join("0001.jpg");
+        std::fs::write(&frame, b"still in use").unwrap();
+        let probe = Probe {
+            kind: MediaKind::Video,
+            duration: 3600.,
+            width: 1920,
+            height: 1080,
+            fps: 30.,
+            has_audio: false,
+        };
+        assert_eq!(
+            make_thumbs(Path::new("cancelled.mp4"), &probe, &paths, &|| true),
+            Err("aborted".to_owned())
+        );
+        assert_eq!(std::fs::read(frame).unwrap(), b"still in use");
+        assert_eq!(
+            std::fs::read_dir(other.parent().unwrap()).unwrap().count(),
+            1
+        );
+    }
 
     #[test]
     fn native_playback_lasts_for_the_session_and_each_stream_lands_once() {

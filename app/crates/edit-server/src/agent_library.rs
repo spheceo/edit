@@ -465,7 +465,7 @@ pub(crate) async fn get_files_from(
             return Err(format!("invalid or duplicate library file: {}", file.path));
         }
     }
-    let stage = crate::files::FolderUpdate::new(dir, ".library-").or_message()?;
+    let stage = crate::files::FolderUpdate::begin(dir.to_owned(), ".library-").await?;
     let fresh = stage.path();
     let downloads = files
         .iter()

@@ -663,6 +663,13 @@ async fn creator_only_projects_hide_their_chat_playback_and_exports() {
     for route in [
         "/api/projects/p1-theirs/agent",
         "/api/projects/p1-theirs/playback",
+        "/api/projects/p1-theirs/playback.mp4",
+        "/api/projects/p1-theirs/playback/file",
+        "/api/projects/p1-theirs/playback/stream",
+        "/api/projects/p1-theirs/playback/live.m3u8",
+        "/api/projects/p1-theirs/playback/hls/1/key.ts",
+        "/api/projects/p1-theirs/playback/segment/key",
+        "/api/projects/p1-theirs/playback/sound",
         "/api/projects/p1-theirs/exports",
     ] {
         assert_eq!(
@@ -671,6 +678,13 @@ async fn creator_only_projects_hide_their_chat_playback_and_exports() {
             "{route}"
         );
     }
+    assert_eq!(
+        client
+            .post("/api/projects/p1-theirs/playback", json!({}))
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
     assert_ne!(
         client.get("/api/projects/p1-mine/agent").await.status,
         StatusCode::FORBIDDEN

@@ -23,8 +23,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, RawQuery, Request};
-use axum::http::{header, HeaderValue, StatusCode};
-use axum::response::IntoResponse;
+use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
@@ -37,38 +37,26 @@ use crate::routes::blocking;
 use crate::storyboard::{self, Answer};
 use crate::App;
 
+const SCRIPTS: &str = "/api/writer/scripts/";
+
 pub fn routes() -> Router<Arc<App>> {
-    Router::new()
-        .route("/api/writer/scripts/{id}/playback", get(status).post(ask))
-        .route("/api/writer/scripts/{id}/playback/file", get(playback_file))
-        .route("/api/writer/scripts/{id}/playback.mp4", get(playback_file))
-        .route("/api/writer/scripts/{id}/playback/stream", get(stream))
-        .route(
-            "/api/writer/scripts/{id}/playback/live.m3u8",
-            get(live_playlist),
-        )
-        .route(
-            "/api/writer/scripts/{id}/playback/hls/{rev}/{key}",
-            get(hls_chunk),
-        )
-        .route(
-            "/api/writer/scripts/{id}/playback/segment/{key}",
-            get(segment),
-        )
-        .route("/api/writer/scripts/{id}/playback/sound", get(sound))
+    // Register full paths so both guards see the original workspace and ID.
+    let mut routes = Router::new();
+    for prefix in [SCRIPTS, "/api/projects/"] {
+        let path = |suffix: &str| format!("{prefix}{{id}}/playback{suffix}");
+        routes = routes
+            .route(&path(""), get(status).post(status))
+            .route(&path("/file"), get(playback_file))
+            .route(&path(".mp4"), get(playback_file))
+            .route(&path("/stream"), get(stream))
+            .route(&path("/live.m3u8"), get(live_playlist))
+            .route(&path("/hls/{rev}/{key}"), get(hls_chunk))
+            .route(&path("/segment/{key}"), get(segment))
+            .route(&path("/sound"), get(sound));
+    }
+    routes
         .route("/api/writer/scripts/{id}/cut", get(script_cut))
-        .route("/api/projects/{id}/playback", get(status).post(ask))
-        .route("/api/projects/{id}/playback/file", get(playback_file))
-        .route("/api/projects/{id}/playback.mp4", get(playback_file))
         .route("/api/projects/{id}/sections", get(sections))
-        .route("/api/projects/{id}/playback/stream", get(stream))
-        .route("/api/projects/{id}/playback/live.m3u8", get(live_playlist))
-        .route(
-            "/api/projects/{id}/playback/hls/{rev}/{key}",
-            get(hls_chunk),
-        )
-        .route("/api/projects/{id}/playback/segment/{key}", get(segment))
-        .route("/api/projects/{id}/playback/sound", get(sound))
         .route("/api/projects/{id}/playback/ready", get(ready))
         .route("/api/projects/{id}/playback/warm", post(warm))
         .route("/api/projects/{id}/storyboard", get(board))
@@ -112,40 +100,49 @@ async fn script_cut(Target(app, id): Target, RawQuery(query): RawQuery) -> Reply
     let clock = blocking(move || playback::cut::clock(&app, &key, rev)).await??;
     Ok(Json(clock).into_response())
 }
-async fn status(Target(app, id): Target, request: Request) -> Reply {
-    let writer = request.uri().path().starts_with("/api/writer/scripts/");
-    let viewer = viewer_of(&request);
-    if writer {
-        if let Some(status) = playback::cut::waiting(&app, &id, viewer, None).await? {
-            return Ok(Json(status).into_response());
-        }
-    }
-    let id = playback::cut::resolve(&app, id, writer, false).await?;
-    playback::cut::watching(&app, &id, viewer);
-    let status = blocking(move || playback::status(&app, &id)).await?;
-    Ok(Json(status).into_response())
+fn script(request: &Request) -> bool {
+    request.uri().path().starts_with(SCRIPTS)
 }
 
-async fn ask(Target(app, id): Target, request: Request) -> Reply {
-    let writer = request.uri().path().starts_with("/api/writer/scripts/");
-    let viewer = viewer_of(&request);
+async fn playback_body(request: Request) -> Value {
     let bytes = axum::body::to_bytes(request.into_body(), 1 << 20)
         .await
         .unwrap_or_default();
-    let frame = serde_json::from_slice::<Value>(&bytes)
-        .ok()
-        .and_then(|body| body.number("frame"));
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+async fn status(Target(app, id): Target, request: Request) -> Reply {
+    let writer = script(&request);
+    let viewer = viewer_of(&request);
+    // Only a POST requests a render, even when no frame was given.
+    let ask = if request.method() == Method::POST {
+        Some(playback_body(request).await.number("frame"))
+    } else {
+        None
+    };
     if writer {
-        if let Some(status) = playback::cut::waiting(&app, &id, viewer, Some(frame)).await? {
+        if let Some(status) = playback::cut::waiting(&app, &id, viewer, ask).await? {
             return Ok(Json(status).into_response());
         }
     }
     let id = playback::cut::resolve(&app, id, writer, false).await?;
     playback::cut::watching(&app, &id, viewer);
-    let status = blocking(move || playback::request(&app, &id, frame, Some(viewer)))
-        .await?
-        .ok_or_else(|| not_found("no such project"))?;
+    let status = blocking(move || match ask {
+        Some(frame) => playback::request(&app, &id, frame, Some(viewer))
+            .ok_or_else(|| not_found("no such project")),
+        None => Ok(playback::status(&app, &id)),
+    })
+    .await??;
     Ok(Json(status).into_response())
+}
+
+/// Each render has a versioned address. Keep a version private to its viewer.
+fn versioned(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=86400"),
+    );
+    response
 }
 
 async fn playback_file(
@@ -153,13 +150,7 @@ async fn playback_file(
     RawQuery(query): RawQuery,
     request: Request,
 ) -> Reply {
-    let id = playback::cut::resolve(
-        &app,
-        id,
-        request.uri().path().starts_with("/api/writer/scripts/"),
-        true,
-    )
-    .await?;
+    let id = playback::cut::resolve(&app, id, script(&request), true).await?;
     let asked = query.as_deref().and_then(|query| query_param(query, "v"));
     let served = blocking({
         let app = Arc::clone(&app);
@@ -167,7 +158,7 @@ async fn playback_file(
         move || playback::serve_playback(&app, &id, asked.as_deref())
     })
     .await?;
-    let mut response = match served {
+    let response = match served {
         Serve::File(path) => {
             crate::http::files::serve_file(request.method(), request.headers(), path).await
         }
@@ -199,12 +190,7 @@ async fn playback_file(
         }
         Serve::None => return Err(not_found("no smooth playback yet")),
     };
-    // Each render is a new address (`v`), so a version may be kept.
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=86400"),
-    );
-    Ok(response)
+    Ok(versioned(response))
 }
 
 async fn sections(Target(app, id): Target) -> Reply {
@@ -219,13 +205,7 @@ async fn sections(Target(app, id): Target) -> Reply {
 }
 
 async fn stream(Target(app, id): Target, RawQuery(query): RawQuery, request: Request) -> Reply {
-    let id = playback::cut::resolve(
-        &app,
-        id,
-        request.uri().path().starts_with("/api/writer/scripts/"),
-        false,
-    )
-    .await?;
+    let id = playback::cut::resolve(&app, id, script(&request), false).await?;
     let viewer = viewer_of(&request);
     let rev = number(query.as_deref(), "rev").unwrap_or(-1.0);
     let answer = blocking(move || {
@@ -246,13 +226,7 @@ async fn live_playlist(
     RawQuery(query): RawQuery,
     request: Request,
 ) -> Reply {
-    let id = playback::cut::resolve(
-        &app,
-        id,
-        request.uri().path().starts_with("/api/writer/scripts/"),
-        false,
-    )
-    .await?;
+    let id = playback::cut::resolve(&app, id, script(&request), false).await?;
     let viewer = viewer_of(&request);
     let rev = number(query.as_deref(), "rev")
         .filter(|rev| *rev >= 0.0)
@@ -282,13 +256,7 @@ async fn hls_chunk(
     Target(app, (id, rev, key)): Target<(String, String, String)>,
     request: Request,
 ) -> Reply {
-    let id = playback::cut::resolve(
-        &app,
-        id,
-        request.uri().path().starts_with("/api/writer/scripts/"),
-        false,
-    )
-    .await?;
+    let id = playback::cut::resolve(&app, id, script(&request), false).await?;
     let viewer = viewer_of(&request);
     let rev: u64 = rev.parse().map_err(|_| gone())?;
     let key = key.strip_suffix(".ts").unwrap_or(&key).to_owned();
@@ -305,13 +273,7 @@ async fn hls_chunk(
 }
 
 async fn segment(Target(app, (id, key)): Target<(String, String)>, request: Request) -> Reply {
-    let id = playback::cut::resolve(
-        &app,
-        id,
-        request.uri().path().starts_with("/api/writer/scripts/"),
-        false,
-    )
-    .await?;
+    let id = playback::cut::resolve(&app, id, script(&request), false).await?;
     blocking(move || {
         let fps = app.store.get(&id).map_or(30.0, |live| live.project.fps());
         playback_stream::segment(
@@ -326,13 +288,7 @@ async fn segment(Target(app, (id, key)): Target<(String, String)>, request: Requ
 }
 
 async fn sound(Target(app, id): Target, RawQuery(query): RawQuery, request: Request) -> Reply {
-    let id = playback::cut::resolve(
-        &app,
-        id,
-        request.uri().path().starts_with("/api/writer/scripts/"),
-        false,
-    )
-    .await?;
+    let id = playback::cut::resolve(&app, id, script(&request), false).await?;
     let asked = query.as_deref().and_then(|query| query_param(query, "v"));
     let path = blocking(move || {
         playback_stream::sound_path(
@@ -344,13 +300,8 @@ async fn sound(Target(app, id): Target, RawQuery(query): RawQuery, request: Requ
     })
     .await?
     .ok_or_else(|| not_found("the sound isn't mixed yet"))?;
-    let mut response =
-        crate::http::files::serve_file(request.method(), request.headers(), path).await;
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=86400"),
-    );
-    Ok(response)
+    let response = crate::http::files::serve_file(request.method(), request.headers(), path).await;
+    Ok(versioned(response))
 }
 
 async fn ready(Target(app, id): Target) -> Reply {
@@ -361,10 +312,7 @@ async fn ready(Target(app, id): Target) -> Reply {
 
 /// A seek alone doesn't end a play. Only explicit play and pause reports change the fill limits.
 async fn warm(Target(app, id): Target, request: Request) -> Reply {
-    let bytes = axum::body::to_bytes(request.into_body(), 1 << 20)
-        .await
-        .unwrap_or_default();
-    let body = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
+    let body = playback_body(request).await;
     if let Some(frame) = body.number("frame") {
         crate::routes::media::readiness::warm(&app, id.clone(), frame);
         let (worker, project) = (Arc::clone(&app), id.clone());
@@ -449,11 +397,6 @@ async fn sheet(
     let path = blocking(move || storyboard::sheet(&app, &id, &stamp, n))
         .await?
         .ok_or_else(|| not_found("no such sheet"))?;
-    let mut response =
-        crate::http::files::serve_file(request.method(), request.headers(), path).await;
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=86400"),
-    );
-    Ok(response)
+    let response = crate::http::files::serve_file(request.method(), request.headers(), path).await;
+    Ok(versioned(response))
 }

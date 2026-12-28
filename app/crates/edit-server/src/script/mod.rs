@@ -472,18 +472,12 @@ pub fn start(app: &Arc<App>) {
     storage::start(app);
     streamed::settle_pending(app);
     reviews::start(app);
-    let weak = Arc::downgrade(app);
     // Archives and restores heard from the cloud, acted on after each pull.
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-            let Some(app) = weak.upgrade() else {
-                return;
-            };
-            let data = data_of(&app);
-            let reacting = Arc::clone(&app);
-            let _ = crate::spawn_blocking(move || archive::react(&reacting, &data)).await;
-        }
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+    app.repeat(EVERY, async |app| {
+        let data = data_of(&app);
+        let _ = crate::spawn_blocking(move || archive::react(&app, &data)).await;
+        Some(EVERY)
     });
 }
 

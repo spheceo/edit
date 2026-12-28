@@ -76,21 +76,14 @@ fn prune_tool_pictures(root: &Path, now: std::time::SystemTime, limit: u64) {
 }
 
 pub(super) fn start_pruning(app: &Arc<App>) {
-    let weak = Arc::downgrade(app);
-    tokio::spawn(async move {
-        loop {
-            let Some(root) = weak
-                .upgrade()
-                .map(|app| app.store.cache_dir().join(crate::mcp::TOOL_PICTURES))
-            else {
-                return;
-            };
-            let _ = crate::spawn_blocking(move || {
-                prune_tool_pictures(&root, std::time::SystemTime::now(), 2 * 1024 * 1024 * 1024);
-            })
-            .await;
-            tokio::time::sleep(Duration::from_secs(10 * 60)).await;
-        }
+    app.repeat(Duration::ZERO, async |app| {
+        let root = app.store.cache_dir().join(crate::mcp::TOOL_PICTURES);
+        drop(app);
+        let _ = crate::spawn_blocking(move || {
+            prune_tool_pictures(&root, std::time::SystemTime::now(), 2 * 1024 * 1024 * 1024);
+        })
+        .await;
+        Some(Duration::from_secs(10 * 60))
     });
 }
 

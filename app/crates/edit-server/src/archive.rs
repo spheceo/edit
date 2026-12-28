@@ -234,28 +234,21 @@ pub fn start(app: &Arc<App>) {
     if app.archive.started.swap(true, Ordering::SeqCst) {
         return;
     }
-    let weak = Arc::downgrade(app);
-    tokio::spawn(async move {
-        tokio::time::sleep(FIRST_POLL).await;
-        loop {
-            let Some(app) = weak.upgrade() else {
-                return;
-            };
-            if let Some(round) = app
-                .cloud
-                .enabled()
-                .then(|| app.relay.outages.relay_poll())
-                .flatten()
-            {
-                if let Err(why) = poll(&app).await {
-                    if !round.quiet(&why) {
-                        diag::warn!("cloud", "following archives: {why}");
-                    }
+    app.repeat(FIRST_POLL, async |app| {
+        if let Some(round) = app
+            .cloud
+            .enabled()
+            .then(|| app.relay.outages.relay_poll())
+            .flatten()
+        {
+            if let Err(why) = poll(&app).await {
+                if !round.quiet(&why) {
+                    diag::warn!("cloud", "following archives: {why}");
                 }
             }
-            drop(app);
-            tokio::time::sleep(Duration::from_millis(POLL_MS)).await;
         }
+
+        Some(Duration::from_millis(POLL_MS))
     });
 }
 

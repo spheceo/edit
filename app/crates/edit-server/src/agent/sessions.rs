@@ -217,26 +217,22 @@ pub fn start(app: &Arc<App>) {
     if std::env::var("EDIT_TRIALS").as_deref() == Ok("1") {
         return;
     }
-    let weak = Arc::downgrade(app);
-    tokio::spawn(async move {
-        tokio::time::sleep(FIRST).await;
-        loop {
-            let Some(app) = weak.upgrade() else { return };
-            let swept = crate::spawn_blocking(move || {
-                sweep(&app, &sessions_root(), crate::files::now_ms(), false)
-            })
-            .await
-            .unwrap_or_default();
-            if swept.sessions > 0 {
-                diag::info!(
-                    "agent",
-                    "{} of the agent's old sessions removed ({} MB)",
-                    swept.sessions,
-                    swept.bytes / 1_000_000
-                );
-            }
-            tokio::time::sleep(EVERY).await;
+    app.repeat(FIRST, async |app| {
+        let swept = crate::spawn_blocking(move || {
+            sweep(&app, &sessions_root(), crate::files::now_ms(), false)
+        })
+        .await
+        .unwrap_or_default();
+        if swept.sessions > 0 {
+            diag::info!(
+                "agent",
+                "{} of the agent's old sessions removed ({} MB)",
+                swept.sessions,
+                swept.bytes / 1_000_000
+            );
         }
+
+        Some(EVERY)
     });
 }
 

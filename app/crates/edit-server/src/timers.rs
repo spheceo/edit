@@ -24,6 +24,29 @@ impl crate::App {
             }
         });
     }
+
+    /// Complete one check before scheduling the next. None ends the loop.
+    /// Only the check owns the app, so a sleeping task cannot prevent shutdown.
+    pub(crate) fn repeat<F>(
+        self: &Arc<Self>,
+        first: Duration,
+        check: impl Fn(Arc<Self>) -> F + Send + 'static,
+    ) where
+        F: Future<Output = Option<Duration>> + Send + 'static,
+    {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            if !first.is_zero() {
+                tokio::time::sleep(first).await;
+            }
+            while let Some(app) = weak.upgrade() {
+                let Some(delay) = check(app).await else {
+                    return;
+                };
+                tokio::time::sleep(delay).await;
+            }
+        });
+    }
 }
 
 #[derive(Default)]
@@ -139,6 +162,49 @@ mod tests {
                 .await
                 .unwrap(),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn delayed_and_repeating_work_release_the_app_between_checks() {
+        let home = tempfile::tempdir().unwrap();
+        let app = crate::App::open(&crate::Config::new(home.path())).unwrap();
+        let weak = Arc::downgrade(&app);
+        let delay = Duration::from_secs(3600);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.after(delay, async |_| panic!("the old server restarted"));
+        app.repeat(Duration::ZERO, move |app| {
+            let _ = tx.send(app.store.home().to_owned());
+            std::future::ready(Some(delay))
+        });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            home.path()
+        );
+        drop(app);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_check_can_change_the_delay_and_then_finish() {
+        let home = tempfile::tempdir().unwrap();
+        let app = crate::App::open(&crate::Config::new(home.path())).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        app.repeat(Duration::ZERO, move |_| {
+            let n = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _ = tx.send(n);
+            std::future::ready((n == 0).then_some(Duration::from_millis(1)))
+        });
+        let received = async { [rx.recv().await, rx.recv().await, rx.recv().await] };
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), received)
+                .await
+                .unwrap(),
+            [Some(0), Some(1), None]
         );
     }
 }

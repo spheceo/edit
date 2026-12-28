@@ -221,20 +221,13 @@ pub fn start(app: &Arc<App>) {
         crate::diag::warn("update", &e.to_string());
         return;
     }
-    let weak = Arc::downgrade(app);
-    tokio::spawn(async move {
-        // Give the startup resumers their first turn before checking for idle time.
-        tokio::time::sleep(Duration::from_secs(90)).await;
-        while let Some(app) = weak.upgrade() {
-            if next(&app.jobs, current_build()).is_none() {
-                break;
-            }
-            if let Err(e) = step(&app).await {
-                crate::diag::warn("update", &e)
-            }
-            drop(app);
-            tokio::time::sleep(Duration::from_secs(60)).await;
+    // Give the startup resumers their first turn before checking for idle time.
+    app.repeat(Duration::from_secs(90), async |app| {
+        next(&app.jobs, current_build())?;
+        if let Err(e) = step(&app).await {
+            crate::diag::warn("update", &e)
         }
+        Some(Duration::from_secs(60))
     });
 }
 

@@ -184,23 +184,16 @@ pub async fn send_ready(app: &Arc<App>) {
 
 /// Looks at the waiting messages every few seconds while the app lives.
 pub fn start(app: &Arc<App>) {
-    let weak = Arc::downgrade(app);
-    tokio::spawn(async move {
-        loop {
-            let every = match weak.upgrade() {
-                Some(app) => app.agent.timing().first_prompt_every,
-                None => return,
-            };
-            tokio::time::sleep(every).await;
-            let Some(app) = weak.upgrade() else { return };
-            if app.agent.state.lock().quitting {
-                return;
-            }
-            // On its own task: a look that breaks is said, and the next still comes.
-            if let Err(error) = tokio::spawn(async move { send_ready(&app).await }).await {
-                diag::error!("agent", "sending the first messages: {error}");
-            }
+    app.repeat(app.agent.timing().first_prompt_every, async |app| {
+        if app.agent.state.lock().quitting {
+            return None;
         }
+        // A panic during delivery must not prevent the next check.
+        let current = Arc::clone(&app);
+        if let Err(error) = tokio::spawn(async move { send_ready(&current).await }).await {
+            diag::error!("agent", "sending the first messages: {error}");
+        }
+        Some(app.agent.timing().first_prompt_every)
     });
 }
 

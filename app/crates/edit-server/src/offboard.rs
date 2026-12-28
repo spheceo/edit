@@ -151,17 +151,8 @@ pub fn mark_left(app: &App) {
 
 /// Tells the accounts site how clearing went, until it has heard.
 pub fn attach(app: &Arc<App>) {
-    let weak = Arc::downgrade(app);
-    tokio::spawn(async move {
-        loop {
-            {
-                let Some(app) = weak.upgrade() else { return };
-                if said(&app).await {
-                    return;
-                }
-            }
-            tokio::time::sleep(AGAIN).await;
-        }
+    app.repeat(Duration::ZERO, async |app| {
+        (!said(&app).await).then_some(AGAIN)
     });
 }
 

@@ -713,17 +713,12 @@ pub(crate) fn start(app: &Arc<App>) {
         return;
     }
     keep_channel(app.store.home());
-    let weak = Arc::downgrade(app);
-    tokio::spawn(async move {
-        while let Some(app) = weak.upgrade() {
-            if app.cloud_media.stopping.load(Ordering::Acquire) {
-                break;
-            }
-            let _ = refreshed(&app).await;
-            drop(app);
-            // The next minute's check, unless the server has stopped.
-            tokio::time::sleep(CHECK_EVERY).await;
+    app.repeat(Duration::ZERO, async |app| {
+        if app.cloud_media.stopping.load(Ordering::Acquire) {
+            return None;
         }
+        let _ = refreshed(&app).await;
+        Some(CHECK_EVERY)
     });
 }
 

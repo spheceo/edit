@@ -3280,21 +3280,13 @@ fn watch(app: &Arc<App>) {
         }
         state.watching = true;
     }
-    let weak = Arc::downgrade(app);
-    tokio::spawn(async move {
-        loop {
-            let every = match weak.upgrade() {
-                Some(app) => app.agent.timing().watch_every,
-                None => return,
-            };
-            tokio::time::sleep(every).await;
-            let Some(app) = weak.upgrade() else { return };
-            if app.agent.state.lock().quitting {
-                return;
-            }
-            check_stalls(&app);
-            note_running(&app);
+    app.repeat(app.agent.timing().watch_every, async |app| {
+        if app.agent.state.lock().quitting {
+            return None;
         }
+        check_stalls(&app);
+        note_running(&app);
+        Some(app.agent.timing().watch_every)
     });
 }
 

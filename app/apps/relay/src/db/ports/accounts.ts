@@ -1,7 +1,8 @@
 import { channelChoices, channelGrant, oneGrantPerChannel } from "../channel-grants";
 import { ArgsError, fail as failWith, normalizeId, type Port, type PortCtx } from "../port-kit";
 import { checkedDoc } from "../rows";
-import { mutation, query, type Doc, type Reader, type Tx } from "../tx";
+import { v, type Parsed, type Shape, type Validator } from "../validate";
+import { transactionPorts, type Doc, type Reader, type Tx } from "../tx";
 import { SCRIPT_APP } from "../../script_names";
 
 /**
@@ -76,46 +77,31 @@ const MACHINE_LIST_MS = 30 * 86_400_000;
 type Refusal = "invalid" | "missing" | "conflict" | "forbidden";
 const fail = (code: Refusal, message: string) => failWith(code, message);
 
-// ---------------------------------------------------------------- arguments, as Convex's validators
-
-type Type = "string" | "number" | "boolean" | "any" | "string[]" | "string|null";
-type Spec = Record<string, Type | `${Type}?`>;
-
-const fits = (value: unknown, type: Type) =>
-  type === "any" ||
-  (type === "string[]" ? Array.isArray(value) && value.every((item) => typeof item === "string") : type === "string|null" ? value === null || typeof value === "string" : typeof value === type);
-
-/** Refuses arguments Convex's validator would: a missing or mistyped one, or one it doesn't take. */
-function checked(args: Record<string, unknown>, spec: Spec): void {
-  const all: Spec = { token: "string?", ...spec };
-  for (const key of Object.keys(args)) if (!(key in all) && args[key] !== undefined) throw new ArgsError(`Object contains extra field \`${key}\` that is not in the validator.`);
-  for (const [name, declared] of Object.entries(all)) {
-    const optional = declared.endsWith("?");
-    const type = declared.replace("?", "") as Type;
-    const value = args[name];
-    if (value === undefined) {
-      if (optional) continue;
-      throw new ArgsError(`Object is missing the required field \`${name}\`.`);
-    }
-    if (!fits(value, type)) throw new ArgsError(`Value does not match validator. Path: .${name}`);
+// Accounts validates the optional service token and reports extra fields first, as the Worker expects.
+function accountArgs<S extends Shape>(shape: S, args: Record<string, unknown>): Parsed<S> {
+  const validators: Shape = { token: optionalString, ...shape };
+  for (const key of Object.keys(args)) {
+    if (!Object.hasOwn(validators, key) && args[key] !== undefined) throw new ArgsError(`Object contains extra field \`${key}\` that is not in the validator.`);
   }
+  for (const name of Object.keys(validators)) {
+    const validator: Validator = validators[name];
+    if (args[name] === undefined && !validator.optional) throw new ArgsError(`Object is missing the required field \`${name}\`.`);
+    try {
+      validator.check(args[name], name);
+    } catch (error) {
+      if (!(error instanceof ArgsError)) throw error;
+      throw new ArgsError(`Value does not match validator. Path: .${name}`);
+    }
+  }
+  return args as Parsed<S>;
 }
 
-type Args = Record<string, any>;
-const queryPort = (spec: Spec, body: (tx: Tx, args: Args) => Promise<unknown>): Port => ({
-  kind: "query",
-  run: (ctx, args) => {
-    checked(args, spec);
-    return query(ctx, (tx) => body(tx, args));
-  },
-});
-const mutationPort = (spec: Spec, body: (tx: Tx, args: Args) => Promise<unknown>): Port => ({
-  kind: "mutation",
-  run: (ctx, args) => {
-    checked(args, spec);
-    return mutation(ctx, (tx) => body(tx, args));
-  },
-});
+const { queryPort, mutationPort } = transactionPorts(accountArgs);
+const optionalString = v.optional(v.string());
+const nullableString = v.union(v.string(), v.null());
+const strings = v.array(v.string());
+const ACTOR = { actor: v.string(), proof: optionalString };
+const PERSON = { personId: v.string(), proof: optionalString };
 
 // ---------------------------------------------------------------- the actor's proof
 
@@ -415,14 +401,14 @@ const invalidGrant = (reason: string) => ({ ok: false as const, error: "invalid_
 
 // ---------------------------------------------------------------- signing in to the site
 
-const signIn = mutationPort({ email: "string", googleSub: "string", name: "string|null", image: "string|null" }, async (tx, args) => {
+const signIn = mutationPort({ email: v.string(), googleSub: v.string(), name: nullableString, image: nullableString }, async (tx, args) => {
   const person = await byEmail(tx, args.email);
   if (!person) {
-    await request(tx, args as { email: string; name: string | null; image: string | null });
+    await request(tx, args);
     return { ok: false as const, reason: "not_listed" as const, requested: true };
   }
   if (person.googleSub && person.googleSub !== args.googleSub) return { ok: false as const, reason: "other_account" as const };
-  const update = { email: email(args.email), name: clip(args.name, 200), image: clip(args.image, 2000), googleSub: args.googleSub as string, lastSignInAt: tx.now };
+  const update = { email: email(args.email), name: clip(args.name, 200), image: clip(args.image, 2000), googleSub: args.googleSub, lastSignInAt: tx.now };
   await tx.patch("accountPeople", person._id, update);
   const signedIn = { ...person, ...update };
   return { ok: true as const, person: { ...view(signedIn), epoch: signedIn.epoch } };
@@ -444,7 +430,7 @@ async function request(tx: Tx, args: { email: string; name: string | null; image
   await tx.insert("accountRequests", { ...update, emailKey: key, firstAt: now, tries: 1 });
 }
 
-const me = queryPort({ personId: "string", app: "string?" }, async (tx, args) => {
+const me = queryPort({ personId: v.string(), app: optionalString }, async (tx, args) => {
   const person = await personOf(tx, args.personId);
   if (!person) return null;
   const perms = args.app ? await appPerms(tx, person, args.app) : null;
@@ -453,7 +439,7 @@ const me = queryPort({ personId: "string", app: "string?" }, async (tx, args) =>
 
 // ---------------------------------------------------------------- desktop apps
 
-const issueCode = mutationPort({ personId: "string", proof: "string?", app: "string", codeHash: "string", redirectUri: "string", challenge: "string" }, async (tx, args) => {
+const issueCode = mutationPort({ ...PERSON, app: v.string(), codeHash: v.string(), redirectUri: v.string(), challenge: v.string() }, async (tx, args) => {
   await vouched(tx.ctx, "person", args.personId, args.proof);
   const person = await personOf(tx, args.personId);
   if (!person) return { ok: false as const, reason: "not_listed" as const };
@@ -464,7 +450,7 @@ const issueCode = mutationPort({ personId: "string", proof: "string?", app: "str
 });
 
 const exchangeCode = mutationPort(
-  { codeHash: "string", app: "string", redirectUri: "string", challenge: "string", sessionKey: "string", secretHash: "string", label: "string|null", machine: "string?" },
+  { codeHash: v.string(), app: v.string(), redirectUri: v.string(), challenge: v.string(), sessionKey: v.string(), secretHash: v.string(), label: nullableString, machine: optionalString },
   async (tx, args) => {
     if (args.machine !== undefined && !MACHINE_ID.test(args.machine)) return invalidGrant("machine");
     const code = await tx.first("accountCodes", { index: ["hash"], eq: { hash: args.codeHash } });
@@ -479,12 +465,12 @@ const exchangeCode = mutationPort(
     const given = await grant(tx, person, args.app);
     if (!given.perms.includes("use")) return invalidGrant("no_access");
     if (await kickedMachine(tx, args.app, args.machine)) return invalidGrant("kicked");
-    const sessionId = await startSession(tx, person, args as Parameters<typeof startSession>[2]);
+    const sessionId = await startSession(tx, person, args);
     return { ok: true as const, sessionId, ...given };
   },
 );
 
-const refresh = mutationPort({ app: "string", sessionKey: "string", secretHash: "string", nextSecretHash: "string" }, async (tx, args) => {
+const refresh = mutationPort({ app: v.string(), sessionKey: v.string(), secretHash: v.string(), nextSecretHash: v.string() }, async (tx, args) => {
   const session = (await tx.first("accountSessions", { index: ["key"], eq: { key: args.sessionKey } })) as Session | null;
   if (!session) return invalidGrant("unknown_token");
   if (session.app !== args.app) return invalidGrant("mismatch");
@@ -523,7 +509,7 @@ const refresh = mutationPort({ app: "string", sessionKey: "string", secretHash: 
   return { ok: true as const, sessionId: session._id, replayed, ...given };
 });
 
-const revoke = mutationPort({ sessionKey: "string", secretHash: "string" }, async (tx, args) => {
+const revoke = mutationPort({ sessionKey: v.string(), secretHash: v.string() }, async (tx, args) => {
   const session = (await tx.first("accountSessions", { index: ["key"], eq: { key: args.sessionKey } })) as Session | null;
   const now = tx.now;
   const known = session && (session.secretHash === args.secretHash || (session.previousHash === args.secretHash && session.rotatedAt !== null && now - session.rotatedAt <= GRACE_MS));
@@ -549,7 +535,7 @@ async function appViews(tx: Reader) {
 
 const apps = queryPort({}, (tx) => appViews(tx));
 
-const saveManifest = mutationPort({ app: "string", manifest: "any", source: "string" }, async (tx, args) => {
+const saveManifest = mutationPort({ app: v.string(), manifest: v.any(), source: v.string() }, async (tx, args) => {
   const manifest = args.manifest as Manifest;
   if (manifest?.app !== args.app || typeof manifest.name !== "string" || !Array.isArray(manifest.capabilities)) throw fail("invalid", "That isn't this app's manifest.");
   const now = tx.now;
@@ -558,22 +544,22 @@ const saveManifest = mutationPort({ app: "string", manifest: "any", source: "str
   const after = new Set(manifest.capabilities.map((c) => c.id));
   const added = [...after].filter((id) => !before.has(id)).sort();
   const removed = [...before].filter((id) => !after.has(id)).sort();
-  const fields = { name: manifest.name.slice(0, 60), manifest, source: (args.source as string).slice(0, 500), fetchedAt: now, triedAt: now, lastError: null };
+  const fields = { name: manifest.name.slice(0, 60), manifest, source: args.source.slice(0, 500), fetchedAt: now, triedAt: now, lastError: null };
   if (row) await tx.patch("accountApps", row._id, fields);
   else await tx.insert("accountApps", { app: args.app, ...fields, migratedAt: null });
   if (!row || added.length || removed.length) await audit(tx, null, row ? "apps.changed" : "apps.added", null, { app: args.app, added, removed });
   return { changed: !row || added.length > 0 || removed.length > 0 };
 });
 
-const manifestFailed = mutationPort({ app: "string", error: "string" }, async (tx, args) => {
+const manifestFailed = mutationPort({ app: v.string(), error: v.string() }, async (tx, args) => {
   const row = await appRow(tx, args.app);
   if (!row) return { kept: false };
-  await tx.patch("accountApps", row._id, { triedAt: tx.now, lastError: (args.error as string).slice(0, 300) });
+  await tx.patch("accountApps", row._id, { triedAt: tx.now, lastError: args.error.slice(0, 300) });
   return { kept: true };
 });
 
 const setAccess = mutationPort(
-  { actor: "string", proof: "string?", personId: "string", app: "string", use: "boolean", capabilities: "string[]", channels: "string[]?" },
+  { ...ACTOR, personId: v.string(), app: v.string(), use: v.boolean(), capabilities: strings, channels: v.optional(strings) },
   async (tx, args) => {
     const actor = await adminOf(tx, args.actor, args.proof);
     const person = await personOf(tx, args.personId);
@@ -584,9 +570,9 @@ const setAccess = mutationPort(
     const isChannel = (feature: string) => args.app === CHANNEL_APP && channelGrant(feature) !== null;
     const dotted = person.perms.filter((perm) => perm.startsWith(prefix) && perm.includes(".", prefix.length)).map((perm) => perm.slice(prefix.length));
     const had = new Set(dotted.filter((feature) => !isChannel(feature)));
-    const chosen = [...new Set(args.capabilities as string[])];
+    const chosen = [...new Set(args.capabilities)];
     for (const id of chosen) if (isChannel(id) || (!offers.has(id) && !had.has(id))) throw fail("invalid", `${args.app} doesn't offer ${id}.`);
-    const asked = args.channels as string[] | undefined;
+    const asked = args.channels;
     if (asked?.length && args.app !== CHANNEL_APP) throw fail("invalid", `${args.app} has no channels.`);
     for (const id of asked ?? []) if (!channelGrant(id)) throw fail("invalid", `${id} isn't one of Edit's channels.`);
     const using = args.use || chosen.length > 0;
@@ -597,7 +583,7 @@ const setAccess = mutationPort(
   },
 );
 
-const migrateToV2 = mutationPort({ app: "string" }, async (tx, args) => {
+const migrateToV2 = mutationPort({ app: v.string() }, async (tx, args) => {
   const row = await appRow(tx, args.app);
   if (!row) throw fail("invalid", `${args.app} hasn't published what it offers.`);
   if (row.migratedAt) return { people: 0, already: true };
@@ -628,7 +614,7 @@ const waiting = (tx: Reader, device: Device | null): device is Device => device 
 
 const deviceByCode = async (tx: Reader, userCode: string) => (await tx.first("accountDevices", { index: ["userCode"], eq: { userCode: userCodeKey(userCode) } })) as Device | null;
 
-const startDevice = mutationPort({ app: "string", deviceHash: "string", userCode: "string", label: "string|null" }, async (tx, args) => {
+const startDevice = mutationPort({ app: v.string(), deviceHash: v.string(), userCode: v.string(), label: nullableString }, async (tx, args) => {
   const userCode = userCodeKey(args.userCode);
   if (userCode.length !== 8) throw fail("invalid", "A user code is 8 letters.");
   if (!(await catalogOf(tx, args.app)).length && !(await appRow(tx, args.app))) throw fail("invalid", `Unknown app ${args.app}.`);
@@ -660,14 +646,14 @@ async function typedDevice(tx: Tx, personId: string, userCode: string): Promise<
   return { ok: false, reason: "unknown_code" };
 }
 
-const checkDevice = mutationPort({ personId: "string", proof: "string?", userCode: "string" }, async (tx, args) => {
+const checkDevice = mutationPort({ ...PERSON, userCode: v.string() }, async (tx, args) => {
   await vouched(tx.ctx, "person", args.personId, args.proof);
   const typed = await typedDevice(tx, args.personId, args.userCode);
   if (!typed.ok) return typed;
   return { ok: true as const, app: typed.device.app, label: typed.device.label, createdAt: typed.device.createdAt, expiresAt: typed.device.expiresAt };
 });
 
-const answerDevice = mutationPort({ personId: "string", proof: "string?", userCode: "string", allow: "boolean" }, async (tx, args) => {
+const answerDevice = mutationPort({ ...PERSON, userCode: v.string(), allow: v.boolean() }, async (tx, args) => {
   await vouched(tx.ctx, "person", args.personId, args.proof);
   const typed = await typedDevice(tx, args.personId, args.userCode);
   if (!typed.ok) return typed;
@@ -681,7 +667,7 @@ const answerDevice = mutationPort({ personId: "string", proof: "string?", userCo
   return { ok: true as const, status: "approved" as const };
 });
 
-const pollDevice = mutationPort({ app: "string", deviceHash: "string", sessionKey: "string", secretHash: "string", label: "string|null", machine: "string?" }, async (tx, args) => {
+const pollDevice = mutationPort({ app: v.string(), deviceHash: v.string(), sessionKey: v.string(), secretHash: v.string(), label: nullableString, machine: optionalString }, async (tx, args) => {
   const device = (await tx.first("accountDevices", { index: ["deviceHash"], eq: { deviceHash: args.deviceHash } })) as Device | null;
   const refuse = (error: string, extra: Record<string, number> = {}) => ({ ok: false as const, error, ...extra });
   if (!device || device.app !== args.app) return refuse("invalid_grant");
@@ -707,13 +693,11 @@ const pollDevice = mutationPort({ app: "string", deviceHash: "string", sessionKe
   const given = await grant(tx, person, args.app);
   if (!given.perms.includes("use")) return refuse("access_denied");
   if (await kickedMachine(tx, args.app, args.machine)) return { ...refuse("access_denied"), reason: "kicked" as const };
-  const sessionId = await startSession(tx, person, args as Parameters<typeof startSession>[2]);
+  const sessionId = await startSession(tx, person, args);
   return { ok: true as const, sessionId, ...given };
 });
 
 // ---------------------------------------------------------------- the admin pages
-
-const ACTOR: Spec = { actor: "string", proof: "string?" };
 
 const overview = queryPort(ACTOR, async (tx, args) => {
   await adminOf(tx, args.actor, args.proof);
@@ -742,7 +726,7 @@ const overview = queryPort(ACTOR, async (tx, args) => {
   };
 });
 
-const dismissRequest = mutationPort({ ...ACTOR, requestId: "string" }, async (tx, args) => {
+const dismissRequest = mutationPort({ ...ACTOR, requestId: v.string() }, async (tx, args) => {
   const actor = await adminOf(tx, args.actor, args.proof);
   const id = await normalizeId(tx.ctx, "accountRequests", args.requestId);
   const row = id ? await tx.get("accountRequests", id) : null;
@@ -786,7 +770,7 @@ const fixing = queryPort(ACTOR, async (tx, args) => {
  * and every app sign-in made on it ends, so whoever uses it signs in again. Not a kick: it may sign in again, and
  * shows again once an app there checks in.
  */
-const removeMachine = mutationPort({ ...ACTOR, machine: "string" }, async (tx, args) => {
+const removeMachine = mutationPort({ ...ACTOR, machine: v.string() }, async (tx, args) => {
   const actor = await adminOf(tx, args.actor, args.proof);
   const rows = (await tx.read("accountMachines", { index: ["machine", "app"], eq: { machine: args.machine }, limit: LIST_LIMIT })) as MachineRow[];
   const sessions = (await tx.read("accountSessions", { index: ["machine"], eq: { machine: args.machine }, limit: LIST_LIMIT })) as Session[];
@@ -797,7 +781,7 @@ const removeMachine = mutationPort({ ...ACTOR, machine: "string" }, async (tx, a
   return { name, ended: sessions.length };
 });
 
-const setFixer = mutationPort({ ...ACTOR, machine: "string|null" }, async (tx, args) => {
+const setFixer = mutationPort({ ...ACTOR, machine: nullableString }, async (tx, args) => {
   const actor = await adminOf(tx, args.actor, args.proof);
   const before = (await tx.first("accountFixer")) as (Doc & { machine: string; name: string }) | null;
   if ((before?.machine ?? null) === args.machine) return { machine: args.machine, name: before?.name ?? null };
@@ -815,7 +799,7 @@ const setFixer = mutationPort({ ...ACTOR, machine: "string|null" }, async (tx, a
 
 const auditView = (row: Doc) => ({ id: row._id, at: row.at, byEmail: row.byEmail, action: row.action, personId: row.personId, email: row.email, detail: row.detail });
 
-const person = queryPort({ ...ACTOR, personId: "string" }, async (tx, args) => {
+const person = queryPort({ ...ACTOR, personId: v.string() }, async (tx, args) => {
   await adminOf(tx, args.actor, args.proof);
   const found = await personOf(tx, args.personId);
   if (!found) return null;
@@ -840,7 +824,7 @@ function cursorPlace(cursor: unknown): [number, number, string] | null {
   }
 }
 
-const auditLog = queryPort({ ...ACTOR, cursor: "string|null?", limit: "number?" }, async (tx, args) => {
+const auditLog = queryPort({ ...ACTOR, cursor: v.optional(nullableString), limit: v.optional(v.number()) }, async (tx, args) => {
   await adminOf(tx, args.actor, args.proof);
   const numItems = Math.min(Math.max(1, Math.floor(args.limit ?? 100)), 200);
   const place = cursorPlace(args.cursor);
@@ -857,7 +841,7 @@ const auditLog = queryPort({ ...ACTOR, cursor: "string|null?", limit: "number?" 
   return { page: page.map(auditView), continueCursor: isDone ? null : `${CURSOR}${JSON.stringify([last!.at, last!._creationTime, last!._id])}` };
 });
 
-const addPerson = mutationPort({ ...ACTOR, email: "string", perms: "string[]?" }, async (tx, args) => {
+const addPerson = mutationPort({ ...ACTOR, email: v.string(), perms: v.optional(strings) }, async (tx, args) => {
   const actor = await adminOf(tx, args.actor, args.proof);
   const address = email(args.email);
   if (await byEmail(tx, address)) throw fail("conflict", "That person is already on the list.");
@@ -876,12 +860,12 @@ const addPerson = mutationPort({ ...ACTOR, email: "string", perms: "string[]?" }
 const devicesOf = async (tx: Reader, personId: string) =>
   (await sessionsOf(tx, personId, CHANNEL_APP)).filter((session) => !isBot(session)).map((session) => ({ key: session.key, label: session.label, machine: session.machine ?? null, lastUsedAt: session.lastUsedAt }));
 
-const editDevices = queryPort({ ...ACTOR, personId: "string" }, async (tx, args) => {
+const editDevices = queryPort({ ...ACTOR, personId: v.string() }, async (tx, args) => {
   await adminOf(tx, args.actor, args.proof);
   return devicesOf(tx, args.personId);
 });
 
-const removePerson = mutationPort({ ...ACTOR, personId: "string" }, async (tx, args) => {
+const removePerson = mutationPort({ ...ACTOR, personId: v.string() }, async (tx, args) => {
   const actor = await adminOf(tx, args.actor, args.proof);
   const found = await personOf(tx, args.personId);
   if (!found) throw fail("missing", "That person isn't on the list.");
@@ -893,17 +877,17 @@ const removePerson = mutationPort({ ...ACTOR, personId: "string" }, async (tx, a
   return { ended, devices };
 });
 
-const setPermissions = mutationPort({ ...ACTOR, personId: "string", app: "string", features: "string[]" }, async (tx, args) => {
+const setPermissions = mutationPort({ ...ACTOR, personId: v.string(), app: v.string(), features: strings }, async (tx, args) => {
   const actor = await adminOf(tx, args.actor, args.proof);
   const found = await personOf(tx, args.personId);
   if (!found) throw fail("missing", "That person isn't on the list.");
   if (!(await catalogOf(tx, args.app)).length) throw fail("invalid", `Unknown app ${args.app}.`);
-  const chosen = await known(tx, (args.features as string[]).map((feature) => `${args.app}:${feature}`));
+  const chosen = await known(tx, args.features.map((feature) => `${args.app}:${feature}`));
   const others = found.perms.filter((perm) => !perm.startsWith(`${args.app}:`));
   return setPerms(tx, actor, found, [...others, ...chosen]);
 });
 
-const setAdmin = mutationPort({ ...ACTOR, personId: "string", admin: "boolean" }, async (tx, args) => {
+const setAdmin = mutationPort({ ...ACTOR, personId: v.string(), admin: v.boolean() }, async (tx, args) => {
   const actor = await adminOf(tx, args.actor, args.proof);
   const found = await personOf(tx, args.personId);
   if (!found) throw fail("missing", "That person isn't on the list.");
@@ -911,7 +895,7 @@ const setAdmin = mutationPort({ ...ACTOR, personId: "string", admin: "boolean" }
   return setPerms(tx, actor, found, args.admin ? [...others, ADMIN] : others);
 });
 
-const signOutEverywhere = mutationPort({ ...ACTOR, personId: "string" }, async (tx, args) => {
+const signOutEverywhere = mutationPort({ ...ACTOR, personId: v.string() }, async (tx, args) => {
   const actor = await adminOf(tx, args.actor, args.proof);
   const found = await personOf(tx, args.personId);
   if (!found) throw fail("missing", "That person isn't on the list.");
@@ -921,7 +905,7 @@ const signOutEverywhere = mutationPort({ ...ACTOR, personId: "string" }, async (
   return { ended };
 });
 
-const endSession = mutationPort({ ...ACTOR, sessionId: "string" }, async (tx, args) => {
+const endSession = mutationPort({ ...ACTOR, sessionId: v.string() }, async (tx, args) => {
   const actor = await adminOf(tx, args.actor, args.proof);
   const id = await normalizeId(tx.ctx, "accountSessions", args.sessionId);
   const session = id ? ((await tx.get("accountSessions", id)) as Session | null) : null;
@@ -939,7 +923,7 @@ const endSession = mutationPort({ ...ACTOR, sessionId: "string" }, async (tx, ar
 const isBot = (session: Session) => session.key.startsWith("bot-");
 
 /** The bots a person has connected, the last used first: their own to see and disconnect. */
-const bots = queryPort({ personId: "string", proof: "string?" }, async (tx, args) => {
+const bots = queryPort(PERSON, async (tx, args) => {
   await vouched(tx.ctx, "person", args.personId, args.proof);
   const now = tx.now;
   return (await sessionsOf(tx, args.personId, "edit"))
@@ -949,13 +933,13 @@ const bots = queryPort({ personId: "string", proof: "string?" }, async (tx, args
 });
 
 /** Whether a bot is still connected, by its session's key (its token carries it; the secret half never leaves accounts). */
-const botConnected = queryPort({ sessionKey: "string" }, async (tx, args) => {
+const botConnected = queryPort({ sessionKey: v.string() }, async (tx, args) => {
   const session = (await tx.first("accountSessions", { index: ["key"], eq: { key: args.sessionKey } })) as Session | null;
   return session !== null && isBot(session) && session.expiresAt > tx.now;
 });
 
 /** Disconnects one of the person's own bots; anything else of theirs, or anyone else's, is left alone. */
-const endBot = mutationPort({ personId: "string", proof: "string?", sessionId: "string" }, async (tx, args) => {
+const endBot = mutationPort({ ...PERSON, sessionId: v.string() }, async (tx, args) => {
   await vouched(tx.ctx, "person", args.personId, args.proof);
   const id = await normalizeId(tx.ctx, "accountSessions", args.sessionId);
   const session = id ? ((await tx.get("accountSessions", id)) as Session | null) : null;
@@ -966,11 +950,11 @@ const endBot = mutationPort({ personId: "string", proof: "string?", sessionId: "
   return { ended: 1 };
 });
 
-const addPermission = mutationPort({ ...ACTOR, app: "string", feature: "string", label: "string" }, async (tx, args) => {
+const addPermission = mutationPort({ ...ACTOR, app: v.string(), feature: v.string(), label: v.string() }, async (tx, args) => {
   const actor = await adminOf(tx, args.actor, args.proof);
   const name = /^[a-z][a-z0-9-]{0,31}$/;
   if (!name.test(args.app) || !name.test(args.feature)) throw fail("invalid", "App and feature are lowercase letters, digits and dashes.");
-  const label = (args.label as string).trim();
+  const label = args.label.trim();
   if (!label || label.length > 120) throw fail("invalid", "A label is 1 to 120 characters.");
   const existing = await tx.first("accountPermissions", { index: ["app", "feature"], eq: { app: args.app, feature: args.feature } });
   if (existing) throw fail("conflict", "That permission already exists.");
@@ -979,7 +963,7 @@ const addPermission = mutationPort({ ...ACTOR, app: "string", feature: "string",
   return { perm: `${args.app}:${args.feature}` };
 });
 
-const seed = mutationPort({ admins: "string[]" }, async (tx, args) => {
+const seed = mutationPort({ admins: strings }, async (tx, args) => {
   if ((await admins(tx)).length) throw fail("conflict", "There are admins already: an admin adds more from the admin pages.");
   if (!args.admins.length) throw fail("invalid", "Name at least one admin.");
   const now = tx.now;
@@ -993,7 +977,7 @@ const seed = mutationPort({ admins: "string[]" }, async (tx, args) => {
   const everything = (await catalogOf(tx)).map((row) => `${row.app}:${row.feature}`);
   let peopleAdded = 0;
   let peopleUpdated = 0;
-  for (const given of args.admins as string[]) {
+  for (const given of args.admins) {
     const address = email(given);
     const found = await byEmail(tx, address);
     if (!found) {

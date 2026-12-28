@@ -57,6 +57,17 @@ afterEach(async () => {
 });
 
 describe("accounts through the relay", () => {
+  it("validates account requests before any query or write, preserving the first error", async () => {
+    const run = async (name: string, args: Record<string, unknown>) => PORTS.get(`accounts:${name}`)!.run(ctx, args);
+    await expect(run("refresh", { token: false, extra: 0 })).rejects.toThrow("Object contains extra field \`extra\`");
+    await expect(run("refresh", { token: false })).rejects.toThrow("Value does not match validator. Path: .token");
+    await expect(run("refresh", {})).rejects.toThrow("missing the required field \`app\`");
+    await expect(run("seed", { admins: ["ok", 1] })).rejects.toThrow("Value does not match validator. Path: .admins");
+    for (const key of ["constructor", "toString", "__proto__"]) {
+      await expect(run("apps", { [key]: 1 })).rejects.toThrow("Object contains extra field");
+    }
+  });
+
   it("can't be called: every accounts function is the accounts Worker's alone", () => {
     expect(ACCOUNTS_FUNCTIONS).toHaveLength(35);
     for (const name of ACCOUNTS_FUNCTIONS) for (const kind of ["query", "mutation", "action"]) expect(callable(name, kind)).toBe(false);

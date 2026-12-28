@@ -384,16 +384,16 @@ export const changedSince = (tables: string[]) => `SELECT 1 FROM "_changes" NOT 
 // retries the same checked arguments in a fresh transaction after a conflict.
 type Handler<S extends Shape> = (tx: Tx, args: Parsed<S>) => Promise<unknown>;
 
-export function queryPort<S extends Shape>(shape: S, run: Handler<S>): Port {
-  return { kind: "query", run: (ctx, raw) => query(ctx, (tx) => run(tx, parse(shape, raw))) };
+export function transactionPorts(readArgs: typeof parse) {
+  const port = (kind: "query" | "mutation", execute: typeof query) =>
+    <S extends Shape>(shape: S, run: Handler<S>): Port => ({
+      kind,
+      async run(ctx, raw) {
+        const args = readArgs(shape, raw);
+        return execute(ctx, (tx) => run(tx, args));
+      },
+    });
+  return { queryPort: port("query", query), mutationPort: port("mutation", mutation) };
 }
 
-export function mutationPort<S extends Shape>(shape: S, run: Handler<S>): Port {
-  return {
-    kind: "mutation",
-    run(ctx, raw) {
-      const args = parse(shape, raw);
-      return mutation(ctx, (tx) => run(tx, args));
-    },
-  };
-}
+export const { queryPort, mutationPort } = transactionPorts(parse);

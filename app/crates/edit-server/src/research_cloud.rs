@@ -6,17 +6,21 @@
 //! sent 3 minutes after the start and every 10 minutes after; a project left 14 days has its images (in the cloud)
 //! removed here.
 
-use crate::fields::{Fields as _, WriteFields as _};
+use crate::fields::{Fields as _, ObjectField as _};
+use crate::keyed_locks::KeyedLocks;
+pub use crate::research::dir;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
-use crate::files::write_atomic;
+use crate::files;
 use crate::{diag, App, ResultMessage};
 
-const LISTS: [&str; 3] = ["index.json", "articles.json", "names.json"];
+pub(crate) const LISTS: [&str; 3] = ["index.json", "articles.json", "names.json"];
 const FIRST: Duration = Duration::from_secs(3 * 60);
 const EVERY: Duration = Duration::from_secs(10 * 60);
 const KEEP_DAYS: u64 = 14;
@@ -41,47 +45,72 @@ pub fn is_image(name: &str) -> bool {
         && matches!(kind, "jpg" | "png" | "webp")
 }
 
-pub fn dir(home: &Path, project: &str) -> PathBuf {
-    home.join("research").join(project)
+// One owner updates the cloud receipt at a time. Edits to the lists themselves
+// stay available during the network round trip.
+static SYNC: LazyLock<KeyedLocks<PathBuf>> = LazyLock::new(Default::default);
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+#[serde(default)]
+struct Sent {
+    lists: Map<String, Value>,
+    images: BTreeSet<String>,
+}
+impl Sent {
+    fn read(folder: &Path) -> Self {
+        files::optional_json(folder.join("cloud.json")).unwrap_or_default()
+    }
+    fn save(&self, folder: &Path) -> Result<(), String> {
+        files::write_compact_json(&folder.join("cloud.json"), self).or_message()
+    }
 }
 
-fn sent_file(home: &Path, project: &str) -> PathBuf {
-    dir(home, project).join("cloud.json")
+fn stamp(path: &Path) -> std::io::Result<f64> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("expected a research file"));
+    }
+    Ok(meta
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(std::io::Error::other)?
+        .as_secs_f64()
+        * 1000.0)
 }
 
-fn sent_of(home: &Path, project: &str) -> (Map<String, Value>, Vec<String>) {
-    let value: Value = crate::files::optional_json(sent_file(home, project)).unwrap_or(Value::Null);
-    let lists = value.object("lists").cloned().unwrap_or_default();
-    let images = value.strings("images");
-    (lists, images)
+/// Offboarding may remove this research only while all local lists still
+/// match the exact timestamps that sync recorded.
+pub(crate) fn synced_images(folder: &Path) -> Option<BTreeSet<String>> {
+    let sent = Sent::read(folder);
+    LISTS
+        .iter()
+        .all(|name| match stamp(&folder.join(name)) {
+            Ok(at) => sent.lists.number(name) == Some(at),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        })
+        .then_some(sent.images)
 }
 
-fn mtime_ms(path: &Path) -> Option<f64> {
-    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
-    let since = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
-    Some(since.as_secs_f64() * 1000.0)
-}
-
-/// Sends what's new in `project`'s research: lists changed since they went, images not there yet. How many went.
+/// Send the pictures before publishing the lists that refer to them.
 pub async fn push(app: &Arc<App>, project: &str) -> Result<usize, String> {
-    let home = app.store.home().to_path_buf();
-    let folder = dir(&home, project);
+    let folder = dir(app.store.home(), project);
     if !app.cloud.enabled() || !folder.is_dir() {
         return Ok(0);
     }
-    let (mut lists, sent_images) = sent_of(&home, project);
-    let mut images: Vec<String> = sent_images;
-    let mut count = 0;
-    let mut names: Vec<String> = std::fs::read_dir(&folder)
-        .or_message()?
-        .flatten()
-        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
-        .collect();
-    names.sort();
+    let _guard = SYNC.lock(&folder).await;
+    let root = folder.clone();
+    let (mut sent, names) = crate::tool_work(move || {
+        let sent = Sent::read(&root);
+        let names = std::fs::read_dir(root)
+            .or_message()?
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| is_image(name) && !sent.images.contains(name))
+            .collect::<BTreeSet<_>>();
+        Ok((sent, names))
+    })
+    .await?;
+    let mut count = names.len();
     for name in names {
-        if !is_image(&name) || images.contains(&name) {
-            continue;
-        }
         let key = image_key(&name);
         if !app.cloud.has(&key).await.or_message()? {
             app.cloud
@@ -89,81 +118,89 @@ pub async fn push(app: &Arc<App>, project: &str) -> Result<usize, String> {
                 .await
                 .or_message()?;
         }
-        images.push(name);
-        count += 1;
+        sent.images.insert(name);
     }
     for name in LISTS {
         let path = folder.join(name);
-        let Some(mtime) = mtime_ms(&path) else {
+        let Ok(at) = stamp(&path) else {
             continue;
         };
-        if lists.number(name) == Some(mtime) {
+        if sent.lists.number(name) == Some(at) {
             continue;
         }
         app.cloud
             .upload_file(&path, &list_key(project, name), None, None)
             .await
             .or_message()?;
-        lists.insert(name.to_owned(), json!(mtime));
+        sent.lists.insert(name.to_owned(), json!(at));
         count += 1;
     }
     if count > 0 {
-        let text = json!({ "lists": lists, "images": images }).to_string();
-        write_atomic(&sent_file(&home, project), text.as_bytes()).or_message()?;
+        crate::tool_work(move || sent.save(&folder)).await?;
     }
     Ok(count)
 }
 
-/// Takes `project`'s research lists from the cloud when this Mac has none (another Mac did the research).
-pub async fn pull(app: &Arc<App>, project: &str) -> Result<(), String> {
-    let home = app.store.home().to_path_buf();
-    let folder = dir(&home, project);
-    if !app.cloud.enabled()
-        || folder.join("index.json").is_file()
-        || folder.join("articles.json").is_file()
-    {
-        return Ok(());
-    }
-    let mut took = false;
-    for name in LISTS {
-        let key = list_key(project, name);
-        if !app.cloud.has(&key).await.or_message()? {
+/// Publish only missing files. A local search or review may have finished
+/// while the cloud was answering. Never mark that local work as uploaded.
+fn install(folder: &Path, documents: Vec<(&str, String)>) -> Result<bool, String> {
+    let mut sent = Sent::read(folder);
+    let mut added = false;
+    for (name, text) in documents {
+        let path = folder.join(name);
+        let lock = files::state_lock(&path);
+        let _guard = lock.lock();
+        if path.try_exists().or_message()? {
             continue;
         }
-        std::fs::create_dir_all(&folder).or_message()?;
-        app.cloud
-            .download(&key, &folder.join(name), None)
-            .await
-            .or_message()?;
-        took = true;
-    }
-    if !took {
-        return Ok(());
-    }
-    let index = folder.join("index.json");
-    if let Ok(text) = std::fs::read_to_string(&index) {
-        if let Ok(Value::Array(mut items)) = serde_json::from_str::<Value>(&text) {
-            for item in &mut items {
-                let base = item
+        if name == "index.json" {
+            let mut rows: Vec<Value> = serde_json::from_str(&text).or_message()?;
+            for row in &mut rows {
+                if let Some(file) = row
                     .string("file")
                     .and_then(|file| Path::new(file).file_name())
-                    .and_then(|name| name.to_str())
-                    .map(str::to_owned);
-                if let (Some(base), Some(map)) = (base, item.as_object_mut()) {
-                    map.put("file", json!(folder.join(base).to_string_lossy()));
+                {
+                    row.put_if_object("file", json!(folder.join(file).to_string_lossy()));
                 }
             }
-            let text = serde_json::to_string_pretty(&items).unwrap_or_default();
-            write_atomic(&index, text.as_bytes()).or_message()?;
+            files::write_json(&path, &rows).or_message()?;
+        } else {
+            files::ensure_parent(&path).or_message()?;
+            files::write_atomic(&path, text.as_bytes()).or_message()?;
+        }
+        sent.lists
+            .insert(name.to_owned(), json!(stamp(&path).or_message()?));
+        added = true;
+    }
+    if added {
+        sent.save(folder)?;
+    }
+    Ok(added)
+}
+
+pub async fn pull(app: &Arc<App>, project: &str) -> Result<(), String> {
+    if !app.cloud.enabled() {
+        return Ok(());
+    }
+    let folder = dir(app.store.home(), project);
+    let _guard = SYNC.lock(&folder).await;
+    if folder.join("index.json").is_file() || folder.join("articles.json").is_file() {
+        return Ok(());
+    }
+    let cache = app.store.cache_dir().join("research");
+    let mut documents = Vec::new();
+    for name in LISTS {
+        if let Some(text) = app
+            .cloud
+            .download_text(&list_key(project, name), &cache)
+            .await?
+        {
+            documents.push((name, text));
         }
     }
-    let lists: Map<String, Value> = LISTS
-        .iter()
-        .filter_map(|name| Some(((*name).to_owned(), json!(mtime_ms(&folder.join(name))?))))
-        .collect();
-    let text = json!({ "lists": lists, "images": [] }).to_string();
-    write_atomic(&sent_file(&home, project), text.as_bytes()).or_message()?;
-    diag::info!("research", "{project}: its research came from the cloud");
+    if !documents.is_empty() && crate::tool_work(move || install(&folder, documents)).await? {
+        diag::info!("research", "{project}: its research came from the cloud");
+    }
     Ok(())
 }
 
@@ -190,7 +227,11 @@ pub fn free(home: &Path, project: &str, modified_ms: u64, now: u64) -> u64 {
     }
     let folder = dir(home, project);
     let mut freed = 0;
-    for name in sent_of(home, project).1 {
+    for name in Sent::read(&folder)
+        .images
+        .into_iter()
+        .filter(|name| is_image(name))
+    {
         let path = folder.join(&name);
         if let Ok(meta) = std::fs::metadata(&path) {
             if std::fs::remove_file(&path).is_ok() {
@@ -242,6 +283,29 @@ pub fn start(app: &Arc<App>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cloud_image_is_localized_before_publication_and_only_tracked_pictures_expire() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = dir(home.path(), "p");
+        let id = "0123456789abcdef.jpg";
+        let old = json!([{"file":format!("/previous-machine/{id}"),"unknown":5}]);
+        assert!(install(&folder, vec![("index.json", old.to_string())]).unwrap());
+        let saved = files::read_json(&folder.join("index.json")).unwrap();
+        assert_eq!(saved[0]["file"], folder.join(id).to_string_lossy().as_ref());
+        assert_eq!(saved[0]["unknown"], 5);
+        assert!(synced_images(&folder).is_some());
+        assert!(!install(&folder, vec![("index.json", "[]".into())]).unwrap());
+        std::fs::write(folder.join(id), "photo").unwrap();
+        std::fs::write(folder.join("articles.json"), "[]").unwrap();
+        let mut sent = Sent::read(&folder);
+        sent.images
+            .extend([id.to_owned(), "articles.json".to_owned()]);
+        sent.save(&folder).unwrap();
+        assert!(synced_images(&folder).is_none());
+        assert_eq!(free(home.path(), "p", 0, u64::MAX), 5);
+        assert!(folder.join("articles.json").exists());
+    }
 
     #[test]
     fn found_images_are_named_by_their_hash() {

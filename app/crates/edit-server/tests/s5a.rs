@@ -3878,6 +3878,57 @@ async fn footage_is_pulled_here_held_and_let_go() {
 // ── Sidecars ──
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_research_download_cannot_replace_or_claim_a_local_review() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let edit = open(&home, &base, false);
+    let id = "local-review";
+    let index = format!("edit/research/projects/{id}/index.json");
+    let articles = format!("edit/research/projects/{id}/articles.json");
+    let (release, wait) = tokio::sync::oneshot::channel();
+    {
+        let mut remote = world.lock().unwrap();
+        remote.objects.insert(index.clone(), b"[]".to_vec());
+        remote.objects.insert(articles.clone(), b"[]".to_vec());
+        remote.pause_get = Some((index.clone(), wait));
+    }
+    let folder = research_cloud::dir(home.path(), id);
+    let local = br#"[{"id":"ours","status":"kept","extra":true}]"#;
+    let (result, ()) = tokio::join!(research_cloud::pull(&edit.app, id), async {
+        until("the research request leaves", || {
+            world.lock().unwrap().pause_get.is_none()
+        })
+        .await;
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("index.json"), local).unwrap();
+        release.send(()).unwrap();
+    });
+    result.unwrap();
+    assert_eq!(std::fs::read(folder.join("index.json")).unwrap(), local);
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(folder.join("cloud.json")).unwrap()).unwrap();
+    assert!(saved["lists"].get("index.json").is_none());
+    assert!(saved["lists"]["articles.json"].is_number());
+    for key in [&index, &articles] {
+        assert_eq!(
+            world
+                .lock()
+                .unwrap()
+                .calls
+                .iter()
+                .filter(|(name, body)| name == "mock:head"
+                    && body["key"].as_str() == Some(key.as_str()))
+                .count(),
+            1
+        );
+    }
+    assert_eq!(research_cloud::push(&edit.app, id).await.unwrap(), 1);
+    assert_eq!(world.lock().unwrap().objects[&index], local);
+    assert_eq!(research_cloud::push(&edit.app, id).await.unwrap(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_chat_and_research_follow_a_cloud_project_to_another_machine() {
     let _turn = SERIAL.lock().await;
     let (base, world) = mock().await;

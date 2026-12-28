@@ -1102,34 +1102,11 @@ impl Clearing {
             if !valid_id(&id) || self.kept.contains(&id) || self.linked(&at) || !is_dir(&at) {
                 continue;
             }
-            let sent = read(&at.join("cloud.json")).ok().flatten();
-            let lists = ["index.json", "articles.json", "names.json"];
-            let up = lists.iter().all(|name| {
-                let Ok(meta) = std::fs::symlink_metadata(at.join(name)) else {
-                    return true;
-                };
-                let when = meta
-                    .modified()
-                    .ok()
-                    .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|since| since.as_secs_f64() * 1000.0);
-                when.is_some()
-                    && when
-                        == sent
-                            .as_ref()
-                            .and_then(|sent| sent.get("lists")?.get(name)?.as_f64())
-            });
-            if !up {
+            let Some(pictures) = crate::research_cloud::synced_images(&at) else {
                 self.units.insert(format!("project:{id}"));
                 continue;
-            }
-            let pictures: HashSet<String> = sent
-                .as_ref()
-                .and_then(|sent| sent.get("images")?.as_array())
-                .into_iter()
-                .flatten()
-                .filter_map(|name| name.as_str().map(str::to_owned))
-                .collect();
+            };
+            let lists = crate::research_cloud::LISTS;
             let mut left = false;
             for name in names(&at) {
                 if name == "cloud.json" {

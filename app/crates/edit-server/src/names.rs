@@ -125,9 +125,10 @@ pub fn keep(app: &App, project: &Project, names: &[String]) -> Result<(), String
 }
 
 fn write(path: &Path, hash: &str, names: &[String]) -> Result<(), String> {
+    let lock = crate::files::state_lock(path);
+    let _held = lock.lock();
     crate::files::ensure_parent(path).or_message()?;
-    let text = json!({"hash": hash, "names": names}).to_string();
-    crate::files::write_atomic(path, text.as_bytes()).or_message()
+    crate::files::write_compact_json(path, &json!({"hash": hash, "names": names})).or_message()
 }
 
 /// The case's names (at most 100), asked of Claude when the sources changed since they were last listed. Nothing

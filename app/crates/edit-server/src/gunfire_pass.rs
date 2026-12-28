@@ -496,9 +496,7 @@ pub async fn lower_gunfire(call: ToolCall) -> Answer {
         pointed: start.is_some() && stop.is_some(),
         db: call.number("db").unwrap_or(DOWN),
     };
-    if asked.from >= asked.to {
-        return Err("the span is empty".into());
-    }
+    crate::reject_if(asked.from >= asked.to, "the span is empty")?;
     if !(-60.0..0.0).contains(&asked.db) {
         return Err("db is how much quieter: from -60 up to just under 0".into());
     }

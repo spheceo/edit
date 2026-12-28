@@ -1397,9 +1397,7 @@ async fn call(
                 (None, Some(note)) => note.trim().chars().take(400).collect(),
                 _ => String::new(),
             };
-            if replying && words.is_empty() {
-                return Err("text is your answer.".to_owned());
-            }
+            crate::reject_if(replying && words.is_empty(), "text is your answer.")?;
             let made = slot::<(i64, String)>();
             let (kept, wanted) = (Arc::clone(&made), args.get("comment").cloned());
             let answer = words.clone();

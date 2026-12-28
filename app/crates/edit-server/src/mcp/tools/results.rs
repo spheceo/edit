@@ -173,9 +173,7 @@ pub async fn find_leftover_text(call: ToolCall) -> Answer {
     #[allow(clippy::cast_precision_loss)]
     let whole = project.duration() as f64 / project.fps();
     let to = call.number("end").unwrap_or(whole).min(whole);
-    if to <= from {
-        return Err("end has to be after start, inside the edit".into());
-    }
+    crate::reject_if(to <= from, "end has to be after start, inside the edit")?;
     let wanted = call.owned_string("media_id");
     if let Some(wanted) = &wanted {
         if project.media(wanted).is_none() {

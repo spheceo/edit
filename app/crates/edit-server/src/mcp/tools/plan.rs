@@ -1076,9 +1076,7 @@ async fn apply(
     let before = current.project.clone();
     let mut project = (*current.project).clone();
     let spans = clip_spans(&project);
-    if operations.len() > 2000 {
-        return Err("give 1 to 2000 operations".into());
-    }
+    crate::reject_if(operations.len() > 2000, "give 1 to 2000 operations")?;
     for args in operations.iter_mut().filter_map(Value::as_object_mut) {
         if args.string("op") == Some("cover_cut_in") {
             super::cutin::trim_openings(&project, args).await?;

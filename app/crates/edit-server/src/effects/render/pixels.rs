@@ -301,9 +301,7 @@ fn encode(
         written += 1;
     }
     drop(writer);
-    if written < count {
-        return Err("cancelled".to_owned());
-    }
+    crate::reject_if(written < count, "cancelled")?;
     let status = encoder
         .wait_until(Instant::now() + crate::browser::webkit::QUIET)
         .map_err(failed)?

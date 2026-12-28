@@ -381,9 +381,7 @@ async fn dense_sheets(call: &ToolCall, found: &Live, every: f64) -> Answer {
             sheet::budget_for(frames.len(), true),
         );
         let (images, said) = draw_before(&call.app, found, frames.to_vec(), side, deadline).await?;
-        if images.is_empty() {
-            return Err("nothing was rendered".into());
-        }
+        crate::reject_if(images.is_empty(), "nothing was rendered")?;
         said_effects = said_effects.or(said);
         let first = chunk * DENSE_SHEET + 1;
         let times = times.to_vec();
@@ -456,9 +454,7 @@ pub async fn contact_sheet(call: ToolCall) -> Answer {
     });
     let frames: Vec<i64> = match given {
         Some(given) if !given.is_empty() => {
-            if given.len() > 24 {
-                return Err("times: at most 24 moments".into());
-            }
+            crate::reject_if(given.len() > 24, "times: at most 24 moments")?;
             given.iter().map(|time| floor(time * fps)).collect()
         }
         _ => {
@@ -507,9 +503,7 @@ pub async fn contact_sheet(call: ToolCall) -> Answer {
     let side =
         crate::effects::live::cell_side(settings.width, settings.height, frames.len(), budget);
     let (images, said) = draw_before(&call.app, &found, frames.clone(), side, deadline).await?;
-    if images.is_empty() {
-        return Err("nothing was rendered".into());
-    }
+    crate::reject_if(images.is_empty(), "nothing was rendered")?;
     #[allow(clippy::cast_precision_loss)]
     let times: Vec<f64> = frames.iter().map(|frame| *frame as f64 / fps).collect();
     let caption = caption_with(
@@ -584,9 +578,7 @@ impl Zoom {
         let y = n("y")?.min(media.height.saturating_sub(16));
         let w = n("width")?.min(media.width - x);
         let h = n("height")?.min(media.height - y);
-        if w < 16 || h < 16 {
-            return Err("zoom needs at least 16 by 16 pixels".into());
-        }
+        crate::reject_if(w < 16 || h < 16, "zoom needs at least 16 by 16 pixels")?;
         Ok(Some(Self { x, y, w, h }))
     }
     fn crop(self, image: RgbaImage) -> Result<RgbaImage, String> {

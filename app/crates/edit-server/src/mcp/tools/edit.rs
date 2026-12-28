@@ -469,9 +469,7 @@ pub async fn update_clips(call: ToolCall) -> Answer {
     }
     let color = call.string("color").map(str::to_lowercase);
     if let Some(color) = &color {
-        if edit_core::parse_hex(color).is_none() {
-            return Err("color is #rrggbb".into());
-        }
+        crate::reject_if(edit_core::parse_hex(color).is_none(), "color is #rrggbb")?;
         if call.arg("person").is_none() {
             return Err("color needs person: whose colour it is".into());
         }
@@ -897,9 +895,7 @@ fn keep_generated(call: &ToolCall, paths: Vec<String>) -> Result<Vec<String>, St
 /// Media no clip plays taken out of the project.
 pub async fn remove_media(call: ToolCall) -> Answer {
     let ids = strings(call.args.get("media_ids"), "")?;
-    if ids.is_empty() {
-        return Err("media_ids must list at least one media id".into());
-    }
+    crate::reject_if(ids.is_empty(), "media_ids must list at least one media id")?;
     let (_, removed) = save(&call, |project| {
         let missing: Vec<&String> = ids
             .iter()
@@ -1053,9 +1049,7 @@ pub async fn remove_time(call: ToolCall) -> Answer {
     let (Some(start), Some(end)) = (call.number("start"), call.number("end")) else {
         return Err("start and end (seconds) are required".into());
     };
-    if end <= start {
-        return Err("end must come after start".into());
-    }
+    crate::reject_if(end <= start, "end must come after start")?;
     let (_, (rippled, fps)) = save(&call, |project| {
         let fps = project.fps();
         let rippled = edit_core::remove_time(project, round(start * fps), round(end * fps));

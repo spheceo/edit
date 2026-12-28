@@ -2068,9 +2068,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
     } else {
         None
     };
-    if replace && latest.is_none() {
-        return Err("nothing shared yet to replace".to_owned());
-    }
+    crate::reject_if(replace && latest.is_none(), "nothing shared yet to replace")?;
     // The project can change while it renders. Every review asset describes the same snapshot.
     let edit = match kept_edit(app, project, &args) {
         Some(edit) => edit,

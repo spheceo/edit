@@ -547,9 +547,7 @@ pub(super) async fn read(
         return Err("Drive file changed during download. Try again.".into());
     }
     verify(path, remote.md5.as_deref(), remote.size).await?;
-    if stopped(stop) {
-        return Err("stopped".into());
-    }
+    crate::reject_if(stopped(stop), "stopped")?;
     Ok(())
 }
 

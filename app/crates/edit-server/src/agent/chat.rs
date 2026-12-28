@@ -455,6 +455,15 @@ struct Snapshot<'a> {
 }
 
 impl Chat {
+    /// A replaced or abandoned turn may still finish an await. It cannot start
+    /// a tool, change the session or resume on behalf of a newer turn.
+    pub(super) fn check_turn(&self, generation: u64) -> Result<(), String> {
+        crate::reject_if(
+            self.generation != generation || !self.running || self.halted || self.dropped,
+            "Stopped.",
+        )
+    }
+
     /// The file's text, saved `now`.
     pub fn snapshot(&self, now: u64) -> String {
         serde_json::to_string(&Snapshot {
@@ -844,6 +853,25 @@ pub fn object(map: Map<String, Value>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_reply_can_only_continue_the_same_live_turn() {
+        let mut chat = Chat {
+            running: true,
+            generation: 3,
+            ..Chat::default()
+        };
+        assert!(chat.check_turn(3).is_ok());
+        assert!(chat.check_turn(2).is_err());
+        chat.dropped = true;
+        assert!(chat.check_turn(3).is_err());
+        chat.dropped = false;
+        chat.halted = true;
+        assert!(chat.check_turn(3).is_err());
+        chat.halted = false;
+        chat.running = false;
+        assert!(chat.check_turn(3).is_err());
+    }
 
     fn said(kind: &str, text: &str) -> Entry {
         Entry::new(format!("{kind}-1"), kind, text)

@@ -45,9 +45,7 @@ pub fn frames(
     std::fs::create_dir_all(dir).map_err(|error| format!("its frames' folder: {error}"))?;
     let mut last: Option<Drawn> = None;
     for &index in indexes {
-        if stop() {
-            return Err("cancelled".to_owned());
-        }
+        crate::reject_if(stop(), "cancelled")?;
         let time = index as f64 / fps;
         let began = Instant::now();
         let said = super::sought(page, time, waits)?;

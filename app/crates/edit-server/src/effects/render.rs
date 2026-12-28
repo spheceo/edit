@@ -308,6 +308,10 @@ impl Running {
         self.cancelled() || app.agent.paused(&self.project)
     }
 
+    fn check_running(&self, app: &App) -> Result<(), String> {
+        crate::reject_if(self.interrupted(app), "cancelled")
+    }
+
     pub fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
@@ -1609,9 +1613,7 @@ fn in_browser(
         render.hold("");
         card
     };
-    if render.interrupted(app) {
-        return Err("cancelled".to_owned());
-    }
+    render.check_running(app)?;
     let page = browser::open_on(&app.effects.browsers, &opening, card)
         .map_err(|error| error.to_string())?;
     if webkit && page.webkit().is_none() {

@@ -703,9 +703,7 @@ impl Capture<'_> {
         let mut index = 0;
         let mut since = Instant::now();
         while index < pieces.count() {
-            if self.render.interrupted(self.app) {
-                return Err("cancelled".into());
-            }
+            self.render.check_running(self.app)?;
             if hand.line.see_through() {
                 return Ok(Came::SeeThrough);
             }
@@ -984,9 +982,7 @@ impl Hand<'_> {
         let began = Instant::now();
         let mut play = super::turns::PlayFirst::default();
         while play.waiting(of.app, of.render) {
-            if of.render.interrupted(of.app) {
-                return Err("cancelled".into());
-            }
+            of.render.check_running(of.app)?;
             if of.turn.should_yield(of.app) {
                 return Ok(true);
             }
@@ -1057,9 +1053,7 @@ impl Hand<'_> {
         }
         let indexes: Vec<_> = range.clone().collect();
         let encoded = self.piece(&indexes, &partial, stacked)?;
-        if of.render.interrupted(of.app) {
-            return Err("cancelled".into());
-        }
+        of.render.check_running(of.app)?;
         let (pieces, stacked, made) = match encoded {
             Encoded::Whole => (pieces.clone(), stacked, Made::Drawn),
             Encoded::SeeThrough(_) if stacked => {
@@ -1193,9 +1187,7 @@ impl Hand<'_> {
         let rest = (1..count).filter(|at| !ends.contains(at));
         let mut found = None;
         for at in ends.into_iter().chain(rest) {
-            if self.stopped() {
-                return Err("cancelled".into());
-            }
+            crate::reject_if(self.stopped(), "cancelled")?;
             let name = self.name_at(range.start + at)?;
             if let Some(slot) = usize::try_from(at).ok().and_then(|at| names.get_mut(at)) {
                 *slot = name;
@@ -1315,9 +1307,7 @@ impl Hand<'_> {
                 },
             )?,
         }
-        if self.of.render.interrupted(self.of.app) {
-            return Err("cancelled".into());
-        }
+        self.of.render.check_running(self.of.app)?;
         let see_through = !stacked
             && (alpha
                 || unsaid
@@ -1419,9 +1409,7 @@ impl Hand<'_> {
             },
         );
         drop(writer);
-        if self.of.render.interrupted(self.of.app) {
-            return Err("cancelled".into());
-        }
+        self.of.render.check_running(self.of.app)?;
         if matches!(drawn, Ok(true)) {
             return Ok(true);
         }

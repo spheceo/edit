@@ -1053,9 +1053,7 @@ fn pin_graphics(
         .collect();
     let mut pins: Option<tempfile::TempDir> = None;
     for (index, media) in project.media.iter_mut().enumerate() {
-        if cancel.load(Ordering::Acquire) {
-            return Err("cancelled".to_owned());
-        }
+        crate::reject_if(cancel.load(Ordering::Acquire), "cancelled")?;
         if media.effect_key.is_none()
             || media.effect.is_none()
             || !shown.contains(media.id.as_str())
@@ -1093,9 +1091,7 @@ fn pin_graphics(
             copy().map_err(|error| {
                 format!("couldn't keep {} for the export: {error}", source.display())
             })?;
-            if cancel.load(Ordering::Acquire) {
-                return Err("cancelled".to_owned());
-            }
+            crate::reject_if(cancel.load(Ordering::Acquire), "cancelled")?;
         }
         media.path = dest.to_string_lossy().into_owned();
     }

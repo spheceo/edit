@@ -525,9 +525,7 @@ pub async fn voice_polish(call: ToolCall) -> Answer {
                 sounds.insert(clip.id.clone());
             }
         }
-        if sounds.is_empty() {
-            return Err("no voice-over in this edit".into());
-        }
+        crate::reject_if(sounds.is_empty(), "no voice-over in this edit")?;
     }
     if let Some(track) = call.string("track") {
         let found = project

@@ -463,9 +463,7 @@ pub async fn bring_in(app: &Arc<App>, id: &str, raw: &str) -> Result<Value, Stri
 
 pub async fn import_link(call: ToolCall) -> Answer {
     let url = call.string("url").map(str::trim).unwrap_or_default();
-    if url.is_empty() {
-        return Err("url is required".into());
-    }
+    crate::reject_if(url.is_empty(), "url is required")?;
     map_allowed(&call.app, &call.project, url, call.arg("asked"))?;
     let found = bring_in(&call.app, &call.project, url).await?;
     Ok(text(crate::mcp::stable_pretty(&found)))

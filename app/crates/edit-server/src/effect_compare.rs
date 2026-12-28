@@ -61,9 +61,7 @@ fn filters(grid: bool, zoom: Option<&Value>, w: u32, h: u32, size: u32) -> Resul
         }
         let cw = n("width")?.min(w - x);
         let ch = n("height")?.min(h - y);
-        if cw < 16 || ch < 16 {
-            return Err("zoom needs at least 16 by 16 pixels".into());
-        }
+        crate::reject_if(cw < 16 || ch < 16, "zoom needs at least 16 by 16 pixels")?;
         filters.push(format!("crop={cw}:{ch}:{x}:{y}"));
     }
     filters.push(format!(

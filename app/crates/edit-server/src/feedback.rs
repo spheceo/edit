@@ -2479,9 +2479,7 @@ pub fn dev_share_note(relay: &str) -> String {
 pub async fn share_for_review(call: ToolCall) -> Answer {
     let app = &call.app;
     let project = call.project.clone();
-    if app.store.get(&project).is_none() {
-        return Err("no such project".into());
-    }
+    crate::reject_if(app.store.get(&project).is_none(), "no such project")?;
     if let Err(error) = adopt(app, &project).await {
         diag::warn!(
             "review",

@@ -126,17 +126,13 @@ pub async fn check_shots(call: ToolCall) -> Answer {
     if end <= start {
         return Err("start and end are required (timeline seconds)".into());
     }
-    if end - start > 120.0 {
-        return Err("check at most 120 s at a time".into());
-    }
+    crate::reject_if(end - start > 120.0, "check at most 120 s at a time")?;
     let (from, to) = ((start * fps).floor() as i64, (end * fps).ceil() as i64);
     let all: Vec<(String, i64, i64)> = shots(project)
         .into_iter()
         .filter(|(_, one_from, one_to)| *one_to > from && *one_from < to && one_to - one_from >= 4)
         .collect();
-    if all.is_empty() {
-        return Err("no pictures in that stretch".into());
-    }
+    crate::reject_if(all.is_empty(), "no pictures in that stretch")?;
     let picked: Vec<(String, i64, i64)> = all.iter().take(24).cloned().collect();
     // The narration's words on the timeline, from the voice-overs' transcripts.
     let voices: HashSet<&str> = project
@@ -199,9 +195,7 @@ pub async fn check_shots(call: ToolCall) -> Answer {
     );
     let side = plan.cell_width.max(plan.cell_height);
     let (images, shown) = draw(&call.app, &found, middles.clone(), side).await?;
-    if images.is_empty() {
-        return Err("nothing was rendered".into());
-    }
+    crate::reject_if(images.is_empty(), "nothing was rendered")?;
     let rows: Vec<String> = picked
         .iter()
         .enumerate()

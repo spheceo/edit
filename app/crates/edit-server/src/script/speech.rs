@@ -115,9 +115,7 @@ fn run(
     on_progress: Option<Progress>,
     stop: &AtomicBool,
 ) -> Result<Transcript, String> {
-    if stop.load(Ordering::Acquire) {
-        return Err("Stopped.".into());
-    }
+    crate::reject_if(stop.load(Ordering::Acquire), "Stopped.")?;
     let argv = vec![
         path.to_string_lossy().into_owned(),
         file.to_string_lossy().into_owned(),
@@ -242,9 +240,7 @@ fn run(
         ..Transcript::default()
     };
     let _ = crate::files::ensure_parent(target);
-    if stop.load(Ordering::Acquire) {
-        return Err("Stopped.".into());
-    }
+    crate::reject_if(stop.load(Ordering::Acquire), "Stopped.")?;
     write_atomic(target, transcript.serialize().as_bytes()).map_err(|error| error.to_string())?;
     diag::info!(
         "speech",

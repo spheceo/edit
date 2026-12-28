@@ -1411,9 +1411,7 @@ pub fn spec_of(given: &Map<String, Value>) -> Result<Spec, String> {
     }
     let text = |name: &str| given.nonempty(name).map(str::to_owned);
     let (project, script, task, job) = (text("project"), text("script"), text("task"), text("job"));
-    if what == "task" && task.is_none() {
-        return Err("Name the task.".to_owned());
-    }
+    crate::reject_if(what == "task" && task.is_none(), "Name the task.")?;
     if what == "job" && job.is_none() {
         return Err("Name the job (its key, as edit jobs lists it).".to_owned());
     }

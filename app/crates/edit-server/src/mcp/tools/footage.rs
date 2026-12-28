@@ -1516,9 +1516,7 @@ pub async fn smooth_slow_motion(call: ToolCall) -> Answer {
     if let Some(clip) = call.string("clip_id") {
         clips.push(clip.to_owned());
     }
-    if clips.is_empty() {
-        return Err("give clip_id or clip_ids".into());
-    }
+    crate::reject_if(clips.is_empty(), "give clip_id or clip_ids")?;
     if call.flag("wait") != Some(true) {
         let started = smooth_in_background(&call.app, &call.project, &clips);
         let count = smoothing_count(&call.app, &call.project);

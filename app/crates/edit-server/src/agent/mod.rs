@@ -1722,11 +1722,8 @@ pub(crate) async fn send_turn(
     }
 }
 
-/// Whether the chat's turn `generation` is still the one running, not stopped or ended by Edit.
-fn still_on(app: &App, key: &str, generation: u64) -> bool {
-    let mut state = app.agent.state.lock();
-    let chat = chat_mut(&mut state, app, key);
-    chat.generation == generation && chat.running && !chat.halted && !chat.dropped
+fn ensure_current_turn(app: &App, key: &str, generation: u64) -> Result<(), String> {
+    chat_mut(&mut app.agent.state.lock(), app, key).check_turn(generation)
 }
 
 /// The project's effects folder, made and watched, by the name the disk gives it, with no link left leading out of it.
@@ -1758,9 +1755,7 @@ async fn start_turn(
     generation: u64,
     guard: tokio::sync::OwnedMutexGuard<()>,
 ) -> Result<(), String> {
-    if !still_on(app, key, generation) {
-        return Err("Stopped.".into());
-    }
+    ensure_current_turn(app, key, generation)?;
     let project = project_of(key).to_owned();
     let live = app.store.get(&project).ok_or("no such project")?;
     // The attached pictures as pictures, the rest named.
@@ -1787,9 +1782,7 @@ async fn start_turn(
         let mut state = app.agent.state.lock();
         let fallback = state.choice.project_model(&project).id;
         let chat = chat_mut(&mut state, app, key);
-        if chat.generation != generation || !chat.running || chat.halted {
-            return Err("Stopped.".into());
-        }
+        chat.check_turn(generation)?;
         let model = turn
             .item
             .model
@@ -1821,9 +1814,7 @@ async fn start_turn(
     save(app, key);
     // Stop and Steer must be able to acquire the chat while setup finishes.
     drop(guard);
-    if !still_on(app, key, generation) {
-        return Err("Stopped.".into());
-    }
+    ensure_current_turn(app, key, generation)?;
     let found = match provider {
         "opencode" => app
             .agent
@@ -1835,9 +1826,7 @@ async fn start_turn(
             if app.agent.support.busy() {
                 app.agent.support.settled().await;
             }
-            if !still_on(app, key, generation) {
-                return Err("Stopped.".to_owned());
-            }
+            ensure_current_turn(app, key, generation)?;
             if app.agent.support.phase() == "needs_login" {
                 return Err("Claude authentication_error: sign-in required".to_owned());
             }
@@ -1874,9 +1863,7 @@ async fn start_turn(
         let mut state = app.agent.state.lock();
         let default = state.choice.edit_effort.clone();
         let chat = chat_mut(&mut state, app, key);
-        if chat.generation != generation || !chat.running || chat.halted {
-            return Err("Stopped.".into());
-        }
+        chat.check_turn(generation)?;
         (chat.effort.clone().unwrap_or(default), chat.thread.clone())
     };
     let resumed = thread.is_some();
@@ -2120,9 +2107,7 @@ fn record_turn(
     let tools_now = ToolSchema::current();
     let mut state = app.agent.state.lock();
     let chat = chat_mut(&mut state, app, key);
-    if chat.generation != generation || !chat.running || chat.halted || chat.dropped {
-        return Err("Stopped.".into());
-    }
+    chat.check_turn(generation)?;
     let updated = match (resumed, chat.tools.as_ref()) {
         (true, Some(before)) => before.changes(&tools_now),
         _ => String::new(),
@@ -2311,9 +2296,7 @@ struct Follow {
 
 impl Follow {
     async fn start(&self, app: &Arc<App>) -> Result<Running, String> {
-        if !still_on(app, &self.key, self.generation) {
-            return Err("Stopped.".into());
-        }
+        ensure_current_turn(app, &self.key, self.generation)?;
         let session = self.options.start(&self.text).await?;
         let stopping = {
             let mut state = app.agent.state.lock();
@@ -2548,7 +2531,7 @@ async fn follow_session(app: Arc<App>, mut run: Follow, mut session: Running) {
                     {
                         return;
                     }
-                    if still_on(&app, key, run.generation) {
+                    if ensure_current_turn(&app, key, run.generation).is_ok() {
                         error = Some(plan_used_up(&app));
                     }
                 }

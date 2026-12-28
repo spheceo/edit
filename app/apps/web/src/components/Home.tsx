@@ -249,15 +249,19 @@ export function Home() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const all = projects ?? [];
   const remote = new Map((cloud?.projects ?? []).map((project) => [project.id, project]));
-  const cloudOnly = (cloud?.projects ?? []).filter((project) => !project.local && !projects?.some((local) => local.id === project.id));
-  const listedIds = new Set([...(projects ?? []).map((project) => project.id), ...cloudOnly.map((project) => project.id)]);
-  // A script's edit: the one made from it here, else (made on another Mac, or from its Doc) the project of the same name.
-  const named = new Map([...(projects ?? []).map((project) => [project.name, project.id] as const), ...cloudOnly.map((project) => [project.name, project.id] as const)].map(([name, id]) => [name.trim().toLowerCase(), id]));
+  const localProjects = new Map(all.map((project) => [project.id, project]));
+  const cloudOnly = (cloud?.projects ?? []).filter((project) => !project.local && !localProjects.has(project.id));
+  // Resolve a script's explicit edit first, falling back to its title across computers.
+  const availableEdits = [...all, ...cloudOnly];
+  const listedIds = new Set(availableEdits.map((project) => project.id));
+  const named = new Map(availableEdits.map((project) => [project.name.trim().toLowerCase(), project.id]));
+  const byScript = new Map(localScripts.map((local) => [local.id, local]));
   const editOf = (one: ScriptRow) => (one.project !== null && listedIds.has(one.project) ? one.project : (named.get(one.title.trim().toLowerCase()) ?? null));
   // Whether a script is a compilation: the cloud's list says, else this Mac's copy.
   const withKind = (one: ScriptRow): ScriptRow => {
-    const here = localScripts.find((local) => local.id === one.id);
+    const here = byScript.get(one.id);
     // Its note: this Mac's copy's when it has one (a note just left here), else the list's.
     return { ...one, compilation: one.compilation ?? here?.compilation, runFailed: one.runFailed ?? here?.runFailed ?? null, readiness: here?.readiness ?? one.readiness ?? null, note: here !== undefined ? here.note : one.note };
   };
@@ -271,7 +275,7 @@ export function Home() {
   const cloudIds = new Set(scripts.map((one) => one.id));
   const pending: (Pick<Summary, "id" | "title"> & Partial<Summary>)[] = [
     ...localScripts.filter((one) => !cloudIds.has(one.id)),
-    ...writing.filter((one) => !cloudIds.has(one.id) && !localScripts.some((local) => local.id === one.id)).map((one) => ({ id: one.id, title: one.title, createdAt: one.startedAt })),
+    ...writing.filter((one) => !cloudIds.has(one.id) && !byScript.has(one.id)).map((one) => ({ id: one.id, title: one.title, createdAt: one.startedAt })),
   ];
   const localRows = pending.map((one): ScriptRow => ({
     id: one.id,
@@ -294,12 +298,13 @@ export function Home() {
     compilation: one.compilation,
     note: one.note || undefined,
   }));
-  const listedScripts = [...scripts, ...localRows];
-  const scriptOf = new Map(listedScripts.flatMap((one) => {
-    const edit = editOf(one);
-    return edit !== null ? [[edit, withKind(one)] as const] : [];
-  }));
-  const scriptOnly = listedScripts.filter((one) => editOf(one) === null);
+  const scriptOf = new Map<string, ScriptRow>();
+  const scriptOnly: ScriptRow[] = [];
+  for (const row of [...scripts, ...localRows]) {
+    const edit = editOf(row);
+    if (edit === null) scriptOnly.push(withKind(row));
+    else scriptOf.set(edit, withKind(row));
+  }
   // A script still importing (running, stopped or waiting on a choice) isn't
   // a script yet: it's in Importing, with how far it got (the user, Oct 30:
   // "until the first prompt is kicked off the project isn't a Script project
@@ -310,8 +315,10 @@ export function Home() {
   const followed = new Set(writing.map((one) => one.id));
   for (const one of localScripts) {
     if (followed.has(one.id)) continue;
-    if (one.status === "processing") importingNow.set(one.id, { word: `Importing ${Math.floor(creeping(one.id, one.progress ?? 0))}%`, stopped: false, percent: creeping(one.id, one.progress ?? 0) });
-    else if (one.status === "error" || one.status === "needs_choice") importingNow.set(one.id, { word: one.status === "needs_choice" ? "Waiting on a choice" : "Stopped", stopped: true });
+    if (one.status === "processing") {
+      const percent = creeping(one.id, one.progress ?? 0);
+      importingNow.set(one.id, { word: `Importing ${Math.floor(percent)}%`, stopped: false, percent });
+    } else if (one.status === "error" || one.status === "needs_choice") importingNow.set(one.id, { word: one.status === "needs_choice" ? "Waiting on a choice" : "Stopped", stopped: true });
     // In, but its first prompt not started yet: still importing until the workflow is under way.
     // Its footage is in: the row opens the script (its missing footage, its build), never the import's steps at 0%.
     else if (one.firstBuild) importingNow.set(one.id, { word: "Starting the workflow", stopped: false, in: true });
@@ -327,12 +334,19 @@ export function Home() {
     importingNow.set(one.id, { word: `Importing ${Math.floor(percent)}%`, stopped: false, percent, step: (one.retryAt === undefined ? stillLine(one.movedAt) : null) ?? (one.detail || one.stage) });
   }
 
-  const all = projects ?? [];
+  const stoppedScripts = new Map(issues.filter((one) => !followed.has(one.id)).map((one) => [one.id, one]));
   // Newest change first, local and cloud-only projects and scripts together.
   const projectRows: Listed[] = [
     ...all.filter((project) => !project.subtitles).map((project): Listed => ({ at: project.modified_ms, local: project, cloud: null, script: scriptOf.get(project.id) ?? null })),
     ...cloudOnly.filter((project) => project.summary?.subtitles !== true).map((project): Listed => ({ at: project.updated_ms, local: null, cloud: project, script: scriptOf.get(project.id) ?? null })),
-    ...scriptOnly.filter((one) => !issues.some((issue) => issue.id === one.id && !writing.some((going) => going.id === one.id))).map((one): Listed => ({ at: one.updatedAt, local: null, cloud: null, script: withKind(one), importing: importingNow.get(one.id), writing: localScripts.some((local) => local.id === one.id && local.building === true), sharing: localScripts.find((local) => local.id === one.id)?.sharing ?? null, shareFailed: localScripts.find((local) => local.id === one.id)?.shareFailed ?? null, here: localScripts.some((local) => local.id === one.id) })),
+    ...scriptOnly.filter((one) => !stoppedScripts.has(one.id)).map((script): Listed => {
+      const here = byScript.get(script.id);
+      return {
+        at: script.updatedAt, local: null, cloud: null, script,
+        importing: importingNow.get(script.id), writing: here?.building === true,
+        sharing: here?.sharing ?? null, shareFailed: here?.shareFailed ?? null, here: here !== undefined,
+      };
+    }),
   ].sort((a, b) => b.at - a.at);
   const subtitledRows: Listed[] = [
     ...all.filter((project) => project.subtitles).map((project): Listed => ({ at: project.modified_ms, local: project, cloud: null, script: null })),
@@ -344,7 +358,7 @@ export function Home() {
   const startedMs = (row: Listed): number => {
     const id = row.local?.id ?? row.cloud?.id ?? null;
     const at = id === null ? NaN : Number(/^p(\d{12,})-/u.exec(id)?.[1] ?? NaN);
-    return Number.isFinite(at) ? at : (localScripts.find((one) => one.id === row.script?.id)?.createdAt ?? row.script?.updatedAt ?? 0);
+    return Number.isFinite(at) ? at : ((row.script && byScript.get(row.script.id)?.createdAt) ?? row.script?.updatedAt ?? 0);
   };
   const starter = (row: Listed) => (row.local !== null ? (remote.get(row.local.id)?.created_by ?? row.local.created_by) : row.cloud !== null ? row.cloud.created_by : row.script.createdBy);
   const isMe = (by: { sub?: string; name: string } | null | undefined) => isPerson(account, by);
@@ -416,7 +430,7 @@ export function Home() {
     });
   }
   // Script imports that stopped: each waits on someone's answer, under Importing.
-  for (const issue of issues.filter((one) => !writing.some((going) => going.id === one.id))) {
+  for (const issue of stoppedScripts.values()) {
     items.push({ id: `issue-${issue.id}`, key: doneKey("script", issue.id), section: "scripts", stage: "importing", at: issue.createdAt ?? 0, title: issue.title, mine: isMe(issue.createdBy), row: () => <ScriptIssue issue={issue} onOpen={setWatching} /> });
   }
   if (ideasAllowed && ideasHome !== null) {
@@ -563,7 +577,7 @@ export function Home() {
               <ChannelsView work={channelWork} />
             ) : inExports ? (
               // Opening it clears "Exported" on the rows: their statuses again at once.
-              <ExportsView channelOf={(id) => (projects ?? []).find((one) => one.id === id)?.channel ?? remote.get(id)?.summary?.channel ?? null} onViewed={() => void api.projectStatus().then(setStatuses).catch(() => {})} />
+              <ExportsView channelOf={(id) => localProjects.get(id)?.channel ?? remote.get(id)?.summary?.channel ?? null} onViewed={() => void api.projectStatus().then(setStatuses).catch(() => {})} />
             ) : inThumbnails ? (
               <div>
                 <ThumbnailGrid filters={filters} onMake={() => setThumbOpen(true)} />

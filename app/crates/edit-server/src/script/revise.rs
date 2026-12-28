@@ -1177,19 +1177,21 @@ fn keeps_length(script: &Value, format: &Format, done: &Applied) -> Result<(), S
         return Ok(());
     }
     let [least, most] = plan::COMPILATION_PAGES;
-    let mut clips = done.clips.clone();
+    let within = |pages: u64| (least..=most).contains(&pages);
+    let before = audit::page_count(script);
+    if !within(before) {
+        return Ok(());
+    }
+    let mut clips = std::borrow::Cow::Borrowed(done.clips.as_slice());
     for proposal in &done.proposals {
         let id = proposal.text("cutIn");
-        if let Some(clip) = clips.iter_mut().find(|clip| clip.text("id") == id) {
+        if let Some(clip) = clips.to_mut().iter_mut().find(|clip| clip.text("id") == id) {
             let after = json!(proposal.text("after"));
             store::object(clip).insert("narration".to_owned(), after);
         }
     }
-    let mut accepted = script.clone();
-    store::object(&mut accepted).insert("clips".to_owned(), json!(clips));
-    let (before, after) = (audit::page_count(script), audit::page_count(&accepted));
-    let within = |pages: u64| (least..=most).contains(&pages);
-    if !within(before) || within(after) {
+    let after = audit::pages_for(script, &clips);
+    if within(after) {
         return Ok(());
     }
     let change = if after < least {

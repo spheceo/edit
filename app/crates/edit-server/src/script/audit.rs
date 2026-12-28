@@ -1009,84 +1009,97 @@ const HEADING: f64 = 19.0 * 96.0 / 72.0;
 const RANGE_GAP: f64 = 4.8;
 
 struct Face {
-    widths: HashMap<String, f64>,
-    pairs: HashMap<String, f64>,
+    widths: HashMap<char, f64>,
+    pairs: HashMap<(char, char), f64>,
 }
 
 static FACES: LazyLock<(Face, Face)> = LazyLock::new(|| {
     let all: Value = serde_json::from_str(include_str!("arial.json")).unwrap_or(Value::Null);
     let face = |name: &str| {
-        let map = |field: &str| -> HashMap<String, f64> {
+        let metrics = |field: &str| {
             all.get(name)
-                .and_then(|face| face.get(field))
-                .and_then(Value::as_object)
-                .map(|found| {
-                    found
-                        .iter()
-                        .map(|(key, value)| (key.clone(), value.as_f64().unwrap_or(0.0)))
-                        .collect()
-                })
-                .unwrap_or_default()
+                .and_then(|face| face.object(field))
+                .into_iter()
+                .flatten()
+                .map(|(key, value)| (key.chars(), value.as_f64().unwrap_or(0.0)))
         };
         Face {
-            widths: map("widths"),
-            pairs: map("pairs"),
+            widths: metrics("widths")
+                .filter_map(|(mut key, width)| Some((key.next()?, width)))
+                .collect(),
+            pairs: metrics("pairs")
+                .filter_map(|(mut key, width)| Some(((key.next()?, key.next()?), width)))
+                .collect(),
         }
     };
     (face("regular"), face("bold"))
 });
 
 /// Arial's advance widths and kerning pairs, as Repack measured them in Chrome.
-fn text_width(text: &str, px: f64, bold: bool) -> f64 {
-    let face = if bold { &FACES.1 } else { &FACES.0 };
-    let digit = face.widths.get("0").copied().unwrap_or(556.0);
-    let mut total = 0.0;
-    let mut previous: Option<char> = None;
-    for char in text.chars() {
-        total += face.widths.get(&char.to_string()).copied().unwrap_or(digit);
-        if let Some(previous) = previous {
-            total += face
-                .pairs
-                .get(&format!("{previous}{char}"))
-                .copied()
-                .unwrap_or(0.0);
+/// Carry the last glyph across word boundaries so a wrap needs no temporary strings.
+#[derive(Clone, Copy, Default)]
+struct Line {
+    units: f64,
+    last: Option<char>,
+}
+impl Line {
+    fn add(mut self, face: &Face, ch: char) -> Self {
+        self.units += face
+            .widths
+            .get(&ch)
+            .or_else(|| face.widths.get(&'0'))
+            .copied()
+            .unwrap_or(556.0);
+        if let Some(last) = self.last {
+            self.units += face.pairs.get(&(last, ch)).copied().unwrap_or(0.0);
         }
-        previous = Some(char);
+        self.last = Some(ch);
+        self
     }
-    total * px / 1000.0
+    fn width(self, px: f64) -> f64 {
+        self.units * px / 1000.0
+    }
 }
 
-/// Lines a paragraph takes when wrapped at spaces, a word wider than the line broken wherever it must be.
+fn text_width(text: &str, px: f64, bold: bool) -> f64 {
+    let face = if bold { &FACES.1 } else { &FACES.0 };
+    text.chars()
+        .fold(Line::default(), |line, c| line.add(face, c))
+        .width(px)
+}
+
+/// Wrap at spaces. Only split a word if it cannot fit on an empty line.
 fn line_count(text: &str, px: f64, bold: bool) -> usize {
+    let face = if bold { &FACES.1 } else { &FACES.0 };
     let mut lines = 0;
     for paragraph in text.split('\n') {
         lines += 1;
-        let mut line = String::new();
+        let mut line = Line::default();
         for word in paragraph.split(' ') {
-            let next = if line.is_empty() {
-                word.to_owned()
+            let mut next = if line.last.is_some() {
+                line.add(face, ' ')
             } else {
-                format!("{line} {word}")
+                line
             };
-            if text_width(&next, px, bold) <= WIDTH {
+            for ch in word.chars() {
+                next = next.add(face, ch);
+            }
+            if next.width(px) <= WIDTH {
                 line = next;
                 continue;
             }
-            if !line.is_empty() {
+            if line.last.is_some() {
                 lines += 1;
             }
-            line = word.to_owned();
-            while text_width(&line, px, bold) > WIDTH {
-                let chars: Vec<char> = line.chars().collect();
-                let mut fit = 1;
-                while fit < chars.len()
-                    && text_width(&chars.iter().take(fit + 1).collect::<String>(), px, bold)
-                        <= WIDTH
-                {
-                    fit += 1;
+            line = Line::default();
+            for ch in word.chars() {
+                let next = line.add(face, ch);
+                if next.width(px) > WIDTH {
+                    lines += 1;
+                    line = Line::default().add(face, ch);
+                } else {
+                    line = next;
                 }
-                line = chars.iter().skip(fit).collect();
-                lines += 1;
             }
         }
     }
@@ -1133,7 +1146,7 @@ fn asset_count(script: &Value) -> usize {
         return urls.len();
     }
     if script.text("sourceKind") == "compilation" && parts.len() > 1 {
-        let mut unique = urls.clone();
+        let mut unique = urls;
         unique.sort_unstable();
         unique.dedup();
         return unique.len();
@@ -1151,7 +1164,11 @@ fn clip_range(clip: &Value, script: &Value) -> String {
 
 /// How many Letter pages the script runs, as its Doc lays it out.
 pub fn page_count(script: &Value) -> u64 {
-    let clips = store::clips(script);
+    pages_for(script, store::clips(script))
+}
+
+/// Measure a proposed layout against the same heading and sources, without copying the transcript.
+pub(super) fn pages_for(script: &Value, clips: &[Value]) -> u64 {
     let assets = asset_count(script) as f64;
     let mut used = line_count(&heading(script), HEADING, true) as f64 * HEADING * 1.15
         + 32.0
@@ -1169,56 +1186,37 @@ pub fn page_count(script: &Value) -> u64 {
             used = top + height;
         }
     };
-    let mut blocks: Vec<(Vec<&Value>, Option<&Value>)> = Vec::new();
-    let mut footage: Vec<&Value> = Vec::new();
-    for clip in clips {
-        if store::is_cut_in(clip) {
-            blocks.push((std::mem::take(&mut footage), Some(clip)));
-        } else {
-            footage.push(clip);
-        }
-    }
-    if !footage.is_empty() {
-        blocks.push((footage, None));
-    }
     let hidden = !when_style(script.text("title"));
-    let starts: Vec<usize> = if script.get("compilation") == Some(&json!(true)) {
-        blocks
-            .iter()
-            .enumerate()
-            .filter(|(index, (own, _))| own.is_empty() || (*index == 0 && hidden))
-            .map(|(index, _)| index)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let running = courtroom_now(script) && script.get("compilation") != Some(&json!(true));
-    let narration_lines = |cue: &Value| line_count(cue.text("narration"), TEXT, false) as f64;
-    for (index, (own, cue)) in blocks.iter().enumerate() {
-        let divider = starts
-            .iter()
-            .position(|start| *start == index)
-            .is_some_and(|at| at > 0);
+    let compilation = script.get("compilation") == Some(&json!(true));
+    let courtroom = courtroom_now(script);
+    let running = courtroom && !compilation;
+    let mut seen_start = false;
+    let plus = text_width("+", TEXT, false);
+    let left = text_width("(", TEXT, false);
+    let right = text_width(")", TEXT, false);
+    for (index, block) in clips.split_inclusive(store::is_cut_in).enumerate() {
+        let (own, cue) = match block.split_last() {
+            Some((cue, own)) if store::is_cut_in(cue) => (own, Some(cue)),
+            _ => (block, None),
+        };
+        let start = compilation && (own.is_empty() || (index == 0 && hidden));
+        let divider = start && seen_start;
+        seen_start |= start;
         if !own.is_empty() {
             let (mut rows, mut row) = (1.0, 0.0);
+            let mut put = |piece: f64| {
+                if row > 0.0 && row + RANGE_GAP + piece > WIDTH {
+                    rows += 1.0;
+                    row = piece;
+                } else {
+                    row += if row > 0.0 { RANGE_GAP } else { 0.0 } + piece;
+                }
+            };
             for (at, clip) in own.iter().enumerate() {
-                let mut pieces: Vec<f64> = Vec::new();
                 if at > 0 {
-                    pieces.push(text_width("+", TEXT, false));
+                    put(plus);
                 }
-                pieces.push(
-                    text_width("(", TEXT, false)
-                        + text_width(&clip_range(clip, script), TEXT, false)
-                        + text_width(")", TEXT, false),
-                );
-                for piece in pieces {
-                    if row > 0.0 && row + RANGE_GAP + piece > WIDTH {
-                        rows += 1.0;
-                        row = piece;
-                    } else {
-                        row += if row > 0.0 { RANGE_GAP } else { 0.0 } + piece;
-                    }
-                }
+                put(left + text_width(&clip_range(clip, script), TEXT, false) + right);
             }
             if divider {
                 place(gap, LINE, 16.0 + rows * LINE);
@@ -1238,15 +1236,16 @@ pub fn page_count(script: &Value) -> u64 {
             };
         }
         if let Some(cue) = cue {
+            let height = line_count(cue.text("narration"), TEXT, false) as f64 * LINE;
             if divider && own.is_empty() {
-                place(gap, LINE, 16.0 + narration_lines(cue) * LINE);
+                place(gap, LINE, 16.0 + height);
                 gap = 16.0;
             }
-            place(gap, narration_lines(cue) * LINE, 0.0);
+            place(gap, height, 0.0);
             gap = if running { 0.0 } else { 32.0 };
         }
     }
-    if courtroom_now(script) {
+    if courtroom {
         place(32.0, LINE, 0.0);
     }
     page + 1
@@ -1342,6 +1341,20 @@ mod tests {
             clip(crossing, 1418.1666666666665),
         ];
         assert!(!replayed_by(body.iter())(&clip(from, 2710.)));
+    }
+
+    #[test]
+    fn pages_keep_kerning_long_words_and_blank_paragraphs() {
+        assert_eq!(text_width("AV", 1000., false), 1260.);
+        assert_eq!(line_count(&"W".repeat(82), TEXT, false), 2);
+        assert_eq!(line_count(&"W".repeat(83), TEXT, false), 3);
+        assert_eq!(line_count("  café   🐾\n\n下一行", TEXT, false), 3);
+        let mut script = json!({"compilation":true,"clips":[]});
+        let clips = vec![json!({"kind":"cut-in","narration":"A line on its own."}); 40];
+        let pages = pages_for(&script, &clips);
+        assert!(pages > page_count(&script));
+        store::object(&mut script).insert("clips".into(), json!(clips));
+        assert_eq!(page_count(&script), pages);
     }
 
     #[test]

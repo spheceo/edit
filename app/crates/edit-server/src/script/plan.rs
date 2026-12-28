@@ -772,15 +772,12 @@ fn intro_not_replayed(clips: &[Value], intro: usize) -> Vec<String> {
 
 /// How a cut that passed misses its format's target, if it does: a compilation outside its pages, a FOIA cut under ten
 /// minutes, or what the team flags. A channel's script has no target but its lane's.
-pub fn off_target(script: &Value, format: &Format, done: &Compiled) -> Option<String> {
+pub fn off_target(script: &Value, format: &Format, done: &Compiled, pages: u64) -> Option<String> {
     if format.taught {
         return None;
     }
     let clips = &done.clips;
     if format.compilation {
-        let mut cut = script.clone();
-        store::object(&mut cut).insert("clips".to_owned(), json!(clips));
-        let pages = audit::page_count(&cut);
         let [least, most] = COMPILATION_PAGES;
         if !(least..=most).contains(&pages) {
             let change = if pages > most {

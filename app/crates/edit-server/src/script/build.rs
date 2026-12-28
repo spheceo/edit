@@ -493,25 +493,23 @@ impl Draft {
             }
         };
         state.undated_refused = false;
-        let (cut_ins, footage): (Vec<&Value>, Vec<&Value>) =
-            done.clips.iter().partition(|clip| store::is_cut_in(clip));
-        let length: f64 = footage
-            .iter()
-            .map(|clip| (clip.number_or_zero("endMs") - clip.number_or_zero("startMs")).max(0.0))
-            .sum();
-        let words: usize = cut_ins
-            .iter()
-            .map(|clip| word_count(clip.text("narration")))
-            .sum();
-        let mut cut = shared.script.clone();
-        store::object(&mut cut).insert("clips".to_owned(), json!(done.clips));
-        let miss = plan::off_target(&shared.script, &shared.format, &done);
+        let (mut cut_ins, mut words, mut length) = (0usize, 0usize, 0.0);
+        for clip in &done.clips {
+            if store::is_cut_in(clip) {
+                cut_ins += 1;
+                words += word_count(clip.text("narration"));
+            } else {
+                length += (clip.number_or_zero("endMs") - clip.number_or_zero("startMs")).max(0.0);
+            }
+        }
+        let pages = audit::pages_for(&shared.script, &done.clips);
+        let miss = plan::off_target(&shared.script, &shared.format, &done, pages);
         let totals = format!(
             "{} of footage in {} clips, {} cut-ins ({words} words), about {} Letter pages. {}",
             clock(length),
-            footage.len(),
-            cut_ins.len(),
-            audit::page_count(&cut),
+            done.clips.len() - cut_ins,
+            cut_ins,
+            pages,
             plan::cleanup_line(&done)
         );
         let said = miss.as_ref().map_or_else(

@@ -75,7 +75,7 @@ use crate::stills::to_fixed;
 use crate::{diag, stills, App, ResultMessage};
 
 const STATE_FILE: &str = "clean-v2.json";
-const SCAN_VERSION: u32 = 6;
+const SCAN_VERSION: u32 = 7;
 const CHUNKS_DIR: &str = "clean-chunks";
 /// `only`'s manual-regions selector: hand boxes are always added beside selected detections.
 pub const BOXES_SELECTOR: &str = "boxes";

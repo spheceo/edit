@@ -1,12 +1,9 @@
-//! Camera markings can sit below a subtitle. Automatic repairs never touch
-//! the header, regardless of confidence. A timed guide can: a pop-up drawn
-//! up there is no camera's, nor is a publisher's tag that never leaves
-//! (#224). What tells a camera's text apart is its clock: where one ticks in
-//! the header, no guide may cover it or any other line of white lettering its
-//! size that stays there too (the date, a unit's ID). Near the bottom corners
-//! require repeated neutral white strokes with dark edges. Only protect the
-//! pixels visible in this frame: never invent a digit occluded by publisher
-//! text.
+//! A timestamp, ID and camera badge can share the header with subtitles.
+//! Preserve the header except for a measured, changing line of lettering
+//! or a timed guide to a publisher mark. A ticking clock also protects
+//! persistent lettering of the same size, like the date and unit ID.
+//! At the bottom corners, keep repeated neutral strokes with dark edges.
+//! Restore only the pixels visible in this frame.
 
 use super::{
     patch::{self, Patch},
@@ -128,7 +125,7 @@ fn lines(points: &[usize], (w, h): (usize, usize)) -> Vec<Rect> {
 #[derive(Clone, Default)]
 pub(super) struct Camera {
     header: Vec<u8>,
-    /// Where a guide may repair the header, and when. Even pixels, for the chroma.
+    /// Where captions and guides may repair the header, and when. Even pixels, for the chroma.
     open: Vec<(Rect, [f64; 2])>,
     /// The camera's own lines up there, put back whatever overlaps them.
     stamp: Vec<Rect>,
@@ -338,6 +335,39 @@ impl Camera {
                 !guides.iter().any(|g| above(g) && t >= g.start && t < g.end)
             })
             .collect::<Vec<_>>();
+        self.read_stamp(shot, reference, clear);
+        let mut guides = Cow::Borrowed(guides);
+        for i in 0..guides.len() {
+            let g = &guides[i];
+            if !above(g) {
+                continue;
+            }
+            let rect = g.rect(w, h);
+            if let Some(&(l, t, r, b)) = self.stamp.iter().find(|line| overlaps(**line, rect)) {
+                if strict {
+                    let share = |n: usize, of: usize| n as f64 / of as f64;
+                    return Err(format!(
+                        "Guide {} covers the camera's own text at [{:.3}, {:.3}, {:.3}, {:.3}] (a clock ticks there or beside it). It's protected: keep the guide off it.",
+                        i + 1, share(l, w), share(t, h), share(r, w), share(b, h)
+                    ));
+                }
+                let g = &mut guides.to_mut()[i];
+                (g.start, g.end) = (0., 0.);
+                continue;
+            }
+            self.allow(patch::pad(rect, h / 30, (w, h)), [g.start, g.end]);
+        }
+        Ok(guides)
+    }
+
+    fn read_stamp<'a>(
+        &mut self,
+        shot: &'a [Frame],
+        reference: Option<&'a [Frame]>,
+        clear: Vec<&'a Frame>,
+    ) {
+        let (w, h) = (shot[0].w, shot[0].h);
+        let strip = (0, 0, w, header_rows(h));
         let mut seen = Vec::new();
         if let Some(refs) = reference {
             // No caption stays for a third of a recording.
@@ -373,31 +403,38 @@ impl Camera {
             })
             .map(|line| patch::pad(line, pad, (w, h)))
             .collect();
-        let mut guides = Cow::Borrowed(guides);
-        for i in 0..guides.len() {
-            let g = &guides[i];
-            if !above(g) {
-                continue;
-            }
-            let rect = g.rect(w, h);
-            if let Some(&(l, t, r, b)) = self.stamp.iter().find(|line| overlaps(**line, rect)) {
-                if strict {
-                    let share = |n: usize, of: usize| n as f64 / of as f64;
-                    return Err(format!(
-                        "Guide {} covers the camera's own text at [{:.3}, {:.3}, {:.3}, {:.3}] (a clock ticks there or beside it). It's protected: keep the guide off it.",
-                        i + 1, share(l, w), share(t, h), share(r, w), share(b, h)
-                    ));
-                }
-                let g = &mut guides.to_mut()[i];
-                (g.start, g.end) = (0., 0.);
-                continue;
-            }
-            // The repair's soft edge and a shadow reach past the lettering.
-            let (l, t, r, b) = patch::pad(rect, h / 30, (w, h));
-            let even = (l & !1, t & !1, (r + 1) & !1, (b + 1) & !1);
-            self.open.push((even, [g.start, g.end]));
+    }
+
+    /// No timed guide means we can wait for evidence of captions before
+    /// measuring the stamp. Prefer independent keyframes to window edges
+    /// visible through the lettering in a single shot.
+    pub fn caption(
+        &mut self,
+        shot: &[Frame],
+        reference: Option<&[Frame]>,
+        bounds: Rect,
+        span: [f64; 2],
+    ) -> Option<Rect> {
+        if self.open.is_empty() && self.stamp.is_empty() {
+            self.read_stamp(shot, reference, vec![]);
         }
-        Ok(guides)
+        if self.stamp.iter().any(|&line| overlaps(line, bounds)) {
+            return None;
+        }
+        let (w, h) = (shot[0].w, shot[0].h);
+        // A full stop can be one letter beyond the last strong strokes.
+        // Leave less room above the lettering, where the clock may be.
+        let (l, _, r, _) = patch::pad(bounds, h / 18, (w, h));
+        let (_, t, _, b) = patch::pad(bounds, h / 36, (w, h));
+        let search = (l, t, r, b);
+        self.allow(search, span);
+        Some(search)
+    }
+
+    // The repair's soft edge and a shadow reach past the lettering.
+    fn allow(&mut self, (l, t, r, b): Rect, span: [f64; 2]) {
+        let even = (l & !1, t & !1, (r + 1) & !1, (b + 1) & !1);
+        self.open.push((even, span));
     }
 
     pub fn save(&mut self, f: &Frame) -> Vec<(usize, u8, [u8; 2])> {
@@ -445,7 +482,7 @@ impl Camera {
             f.y[..2 * n].copy_from_slice(&self.header[..2 * n]);
             f.uv[..n].copy_from_slice(&self.header[2 * n..]);
         } else {
-            // What a guide repaired up there stays. It's then the header to
+            // What the caption or guide repaired up there stays. It's then the header to
             // go back to, should a drawn fill reach in as well.
             let w = f.w;
             let repaired = |x: usize, y: usize| {

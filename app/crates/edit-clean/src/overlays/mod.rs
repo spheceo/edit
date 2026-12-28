@@ -303,7 +303,8 @@ impl Plan {
         if strict && options.remove_timestamp && camera.top.is_none() {
             return Err("Couldn't isolate a top-right camera timestamp".into());
         }
-        let guides = camera.open(reference.map(|r| &*r.frames), shot, &options.guides, strict)?;
+        let source = reference.map(|r| &*r.frames);
+        let guides = camera.open(source, shot, &options.guides, strict)?;
         let asked = guides
             .iter()
             .enumerate()
@@ -321,7 +322,14 @@ impl Plan {
             })
             .collect::<Vec<_>>();
         let exclude = logos.iter().map(|m| m.ink((w, h))).collect::<Vec<_>>();
-        let captions = captions::Captions::fit(shot, &exclude, &guides, duration, &mut regions)?;
+        let captions = captions::Captions::fit(
+            shot,
+            &exclude,
+            &guides,
+            duration,
+            &mut regions,
+            &mut |bounds, span| camera.caption(shot, source, bounds, span),
+        )?;
         let motion = if let ([logo], [region]) = (logos.as_slice(), regions.as_mut_slice()) {
             if camera.clear_bottom() && options.guides.is_empty() {
                 logo.block().map(|rect| {

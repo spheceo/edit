@@ -60,8 +60,14 @@ impl Band {
         self.mask.resize(cw * ch, false);
         self.mask.fill(false);
         self.matches.clear();
-        let before = (h / 140).max(2);
+        // Heavy outlines on top captions extend as far above the letters
+        // as below. Sampling the border would spread black through the fill.
         let shadow = (h / 70).max(4);
+        let before = if area.1 < f.h / 4 {
+            shadow
+        } else {
+            (h / 140).max(2)
+        };
         // A distant jacket, car or light may have exactly the subtitle's
         // colour. Keep only matches close to actual outlined strokes.
         let cell = (h / 52).max(4);

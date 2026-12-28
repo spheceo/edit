@@ -576,7 +576,7 @@ fn a_guide_removes_a_popup_at_the_top_and_leaves_the_camera_line_beside_it() {
     for f in &mut shot[6..12] {
         caption(f, 172, 404, 34, [193, 40, 155]);
     }
-    // Automatic detection still reserves the whole header.
+    // A single off-centre pop-up still needs a guide.
     let mut automatic = fit(Some(&clean), &shot, 3., &Options::default()).unwrap();
     unchanged(&mut automatic, &shot[8]);
 
@@ -1567,4 +1567,103 @@ fn a_guide_takes_a_line_to_its_own_first_and_last_frames() {
     options.guides = vec![guide(51. / 30., 53. / 30.)];
     let mut plan = dense(&shown, &options);
     assert_eq!(left(&mut plan, &shown), [20, 21, 22, 23, 80, 81, 82, 83]);
+}
+
+/// Changing captions just below the date can share the colour of a fixed
+/// camera badge. Both chroma and luma must survive outside the lettering.
+#[test]
+fn a_changing_caption_above_the_picture_leaves_the_camera_clock_id_and_badge() {
+    let mut originals = frames();
+    let ink = [215, 28, 146];
+    for f in &mut originals {
+        stamp(f);
+        paint(f, (546, 24, 606, 54), ink);
+        for x in (430..538).step_by(6) {
+            paint(f, (x, 24, x + 2, 32), [235, 128, 128]);
+        }
+        caption(f, 162, 478, 264, [192, 40, 155]);
+    }
+    let mut shot = originals.clone();
+    for f in &mut shot[2..9] {
+        caption(f, 168, 472, 44, ink);
+    }
+    for f in &mut shot[9..16] {
+        caption(f, 222, 418, 44, ink);
+    }
+    for reference in [None, Some(originals.as_slice())] {
+        let mut plan = fit(reference, &shot, 3., &Options::default()).unwrap();
+        for (i, orig) in shot.iter().enumerate() {
+            let mut out = orig.clone();
+            plan.apply(&mut out).unwrap();
+            if (2..16).contains(&i) {
+                let x = if i < 9 { 170 } else { 224 };
+                assert!(
+                    out.y[52 * 640 + x].abs_diff(originals[i].y[52 * 640 + x]) < 6,
+                    "frame {i}"
+                );
+            }
+            for y in 0..80 {
+                for x in 0..640 {
+                    if (2..16).contains(&i) && (150..494).contains(&x) && (28..80).contains(&y) {
+                        continue;
+                    }
+                    let p = y * 640 + x;
+                    assert_eq!(out.y[p], orig.y[p], "frame {i} at {x},{y}");
+                    let p = y / 2 * 640 + x;
+                    assert_eq!(out.uv[p], orig.uv[p], "chroma at {x},{y}");
+                }
+            }
+            assert!(
+                out.y[274 * 640 + 164].abs_diff(orig.y[0]) < 6,
+                "lower line {i}"
+            );
+        }
+    }
+}
+
+#[test]
+fn keep_one_steady_line_and_a_clock_in_the_middle_even_if_the_seconds_change() {
+    for ink in [[235, 128, 128], [216, 32, 146]] {
+        let mut shot = frames();
+        for f in &mut shot {
+            caption(f, 156, 480, 14, ink);
+            if f.pts.value % 2 == 0 {
+                paint(f, (444, 10, 490, 40), [32, 128, 128]);
+            }
+        }
+        let mut plan = fit(None, &shot, 3., &Options::default()).unwrap();
+        for f in &shot {
+            unchanged(&mut plan, f);
+        }
+    }
+}
+
+#[test]
+fn a_short_white_caption_without_a_clock_is_removed_in_the_render_window_only_while_visible() {
+    let clean = frames();
+    let refs = Reference::new(clean.as_slice());
+    let mut shot = clean.clone();
+    for f in &mut shot[4..13] {
+        caption(f, 156, 480, 20, [235, 128, 128]);
+    }
+    let mut plan = Plan::fit_window(
+        Some(&refs),
+        &shot,
+        3.,
+        &Options::default(),
+        &Default::default(),
+    )
+    .unwrap();
+    for (i, orig) in shot.iter().enumerate() {
+        let mut out = orig.clone();
+        plan.apply(&mut out).unwrap();
+        if (4..13).contains(&i) {
+            assert!(
+                out.y[28 * 640 + 158].abs_diff(clean[i].y[0]) < 6,
+                "frame {i}"
+            );
+        } else {
+            unchanged(&mut plan, orig);
+        }
+    }
 }

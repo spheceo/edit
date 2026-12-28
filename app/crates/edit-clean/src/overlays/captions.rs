@@ -105,7 +105,25 @@ impl Cue {
         guide: Option<Rect>,
         exclude: &[Rect],
         other: Option<&Frame>,
+        upper: bool,
     ) -> Option<Self> {
+        if upper {
+            let (w, h) = (f.w, f.h);
+            // A camera stamp hugs a corner or remains in place. Require the
+            // centred, outlined strokes of a line large enough to read.
+            let row = glyph::rows(f, Some((0, 0, w, h / 4 + h / 20)), exclude, other)
+                .into_iter()
+                .filter(|row| {
+                    let (l, t, r, b) = row.rect;
+                    (l + r).abs_diff(w) <= w / 16
+                        && t < h / 4
+                        && b - t >= h / 36
+                        && r - l >= w / 14
+                        && r - l >= 3 * (b - t)
+                })
+                .max_by_key(|row| row.hits)?;
+            return Self::inside(f, row.rect, row.class, row.hits, exclude);
+        }
         if let Some(cue) = guide.and_then(|a| Self::pointed(f, a)) {
             return Some(cue);
         }
@@ -318,7 +336,7 @@ impl Surroundings {
 
 #[derive(Clone)]
 pub(super) struct Entry {
-    track: usize,
+    track: Track,
     /// Which of the plan's regions it's part of.
     region: usize,
     cue: Cue,
@@ -433,7 +451,7 @@ impl Entry {
         };
         let (_, t, _, b) = cue.rect;
         Some(Self {
-            track: 0,
+            track: Track::Main,
             region: 0,
             solid: [f64::NEG_INFINITY, f64::INFINITY],
             search: area.unwrap_or((0, t.saturating_sub(h / 18), w, (b + h / 18).min(h))),
@@ -616,6 +634,15 @@ fn static_ink(
     Patch::new(size, &grown)
 }
 
+/// Search priority also decides which repair to keep where two rows overlap.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Track {
+    Guide(usize),
+    Main,
+    Upper,
+    Brief,
+}
+
 impl Captions {
     pub fn fit(
         shot: &[Frame],
@@ -623,6 +650,7 @@ impl Captions {
         guides: &[Guide],
         duration: f64,
         regions: &mut Vec<Region>,
+        upper_area: &mut impl FnMut(Rect, [f64; 2]) -> Option<Rect>,
     ) -> Result<Self, String> {
         let mut out = Self::default();
         // Guides add independent rows. A left-aligned translation must not
@@ -631,21 +659,10 @@ impl Captions {
             .iter()
             .enumerate()
             .filter(|(_, g)| g.kind == Target::Subtitle)
-            .map(Some)
-            .chain([None]);
-        for (track, guide) in tracks.enumerate() {
-            let first = out.entries.len();
-            out.scan(
-                shot,
-                exclude,
-                guide.map(|(_, g)| g),
-                duration,
-                track,
-                regions,
-            )?;
-            for region in regions.iter_mut().rev().take(out.entries.len() - first) {
-                region.guide = guide.map(|(index, _)| index);
-            }
+            .map(|(index, g)| (Track::Guide(index), Some(g)))
+            .chain([(Track::Main, None), (Track::Upper, None)]);
+        for search in tracks {
+            out.scan(shot, exclude, search, duration, regions, upper_area)?;
         }
         Ok(out)
     }
@@ -698,7 +715,7 @@ impl Captions {
                     span: [span[0].max(0.), span[1]],
                 });
                 self.brief.push(Entry {
-                    track: usize::MAX,
+                    track: Track::Brief,
                     region: regions.len() - 1,
                     span,
                     ..entry.clone()
@@ -741,7 +758,7 @@ impl Captions {
                 regions.len() - 1
             };
             self.brief.push(Entry {
-                track: usize::MAX,
+                track: Track::Brief,
                 region,
                 span: flash.span,
                 ..entry.clone()
@@ -762,12 +779,13 @@ impl Captions {
         &mut self,
         shot: &[Frame],
         exclude: &[Rect],
-        guide: Option<&Guide>,
+        (track, guide): (Track, Option<&Guide>),
         duration: f64,
-        track: usize,
         regions: &mut Vec<Region>,
+        upper_area: &mut impl FnMut(Rect, [f64; 2]) -> Option<Rect>,
     ) -> Result<(), String> {
         let (w, h) = (shot[0].w, shot[0].h);
+        let upper = track == Track::Upper;
         let area = guide.map(|g| g.rect(w, h));
         let mut i = 0;
         let step = duration / shot.len() as f64;
@@ -777,13 +795,20 @@ impl Captions {
                 i += 1;
                 continue;
             }
-            let Some(mut cue) = Cue::find(&shot[i], area, exclude, shot.get(i + 1)) else {
+            let Some(mut cue) = Cue::find(&shot[i], area, exclude, shot.get(i + 1), upper) else {
                 i += 1;
                 continue;
             };
             let mut j = i + 1;
+            // Blending the yellow fill with its dark outline can lower the
+            // score even against the frame used to identify the words.
+            let matching = if upper && !cue.white {
+                (cue.score(&shot[i]) * 4 / 5).clamp(52, 69)
+            } else {
+                69
+            };
             while j < shot.len()
-                && cue.score(&shot[j]) > 69
+                && cue.score(&shot[j]) > matching
                 && guide.is_none_or(|g| shot[j].pts.seconds() < g.end)
             {
                 j += 1;
@@ -792,7 +817,9 @@ impl Captions {
                 i += 1;
                 continue;
             }
-            if let Some(middle) = Cue::find(&shot[(i + j) / 2], area, exclude, Some(&shot[i])) {
+            if let Some(middle) =
+                Cue::find(&shot[(i + j) / 2], area, exclude, Some(&shot[i]), upper)
+            {
                 if middle.score(&shot[i]) > 78 {
                     cue = middle;
                 }
@@ -809,7 +836,13 @@ impl Captions {
                 (time - step).max(guide.map_or(0., |g| g.start)),
                 (shot[j - 1].pts.seconds() + 2. * step).min(guide.map_or(duration, |g| g.end)),
             ];
-            let Some(entry) = Entry::read(samples, cue, area, exclude, guide.is_some()) else {
+            // A ticking clock changes a few digits but most of the same
+            // strokes remain. Look for the words actually leaving the frame.
+            if upper && !shot.iter().any(|f| cue.score(f) < 40) {
+                i = j;
+                continue;
+            }
+            let Some(mut entry) = Entry::read(samples, cue, area, exclude, guide.is_some()) else {
                 i = j;
                 continue;
             };
@@ -826,6 +859,13 @@ impl Captions {
                 continue;
             }
             let bounds = entry.bounds();
+            if upper {
+                let Some(rect) = upper_area(bounds, span) else {
+                    i = j;
+                    continue;
+                };
+                entry.search = rect;
+            }
             if entry.patch.is_some() {
                 // A long run of changing 4K plates can otherwise accumulate
                 // a full brush for every sample, multiplied by the workers.
@@ -854,7 +894,11 @@ impl Captions {
             }
             regions.push(Region {
                 kind: "subtitle",
-                guide: None,
+                guide: if let Track::Guide(i) = track {
+                    Some(i)
+                } else {
+                    None
+                },
                 method: entry.method(),
                 bounds,
                 span: [
@@ -924,7 +968,7 @@ impl Captions {
             {
                 continue;
             }
-            if e.patch.is_some() && score < 52 {
+            if (e.patch.is_some() || e.track == Track::Upper) && score < 52 {
                 continue;
             }
             if !e.fill(f, &mut self.band, score, &mut plates)? {

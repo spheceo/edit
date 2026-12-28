@@ -16,7 +16,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
-use parking_lot::Mutex;
 use serde_json::{json, Value};
 
 use super::design::{
@@ -691,35 +690,18 @@ async fn get(app: &Arc<App>, id: &str) -> Result<Thumbnail, String> {
     }
 }
 
-/// A change on the thumbnail (`Ok(false)`: nothing to change); a refusal said in its words.
-async fn change(
-    app: &Arc<App>,
-    id: &str,
-    by: &str,
-    make: impl Fn(&mut Thumbnail) -> Result<bool, String> + Send + Sync + 'static,
-) -> Result<Thumbnail, String> {
+/// Link images before reporting delivery. The document may be replayed
+/// against another teammate's copy after the upload finishes.
+async fn add_images(app: &App, working: &Working, images: &[ThumbImage]) -> Result<(), String> {
+    let images = images.to_vec();
     app.thumbnails
         .docs
-        .change(
-            id,
-            by,
-            Arc::new(move |thumb: &mut Thumbnail| make(thumb).map_err(Failure::Said)),
-            None,
-        )
-        .await
-        .map(|(thumb, _)| thumb)
-        .map_err(|error| error.message())
-}
-
-/// A value a change found, for after it (changes may be made again on a newer copy: the last one counts).
-fn slot<T: Send + 'static>() -> Arc<Mutex<Option<T>>> {
-    Arc::new(Mutex::new(None))
-}
-
-fn taken<T>(slot: &Arc<Mutex<Option<T>>>) -> Result<T, String> {
-    slot.lock()
-        .take()
-        .ok_or_else(|| "The change didn't land.".to_owned())
+        .edit(&working.id, &working.by, move |thumb| {
+            thumb.add_images(images.iter().cloned());
+            Ok(true)
+        })
+        .await?;
+    Ok(())
 }
 
 /// The pictures a layer may show: the thumbnail's images, the library's, and any already on it (an overlay stays
@@ -794,17 +776,19 @@ async fn drawn(
     if !grid {
         let key = cloud::put(app, &working.id, bytes, "image/png", "png").await?;
         let design = design.clone();
-        change(app, &working.id, &working.by, move |thumb| {
-            if !same_design(&thumb.design, &design) {
-                return Ok(false);
-            }
-            thumb.render = Some(super::types::Render {
-                key: key.clone(),
-                at: now(),
-            });
-            Ok(true)
-        })
-        .await?;
+        app.thumbnails
+            .docs
+            .edit(&working.id, &working.by, move |thumb| {
+                if !same_design(&thumb.design, &design) {
+                    return Ok(false);
+                }
+                thumb.render = Some(super::types::Render {
+                    key: key.clone(),
+                    at: now(),
+                });
+                Ok(true)
+            })
+            .await?;
     }
     Ok(format!(
         "{}{}",
@@ -890,6 +874,11 @@ async fn call(
     name: &str,
     args: &Value,
 ) -> Result<String, String> {
+    let docs = &app.thumbnails.docs;
+    let version = || {
+        args.owned_string("version")
+            .ok_or("version is a version's name (V1, V2…).")
+    };
     match name {
         "make_picture" => make_picture(app, working, args).await,
         "openart_models" => {
@@ -984,37 +973,29 @@ async fn call(
             Ok(lines.join("\n"))
         }
         "new_version" => {
-            let made = slot::<(String, Design)>();
-            let kept = Arc::clone(&made);
-            change(app, &working.id, &working.by, move |thumb| {
-                let version = make_version(thumb, "claude");
-                *kept.lock() = Some((version.name, thumb.design.clone()));
-                Ok(true)
-            })
-            .await?;
-            let (name, design) = taken(&made)?;
+            let (_, (name, design)) = docs
+                .edit_with(&working.id, &working.by, move |thumb| {
+                    let version = make_version(thumb, "claude");
+                    Ok((true, (version.name, thumb.design.clone())))
+                })
+                .await?;
             working.changed.store(true, Ordering::Release);
             let path = drawn(app, working, &design, false).await?;
             Ok(format!("Started {name}: a copy of how it stands, now showing; the one before is kept as it was.\n{}\nRead the drawing: {path}", describe(&design)))
         }
         "switch_version" => {
-            let wanted = args
-                .owned_string("version")
-                .ok_or("version is a version's name (V1, V2…).")?;
-            let made = slot::<(String, Design)>();
-            let kept = Arc::clone(&made);
-            change(app, &working.id, &working.by, move |thumb| {
-                let Some(version) = switch_version(thumb, &wanted) else {
-                    return Err(format!(
-                        "There's no version {wanted} to show: {}.",
-                        versions_or_one(thumb, "this thumbnail has one version")
-                    ));
-                };
-                *kept.lock() = Some((version.name, thumb.design.clone()));
-                Ok(true)
-            })
-            .await?;
-            let (name, design) = taken(&made)?;
+            let wanted = version()?;
+            let (_, (name, design)) = docs
+                .edit_with(&working.id, &working.by, move |thumb| {
+                    let Some(version) = switch_version(thumb, &wanted) else {
+                        return Err(format!(
+                            "There's no version {wanted} to show: {}.",
+                            versions_or_one(thumb, "this thumbnail has one version")
+                        ));
+                    };
+                    Ok((true, (version.name, thumb.design.clone())))
+                })
+                .await?;
             working.changed.store(true, Ordering::Release);
             let path = drawn(app, working, &design, false).await?;
             Ok(format!(
@@ -1023,21 +1004,17 @@ async fn call(
             ))
         }
         "remove_version" => {
-            let wanted = args
-                .owned_string("version")
-                .ok_or("version is a version's name (V1, V2…).")?;
-            let made = slot::<(super::design::Removed, Design)>();
-            let kept = Arc::clone(&made);
-            change(app, &working.id, &working.by, move |thumb| {
-                if thumb.versions.as_ref().map_or(0, Vec::len) < 2 {
-                    return Err("This thumbnail has one version: there's nothing to remove it in favour of.".to_owned());
-                }
-                let removed = remove_version(thumb, &wanted)?;
-                *kept.lock() = Some((removed, thumb.design.clone()));
-                Ok(true)
-            })
-            .await?;
-            let (result, design) = taken(&made)?;
+            let wanted = version()?;
+            let (_, (result, design)) = docs
+                .edit_with(&working.id, &working.by, move |thumb| {
+                    crate::reject_if(
+                        thumb.versions.as_ref().map_or(0, Vec::len) < 2,
+                        "This thumbnail has one version: there's nothing to remove it in favour of.",
+                    )?;
+                    let removed = remove_version(thumb, &wanted)?;
+                    Ok((true, (removed, thumb.design.clone())))
+                })
+                .await?;
             working.changed.store(true, Ordering::Release);
             let path = drawn(app, working, &design, false).await?;
             let moved: Vec<String> = result
@@ -1059,42 +1036,35 @@ async fn call(
             ))
         }
         "take_final" => {
-            let wanted = args
-                .owned_string("version")
-                .ok_or("version is a version's name (V1, V2…).")?;
-            let made = slot::<String>();
-            let kept = Arc::clone(&made);
-            change(app, &working.id, &working.by, move |thumb| {
-                let Some(version) = take_final(thumb, &wanted) else {
-                    return Err(format!(
-                        "There's no version {wanted}: {}.",
-                        versions_or_one(thumb, "this thumbnail has one version")
-                    ));
-                };
-                *kept.lock() = Some(version.name);
-                Ok(true)
-            })
-            .await?;
-            Ok(format!("{} is the final version.", taken(&made)?))
+            let wanted = version()?;
+            let (_, name) = docs
+                .edit_with(&working.id, &working.by, move |thumb| {
+                    let Some(version) = take_final(thumb, &wanted) else {
+                        return Err(format!(
+                            "There's no version {wanted}: {}.",
+                            versions_or_one(thumb, "this thumbnail has one version")
+                        ));
+                    };
+                    Ok((true, version.name))
+                })
+                .await?;
+            Ok(format!("{name} is the final version."))
         }
         "set_layers" | "change_layers" => {
             let thumb = get(app, &working.id).await?;
             let sources = sources_of(app, &thumb).await;
-            let made = slot::<(Design, bool)>();
-            let kept = Arc::clone(&made);
             let (whole, args) = (name == "set_layers", args.clone());
-            change(app, &working.id, &working.by, move |thumb| {
-                let next = if whole {
-                    design_of(args.child("layers"), &thumb.design, &sources)?
-                } else {
-                    changed(&thumb.design, &args, &sources)?
-                };
-                let moved = record(thumb, next.clone(), "claude");
-                *kept.lock() = Some((next, moved));
-                Ok(moved)
-            })
-            .await?;
-            let (design, moved) = taken(&made)?;
+            let (_, (design, moved)) = docs
+                .edit_with(&working.id, &working.by, move |thumb| {
+                    let next = if whole {
+                        design_of(args.child("layers"), &thumb.design, &sources)?
+                    } else {
+                        changed(&thumb.design, &args, &sources)?
+                    };
+                    let moved = record(thumb, next.clone(), "claude");
+                    Ok((moved, (next, moved)))
+                })
+                .await?;
             if !moved {
                 return Ok(format!(
                     "Nothing changed: the layout is already that.\n{}",
@@ -1115,28 +1085,25 @@ async fn call(
                 .number("steps")
                 .filter(|steps| steps.fract() == 0.0)
                 .map_or(1, |steps| steps.clamp(1.0, 10.0) as usize);
-            let made = slot::<(Vec<String>, Design)>();
-            let kept = Arc::clone(&made);
-            change(app, &working.id, &working.by, move |thumb| {
-                let mut steps = Vec::new();
-                for _ in 0..times {
-                    let Some(one) = step(thumb, back) else { break };
-                    steps.push(format!(
-                        "{} ({})",
-                        one.label,
-                        if one.by == "claude" {
-                            "you"
-                        } else {
-                            one.by.as_str()
-                        }
-                    ));
-                }
-                let any = !steps.is_empty();
-                *kept.lock() = Some((steps, thumb.design.clone()));
-                Ok(any)
-            })
-            .await?;
-            let (steps, design) = taken(&made)?;
+            let (_, (steps, design)) = docs
+                .edit_with(&working.id, &working.by, move |thumb| {
+                    let mut steps = Vec::new();
+                    for _ in 0..times {
+                        let Some(one) = step(thumb, back) else { break };
+                        steps.push(format!(
+                            "{} ({})",
+                            one.label,
+                            if one.by == "claude" {
+                                "you"
+                            } else {
+                                one.by.as_str()
+                            }
+                        ));
+                    }
+                    let any = !steps.is_empty();
+                    Ok((any, (steps, thumb.design.clone())))
+                })
+                .await?;
             if steps.is_empty() {
                 return Err(if back {
                     "There's nothing to undo."
@@ -1313,18 +1280,17 @@ async fn call(
             ))
         }
         "remove_comment" => {
-            let made = slot::<i64>();
-            let (kept, wanted) = (Arc::clone(&made), args.get("comment").cloned());
-            change(app, &working.id, &working.by, move |thumb| {
-                let comment = comment_of(thumb, wanted.as_ref())?;
-                *kept.lock() = Some(comment.n);
-                if let Some(comments) = thumb.comments.as_mut() {
-                    comments.retain(|one| one.id != comment.id);
-                }
-                Ok(true)
-            })
-            .await?;
-            Ok(format!("Removed #{}.", taken(&made)?))
+            let wanted = args.get("comment").cloned();
+            let (_, number) = docs
+                .edit_with(&working.id, &working.by, move |thumb| {
+                    let comment = comment_of(thumb, wanted.as_ref())?;
+                    if let Some(comments) = thumb.comments.as_mut() {
+                        comments.retain(|one| one.id != comment.id);
+                    }
+                    Ok((true, comment.n))
+                })
+                .await?;
+            Ok(format!("Removed #{number}."))
         }
         "look_at_comment" => {
             let thumb = get(app, &working.id).await?;
@@ -1375,30 +1341,29 @@ async fn call(
                 _ => String::new(),
             };
             crate::reject_if(replying && words.is_empty(), "text is your answer.")?;
-            let made = slot::<(i64, String)>();
-            let (kept, wanted) = (Arc::clone(&made), args.get("comment").cloned());
+            let wanted = args.get("comment").cloned();
             let answer = words.clone();
-            let thumb = change(app, &working.id, &working.by, move |thumb| {
-                let found = comment_of(thumb, wanted.as_ref())?;
-                *kept.lock() = Some((found.n, found.id.clone()));
-                let Some(comment) = comment_mut(thumb, &found.id) else {
-                    return Ok(false);
-                };
-                if replying {
-                    reply(comment, "claude", &words);
-                } else if comment.settled.is_none() {
-                    comment.settled = Some(Settled {
-                        by: "claude".to_owned(),
-                        at: now(),
-                        note: (!words.is_empty()).then(|| words.clone()),
-                    });
-                } else {
-                    return Ok(false);
-                }
-                Ok(true)
-            })
-            .await?;
-            let (n, id) = taken(&made)?;
+            let (thumb, (n, id)) = docs
+                .edit_with(&working.id, &working.by, move |thumb| {
+                    let found = comment_of(thumb, wanted.as_ref())?;
+                    let result = (found.n, found.id);
+                    let Some(comment) = comment_mut(thumb, &result.1) else {
+                        return Ok((false, result));
+                    };
+                    if replying {
+                        reply(comment, "claude", &words);
+                    } else if comment.settled.is_none() {
+                        comment.settled = Some(Settled {
+                            by: "claude".to_owned(),
+                            at: now(),
+                            note: (!words.is_empty()).then(|| words.clone()),
+                        });
+                    } else {
+                        return Ok((false, result));
+                    }
+                    Ok((true, result))
+                })
+                .await?;
             Ok(if replying {
                 review::answered(app, &thumb, &id, &answer).await;
                 format!("Answered #{n}; it stays open.")
@@ -1512,12 +1477,7 @@ async fn call(
                 by: working.by.clone(),
                 ..ThumbImage::default()
             };
-            let added = image.clone();
-            change(app, &working.id, &working.by, move |thumb| {
-                thumb.add_images([added.clone()]);
-                Ok(true)
-            })
-            .await?;
+            add_images(app, working, std::slice::from_ref(&image)).await?;
             Ok(format!(
                 "Flattened {} into {} ({WIDTH}×{HEIGHT}). Read it: {}",
                 ids.join(", "),
@@ -1535,11 +1495,13 @@ async fn call(
                 .collect();
             crate::reject_if(title.is_empty(), "title is words.")?;
             let named = title.clone();
-            change(app, &working.id, &working.by, move |thumb| {
-                thumb.title = named.clone();
-                Ok(true)
-            })
-            .await?;
+            app.thumbnails
+                .docs
+                .edit(&working.id, &working.by, move |thumb| {
+                    thumb.title = named.clone();
+                    Ok(true)
+                })
+                .await?;
             Ok(format!("Named “{title}”."))
         }
         _ => Err(format!("There's no tool called {name}.")),
@@ -1652,12 +1614,7 @@ async fn make_picture(app: &Arc<App>, working: &Working, args: &Value) -> Result
         by: working.by.clone(),
         ..ThumbImage::default()
     };
-    let added = image.clone();
-    change(app, &working.id, &working.by, move |thumb| {
-        thumb.add_images([added.clone()]);
-        Ok(true)
-    })
-    .await?;
+    add_images(app, working, std::slice::from_ref(&image)).await?;
     // Only the durable document link completes delivery. Uploading the
     // bytes alone can still leave the person's thumbnail without its image.
     openart::delivered(app, &made.request);
@@ -1757,12 +1714,7 @@ async fn grab_frames(app: &Arc<App>, working: &Working, args: &Value) -> Result<
             ..ThumbImage::default()
         });
     }
-    let kept = added.clone();
-    change(app, &working.id, &working.by, move |thumb| {
-        thumb.add_images(kept.clone());
-        Ok(true)
-    })
-    .await?;
+    add_images(app, working, &added).await?;
     let mut lines = vec!["Added to the thumbnail's images. Read each:".to_owned()];
     for (image, (_, said, path)) in added.iter().zip(&got) {
         lines.push(format!(
@@ -1847,12 +1799,7 @@ async fn cut_out(app: &Arc<App>, working: &Working, args: &Value) -> Result<Stri
         by: working.by.clone(),
         ..ThumbImage::default()
     };
-    let added = image.clone();
-    change(app, &working.id, &working.by, move |thumb| {
-        thumb.add_images([added.clone()]);
-        Ok(true)
-    })
-    .await?;
+    add_images(app, working, std::slice::from_ref(&image)).await?;
     let spans: Vec<String> = lifted.iter().map(|one| format!("{one:.2}")).collect();
     Ok(format!(
         "Cut out {} from {} ({}×{}, transparent but for the subject; the subject spans {} of it, x0, y0, x1, y1 from the top left). Over the canvas as its picture's layer was (cover, 0, 0, 1280×720) he sits where he was. Read it: {}",

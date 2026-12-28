@@ -12,7 +12,6 @@ use crate::fields::Fields as _;
 use edit_formats::JoinText as _;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -251,19 +250,6 @@ fn title_list(value: Option<&Value>) -> Result<Vec<String>, String> {
         .collect()
 }
 
-async fn change(
-    app: &Arc<App>,
-    id: &str,
-    by: &str,
-    change: impl Fn(&mut Idea) -> Result<bool, Failure> + Send + Sync + 'static,
-) -> Result<(Idea, i64), String> {
-    app.ideas
-        .docs
-        .change(id, by, Arc::new(change), None)
-        .await
-        .map_err(|error| error.message())
-}
-
 /// One tool call: its answer, or its refusal.
 async fn call(
     app: &Arc<App>,
@@ -293,31 +279,27 @@ async fn call(
                 .iter()
                 .map(|one| identity(one))
                 .collect();
-            let removed = Arc::new(Mutex::new(0usize));
-            let count = Arc::clone(&removed);
-            change(app, &working.id, &working.by, move |idea| {
-                let kept: Vec<Title> = idea
-                    .titles
-                    .iter()
-                    .filter(|one| !gone.contains(&identity(&one.text)))
-                    .cloned()
-                    .collect();
-                *count.lock() = idea.titles.len() - kept.len();
-                if kept.len() == idea.titles.len() {
-                    return Ok(false);
-                }
-                idea.titles = kept;
-                if idea
-                    .main
-                    .as_ref()
-                    .is_some_and(|main| !idea.titles.iter().any(|one| &one.text == main))
-                {
-                    idea.main = idea.titles.first().map(|one| one.text.clone());
-                }
-                Ok(true)
-            })
-            .await?;
-            let removed = *removed.lock();
+            let (_, removed) = app
+                .ideas
+                .docs
+                .edit_with(&working.id, &working.by, move |idea| {
+                    let before = idea.titles.len();
+                    idea.titles
+                        .retain(|one| !gone.contains(&identity(&one.text)));
+                    let removed = before - idea.titles.len();
+                    if removed == 0 {
+                        return Ok((false, 0));
+                    }
+                    if idea
+                        .main
+                        .as_ref()
+                        .is_some_and(|main| !idea.titles.iter().any(|one| &one.text == main))
+                    {
+                        idea.main = idea.titles.first().map(|one| one.text.clone());
+                    }
+                    Ok((true, removed))
+                })
+                .await?;
             if removed == 0 {
                 return Err("None of those titles is saved: name them by their words.".to_owned());
             }
@@ -334,39 +316,39 @@ async fn call(
                     return Err(format!("“{to}” {problem}."));
                 }
             }
-            let found = Arc::new(Mutex::new((None::<String>, false)));
-            let out = Arc::clone(&found);
             let new = to.clone();
-            change(app, &working.id, &working.by, move |idea| {
-                let at = idea
-                    .titles
-                    .iter()
-                    .position(|one| identity(&one.text) == wanted);
-                let clash =
-                    idea.titles.iter().enumerate().any(|(index, one)| {
-                        Some(index) != at && identity(&one.text) == identity(&new)
-                    });
-                let from = at
-                    .and_then(|at| idea.titles.get(at))
-                    .map(|one| one.text.clone());
-                *out.lock() = (from.clone(), clash);
-                let (Some(at), Some(from)) = (at, from) else {
-                    return Ok(false);
-                };
-                if clash || from == new {
-                    return Ok(false);
-                }
-                if idea.main.as_deref() == Some(from.as_str()) {
-                    idea.main = Some(new.clone());
-                }
-                if let Some(title) = idea.titles.get_mut(at) {
-                    title.text = new.clone();
-                    title.at = now();
-                }
-                Ok(true)
-            })
-            .await?;
-            let (from, clash) = found.lock().clone();
+            let (_, (from, clash)) = app
+                .ideas
+                .docs
+                .edit_with(&working.id, &working.by, move |idea| {
+                    let Some(at) = idea
+                        .titles
+                        .iter()
+                        .position(|one| identity(&one.text) == wanted)
+                    else {
+                        return Ok((false, (None, false)));
+                    };
+                    let key = identity(&new);
+                    let clash = idea
+                        .titles
+                        .iter()
+                        .enumerate()
+                        .any(|(i, title)| i != at && identity(&title.text) == key);
+                    let Some(title) = idea.titles.get_mut(at) else {
+                        return Ok((false, (None, false)));
+                    };
+                    let changed = !clash && title.text != new;
+                    let from = title.text.clone();
+                    if changed {
+                        if idea.main.as_ref() == Some(&from) {
+                            idea.main = Some(new.clone());
+                        }
+                        title.text = new.clone();
+                        title.at = now();
+                    }
+                    Ok((changed, (Some(from), clash)))
+                })
+                .await?;
             let from = from.ok_or("That title isn't saved: name a saved one by its words.")?;
             if clash {
                 return Err(format!("“{to}” is already saved: remove one instead."));
@@ -375,31 +357,25 @@ async fn call(
         }
         "set_main_title" => {
             let wanted = identity(&words(args.get("title"), "title")?);
-            let found = Arc::new(Mutex::new(None::<String>));
-            let out = Arc::clone(&found);
-            change(app, &working.id, &working.by, move |idea| {
-                let hit = idea
-                    .titles
-                    .iter()
-                    .find(|one| identity(&one.text) == wanted)
-                    .map(|one| one.text.clone());
-                *out.lock() = hit.clone();
-                match hit {
-                    Some(hit) if idea.main.as_deref() != Some(hit.as_str()) => {
-                        idea.main = Some(hit);
-                        Ok(true)
+            let (_, title) = app
+                .ideas
+                .docs
+                .edit_with(&working.id, &working.by, move |idea| {
+                    let title = idea
+                        .titles
+                        .iter()
+                        .find(|one| identity(&one.text) == wanted)
+                        .map(|one| one.text.clone());
+                    let changed = title.is_some() && idea.main != title;
+                    if changed {
+                        idea.main = title.clone();
                     }
-                    _ => Ok(false),
-                }
-            })
-            .await?;
-            let found = found.lock().clone();
-            match found {
-                Some(title) => Ok(format!("The main title is now: {title}")),
-                None => {
-                    Err("That title isn't saved: save it first, or name a saved one.".to_owned())
-                }
-            }
+                    Ok((changed, title))
+                })
+                .await?;
+            let title =
+                title.ok_or("That title isn't saved: save it first, or name a saved one.")?;
+            Ok(format!("The main title is now: {title}"))
         }
         "save_thumbnail_guide" => save_guide(app, working, args).await,
         "save_summary" => {
@@ -411,11 +387,13 @@ async fn call(
                     return Err(format!("The summary {problem}. Save it again."));
                 }
             }
-            change(app, &working.id, &working.by, move |idea| {
-                idea.summary = summary.clone();
-                Ok(true)
-            })
-            .await?;
+            app.ideas
+                .docs
+                .edit(&working.id, &working.by, move |idea| {
+                    idea.summary = summary.clone();
+                    Ok(true)
+                })
+                .await?;
             Ok("Summary saved.".to_owned())
         }
         "skip_case" => {
@@ -425,11 +403,13 @@ async fn call(
                 .take(400)
                 .collect();
             *working.skipped.lock() = Some(reason.clone());
-            change(app, &working.id, &working.by, move |idea| {
-                idea.skipped = Some(reason.clone());
-                Ok(true)
-            })
-            .await?;
+            app.ideas
+                .docs
+                .edit(&working.id, &working.by, move |idea| {
+                    idea.skipped = Some(reason.clone());
+                    Ok(true)
+                })
+                .await?;
             Ok("Skipped. End your turn now.".to_owned())
         }
         _ => Err(format!("There's no tool called {name}.")),
@@ -537,76 +517,70 @@ async fn save_titles(
         good: Vec<String>,
         total: usize,
     }
-    let out = Arc::new(Mutex::new(Out::default()));
-    let noted = Arc::clone(&out);
     let taught = working.taught;
     let style = working.style.clone();
-    change(app, &working.id, &working.by, move |idea| {
-        let mut out = noted.lock();
-        *out = Out::default();
-        let keep: Vec<Title> = if replace {
-            idea.titles
+    let (_, out) = app
+        .ideas
+        .docs
+        .edit_with(&working.id, &working.by, move |idea| {
+            let mut out = Out::default();
+            let mut keep = std::mem::take(&mut idea.titles);
+            if replace {
+                keep.retain(|one| one.by != "claude");
+            }
+            let mut seen: HashSet<String> = keep.iter().map(|one| identity(&one.text)).collect();
+            for title in &given {
+                let problem = if taught {
+                    None
+                } else {
+                    title_problem(title, style.as_ref())
+                }
+                .or_else(|| {
+                    seen.contains(&identity(title))
+                        .then(|| "is already saved".to_owned())
+                });
+                if let Some(problem) = problem {
+                    out.refused.push(format!("“{title}” {problem}"));
+                    continue;
+                }
+                seen.insert(identity(title));
+                out.good.push(title.clone());
+            }
+            if out.good.is_empty() {
+                return Ok((false, out));
+            }
+            let added: Vec<Title> = out
+                .good
                 .iter()
-                .filter(|one| one.by != "claude")
-                .cloned()
-                .collect()
-        } else {
-            idea.titles.clone()
-        };
-        let mut seen: HashSet<String> = keep.iter().map(|one| identity(&one.text)).collect();
-        for title in &given {
-            let problem = if taught {
-                None
+                .map(|text| Title {
+                    id: short_id(),
+                    text: text.clone(),
+                    by: "claude".to_owned(),
+                    at: now(),
+                })
+                .collect();
+            idea.titles = if replace {
+                added.into_iter().chain(keep).collect()
             } else {
-                title_problem(title, style.as_ref())
+                keep.into_iter().chain(added).collect()
+            };
+            if let Some(niche) = &niche {
+                idea.niche = Some(niche.clone());
             }
-            .or_else(|| {
-                seen.contains(&identity(title))
-                    .then(|| "is already saved".to_owned())
-            });
-            if let Some(problem) = problem {
-                out.refused.push(format!("“{title}” {problem}"));
-                continue;
+            // The strongest of a fresh set names the card, unless the person chose one that's still there.
+            let main_by = idea
+                .main
+                .as_ref()
+                .and_then(|main| idea.titles.iter().find(|one| &one.text == main))
+                .map(|one| one.by.clone());
+            if main_by.is_none() || (replace && main_by.as_deref() == Some("claude")) {
+                idea.main = idea.titles.first().map(|one| one.text.clone());
             }
-            seen.insert(identity(title));
-            out.good.push(title.clone());
-        }
-        if out.good.is_empty() {
-            return Ok(false);
-        }
-        let added: Vec<Title> = out
-            .good
-            .iter()
-            .map(|text| Title {
-                id: short_id(),
-                text: text.clone(),
-                by: "claude".to_owned(),
-                at: now(),
-            })
-            .collect();
-        idea.titles = if replace {
-            added.into_iter().chain(keep).collect()
-        } else {
-            keep.into_iter().chain(added).collect()
-        };
-        if let Some(niche) = &niche {
-            idea.niche = Some(niche.clone());
-        }
-        // The strongest of a fresh set names the card, unless the person chose one that's still there.
-        let main_by = idea
-            .main
-            .as_ref()
-            .and_then(|main| idea.titles.iter().find(|one| &one.text == main))
-            .map(|one| one.by.clone());
-        if main_by.is_none() || (replace && main_by.as_deref() == Some("claude")) {
-            idea.main = idea.titles.first().map(|one| one.text.clone());
-        }
-        idea.skipped = None;
-        out.total = idea.titles.len();
-        Ok(true)
-    })
-    .await?;
-    let out = out.lock();
+            idea.skipped = None;
+            out.total = idea.titles.len();
+            Ok((true, out))
+        })
+        .await?;
     let good = out.good.len();
     let mut parts = vec![if good > 0 {
         format!(
@@ -863,75 +837,74 @@ async fn save_guide(app: &Arc<App>, working: &Working, args: &Value) -> Result<S
             None => return Err("That base isn't one of the approved thumbnails in the message: name one of their links, or leave base_card out.".to_owned()),
         },
     };
-    let kept = Arc::new(AtomicBool::new(false));
-    let noted = Arc::clone(&kept);
     let repackage = working.mode == "repackage";
     let case_thumbnail = working.case_thumbnail.clone();
     let (saved_frames, saved_base, saved_from, saved_guide) =
         (framed.clone(), base.clone(), from.clone(), guide.clone());
     let has_base_frame = base_frame.is_some();
-    change(app, &working.id, &working.by, move |idea| {
-        // A guide someone wrote by hand outranks Claude's on a fresh run.
-        if repackage && idea.guide_by != "claude" && !idea.thumbnail_guide.trim().is_empty() {
-            noted.store(true, Ordering::Release);
-            return Ok(false);
-        }
-        noted.store(false, Ordering::Release);
-        idea.thumbnail_guide = saved_guide.clone();
-        idea.guide_by = "claude".to_owned();
-        if let Some((link, title, image)) = &saved_base {
-            idea.base = Some(Base {
-                title: title.clone(),
-                card_url: link.clone(),
-                image: image.clone(),
-            });
-        }
-        // The base first (the card's cover: a base frame, else the approved thumbnail), the subjects' frames, the
-        // approved thumbnail it follows when a frame is the base, the case's thumbnail only when the subject comes
-        // from it, then the person's pictures. A new guide's frames replace the last one's.
-        let base_image = idea.images.iter().find(|one| one.from == "base").cloned();
-        let approved = match &saved_base {
-            Some((_, _, image)) => Some(Image {
-                id: short_id(),
-                name: if has_base_frame { "reference" } else { "base" }.to_owned(),
-                url: Some(image.clone()),
-                from: "base".to_owned(),
-                ..Image::default()
-            }),
-            None => base_image,
-        };
-        let pictures: Vec<Image> = idea
-            .images
-            .iter()
-            .filter(|one| one.from != "base" && one.from != "video" && one.from != "frame")
-            .cloned()
-            .collect();
-        let mut images = Vec::new();
-        if !has_base_frame {
-            images.extend(approved.clone());
-        }
-        images.extend(saved_frames.iter().cloned());
-        if has_base_frame {
-            images.extend(approved);
-        }
-        if saved_from == "case_thumbnail" {
-            if let Some(thumbnail) = &case_thumbnail {
-                images.push(Image {
-                    id: short_id(),
-                    name: "original thumbnail".to_owned(),
-                    url: Some(thumbnail.clone()),
-                    from: "video".to_owned(),
-                    ..Image::default()
+    let (_, kept) = app
+        .ideas
+        .docs
+        .edit_with(&working.id, &working.by, move |idea| {
+            // A guide someone wrote by hand outranks Claude's on a fresh run.
+            if repackage && idea.guide_by != "claude" && !idea.thumbnail_guide.trim().is_empty() {
+                return Ok((false, true));
+            }
+            idea.thumbnail_guide = saved_guide.clone();
+            idea.guide_by = "claude".to_owned();
+            if let Some((link, title, image)) = &saved_base {
+                idea.base = Some(Base {
+                    title: title.clone(),
+                    card_url: link.clone(),
+                    image: image.clone(),
                 });
             }
-        }
-        images.extend(pictures);
-        images.truncate(8);
-        idea.images = images;
-        Ok(true)
-    })
-    .await?;
-    if kept.load(Ordering::Acquire) {
+            // The base first (the card's cover: a base frame, else the approved thumbnail), the subjects' frames, the
+            // approved thumbnail it follows when a frame is the base, the case's thumbnail only when the subject comes
+            // from it, then the person's pictures. A new guide's frames replace the last one's.
+            let base_image = idea.images.iter().find(|one| one.from == "base").cloned();
+            let approved = match &saved_base {
+                Some((_, _, image)) => Some(Image {
+                    id: short_id(),
+                    name: if has_base_frame { "reference" } else { "base" }.to_owned(),
+                    url: Some(image.clone()),
+                    from: "base".to_owned(),
+                    ..Image::default()
+                }),
+                None => base_image,
+            };
+            let pictures: Vec<Image> = idea
+                .images
+                .iter()
+                .filter(|one| one.from != "base" && one.from != "video" && one.from != "frame")
+                .cloned()
+                .collect();
+            let mut images = Vec::new();
+            if !has_base_frame {
+                images.extend(approved.clone());
+            }
+            images.extend(saved_frames.iter().cloned());
+            if has_base_frame {
+                images.extend(approved);
+            }
+            if saved_from == "case_thumbnail" {
+                if let Some(thumbnail) = &case_thumbnail {
+                    images.push(Image {
+                        id: short_id(),
+                        name: "original thumbnail".to_owned(),
+                        url: Some(thumbnail.clone()),
+                        from: "video".to_owned(),
+                        ..Image::default()
+                    });
+                }
+            }
+            images.extend(pictures);
+            images.truncate(8);
+            idea.images = images;
+            Ok((true, false))
+        })
+        .await?;
+    if kept {
         return Ok(
             "The person wrote this idea's guide by hand, so theirs stays. Carry on.".to_owned(),
         );
@@ -1524,22 +1497,26 @@ impl crate::team_chat::Workspace for Idea {
                         &duplicate.list
                     }
                 );
-                change(app, id, cx.by, move |fresh| {
-                    fresh.duplicate = Some(duplicate.clone());
-                    Ok(true)
-                })
-                .await?;
+                app.ideas
+                    .docs
+                    .edit(id, cx.by, move |fresh| {
+                        fresh.duplicate = Some(duplicate.clone());
+                        Ok(true)
+                    })
+                    .await?;
                 return Ok(Ending::done(said));
             }
         }
         let prepared = match prepare(cx, &idea).await? {
             Prep::Skip(said) => {
                 let skipped = said.clone();
-                change(app, id, cx.by, move |fresh| {
-                    fresh.skipped = Some(skipped.clone());
-                    Ok(true)
-                })
-                .await?;
+                app.ideas
+                    .docs
+                    .edit(id, cx.by, move |fresh| {
+                        fresh.skipped = Some(skipped.clone());
+                        Ok(true)
+                    })
+                    .await?;
                 return Ok(Ending::done(said));
             }
             Prep::Ready(prepared) => *prepared,

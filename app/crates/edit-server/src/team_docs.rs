@@ -478,6 +478,32 @@ impl<S: Doc> TeamDocs<S> {
         self.out(id)
     }
 
+    /// A tool can report what it changed, even if it changed nothing.
+    /// A replay on a newer document replaces that report. Once the caller
+    /// has returned, a queued retry needn't hold on to the result.
+    pub(crate) async fn edit_with<R: Send + 'static>(
+        self: &Arc<Self>,
+        id: &str,
+        by: &str,
+        edit: impl Fn(&mut S) -> Result<(bool, R), String> + Send + Sync + 'static,
+    ) -> Result<(S, R), Failure> {
+        let result = Arc::new(Mutex::new(None));
+        let waiting = Arc::downgrade(&result);
+        let apply = move |doc: &mut S| {
+            let (changed, output) = edit(doc).map_err(Failure::Said)?;
+            if let Some(waiting) = waiting.upgrade() {
+                *waiting.lock() = Some(output);
+            }
+            Ok(changed)
+        };
+        let (doc, _) = self.change(id, by, Arc::new(apply), None).await?;
+        let output = result
+            .lock()
+            .take()
+            .ok_or_else(|| Failure::Said("The change didn't land.".to_owned()))?;
+        Ok((doc, output))
+    }
+
     pub(crate) async fn edit(
         self: &Arc<Self>,
         id: &str,

@@ -54,6 +54,8 @@ struct World {
     /// Each request: its method and path.
     asked: Vec<String>,
     complete: Option<bool>,
+    /// Simulate a teammate removing the first title just ahead of a tool's removal.
+    race_removal: Option<String>,
     /// The team's documents, by (table, id).
     docs: BTreeMap<(String, String), Row>,
     /// The team's overlays and pictures (`thumbnails:listAssets`), by id: their bodies.
@@ -142,6 +144,13 @@ async fn convex(State(world): State<Shared>, Json(body): Json<Value>) -> Respons
             json!({ "ok": true })
         }
         "commit" => {
+            if table=="ideas" && world.race_removal.as_deref()==Some(id.as_str()) &&
+                args["body"]["titles"].as_array().is_some_and(|titles|titles.len()==1) {
+                let row=world.docs.get_mut(&key).unwrap();
+                row.body["titles"].as_array_mut().unwrap().remove(0);
+                row.rev+=1;
+                world.race_removal=None;
+            }
             let current = world.docs.get(&key).map_or(0, |row| row.rev);
             if args["baseRev"].as_i64().unwrap_or(-1) != current {
                 return Json(json!({ "status": "error", "errorData": { "code": "conflict", "message": "changed meanwhile" } }))
@@ -926,6 +935,61 @@ async fn an_idea_is_made_from_a_link_titled_by_claude_through_its_tools_changed_
         "{changed}"
     );
     assert_eq!(changed["idea"]["guideBy"], "Edit", "{changed}");
+    // A refused replacement must leave every saved title intact. The competing
+    // change removes one of our two picks. Only the other counts in the report.
+    let mut timing = edit.app.ideas.docs.timing();
+    timing.settle_ms = 5_000;
+    edit.app.ideas.docs.set_timing(timing);
+    world.lock().unwrap().race_removal = Some(id.clone());
+    edit.script(&json!([
+        ["save_titles",{"mode":"replace","titles":["Officer Finds A Hidden Room In A Stopped Car"]}],
+        ["rename_title",{"title":titles[0],"to":titles[1]}],
+        ["set_main_title",{"title":"Not saved"}],
+        ["save_thumbnail_guide",{
+            "guide":"Find a picture of the driver. place the driver to the left of the open door.",
+            "subject_from":"find","new_from_original":"open car door"
+        }],
+        ["remove_titles",{"titles":[titles[0],titles[1]]}],
+        ["rename_title",{"title":titles[2],"to":"Inside The Hidden Room"}]
+    ]),"Only the renamed title remains.");
+    edit.post(&format!("/api/ideas/{id}/repackage"), json!({}))
+        .await;
+    let latest = edit
+        .until(&format!("/api/ideas/{id}"), |page| {
+            ended(&page["idea"]["run"])
+        })
+        .await;
+    let idea = &latest["idea"];
+    // Only one title remains. The repackage must report that the set is incomplete.
+    assert_eq!(idea["run"]["state"], "failed", "{latest}");
+    assert_eq!(
+        idea["run"]["error"],
+        "Claude stopped before saving 3–5 titles."
+    );
+    let log = calls(&edit.log());
+    let later = &log[called.len()..];
+    assert_eq!(later.len(), 6, "{log:?}");
+    assert!(
+        !later[0].1 && later[0].2.contains("Nothing saved."),
+        "{later:?}"
+    );
+    assert!(
+        later[1].1 && later[1].2.contains("already saved"),
+        "{later:?}"
+    );
+    assert!(
+        later[2].1 && later[2].2.contains("isn't saved"),
+        "{later:?}"
+    );
+    assert!(!later[3].1 && later[3].2.contains("by hand"), "{later:?}");
+    assert!(world.lock().unwrap().race_removal.is_none());
+    assert_eq!(later[4].2, "Removed 1 title.", "{later:?}");
+    assert!(!later[5].1, "{later:?}");
+    assert_eq!(idea["titles"].as_array().unwrap().len(), 1);
+    assert_eq!(idea["main"], "Inside The Hidden Room");
+    assert_eq!(idea["thumbnailGuide"], changed["idea"]["thumbnailGuide"]);
+    assert_eq!(idea["guideBy"], "Edit");
+
     let home_page = edit.get("/api/ideas").await;
     assert!(
         home_page["ideas"]

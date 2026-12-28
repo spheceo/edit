@@ -112,6 +112,14 @@ fn master_size(width: u32, height: u32) -> (u32, u32) {
     let even = |size| ((f64::from(size) * scale / 2.).floor() as u32).max(1) * 2;
     (even(width), even(height))
 }
+const WORKING_BPS: u64 = 1_800_000;
+const SOUND_BPS: u64 = 128_000;
+
+/// The encoder's peak target for the full recording, allowing 25% for rate variation.
+pub(crate) fn working_bytes(seconds: f64) -> u64 {
+    (seconds.max(0.) * (WORKING_BPS + SOUND_BPS) as f64 * 1.25 / 8.).ceil() as u64
+}
+
 fn working_size(width: u32, height: u32) -> (u32, u32) {
     let scale = (720. / f64::from(width.min(height))).min(1.);
     let even = |size| ((f64::from(size) * scale / 2.).round() as u32).max(1) * 2;
@@ -349,8 +357,8 @@ pub(super) fn converted(
         }
     };
     let bytes = crate::drives::metadata_blocking(input).or_message()?.len();
-    let bps = ((bytes as f64 * 8. / info.length) - 128000.)
-        .clamp(400000., 1800000.)
+    let bps = ((bytes as f64 * 8. / info.length) - SOUND_BPS as f64)
+        .clamp(400000., WORKING_BPS as f64)
         .round() as u64;
     let mut args = vec![crate::config::tool("ffmpeg").to_string_lossy().into_owned()];
     let mut add = |list: &[&str]| args.extend(list.iter().map(|s| (*s).to_owned()));
@@ -449,7 +457,7 @@ pub(super) fn converted(
             "-c:a",
             "aac",
             "-b:a",
-            "128k",
+            &format!("{}k", SOUND_BPS / 1_000),
             "-ac",
             "2",
             "-movflags",

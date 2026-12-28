@@ -64,9 +64,7 @@ fn file(media: &Media, source: &Path, dir: &Path, used: &[[f64; 2]]) -> u64 {
     let Some(size) = local.or_else(|| media.cloud.as_ref().map(|copy| copy.size)) else {
         return 0;
     };
-    let bps = edit_engine::media::cloud_proxy_bitrate(media.width, media.height)
-        + if media.has_audio { 160_000 } else { 0 };
-    let proxies = (media.duration.clamp(0., 1200.) * bps as f64 / 8.).ceil() as u64;
+    let proxies = crate::cloud_media::working_bytes(media.duration);
     need(size, media.duration, used, held(dir), proxies).saturating_add(if local.is_none() {
         size
     } else {

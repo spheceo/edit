@@ -531,65 +531,33 @@ pub fn device_of(path: &Path) -> Option<u64> {
     }
 }
 
-/// The room an export needs on each disk it writes to: its chunks still to write and a review copy in `cache`, its
-/// joined file and the last export fetched back in `output_dir`, with a margin; both on one disk, one sum.
-pub fn export_need(
-    sizes: Sizes,
-    cache: &Path,
-    output_dir: &Path,
-    device: &dyn Fn(&Path) -> Option<u64>,
-) -> Vec<(PathBuf, f64)> {
+/// Remaining chunks and review copy go on the cache disk. The joined file and
+/// any restored export go on the destination. Charge each volume one margin.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Need {
+    pub cache: u64,
+    pub external: u64,
+}
+
+pub(crate) fn export_need(sizes: Sizes, same_disk: bool) -> Need {
+    if sizes.bytes == 0 && sizes.review == 0 && sizes.restore == 0 {
+        return Need::default();
+    }
     let margin = (sizes.bytes as f64 * 0.1).max(GB);
     let chunks = sizes.bytes as f64 * (1.0 - clamp(sizes.made));
-    let mut need: Vec<(Option<u64>, PathBuf, f64)> = Vec::new();
-    for (path, more) in [
-        (cache, chunks + sizes.review as f64),
-        (output_dir, sizes.bytes as f64 + sizes.restore as f64),
-    ] {
-        let disk = device(path);
-        match need
-            .iter_mut()
-            .find(|(had, _, _)| had.is_some() && *had == disk)
-        {
-            Some(had) => had.2 += more,
-            None => need.push((disk, path.to_path_buf(), margin + more)),
+    let cache = margin + chunks + sizes.review as f64;
+    let out = sizes.bytes as f64 + sizes.restore as f64;
+    if same_disk {
+        Need {
+            cache: (cache + out).ceil() as u64,
+            external: 0,
+        }
+    } else {
+        Need {
+            cache: cache.ceil() as u64,
+            external: (out + margin).ceil() as u64,
         }
     }
-    need.into_iter()
-        .map(|(_, path, bytes)| (path, bytes))
-        .collect()
-}
-
-/// The free bytes an export needs on the cache's disk.
-pub fn room_wanted(
-    sizes: Sizes,
-    cache: &Path,
-    output_dir: &Path,
-    device: &dyn Fn(&Path) -> Option<u64>,
-) -> u64 {
-    let disk = device(cache);
-    export_need(sizes, cache, output_dir, device)
-        .into_iter()
-        .find(|(path, _)| device(path) == disk)
-        .map_or(0, |(_, bytes)| bytes.ceil() as u64)
-}
-
-/// How many bytes the disks are short of for an export (0: there's room).
-pub fn room_short(
-    sizes: Sizes,
-    cache: &Path,
-    output_dir: &Path,
-    free: &dyn Fn(&Path) -> u64,
-    device: &dyn Fn(&Path) -> Option<u64>,
-) -> u64 {
-    if sizes.bytes == 0 && sizes.review == 0 && sizes.restore == 0 {
-        return 0;
-    }
-    export_need(sizes, cache, output_dir, device)
-        .into_iter()
-        .map(|(path, wanted)| (wanted - free(&path) as f64).max(0.0).ceil() as u64)
-        .max()
-        .unwrap_or(0)
 }
 
 /// Gigabytes as storage.ts `gb` says them: two decimals under 10 GB, one up to 100, whole past; trailing zeros trimmed.
@@ -641,34 +609,12 @@ pub(crate) fn work_room(dir: &Path, what: &str, bytes: u64, retry: &str) -> Resu
     }
 }
 
-/// Why the disks can't hold an export, or `None`: in one line with the numbers, before anything is written.
-pub fn room_for(
-    sizes: Sizes,
-    cache: &Path,
-    output_dir: &Path,
-    free: &dyn Fn(&Path) -> u64,
-    device: &dyn Fn(&Path) -> Option<u64>,
-) -> Option<String> {
-    if sizes.bytes == 0 && sizes.review == 0 && sizes.restore == 0 {
-        return None;
-    }
-    for (path, wanted) in export_need(sizes, cache, output_dir, device) {
-        let has = free(&path) as f64;
-        if has < wanted {
-            let what = if path == cache || device(&path) == device(cache) {
-                "This export".to_owned()
-            } else {
-                format!("This export (into {})", path.display())
-            };
-            return Some(room_line(
-                &what,
-                wanted,
-                has,
-                "export it again, or export a shorter span, a smaller size or a lower quality",
-            ));
-        }
-    }
-    None
+pub(crate) const RETRY_EXPORT: &str =
+    "export it again, or export a shorter span, a smaller size or a lower quality";
+
+/// External space cannot be reclaimed by cleaning this computer's cache.
+pub(crate) fn room_for(what: &str, wanted: u64, free: u64) -> Option<String> {
+    (free < wanted).then(|| room_line(what, wanted as f64, free as f64, RETRY_EXPORT))
 }
 
 /// What a person is told when work needs `short` bytes more than the disk has.
@@ -736,39 +682,45 @@ mod tests {
 
     #[test]
     fn room_is_one_sum_on_one_disk_and_said_with_its_numbers() {
-        let one = |_: &Path| Some(1);
         let sizes = Sizes {
             bytes: 5_000_000_000,
             ..Sizes::default()
         };
-        let need = export_need(sizes, Path::new("/cache"), Path::new("/out"), &one);
-        assert_eq!(need.len(), 1);
-        assert_eq!(need[0].1, 1e9 + 5e9 + 5e9);
-        let said = room_for(
-            sizes,
-            Path::new("/cache"),
-            Path::new("/out"),
-            &|_| 2_000_000_000,
-            &one,
-        )
-        .unwrap();
+        let need = export_need(sizes, true);
+        assert_eq!(
+            need,
+            Need {
+                cache: 11_000_000_000,
+                external: 0
+            }
+        );
+        let free = 2_000_000_000;
+        let said = room_for("This export", need.cache, free).unwrap();
         assert_eq!(said, format!("This export needs about 11 GB free and {THIS_MACHINE} has 2 GB. Free some space, then export it again, or export a shorter span, a smaller size or a lower quality."));
-        assert_eq!(
-            room_short(
-                sizes,
-                Path::new("/cache"),
-                Path::new("/out"),
-                &|_| 2_000_000_000,
-                &one
-            ),
-            9_000_000_000
-        );
-        // Half its chunks made: only the rest asked for again.
+        assert_eq!(need.cache - free, 9_000_000_000);
         let half = Sizes { made: 0.5, ..sizes };
+        assert_eq!(export_need(half, true).cache, 8_500_000_000);
+        let split = Sizes {
+            review: 750_000_000,
+            restore: 2_000_000_000,
+            ..half
+        };
         assert_eq!(
-            room_wanted(half, Path::new("/cache"), Path::new("/out"), &one),
-            8_500_000_000
+            export_need(split, false),
+            Need {
+                cache: 4_250_000_000,
+                external: 8_000_000_000
+            }
         );
+        assert_eq!(
+            export_need(split, true),
+            Need {
+                cache: 11_250_000_000,
+                external: 0
+            }
+        );
+        assert!(room_for("This export", need.cache, need.cache).is_none());
+        assert_eq!(export_need(Sizes::default(), true), Need::default());
         assert_eq!(gb(2.96e9), "2.96");
         assert_eq!(gb(3e9), "3");
         assert_eq!(gb(12.5e9), "12.5");

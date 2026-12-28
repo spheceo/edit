@@ -16,7 +16,7 @@
 //! None of it decides anything: the export and the share run as they always do, on what's there.
 
 use super::{
-    already_made, begin_place, chunk_folder, export_bar, free_on, made_of, render_all, undrawn,
+    already_made, begin_place, chunk_folder, export_bar, export_room, made_of, render_all, undrawn,
     with_mark, Arc, AtomicBool, Duration, ExportOptions, Failure, Instant, Mark, Mutex, Ordering,
     Path, PathBuf, Project, Sizes, VecDeque,
 };
@@ -391,10 +391,7 @@ fn export(
         bytes: export_bar::expected_bytes(options, &plan, fps, None).saturating_mul(3),
         ..Sizes::default()
     };
-    let device = |path: &Path| export_bar::device_of(path);
-    if let Some(short) = export_bar::room_for(sizes, &cache, &folder, &free_on, &device) {
-        return Err(failed(short));
-    }
+    export_room(app, sizes, &cache, &folder, false).map_err(|why| failed(why.message))?;
     let Some(_place) = begin_place(app, stop, {
         let (weak, id, stop) = (Arc::downgrade(app), id.to_owned(), Arc::clone(stop));
         Arc::new(move || {

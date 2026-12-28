@@ -46,6 +46,46 @@ fn working_key(source: &str) -> Option<String> {
         .then(|| format!("{WORKING}{kind}/{id}.mp4"))
 }
 
+fn preview_key(source: &str, local: bool) -> Option<String> {
+    if local {
+        working_key(source)
+    } else {
+        super::proxy_key(source)
+    }
+}
+
+/// If the batch would be refused or evict cached footage, check which previews
+/// are already here. Never hash a whole recording just for a space estimate.
+pub(crate) fn admit_videos<'a>(
+    app: &App,
+    local: bool,
+    files: impl Iterator<Item = &'a Made> + Clone,
+) -> Result<(), String> {
+    use crate::cache_cleanup::{admit_video_batch, free_bytes, usable};
+    let bytes = |file: &Made| masters::working_bytes(file.probe.duration);
+    let all = files.clone().map(bytes).fold(0_u64, u64::saturating_add);
+    let cache = app.store.cache_dir();
+    if all == 0 || usable(app, free_bytes(&cache)) >= all {
+        return Ok(());
+    }
+    let known = super::hashes(app);
+    let missing = files
+        .filter(|item| {
+            let path = Path::new(&item.path);
+            !crate::drives::metadata_blocking(path)
+                .ok()
+                .and_then(|meta| super::known_hash(&known, path, &meta))
+                .and_then(|hex| preview_key(&format!("sha256:{hex}"), local))
+                .is_some_and(|key| {
+                    let at = local_path(&cache, &key);
+                    file_size(&at).is_ok() && !stand_in(&at, path)
+                })
+        })
+        .map(bytes)
+        .fold(0_u64, u64::saturating_add);
+    admit_video_batch(app, missing)
+}
+
 #[derive(Clone)]
 pub(crate) struct Prepared {
     pub local_video: bool,
@@ -132,22 +172,9 @@ pub(super) fn room(app: &App, needed: u64) -> Result<(), String> {
     if app.cloud_media.stopping.load(Ordering::Acquire) {
         return Err("Edit is stopping the import".to_owned());
     }
-    let floor = app.cloud_media.keep_free.load(Ordering::Relaxed);
-    let wanted = needed
-        .saturating_add(floor)
-        .saturating_add(super::claimed_bytes(app));
-    let free = crate::cache_cleanup::free_bytes(&app.store.cache_dir());
-    if free < wanted {
-        if floor == crate::cache_cleanup::KEEP_FREE_BYTES {
-            crate::cache_cleanup::ask_for_room(app, wanted);
-        }
-        let short = (wanted - free).div_ceil(1_000_000);
-        return Err(format!(
-            "not enough disk space to keep the source and its working copy (at least {short} MB more needed for this file)"
-        ));
-    }
-    Ok(())
+    crate::cache_cleanup::import_room(app, needed)
 }
+
 /// Never upload a user's path after they may have replaced it. Cache a
 /// snapshot and compare the bytes to the content-addressed key before use.
 /// Where the disk can, the snapshot shares the source's blocks (twin.rs): it's
@@ -291,12 +318,7 @@ fn video(
     let source = format!("sha256:{hex}");
     let original_key = super::original_key(&hex, &item.name);
     let mut master_key = masters::master_key(&original_key);
-    let working = if local {
-        working_key(&source)
-    } else {
-        super::proxy_key(&source)
-    }
-    .ok_or("bad working copy key")?;
+    let working = preview_key(&source, local).ok_or("bad working copy key")?;
     let at = local_path(&cache, &working);
     let mut master = local_path(&cache, &master_key);
     let outside =
@@ -305,10 +327,14 @@ fn video(
     let cached_source = local_path(&cache, &masters::source_key(&original_key));
     let raw = local_path(&cache, &original_key);
     let _cache_files = crate::file_pins::pin([&input, &cached_source, &raw, &master, &at]);
-    let working_bytes = if cached_source.is_file() || raw.is_file() {
+    let working_bytes = if file_size(&at).is_ok()
+        && !stand_in(&at, &input)
+        && !stand_in(&at, &cached_source)
+        && !stand_in(&at, &raw)
+    {
         0
     } else {
-        (item.probe.duration.max(0.) * (1_800_000. + 128_000.) * 1.25 / 8.).ceil() as u64
+        masters::working_bytes(item.probe.duration)
     };
     // Decode a stable, hash-checked source. A recording replaced while the
     // encoder runs must never populate another recording's cache keys.
@@ -341,6 +367,11 @@ fn video(
         && !stand_in(&at, &input)
         && !stand_in(&at, &stable)
         && masters::reusable(&stable, &at, false);
+    // A nonempty preview can still be corrupt. Recheck the budget before
+    // replacing one that didn't pass the stream checks.
+    if !has_working && working_bytes == 0 {
+        room(app, masters::working_bytes(item.probe.duration))?;
+    }
     let input = stable;
     let keep = |dest: &Path| -> Result<(), String> {
         if dest != input {
@@ -1022,6 +1053,41 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn import_preflight_counts_only_distinct_previews_of_unchanged_files_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(dir.path())).unwrap();
+        let source = dir.path().join("cleaned.mp4");
+        fs::write(&source, b"source").unwrap();
+        let item = Made {
+            path: source.to_string_lossy().into_owned(),
+            name: "cleaned.mp4".into(),
+            probe: edit_engine::media::Probe {
+                kind: MediaKind::Video,
+                duration: 1e12,
+                width: 1920,
+                height: 1080,
+                fps: 30.,
+                has_audio: true,
+            },
+        };
+        let admit = || admit_videos(&app, true, std::iter::once(&item));
+        assert!(admit().is_err());
+        let hex = super::super::sha256_file(&app, &source).unwrap();
+        let key = working_key(&format!("sha256:{hex}")).unwrap();
+        let preview = local_path(&app.store.cache_dir(), &key);
+        parent(&preview).unwrap();
+        fs::hard_link(&source, &preview).unwrap();
+        super::super::sha256_file(&app, &source).unwrap();
+        assert!(admit().is_err());
+        fs::remove_file(&preview).unwrap();
+        fs::write(&preview, b"preview").unwrap();
+        super::super::sha256_file(&app, &source).unwrap();
+        admit().unwrap();
+        fs::write(&source, b"replacement").unwrap();
+        assert!(admit().is_err());
+    }
 
     #[test]
     fn a_snapshot_charges_for_copied_blocks_and_always_reserves_the_working_copy() {

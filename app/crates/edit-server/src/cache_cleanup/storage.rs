@@ -60,19 +60,60 @@ fn clean(app: &App, wanted: u64) {
     );
 }
 
+/// Space a new foreground job can use after unfinished downloads and the swap reserve.
+/// The larger cleanup target only governs how much old cache to let go.
+pub(crate) fn usable(app: &App, free: u64) -> u64 {
+    free.saturating_sub(
+        targets(
+            0,
+            crate::cloud_media::claimed_bytes(app),
+            crate::memory::total_memory(),
+        )
+        .0,
+    )
+}
+
+pub(crate) fn import_room(app: &App, needed: u64) -> Result<(), String> {
+    let free = super::free_bytes(&app.store.cache_dir());
+    let claimed = crate::cloud_media::claimed_bytes(app);
+    let floor = app
+        .cloud_media
+        .keep_free
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let (minimum, wanted) = if floor == KEEP_FREE_BYTES {
+        targets(needed, claimed, crate::memory::total_memory())
+    } else {
+        // An explicit limit (also used to simulate a full disk in the integration tests).
+        let minimum = needed.saturating_add(claimed).saturating_add(floor);
+        (minimum, minimum)
+    };
+    if free >= minimum {
+        return Ok(());
+    }
+    if floor == KEEP_FREE_BYTES {
+        ask_for_room(app, wanted);
+    }
+    let mb = |bytes: u64| bytes.div_ceil(1_000_000);
+    Err(format!("not enough disk space to keep the source and its working copy (at least {} MB more needed for this file, {} MB free, {} MB for other downloads and the system)", mb(minimum-free), free/1_000_000, mb(minimum.saturating_sub(needed))))
+}
+
 /// A video import needs a stable source as well as its preview. The initial
 /// batch estimate only knows the previews. Once the blocking import worker
 /// knows which sources are already here, try to make room before its final
 /// space check. Never scan from the per-block checks or async downloaders.
 pub(crate) fn prepare_import(app: &App, bytes: u64) {
     let dir = app.store.cache_dir();
-    let wanted = bytes
-        .saturating_add(crate::cloud_media::claimed_bytes(app))
-        .saturating_add(KEEP_FREE_BYTES);
-    if measured_free(&dir)
-        .is_some_and(|free| free < wanted && may_fit(free, wanted, reclaimable(app, &dir)))
-    {
-        clean(app, wanted);
+    let (minimum, wanted) = targets(
+        bytes,
+        crate::cloud_media::claimed_bytes(app),
+        crate::memory::total_memory(),
+    );
+    if let Some(free) = measured_free(&dir).filter(|free| *free < wanted) {
+        if free >= minimum {
+            ask_for_room(app, wanted);
+        } else if may_fit(free, minimum, reclaimable(app, &dir)) {
+            clean(app, wanted);
+        }
     }
 }
 
@@ -280,6 +321,52 @@ mod tests {
             assert!(!may_fit(minimum - GB - 1, minimum, Some(GB)));
             assert!(may_fit(minimum - GB, minimum, Some(GB)));
             assert!(may_fit(0, minimum, None));
+        }
+    }
+
+    /// A clean, its subsequent import and the recovery scheduler must reach
+    /// the same decision. The cleanup target is deliberately more conservative.
+    #[test]
+    fn a_finished_clean_can_be_imported_on_each_mac_without_spending_the_swap_reserve() {
+        let one_hour = crate::cloud_media::working_bytes(3600.);
+        assert_eq!(one_hour, 1_084_500_000);
+        let work = [one_hour, 3 * one_hour, 12 * GB, 22 * GB, 53 * GB];
+        // 1 GB already spoken for by another download on each machine.
+        for (machine, available, expected) in [
+            ("JJ", 41 * GB, [4, 4]),
+            ("Marc", 113 * GB, [5, 5]),
+            ("Sphe", 17 * GB, [3, 3]),
+            ("kenobi", 24 * GB, [3, 3]),
+            ("report 299", 14_900_000_000, [2, 2]),
+        ] {
+            for (ram, want) in [8, 16].into_iter().zip(expected) {
+                let memory = ram << 30;
+                let claimed = GB;
+                let usable = available - targets(0, claimed, memory).0;
+                let mut accepted = 0;
+                for bytes in work {
+                    let (minimum, goal) = targets(bytes, claimed, memory);
+                    assert_eq!(available >= minimum, usable >= bytes, "{machine}");
+                    assert!(goal >= minimum);
+                    assert_eq!(goal, claimed + bytes + KEEP_FREE_BYTES);
+                    if minimum <= available {
+                        accepted += 1;
+                        for written in [0, bytes / 3, bytes] {
+                            assert!(
+                                targets(bytes - written, claimed, memory).0 <= available - written
+                            );
+                        }
+                    } else {
+                        assert!(!may_fit(available, minimum, Some(minimum - available - 1)));
+                        assert!(may_fit(available, minimum, Some(minimum - available)));
+                    }
+                }
+                assert_eq!(accepted, want, "{machine}");
+                eprintln!(
+                    "{machine} · {ram} GiB RAM · {} GB usable · {accepted}/5 fit",
+                    crate::export_bar::gb(usable as f64)
+                );
+            }
         }
     }
 

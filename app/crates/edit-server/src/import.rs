@@ -193,7 +193,7 @@ fn ready_one(app: &App, id: &str, mut item: Made, report: &dyn Fn(Preparation)) 
         return None;
     }
     let _active = Importing::new(&app.cloud_media.importing);
-    crate::cache_cleanup::admit_video_batch(app, working_bytes(&item.probe)).ok()?;
+    local_first::admit_videos(app, true, std::iter::once(&item)).ok()?;
     let prepared = local_first::prepare(app, &mut item, "script", Some(report)).ok()?;
     let pins = prepared.pin_uploads();
     Some(Ready {
@@ -201,15 +201,6 @@ fn ready_one(app: &App, id: &str, mut item: Made, report: &dyn Fn(Preparation)) 
         prepared,
         pins,
     })
-}
-
-/// About how much a video's working copy takes.
-#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-#[allow(clippy::cast_sign_loss)]
-fn working_bytes(probe: &Probe) -> u64 {
-    let rate = edit_engine::media::cloud_proxy_bitrate(probe.width, probe.height)
-        + if probe.has_audio { 160_000 } else { 0 };
-    (probe.duration.max(0.) * rate as f64 / 8.).ceil() as u64
 }
 
 #[derive(Clone, Copy)]
@@ -390,7 +381,7 @@ fn import_files(
             _ => None,
         };
         // What arrived already has its room.
-        let bytes = items
+        let videos = items
             .iter()
             .zip(&inputs)
             .filter(|(item, _)| item.probe.kind == MediaKind::Video)
@@ -399,13 +390,12 @@ fn import_files(
                     .zip(input.as_ref())
                     .is_some_and(|(arrived, input)| arrived.has(input))
             })
-            .map(|(item, _)| working_bytes(&item.probe))
-            .sum();
-        crate::cache_cleanup::admit_video_batch(app, bytes)?;
+            .map(|(item, _)| item);
         let local = app
             .store
             .get(id)
             .is_some_and(|live| local_first::eligible(&live.project));
+        local_first::admit_videos(app, local, videos)?;
         let mut waited = false;
         let mut paths = inputs.iter_mut();
         let total = items.len();

@@ -1402,29 +1402,48 @@ fn with_mark(project: &Project, plan: &Plan, mark: &Mark) -> Result<Project, Str
     )
 }
 
-/// Frees room on the cache's disk until `wanted` bytes are free, as far as the cache can give (cache_cleanup.rs).
-fn make_room(app: &App, wanted: u64) {
-    let context = crate::platform::cache_context(app);
-    let limits = crate::cache_cleanup::Limits {
-        free_bytes: wanted,
-        ..crate::cache_cleanup::Limits::default()
-    };
-    let (report, _, _) = app.platform.cleaner.pass(&context, &limits, now_ms());
-    if report.files > 0 {
-        crate::diag::info!(
-            "export",
-            "made room for an export: {:.2} GB in {} files",
-            report.bytes as f64 / 1e9,
-            report.files
-        );
+/// Check the same budget at request, admission, restart and recovery. Only a
+/// requested export may reclaim space. A speculative one waits for another turn.
+fn export_room(
+    app: &App,
+    sizes: Sizes,
+    cache: &Path,
+    folder: &Path,
+    reclaim: bool,
+) -> Result<u64, Failure> {
+    let same = cache == folder
+        || export_bar::device_of(cache).is_some_and(|id| Some(id) == export_bar::device_of(folder));
+    let need = export_bar::export_need(sizes, same);
+    if need.external > 0 && crate::drives::answering(folder) {
+        let what = format!("This export (into {})", folder.display());
+        if let Some(why) = export_bar::room_for(
+            &what,
+            need.external,
+            crate::cache_cleanup::free_bytes(folder),
+        ) {
+            return Err(Failure::of(Kind::Room, why));
+        }
     }
-}
-
-fn free_on(path: &Path) -> u64 {
-    if !crate::drives::answering(path) {
-        return u64::MAX;
+    if crate::drives::answering(cache) {
+        if reclaim {
+            crate::cache_cleanup::admit_job(
+                app,
+                cache,
+                need.cache,
+                "This export",
+                export_bar::RETRY_EXPORT,
+            )?;
+        } else {
+            let free = crate::cache_cleanup::usable(app, crate::cache_cleanup::free_bytes(cache));
+            if let Some(message) = export_bar::room_for("This export", need.cache, free) {
+                return Err(Failure {
+                    message,
+                    ..Failure::no_room(need.cache)
+                });
+            }
+        }
     }
-    crate::cache_cleanup::free_bytes(path)
+    Ok(need.cache)
 }
 
 /// Says an export's state to the page (`{type: "export", id, state, progress, path, …}`) and keeps it for
@@ -2494,19 +2513,7 @@ fn begin(
         restore: 0,
         made: 0.0,
     };
-    let device = |path: &Path| export_bar::device_of(path);
-    let mut short = export_bar::room_for(sizes, &cache, &real, &free_on, &device);
-    if short.is_some() {
-        make_room(
-            app,
-            export_bar::room_wanted(sizes, &cache, &real, &device)
-                + crate::cache_cleanup::KEEP_FREE_BYTES,
-        );
-        short = export_bar::room_for(sizes, &cache, &real, &free_on, &device);
-    }
-    if let Some(short) = short {
-        return Err(short);
-    }
+    export_room(app, sizes, &cache, &real, true).map_err(|err| err.message)?;
     let whole = matches!(options.format, Format::H264 | Format::Hevc | Format::Prores)
         && plan.start == 0
         && plan.end >= project.duration()
@@ -3145,27 +3152,7 @@ fn render_all(
                 ..one.sizes
             })
             .unwrap_or_default();
-        let device = |path: &Path| export_bar::device_of(path);
-        let mut short = export_bar::room_short(sizes, &cache, folder, &free_on, &device);
-        if short > 0 {
-            make_room(
-                app,
-                export_bar::room_wanted(sizes, &cache, folder, &device)
-                    + crate::cache_cleanup::KEEP_FREE_BYTES,
-            );
-            short = export_bar::room_short(sizes, &cache, folder, &free_on, &device);
-        }
-        if short > 0 {
-            let said = export_bar::room_for(sizes, &cache, folder, &free_on, &device)
-                .unwrap_or_else(|| export_bar::disk_full(short));
-            return Err(Failure {
-                message: said,
-                kind: Some(Kind::Room),
-                room_bytes: short,
-                retry_after_ms: None,
-            });
-        }
-        Ok(export_bar::room_wanted(sizes, &cache, folder, &device))
+        export_room(app, sizes, &cache, folder, !quiet)
     };
     let connected = || match cut_off_for(app, project, plan.start, plan.end) {
         None => Ok(()),
@@ -3366,16 +3353,9 @@ fn render_all(
                         .get(id)
                         .map(|one| one.sizes)
                         .unwrap_or_default();
-                    let device = |path: &Path| export_bar::device_of(path);
-                    let short = export_bar::room_short(sizes, &cache, folder, &free_on, &device);
-                    let said = export_bar::room_for(sizes, &cache, folder, &free_on, &device)
-                        .unwrap_or_else(|| export_bar::disk_full(short));
-                    return Err(Failure {
-                        message: said,
-                        kind: Some(Kind::Room),
-                        room_bytes: short,
-                        retry_after_ms: None,
-                    });
+                    return Err(export_room(app, sizes, &cache, folder, false)
+                        .err()
+                        .unwrap_or_else(|| Failure::of(Kind::Room, export_bar::disk_full(0))));
                 }
                 return Err(Failure::new(error));
             }
@@ -3993,6 +3973,30 @@ pub fn exports_of(app: &App, id: &str) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_and_recovery_remember_the_whole_export_including_its_unfinished_chunks() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        let cache = app.store.cache_dir();
+        let bytes = 1_000_000_000_000_000;
+        let sizes = Sizes {
+            bytes,
+            made: 0.25,
+            review: 123,
+            restore: 19,
+        };
+        for reclaim in [true, false] {
+            let failure = export_room(&app, sizes, &cache, &cache, reclaim).unwrap_err();
+            assert_eq!(failure.kind, Some(Kind::Room));
+            assert!(
+                failure.message.starts_with("This export"),
+                "{}",
+                failure.message
+            );
+            assert_eq!(failure.room_bytes, bytes + bytes * 3 / 4 + bytes / 10 + 142);
+        }
+    }
 
     #[test]
     fn prefetch_counts_each_attempt_once_and_leaves_missing_items_for_the_renderer() {

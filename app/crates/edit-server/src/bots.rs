@@ -472,7 +472,7 @@ async fn computer(State(app): State<Arc<App>>) -> Reply {
         "cores": room.load.cores,
         "gpu": specs.gpu,
         "memory": { "used": used, "total": room.memory.total_bytes, "level": room.memory.level },
-        "storage": disk.map(|(free, total)| json!({ "free": free, "total": total })),
+        "storage": disk.map(|(free, total)| json!({ "free": free, "total": total, "usable":crate::cache_cleanup::usable(&app,free) })),
         "load": { "cpu": room.load.now / room.load.cores.max(1) as f64, "trend": room.load.trend, "gpu": room.gpu_busy },
         "power": room.power,
         "start_at_login": login,
@@ -593,6 +593,7 @@ async fn space(State(app): State<Arc<App>>) -> Reply {
             .collect();
         json!({
             "free": could.free,
+            "usable":crate::cache_cleanup::usable(&app,could.free),
             "total": crate::cache_cleanup::disk_space(&app.store.cache_dir()).map(|(_, total)| total),
             "could_free": could.bytes,
             "held": view.get("bytes"),

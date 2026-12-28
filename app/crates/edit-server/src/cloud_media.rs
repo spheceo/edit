@@ -38,6 +38,7 @@ use crate::keyed_locks::KeyedLocks;
 pub(crate) mod drive_copy;
 pub(crate) mod local_first;
 mod masters;
+pub(crate) use masters::working_bytes;
 mod proxy_reads;
 mod reader;
 pub(crate) use proxy_reads::{block_cache_key, is_footage_proxy, repair_proxy};
@@ -673,6 +674,37 @@ struct Hashed {
     at: u64,
 }
 
+fn read_hashes(file: &Path) -> BTreeMap<String, Hashed> {
+    crate::files::optional_json::<Map<String, Value>>(file)
+        .map(|map| {
+            map.into_iter()
+                .filter_map(|(path, one)| Some((path, serde_json::from_value(one).ok()?)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn hashes(app: &App) -> BTreeMap<String, Hashed> {
+    let _held = state(app).hashes.lock();
+    read_hashes(&app.store.home().join("hashes.json"))
+}
+fn known_hash(
+    hashes: &BTreeMap<String, Hashed>,
+    path: &Path,
+    meta: &std::fs::Metadata,
+) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    hashes
+        .get(path.to_string_lossy().as_ref())
+        .filter(|one| {
+            one.size == meta.len()
+                && same_ms(one.mtime_ms, mtime_ms(meta))
+                && same_ms(one.ctime_ms, ctime_ms(meta))
+                && one.ino == meta.ino()
+        })
+        .map(|one| one.hex.clone())
+}
+
 /// A file's SHA-256 (blocking), remembered by its size, times and inode in `<home>/hashes.json`.
 pub fn sha256_file(app: &App, path: &Path) -> Result<String, String> {
     use std::io::Read;
@@ -680,26 +712,8 @@ pub fn sha256_file(app: &App, path: &Path) -> Result<String, String> {
     let meta = crate::drives::metadata_blocking(path).or_message()?;
     let file = app.store.home().join("hashes.json");
     let key = path.to_string_lossy().into_owned();
-    let read_all = || -> BTreeMap<String, Hashed> {
-        crate::files::optional_json::<Map<String, Value>>(&file)
-            .map(|map| {
-                map.into_iter()
-                    .filter_map(|(path, one)| Some((path, serde_json::from_value(one).ok()?)))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    {
-        let _held = state(app).hashes.lock();
-        if let Some(one) = read_all().get(&key) {
-            if one.size == meta.len()
-                && same_ms(one.mtime_ms, mtime_ms(&meta))
-                && same_ms(one.ctime_ms, ctime_ms(&meta))
-                && one.ino == meta.ino()
-            {
-                return Ok(one.hex.clone());
-            }
-        }
+    if let Some(hash) = known_hash(&hashes(app), path, &meta) {
+        return Ok(hash);
     }
     let mut hasher = Sha256::new();
     let mut handle =
@@ -714,7 +728,7 @@ pub fn sha256_file(app: &App, path: &Path) -> Result<String, String> {
     }
     let hex = hex(&hasher.finalize());
     let _held = state(app).hashes.lock();
-    let mut all = read_all();
+    let mut all = read_hashes(&file);
     all.insert(
         key,
         Hashed {

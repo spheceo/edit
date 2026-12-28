@@ -496,11 +496,13 @@ describe("its tools", () => {
   });
 
   it("see and free a computer's disk space, and only when asked", async () => {
-    answers[`${MINI} GET /api/bots/computer`] = () => ({ ...live(20), frees: true, storage: { free: 6_200_000_000, total: 245_000_000_000 } });
-    answers["GET /api/bots/space"] = () => ({ free: 6_200_000_000, total: 245_000_000_000, held: 90e9, could_free: 41_260_000_000, projects: [{ work: "edit:p1", name: "A", bytes: 30e9, state: "idle", why: "opened 9 days ago" }] });
+    answers[`${MINI} GET /api/bots/computer`] = () => ({ ...live(20), frees: true, storage: { free: 6_200_000_000, usable: 3_200_000_000, total: 245_000_000_000 } });
+    answers["GET /api/bots/space"] = () => ({ free: 6_200_000_000, usable: 3_200_000_000, total: 245_000_000_000, held: 90e9, could_free: 41_260_000_000, projects: [{ work: "edit:p1", name: "A", bytes: 30e9, state: "idle", why: "opened 9 days ago" }] });
     answers["POST /api/bots/space"] = () => ({ freed: 41_260_000_000, free: 47_460_000_000 });
-    expect((await use("list_computers")).computers[0]).toMatchObject({ disk_free_gb: 6.2 });
-    expect(await use("computer_storage", { computer: "mini" })).toEqual({ computer: "Mac mini", free_gb: 6.2, total_gb: 245, edit_holds_gb: 90, could_free_gb: 41.3, projects: [{ work: "edit:p1", name: "A", state: "idle", why: "opened 9 days ago", gb: 30 }] });
+    const { computers } = await use("list_computers");
+    expect(computers[0]).toMatchObject({ disk_free_gb: 6.2, disk_usable_gb: 3.2 });
+    expect(computers[1]).not.toHaveProperty("disk_usable_gb");
+    expect(await use("computer_storage", { computer: "mini" })).toEqual({ computer: "Mac mini", free_gb: 6.2, usable_gb: 3.2, total_gb: 245, edit_holds_gb: 90, could_free_gb: 41.3, projects: [{ work: "edit:p1", name: "A", state: "idle", why: "opened 9 days ago", gb: 30 }] });
     expect(asked.some((one) => one.method === "POST" && one.path === "/api/bots/space")).toBe(false);
     expect(await use("computer_storage", { computer: "mini", free_up: true })).toEqual({ computer: "Mac mini", freed_gb: 41.3, free_gb: 47.5 });
     // One finished edit alone, on an Edit that knows how: an older one would free everything.

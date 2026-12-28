@@ -64,7 +64,7 @@ function tool(name: string, title: string, description: string, properties: Sche
 const LANES = ["edit", "script", "ideas", "thumbnails"] as const;
 
 export const TOOLS = [
-  tool("list_computers", "List computers", "The person's computers: which are online, how busy each is right now, the disk space it has left (disk_free_gb; computer_storage frees some), what each is working on, the edits waiting on the person (needs_you), whether there's an update for its Edit, and which is best for new work (suggested). last_event is the last thing that happened on any of them, and changes with everything that does; agents_running and exports_running can stay the same through it. To hear of things as they happen, use notify_me (webhook) or recent_events. With details, their specs: system, chip, cores, memory, storage, graphics.", { details: { type: "boolean", description: "Include the specs." } }, [], "read"),
+  tool("list_computers", "List computers", "The person's computers: which are online, how busy each is right now, the disk space it has left (disk_free_gb is total free space, disk_usable_gb is free for new work after downloads and the system reserve), what each is working on, the edits waiting on the person (needs_you), whether there's an update for its Edit, and which is best for new work (suggested). last_event is the last thing that happened on any of them, and changes with everything that does; agents_running and exports_running can stay the same through it. To hear of things as they happen, use notify_me (webhook) or recent_events. With details, their specs: system, chip, cores, memory, storage, graphics.", { details: { type: "boolean", description: "Include the specs." } }, [], "read"),
   tool(
     "change_computer",
     "Change how Edit runs on a computer",
@@ -299,6 +299,7 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
           memory_total_gb: gb(memory?.total),
           load,
           disk_free_gb: gigabytes(storage?.free),
+          ...(typeof storage?.usable === "number" ? { disk_usable_gb: gigabytes(storage.usable) } : {}),
           agents_running: live.agents,
           exports_running: live.exports,
           working_on: live.working,
@@ -396,6 +397,7 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
     return {
       computer: computer.name,
       free_gb: gigabytes(disk.free),
+      ...(typeof disk.usable === "number" ? { usable_gb: gigabytes(disk.usable) } : {}),
       total_gb: gigabytes(disk.total),
       edit_holds_gb: gigabytes(disk.held),
       could_free_gb: gigabytes(disk.could_free),

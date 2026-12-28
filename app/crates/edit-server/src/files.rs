@@ -1,21 +1,12 @@
-//! Files the server keeps under its home, written as the Bun server writes
-//! them (apps/server/src/files.ts): through a temporary file renamed into
-//! place, so a crash mid-write leaves the old file whole, and a state file
-//! that won't read is set aside rather than written over.
+//! Save server state through the engine's atomic writer. Set unreadable state
+//! aside before a new save can replace it.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
-/// A number no other file this run was given (temporary names, project ids).
-pub fn next_file_id() -> u64 {
-    NEXT_ID.fetch_add(1, Ordering::Relaxed)
-}
+pub(crate) use edit_engine::util::time_ms;
+pub use edit_engine::util::{next_file_id, now_ms, write_atomic, write_cache};
 
 /// Read the document as untyped JSON when a missing or invalid file means no cached data.
 pub(crate) fn read_json(path: &Path) -> Option<Value> {
@@ -24,50 +15,6 @@ pub(crate) fn read_json(path: &Path) -> Option<Value> {
 
 pub(crate) fn modified_ms(metadata: &std::fs::Metadata) -> u64 {
     metadata.modified().map_or(0, time_ms)
-}
-
-pub(crate) fn time_ms(time: SystemTime) -> u64 {
-    time.duration_since(UNIX_EPOCH).map_or(0, |time| {
-        u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
-    })
-}
-
-/// Milliseconds since the Unix epoch.
-pub fn now_ms() -> u64 {
-    time_ms(SystemTime::now())
-}
-
-/// Writes `bytes` to `path` through a temporary file beside it, synced and
-/// renamed onto it.
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_whole(path, bytes, true)
-}
-
-/// The same for what can be made again: it doesn't wait for the disk, so after a power cut the file may be empty.
-pub fn write_cache(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_whole(path, bytes, false)
-}
-
-fn write_whole(path: &Path, bytes: &[u8], sync: bool) -> std::io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}-{}.tmp", std::process::id(), next_file_id()));
-    let tmp = PathBuf::from(tmp);
-    let written = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        file.write_all(bytes)?;
-        if sync {
-            file.sync_all()?;
-        }
-        drop(file);
-        std::fs::rename(&tmp, path)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
 }
 
 /// Save a JSON state file, including its parent when this is the first save.

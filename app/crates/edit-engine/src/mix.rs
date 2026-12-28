@@ -1513,32 +1513,21 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
-/// Writes `bytes` to `path` whole (beside it first, then renamed).
-fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let partial = path.with_extension(format!(
-        "{}.{}.partial",
-        path.extension().unwrap_or_default().to_string_lossy(),
-        std::process::id()
-    ));
-    std::fs::write(&partial, bytes).map_err(|error| error.to_string())?;
-    std::fs::rename(&partial, path).map_err(|error| error.to_string())
+fn save_measurement(path: &Path, value: &impl serde::Serialize) -> Result<(), String> {
+    let bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+    crate::util::write_cache(path, &bytes).map_err(|error| error.to_string())
 }
 
 /// `samples` written to `path` whole, a little at a time (no second copy of a minute's mix in memory).
 fn write_samples(path: &Path, samples: &[f32]) -> Result<(), String> {
-    let partial = path.with_extension(format!("{}.partial", std::process::id()));
-    {
-        let mut file = BufWriter::with_capacity(
-            1 << 20,
-            std::fs::File::create(&partial).map_err(|error| error.to_string())?,
-        );
+    crate::util::write_with(path, |file| {
+        let mut out = BufWriter::with_capacity(1 << 20, file);
         for part in samples.chunks(RATE) {
-            file.write_all(&f32_bytes(part))
-                .map_err(|error| error.to_string())?;
+            out.write_all(&f32_bytes(part))?;
         }
-        file.flush().map_err(|error| error.to_string())?;
-    }
-    std::fs::rename(&partial, path).map_err(|error| error.to_string())
+        out.flush()
+    })
+    .map_err(|error| error.to_string())
 }
 
 /// `window` through a fresh limiter, in its own place: the limiter's output
@@ -1759,10 +1748,7 @@ fn render_kept_in(
                 let window = mix_block(one)?;
                 let found = measure(&window, one.pre, one.from, one.frames)?;
                 write_samples(&one.scratch_path(blocks), &window)?;
-                write_whole(
-                    &one.measure_path(blocks),
-                    &serde_json::to_vec(&found).map_err(|error| error.to_string())?,
-                )
+                save_measurement(&one.measure_path(blocks), &found)
             },
         )?;
         let mut energies = Vec::new();
@@ -1808,10 +1794,7 @@ fn render_kept_in(
                     }
                     limit_in_place(&mut window);
                     let found = measure(&window, one.pre, one.from, one.frames)?;
-                    write_whole(
-                        &path.with_extension("lim"),
-                        &serde_json::to_vec(&found).map_err(|error| error.to_string())?,
-                    )?;
+                    save_measurement(&path.with_extension("lim"), &found)?;
                 }
                 // The encode's own context before the block (less than the measure's).
                 let before = context.min(one.from);
@@ -1820,7 +1803,7 @@ fn render_kept_in(
                 // A minute's mix held once at a time (four workers: Sphe's M4 Air has 16 GB).
                 drop(window);
                 let aac = encode_block(bytes, before, one.after, one.frames, how)?;
-                write_whole(&path, &aac)
+                crate::util::write_cache(&path, &aac).map_err(|error| error.to_string())
             },
         )?;
         // As `render` does: the limiter's cuts take a little loudness with them; measured after it and corrected
@@ -1852,10 +1835,7 @@ fn render_kept_in(
             measured: if held { held_at } else { measured },
             gain,
         };
-        write_whole(
-            &last_file,
-            &serde_json::to_vec(&last).map_err(|error| error.to_string())?,
-        )?;
+        save_measurement(&last_file, &last)?;
         crate::log::info(
             "export",
             format!(

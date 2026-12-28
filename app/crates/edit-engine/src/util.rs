@@ -419,21 +419,77 @@ pub fn media_cache(source: &Path) -> Option<PathBuf> {
 /// Writes `bytes` to `path` through a temporary file beside it, synced and
 /// renamed into place, so a reader sees the old file or the new one.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}-{}.tmp", std::process::id(), next_file_id()));
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
+    write_with(path, |file| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    })
+}
+
+/// Regenerable cache data is still published whole, but need not survive a power cut.
+pub fn write_cache(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_with(path, |file| file.write_all(bytes))
+}
+
+/// A single writer owns its temporary file. A stale name after a restart, or another
+/// writer at the same destination, must never be removed or truncated on a failed open.
+fn create_sibling(path: &Path, mut id: u64) -> std::io::Result<(std::fs::File, TempFileGuard)> {
+    let mut retries = 31;
+    loop {
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(format!(".{}-{id}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+            .open(&tmp)
+        {
+            Ok(file) => return Ok((file, TempFileGuard::new(tmp.into()))),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && retries > 0 => {
+                retries -= 1;
+                id = next_file_id();
+            }
+            Err(error) => return Err(error),
+        }
     }
-    result
+}
+
+/// The destination changes only after the last byte was written successfully.
+pub(crate) fn write_with(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let (mut file, mut tmp) = create_sibling(path, next_file_id())?;
+    write(&mut file)?;
+    drop(file);
+    std::fs::rename(tmp.path(), path)?;
+    tmp.disarm();
+    Ok(())
+}
+
+/// Removes a temporary file on drop unless `disarm()` is called after a successful rename.
+pub(crate) struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.path.as_deref().unwrap_or_else(|| Path::new(""))
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 /// The file `path` is written to before it's renamed into place
@@ -485,14 +541,19 @@ pub fn partial(path: &Path, extension: &str) -> PathBuf {
 
 /// A number no other call in this process gets (temporary files, new ids).
 pub fn next_file_id() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+pub fn time_ms(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).map_or(0, |time| {
+        u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+    })
+}
+
+/// Milliseconds since the Unix epoch.
 pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_millis() as u64)
+    time_ms(SystemTime::now())
 }
 
 // ---------------------------------------------------------------------------
@@ -1088,6 +1149,35 @@ pub fn ffmpeg_said(stderr: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn another_writers_file_and_the_last_save_survive_a_failed_write() {
+        let home = std::env::temp_dir().join(format!(
+            "edit-write-{}-{}",
+            std::process::id(),
+            next_file_id()
+        ));
+        std::fs::create_dir(&home).unwrap();
+        let dest = home.join("state");
+        let other = home.join(format!("state.{}-{}.tmp", std::process::id(), u64::MAX));
+        std::fs::write(&other, b"not ours").unwrap();
+        write_atomic(&dest, b"previous").unwrap();
+        let (file, guard) = create_sibling(&dest, u64::MAX).unwrap();
+        assert_ne!(guard.path(), other);
+        drop(file);
+        drop(guard);
+        let failed = write_with(&dest, |file| {
+            file.write_all(b"incomplete")?;
+            Err(std::io::Error::other("out of space"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"previous");
+        assert_eq!(std::fs::read(&other).unwrap(), b"not ours");
+        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 2);
+        write_cache(&dest, b"finished").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"finished");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     /// Freed memory is given back the program's allocator's way once one is set (the addon's mimalloc on Linux).
     #[test]
     fn freed_memory_goes_back_the_allocators_way() {

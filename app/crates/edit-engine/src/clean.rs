@@ -29,6 +29,7 @@ use edit_clean::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::util::TempFileGuard;
 use crate::{export::EncoderProfile, master_encode::MasterEncoder as ChunkEncoder};
 pub const DEFAULT_CHUNK_SECONDS: f64 = 10.;
 const STATIC_SAMPLES: usize = 48;
@@ -163,33 +164,6 @@ fn unique_tmp_path(target: &Path, ext: &str) -> PathBuf {
         .and_then(|s| s.to_str())
         .unwrap_or("clean");
     target.with_file_name(format!("{stem}.p{pid}-{id}.{ext}"))
-}
-
-/// Removes a temporary file on drop unless `disarm()` is called after a successful rename.
-struct TempFileGuard {
-    path: Option<PathBuf>,
-}
-
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    fn path(&self) -> &Path {
-        self.path.as_deref().unwrap_or_else(|| Path::new(""))
-    }
-
-    fn disarm(&mut self) {
-        self.path = None;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if let Some(p) = self.path.take() {
-            let _ = std::fs::remove_file(p);
-        }
-    }
 }
 
 /// Runs `work` under `util::killed_on_cancel` when a cancellation flag is provided so every

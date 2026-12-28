@@ -21,13 +21,12 @@
  * cut back to the page's player.
  */
 
-import { Listeners } from "../lib/listeners";
 import { auditionProject, cutProject, frameAt, msAt, type Cut, type CutSource } from "@edit/types/script_cut";
 
 import { note, recordTiming, tell } from "../lib/diagnostics";
 import { heardRun, nativePreview, playLine, type NativeRun, type NativeWhere } from "../lib/nativePreview";
 import { isCutIn } from "./clips";
-import { cutClock, editedAtSource, editedPosition, sameCut, type Item, type Player, type Playhead } from "./playback";
+import { CutPlayer, editedAtSource, editedPosition, type Item, type Player, type Playhead } from "./playback";
 
 /** A frame at rest slower than this shows the wait. */
 const SLOW_MS = 150;
@@ -45,24 +44,8 @@ interface Edit {
   paths: Record<string, string>;
 }
 
-export class WindowPlayer implements Player {
-  error: string | null = null;
-  frameRatio: number | undefined;
-  framed = false;
-  buffering = false;
-
-  private clips: Item[];
-  private clock: ReturnType<typeof cutClock>;
-  private src = "";
-  private rate = 1;
-  private running = false;
-  private auditioning = false;
-  /** The edited moment the playhead is at. */
-  private offset = 0;
-  /** The footage's own moment, while auditioning. */
-  private offsetSource = 0;
+export class WindowPlayer extends CutPlayer implements Player {
   private disposed = false;
-  private readonly status = new Listeners();
 
   /** The cut and the audition as edits, built when what they're made of changes. */
   private cutEdit: Edit | null = null;
@@ -101,29 +84,13 @@ export class WindowPlayer implements Player {
    */
   constructor(
     clips: Item[],
-    private playhead: Playhead,
+    playhead: Playhead,
     private sources: Record<string, CutSource>,
     private cache: string,
     private lost: (why: string) => void,
   ) {
-    this.clips = clips;
-    this.clock = cutClock(clips);
+    super(clips, playhead);
   }
-
-  get duration() {
-    return this.clock.starts[this.clock.starts.length - 1]!;
-  }
-
-  get playing() {
-    return this.running;
-  }
-
-  get current() {
-    if (this.auditioning) return null;
-    return editedPosition(this.clips, this.offset, this.clock)?.clip ?? null;
-  }
-
-  onStatus = this.status.subscribe;
 
   /** The recordings changed where they're read from (one came down, another clip's footage arrived). */
   setSources(sources: Record<string, CutSource>) {
@@ -460,14 +427,8 @@ export class WindowPlayer implements Player {
 
   // ---- The monitor's asks ----
 
-  update(clips: Item[]) {
-    // The same cut again (the script read afresh every few seconds while it's saved): nothing to replay.
-    if (sameCut(clips, this.clips)) {
-      this.clips = clips;
-      return;
-    }
-    this.clips = clips;
-    this.clock = cutClock(clips);
+  protected override replaceCut(clips: Item[]) {
+    super.replaceCut(clips);
     this.offset = Math.min(this.offset, this.duration);
     this.epoch++;
     this.cutEdit = null;
@@ -495,24 +456,7 @@ export class WindowPlayer implements Player {
     this.kick();
   }
 
-  play(from?: number) {
-    if (!this.clips.length) return;
-    this.auditioning = false;
-    let start = from ?? this.offset;
-    if (start >= this.duration - 30) start = 0;
-    this.offset = start;
-    this.running = true;
-    this.replay = true;
-    this.epoch++;
-    this.report();
-    this.kick();
-  }
-
-  /** Plays the footage from a moment, outside the cut. */
-  audition(sourceMs: number) {
-    this.auditioning = true;
-    this.offsetSource = sourceMs;
-    this.running = true;
+  protected begin() {
     this.replay = true;
     this.epoch++;
     this.report();
@@ -542,12 +486,6 @@ export class WindowPlayer implements Player {
     this.adoptPause = true;
     this.report();
     this.kick();
-  }
-
-  toggle() {
-    if (this.running) this.pause();
-    else if (this.auditioning) this.audition(this.playhead.sourceMs);
-    else this.play();
   }
 
   dispose() {

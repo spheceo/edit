@@ -134,78 +134,24 @@ const SLOW_WAIT_MS = 3000;
 /** After a decoding failure, try again this soon. */
 const DECODE_RETRY_MS = 4_000;
 
-/**
- * The page's player: every browser, Linux, and footage still only in the
- * cloud. In Edit.app the window's own player plays the cut instead when its
- * recordings are files on the Mac (player.ts chooses; window-player.ts).
- *
- * Plays the cut through the shared decode pipeline (lib/decoder.ts): frames
- * decoded by worker lanes and kept in a cache — the coming clips' first frames
- * are decoded before their cuts land — the sound's PCM chunks scheduled on the
- * audio clock, all of it drawn on a canvas. Where one <video> hard-seeked at
- * every cut (a decode from the last keyframe and a rebuffer each time) and
- * reloaded for every other recording, this never waits and never reloads.
- */
-export class ScriptPlayer implements Player {
+/** The cut, playhead and transport behave the same on the page and in
+ * the native window. Each player owns its decoder, clock and rendering. */
+export abstract class CutPlayer {
   error: string | null = null;
-  /** The drawn picture's shape (the captions' frame); set on the first frame. */
   frameRatio: number | undefined;
   framed = false;
   buffering = false;
+  protected src = "";
+  protected rate = 1;
+  protected running = false;
+  protected auditioning = false;
+  protected offset = 0;
+  protected offsetSource = 0;
+  protected clock: ReturnType<typeof cutClock>;
+  protected readonly status = new Listeners();
+  onStatus = this.status.subscribe;
 
-  private clips: Item[];
-  private clock: ReturnType<typeof cutClock>;
-  private canvas: HTMLCanvasElement | null = null;
-  private ctx: CanvasRenderingContext2D | null = null;
-  /** The recording footage clips play from when an item names none. */
-  private src = "";
-  /** The footage's whole length, for an audition's end. */
-  private mediaMs = 0;
-  private audio: AudioContext | null = null;
-  private master: GainNode | null = null;
-  private volume = 1;
-  private scheduled = new Map<string, AudioBufferSourceNode>();
-  private running = false;
-  private auditioning = false;
-  /** Where the edited clock stood at the last pause or seek. */
-  private offset = 0;
-  /** The footage moment a cue outside the cut left, while auditioning is set. */
-  private offsetSource = 0;
-  private frame = 0;
-  private queued = 0;
-  /** The position (edited ms; source ms while auditioning) the clock started from. */
-  private clockFrom = 0;
-  private clockStart = 0;
-  private runningClock = false;
-  private waitingToStart = 0;
-  /** When the position's picture went missing while the clock ran (0: it's there). */
-  private missingSince = 0;
-  private rate = 1;
-  private dragging = false;
-  private settled = true;
-  private lastSeekAt = -Infinity;
-  private settleTimer: ReturnType<typeof setTimeout> | undefined;
-  private retryTimer: ReturnType<typeof setTimeout> | undefined;
-  private readonly status = new Listeners();
-  private decoder = new Decoder(
-    () => this.invalidate(),
-    (error) => {
-      this.error = `Preview decoding failed: ${error}`;
-      this.status.emit();
-      // Most failures are the network's: try again shortly rather than wait for a reload.
-      clearTimeout(this.retryTimer);
-      const message = this.error;
-      this.retryTimer = setTimeout(() => {
-        if (this.error !== message) return;
-        this.error = null;
-        this.status.emit();
-        this.invalidate();
-      }, DECODE_RETRY_MS);
-    },
-  );
-
-  constructor(clips: Item[], private playhead: Playhead) {
-    this.clips = clips;
+  constructor(protected clips: Item[], protected playhead: Playhead) {
     this.clock = cutClock(clips);
   }
 
@@ -222,7 +168,98 @@ export class ScriptPlayer implements Player {
     return editedPosition(this.clips, this.position(), this.clock)?.clip ?? null;
   }
 
-  onStatus = this.status.subscribe;
+  protected position() {
+    return this.offset;
+  }
+
+  update(clips: Item[]) {
+    // Refresh the metadata without replaying an unchanged cut.
+    if (sameCut(clips, this.clips)) this.clips = clips;
+    else this.replaceCut(clips);
+  }
+
+  protected replaceCut(clips: Item[]) {
+    this.clips = clips;
+    this.clock = cutClock(clips);
+  }
+
+  play(from?: number) {
+    if (!this.clips.length) return;
+    this.auditioning = false;
+    const start = from ?? this.offset;
+    this.offset = start >= this.duration - 30 ? 0 : start;
+    this.running = true;
+    this.begin(this.offset);
+  }
+
+  audition(sourceMs: number) {
+    this.auditioning = true;
+    this.offsetSource = sourceMs;
+    this.running = true;
+    this.begin(sourceMs);
+  }
+
+  toggle() {
+    if (this.running) this.pause();
+    else if (this.auditioning) this.audition(this.playhead.sourceMs);
+    else this.play();
+  }
+
+  protected abstract begin(ms: number): void;
+  abstract pause(): void;
+}
+
+/**
+ * The page's player: every browser, Linux, and footage still only in the
+ * cloud. In Edit.app the window's own player plays the cut instead when its
+ * recordings are files on the Mac (player.ts chooses; window-player.ts).
+ *
+ * Plays the cut through the shared decode pipeline (lib/decoder.ts): frames
+ * decoded by worker lanes and kept in a cache — the coming clips' first frames
+ * are decoded before their cuts land — the sound's PCM chunks scheduled on the
+ * audio clock, all of it drawn on a canvas. Where one <video> hard-seeked at
+ * every cut (a decode from the last keyframe and a rebuffer each time) and
+ * reloaded for every other recording, this never waits and never reloads.
+ */
+export class ScriptPlayer extends CutPlayer implements Player {
+  private canvas: HTMLCanvasElement | null = null;
+  private ctx: CanvasRenderingContext2D | null = null;
+  /** The footage's whole length, for an audition's end. */
+  private mediaMs = 0;
+  private audio: AudioContext | null = null;
+  private master: GainNode | null = null;
+  private volume = 1;
+  private scheduled = new Map<string, AudioBufferSourceNode>();
+  private frame = 0;
+  private queued = 0;
+  /** The position (edited ms; source ms while auditioning) the clock started from. */
+  private clockFrom = 0;
+  private clockStart = 0;
+  private runningClock = false;
+  private waitingToStart = 0;
+  /** When the position's picture went missing while the clock ran (0: it's there). */
+  private missingSince = 0;
+  private dragging = false;
+  private settled = true;
+  private lastSeekAt = -Infinity;
+  private settleTimer: ReturnType<typeof setTimeout> | undefined;
+  private retryTimer: ReturnType<typeof setTimeout> | undefined;
+  private decoder = new Decoder(
+    () => this.invalidate(),
+    (error) => {
+      this.error = `Preview decoding failed: ${error}`;
+      this.status.emit();
+      // Most failures are the network's: try again shortly rather than wait for a reload.
+      clearTimeout(this.retryTimer);
+      const message = this.error;
+      this.retryTimer = setTimeout(() => {
+        if (this.error !== message) return;
+        this.error = null;
+        this.status.emit();
+        this.invalidate();
+      }, DECODE_RETRY_MS);
+    },
+  );
 
   attach(canvas: HTMLCanvasElement | null) {
     this.canvas = canvas;
@@ -255,7 +292,7 @@ export class ScriptPlayer implements Player {
   }
 
   /** The position now, on the edited clock. */
-  private position() {
+  protected override position() {
     if (this.auditioning) return editedAtSource(this.clips, this.nowMs()) ?? this.offset;
     return Math.min(this.duration, Math.max(0, this.nowMs()));
   }
@@ -541,17 +578,11 @@ export class ScriptPlayer implements Player {
     this.setBuffering(false);
   }
 
-  update(clips: Item[]) {
-    // The same cut again (the script read afresh every few seconds while it's saved): nothing to replay.
-    if (sameCut(clips, this.clips)) {
-      this.clips = clips;
-      return;
-    }
+  protected override replaceCut(clips: Item[]) {
     const ms = this.position();
     const was = this.running;
     this.pause();
-    this.clips = clips;
-    this.clock = cutClock(clips);
+    super.replaceCut(clips);
     this.seek(Math.min(ms, this.duration));
     if (was) this.play();
   }
@@ -589,16 +620,10 @@ export class ScriptPlayer implements Player {
     this.report();
   }
 
-  play(from?: number) {
-    if (!this.clips.length) return;
-    this.auditioning = false;
-    let start = from ?? this.offset;
-    if (start >= this.duration - 30) start = 0;
-    this.offset = start;
-    this.running = true;
+  protected begin(ms: number) {
     this.ensureAudio();
     this.stopSounds();
-    this.resetClock(start);
+    this.resetClock(ms);
     this.report();
     this.loop();
   }
@@ -615,18 +640,6 @@ export class ScriptPlayer implements Player {
       this.master.gain.value = this.volume;
       this.master.connect(this.audio.destination);
     }
-  }
-
-  /** Plays the footage from a moment, outside the cut. */
-  audition(sourceMs: number) {
-    this.stopSounds();
-    this.auditioning = true;
-    this.offsetSource = sourceMs;
-    this.running = true;
-    this.ensureAudio();
-    this.resetClock(sourceMs);
-    this.report();
-    this.loop();
   }
 
   /** Shows a footage moment without playing, as clicking a transcript word does. */
@@ -653,12 +666,6 @@ export class ScriptPlayer implements Player {
     this.stopLoop();
     this.stopSounds();
     this.report();
-  }
-
-  toggle() {
-    if (this.running) this.pause();
-    else if (this.auditioning) this.audition(this.playhead.sourceMs);
-    else this.play();
   }
 
   private finish() {

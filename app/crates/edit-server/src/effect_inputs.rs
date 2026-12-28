@@ -17,7 +17,7 @@ use crate::fields::Fields as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use edit_core::{Clip, ClipContent, Media, MediaKind, Project, TrackKind};
+use edit_core::{Clip, ClipContent, Media, MediaKind, Project};
 use serde_json::{json, Value};
 
 use crate::effect_tools::{text, Answer, Call};
@@ -428,38 +428,9 @@ fn point_name(name: &str) -> bool {
 }
 
 /// The topmost visible footage (a video that isn't an effect) at a timeline frame.
-fn footage_at(project: &Project, frame: i64) -> Option<(Clip, Media)> {
-    let order: Vec<&str> = project
-        .tracks
-        .iter()
-        .filter(|track| track.kind == TrackKind::Video && !track.hidden)
-        .map(|track| track.id.as_str())
-        .collect();
-    let mut found = None;
-    let mut best = -1_i64;
-    for clip in &project.clips {
-        let ClipContent::Video { media, .. } = &clip.content else {
-            continue;
-        };
-        if !clip.contains(frame) {
-            continue;
-        }
-        let Some(media) = project
-            .media(media)
-            .filter(|media| media.kind == MediaKind::Video && media.effect.is_none())
-        else {
-            continue;
-        };
-        let rank = order
-            .iter()
-            .position(|one| *one == clip.track)
-            .map_or(-1, |rank| rank as i64);
-        if rank >= best {
-            best = rank;
-            found = Some((clip.clone(), media.clone()));
-        }
-    }
-    found
+fn footage_at(project: &Project, frame: i64) -> Option<(&Clip, &Media)> {
+    let clip = crate::faces::video_at(project, frame, crate::faces::Picture::Effect)?;
+    Some((clip, project.media(clip.video_id()?)?))
 }
 
 pub async fn effect_track(call: Call) -> Answer {
@@ -590,7 +561,7 @@ async fn track(
     let size = (media.width, media.height);
     let frame_px = (width, height);
     let to_source_box = |at: i64, b: [f64; 4]| -> [f64; 4] {
-        let fit = footage_framing(&shot, &transform, at);
+        let fit = footage_framing(shot, &transform, at);
         let a = to_source(
             size,
             &fit,
@@ -670,7 +641,7 @@ async fn track(
             .iter()
             .map(|sample| {
                 let at = to_timeline_frame(sample.time);
-                let fit = footage_framing(&shot, &transform, at.round() as i64);
+                let fit = footage_framing(shot, &transform, at.round() as i64);
                 let a = to_project(
                     size,
                     &fit,
@@ -779,6 +750,56 @@ async fn track(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effect_tracking_never_uses_hidden_or_detached_footage() {
+        let mut p = Project::new("p".into(), "follow".into(), Default::default());
+        p.media = serde_json::from_value(
+            json!([{"id":"m","kind":"video","name":"f","path":"/p","duration":60}]),
+        )
+        .expect("movie");
+        p.clips = serde_json::from_value(json!([
+            {"type":"video","id":"a","media":"m","track":"v1","start":0,"duration":48},
+            {"type":"video","id":"b","media":"m","track":"gone","start":0,"duration":48}
+        ]))
+        .expect("video clips");
+        let pick = |p: &Project| footage_at(p, 12).map(|(clip, _)| clip.id.clone());
+        assert_eq!(pick(&p).as_deref(), Some("a"));
+        for track in &mut p.tracks {
+            track.hidden = true;
+        }
+        assert_eq!(pick(&p), None);
+        p.clips.retain(|clip| clip.id == "a");
+        assert_eq!(pick(&p), None);
+    }
+
+    #[test]
+    fn tracking_candidates_respect_the_target_layer_and_caption_tracks() {
+        use crate::faces::{picture_at, video_at, Picture};
+        let mut p = Project::new("p".into(), "follow".into(), Default::default());
+        p.media = serde_json::from_value(
+            json!([{"id":"m","kind":"video","name":"f","path":"/p","duration":60}]),
+        )
+        .expect("movie");
+        p.clips = serde_json::from_value(json!([
+            {"type":"video","id":"a","media":"m","track":"v1","start":0,"duration":48},
+            {"type":"video","id":"b","media":"m","track":"v2","start":0,"duration":48},
+            {"type":"video","id":"c","media":"m","track":"v3","start":0,"duration":48}
+        ]))
+        .expect("layers");
+        p.tracks
+            .iter_mut()
+            .find(|t| t.id == "v3")
+            .expect("top layer")
+            .subtitles = true;
+        assert_eq!(picture_at(&p, 12).map(|c| c.id.as_str()), Some("b"));
+        assert_eq!(footage_at(&p, 12).map(|(c, _)| c.id.as_str()), Some("c"));
+        let target = p.clip("b").expect("middle layer");
+        let under = Picture::Under(target);
+        assert_eq!(video_at(&p, 12, under).map(|c| c.id.as_str()), Some("a"));
+        assert!(video_at(&p, 48, under).is_none());
+        assert!(video_at(&p, 12, Picture::Under(p.clip("a").expect("bottom layer"))).is_none());
+    }
 
     #[test]
     fn a_still_keeps_the_masks_hiding_its_moment() {

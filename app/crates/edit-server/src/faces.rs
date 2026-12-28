@@ -261,28 +261,62 @@ pub(crate) fn box_shares(b: &[f64]) -> Option<Face> {
 
 /// The footage at a timeline frame: the topmost visible video clip of footage (not a graphic) playing there.
 pub fn picture_at(project: &Project, at: i64) -> Option<&Clip> {
-    let order: Vec<&str> = project
-        .tracks
-        .iter()
-        .filter(|track| track.kind == TrackKind::Video && !track.hidden && !track.subtitles)
-        .map(|track| track.id.as_str())
-        .collect();
+    video_at(project, at, Picture::Caption)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Picture<'a> {
+    Caption,
+    Effect,
+    Under(&'a Clip),
+}
+
+/// Resolve tracks just for clips under the playhead. Like the renderer, never fall
+/// back to hidden or detached clips. A follower can track a graphic below it,
+/// while effects and captions need real footage.
+pub(crate) fn video_at<'p>(
+    project: &'p Project,
+    at: i64,
+    purpose: Picture<'_>,
+) -> Option<&'p Clip> {
+    let rank = |id: &str| {
+        project
+            .tracks
+            .iter()
+            .position(|t| t.id == id && t.kind == TrackKind::Video && !t.hidden)
+    };
+    let ceiling = match purpose {
+        Picture::Under(target) => rank(&target.track),
+        _ => None,
+    };
     project
         .clips
         .iter()
-        .filter(|clip| clip.contains(at))
-        .filter(|clip| {
-            clip.video_id()
-                .and_then(|media| project.media(media))
-                .is_some_and(|media| media.kind == MediaKind::Video && media.effect.is_none())
-        })
         .filter_map(|clip| {
-            order
-                .iter()
-                .position(|track| *track == clip.track)
-                .map(|rank| (rank, clip))
+            if !clip.contains(at) {
+                return None;
+            }
+            let id = clip.video_id()?;
+            let layer = rank(&clip.track)?;
+            match purpose {
+                Picture::Under(target) => {
+                    if target.id == clip.id || ceiling.is_some_and(|top| layer > top) {
+                        return None;
+                    }
+                }
+                Picture::Effect | Picture::Caption => {
+                    if matches!(purpose, Picture::Caption) && project.tracks.get(layer)?.subtitles {
+                        return None;
+                    }
+                    let media = project.media(id)?;
+                    if media.kind != MediaKind::Video || media.effect.is_some() {
+                        return None;
+                    }
+                }
+            }
+            Some((layer, clip))
         })
-        .max_by_key(|(rank, _)| *rank)
+        .max_by_key(|(layer, _)| *layer)
         .map(|(_, clip)| clip)
 }
 

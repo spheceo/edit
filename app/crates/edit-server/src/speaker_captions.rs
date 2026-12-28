@@ -1625,39 +1625,20 @@ pub async fn follow_region(app: &Arc<App>, id: &str, asked: Region) -> Result<St
     );
     let frame_px = (width, height);
     let at_frame = (asked.time * fps).floor() as i64;
-    let order: Vec<&str> = project
-        .tracks
-        .iter()
-        .filter(|track| track.kind == TrackKind::Video && !track.hidden)
-        .map(|track| track.id.as_str())
-        .collect();
-    let rank = |track: &str| order.iter().position(|one| *one == track);
     let target = project
         .clip(&asked.follow)
         .ok_or_else(|| format!("no clip {}", asked.follow))?
         .clone();
-    let ceiling = rank(&target.track);
-    let shot = project
-        .clips
-        .iter()
-        .filter(|clip| {
-            clip.is_video()
-                && clip.contains(at_frame)
-                && clip.id != asked.follow
-                && ceiling.is_none_or(|ceiling| rank(&clip.track).is_none_or(|own| own <= ceiling))
-        })
-        .max_by_key(|clip| rank(&clip.track).map_or(-1, |own| own as i64))
-        .ok_or("no footage at that time to track")?
-        .clone();
+    let shot = crate::faces::video_at(&project, at_frame, crate::faces::Picture::Under(&target))
+        .ok_or("no footage at that time to track")?;
     let media = shot
         .video_id()
-        .and_then(|media| project.media(media))
-        .ok_or("missing media")?
-        .clone();
+        .and_then(|id| project.media(id))
+        .ok_or("missing media")?;
     let size = (media.width, media.height);
-    let base = video_transform(&shot);
-    let (source_in, speed) = video_timing(&shot);
-    let framing = |at: i64| footage_framing(&shot, &base, at);
+    let base = video_transform(shot);
+    let (source_in, speed) = video_timing(shot);
+    let framing = |at: i64| footage_framing(shot, &base, at);
     let to_source_box = |at: i64, b: [f64; 4]| -> [f64; 4] {
         let fit = framing(at);
         let a = to_source(

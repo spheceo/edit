@@ -124,24 +124,16 @@ pub fn results(page: &str) -> Vec<Found> {
 }
 
 async fn html(url: &str) -> Result<String, String> {
-    let mut answer = research::fetch(url, None, Duration::from_secs(20)).await?;
+    let answer = research::fetch(url, None, Duration::from_secs(20)).await?;
     if !answer.status().is_success() {
         return Err(format!(
             "the site answered {}; use another source",
             answer.status().as_u16()
         ));
     }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = answer
-        .chunk()
-        .await
-        .map_err(|error| crate::service::words(&error))?
-    {
-        if chunk.len() > 16 * 1024 * 1024 - bytes.len() {
-            return Err("that page is too large to read".into());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
+    let bytes =
+        crate::service::read_at_most(answer, 16 * 1024 * 1024, "that page is too large to read")
+            .await?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 

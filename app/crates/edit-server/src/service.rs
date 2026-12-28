@@ -185,6 +185,34 @@ pub fn words(error: &reqwest::Error) -> String {
     crate::diag::scrub(&said)
 }
 
+/// Fail before buffering an oversized download, even if the server omits its size.
+/// The caller keeps its own status, timeout, decoding and user-facing size limit.
+pub(crate) async fn read_at_most(
+    mut response: reqwest::Response,
+    limit: usize,
+    too_large: &str,
+) -> Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .is_some_and(|size| size > limit as u64)
+    {
+        return Err(too_large.to_owned());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(request_error)? {
+        if chunk.len() > limit - bytes.len() {
+            return Err(too_large.to_owned());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+/// Strip signed URLs before any formatting, including for third-party services.
+pub(crate) fn request_error(error: reqwest::Error) -> String {
+    words(&error.without_url())
+}
+
 /// One request to `service` at `url`, its answer read whole within `timeout`.
 pub async fn request(
     client: &reqwest::Client,
@@ -254,6 +282,47 @@ pub fn code(status: StatusCode) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn downloads_stop_at_the_limit_with_or_without_a_known_length() {
+        let limit = "too big";
+        let known = |s: &'static str| reqwest::Response::from(axum::http::Response::new(s));
+        assert_eq!(read_at_most(known("abc"), 3, limit).await.unwrap(), b"abc");
+        assert_eq!(
+            read_at_most(known("abc"), 2, limit).await.unwrap_err(),
+            limit
+        );
+        assert!(read_at_most(known(""), 0, limit).await.unwrap().is_empty());
+
+        let stream = |chunks: Vec<std::io::Result<&'static str>>| {
+            let body = reqwest::Body::wrap_stream(futures_util::stream::iter(chunks));
+            reqwest::Response::from(axum::http::Response::new(body))
+        };
+        let chunks = stream(vec![Ok("a"), Ok("bc")]);
+        assert_eq!(chunks.content_length(), None);
+        assert_eq!(read_at_most(chunks, 3, limit).await.unwrap(), b"abc");
+        let error = || Err(std::io::Error::other("transfer interrupted"));
+        let large = stream(vec![Ok("ab"), Ok("cd"), error()]);
+        assert_eq!(read_at_most(large, 3, limit).await.unwrap_err(), limit);
+        let short = stream(vec![Ok("a"), error()]);
+        assert!(read_at_most(short, 3, limit)
+            .await
+            .unwrap_err()
+            .contains("transfer interrupted"));
+    }
+
+    #[tokio::test]
+    async fn failed_requests_never_quote_the_signed_address() {
+        let error = reqwest::Client::new()
+            .get("unknown://example.test/private-file?code=secret-value")
+            .send()
+            .await
+            .unwrap_err();
+        let message = request_error(error);
+        assert!(!message.is_empty());
+        assert!(!message.contains("private-file"));
+        assert!(!message.contains("secret-value"));
+    }
 
     #[test]
     fn statuses_have_kinds() {

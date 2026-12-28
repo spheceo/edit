@@ -223,14 +223,9 @@ impl Google {
         if status != 200 {
             return Err(failed());
         }
-        let mut answer = answer;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = answer.chunk().await.map_err(|_| failed())? {
-            if bytes.len().saturating_add(chunk.len()) > 64 * 1024 {
-                return Err(failed());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = crate::service::read_at_most(answer, 64 * 1024, "sign-in response too large")
+            .await
+            .map_err(|_| failed())?;
         let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| failed())?;
         let access = value
             .get("access_token")

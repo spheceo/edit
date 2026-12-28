@@ -132,7 +132,7 @@ async fn range(
         .checked_add(len)
         .and_then(|end| end.checked_sub(1))
         .ok_or(())?;
-    let mut answer = client
+    let answer = client
         .get(url)
         .header(reqwest::header::RANGE, format!("bytes={offset}-{end}"))
         .send()
@@ -160,13 +160,9 @@ async fn range(
         _ => return Err(()),
     };
     let wanted = super::to_usize(size.saturating_sub(offset).min(len));
-    let mut bytes = Vec::new();
-    while let Some(chunk) = answer.chunk().await.map_err(|_| ())? {
-        if bytes.len().saturating_add(chunk.len()) > wanted {
-            return Err(());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
+    let bytes = crate::service::read_at_most(answer, wanted, "larger than requested range")
+        .await
+        .map_err(|_| ())?;
     if bytes.len() != wanted {
         return Err(());
     }

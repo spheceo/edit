@@ -1431,17 +1431,9 @@ pub fn quote_cue(quote: &str) -> Option<[String; 2]> {
 // Reading Docs.
 
 async fn bounded_text(response: reqwest::Response) -> Result<String, String> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > DOC_MOST_BYTES as u64)
-    {
-        return Err("Maximum file size exceeded".to_owned());
-    }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| crate::service::words(&error))?;
-    crate::reject_if(bytes.len() > DOC_MOST_BYTES, "Maximum file size exceeded")?;
+    let bytes =
+        crate::service::read_at_most(response, DOC_MOST_BYTES, "Maximum file size exceeded")
+            .await?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 

@@ -116,24 +116,8 @@ struct Text {
     html: bool,
 }
 
-async fn words_in(mut answer: reqwest::Response) -> Result<String, String> {
-    if answer
-        .content_length()
-        .is_some_and(|length| length > MOST_BYTES as u64)
-    {
-        return Err(OVER.to_owned());
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = answer
-        .chunk()
-        .await
-        .map_err(|error| crate::service::words(&error))?
-    {
-        if chunk.len() > MOST_BYTES - bytes.len() {
-            return Err(OVER.to_owned());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
+async fn words_in(answer: reqwest::Response) -> Result<String, String> {
+    let bytes = crate::service::read_at_most(answer, MOST_BYTES, OVER).await?;
     String::from_utf8(bytes)
         .ok()
         .filter(|text| !text.contains('\0'))

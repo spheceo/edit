@@ -115,11 +115,8 @@ async fn fetch_to(url: &str, out: &Path) -> Result<bool, String> {
     if !response.status().is_success() {
         return Ok(false);
     }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| error.without_url().to_string())?;
-    if bytes.is_empty() || bytes.len() > MAX_BYTES || type_of(&bytes).is_none() {
+    let bytes = crate::service::read_at_most(response, MAX_BYTES, "avatar too large").await?;
+    if bytes.is_empty() || type_of(&bytes).is_none() {
         return Ok(false);
     }
     let out = out.to_path_buf();

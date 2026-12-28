@@ -484,19 +484,12 @@ async fn freshen(own: &Path, force: bool) -> Result<(), String> {
     let get = |name: &str| {
         let request = client.get(format!("{RELEASE}/{name}"));
         async move {
-            let mut response = request
+            let response = request
                 .send()
                 .await
                 .and_then(reqwest::Response::error_for_status)
-                .map_err(|e| e.to_string())?;
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
-                if bytes.len().saturating_add(chunk.len()) > 128 << 20 {
-                    return Err("oversized yt-dlp release".to_owned());
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            Ok::<_, String>(bytes)
+                .map_err(crate::service::request_error)?;
+            crate::service::read_at_most(response, 128 << 20, "oversized yt-dlp release").await
         }
     };
     let sums = get("SHA2-256SUMS").await?;

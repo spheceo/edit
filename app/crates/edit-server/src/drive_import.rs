@@ -502,7 +502,7 @@ async fn public_file(
         if let Some(range) = range {
             request = request.header(RANGE, range);
         }
-        let mut response = tokio::time::timeout(Duration::from_secs(60), request.send())
+        let response = tokio::time::timeout(Duration::from_secs(60), request.send())
             .await
             .map_err(|_| "Google Drive timed out".to_owned())?
             .map_err(|error| crate::service::words(&error))?;
@@ -521,16 +521,14 @@ async fn public_file(
         if attempt == 1 {
             break;
         }
-        let page = tokio::time::timeout(Duration::from_secs(30), async {
-            let mut page = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
-                if page.len() + chunk.len() > 5_000_000 {
-                    return Err("Google Drive sent a page instead of the file.".to_owned());
-                }
-                page.extend_from_slice(&chunk);
-            }
-            Ok(page)
-        })
+        let page = tokio::time::timeout(
+            Duration::from_secs(30),
+            crate::service::read_at_most(
+                response,
+                5_000_000,
+                "Google Drive sent a page instead of the file.",
+            ),
+        )
         .await
         .map_err(|_| "Google Drive timed out".to_owned())??;
         let page = String::from_utf8_lossy(&page);

@@ -613,23 +613,15 @@ fn link_pooled(folder: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Downloads one found image into `folder`, if it's a real image big enough to use.
 pub async fn download(folder: &Path, (image, page, title): &Hit, query: &str) -> Option<Value> {
-    let mut answer = fetch(image, Some(page), Duration::from_secs(25))
+    let answer = fetch(image, Some(page), Duration::from_secs(25))
         .await
         .ok()?;
-    if answer.status().as_u16() != 200
-        || answer
-            .content_length()
-            .is_some_and(|length| length > MAX_BYTES as u64)
-    {
+    if answer.status().as_u16() != 200 {
         return None;
     }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = answer.chunk().await.ok()? {
-        if chunk.len() > MAX_BYTES - bytes.len() {
-            return None;
-        }
-        bytes.extend_from_slice(&chunk);
-    }
+    let bytes = crate::service::read_at_most(answer, MAX_BYTES, "image too large")
+        .await
+        .ok()?;
     if bytes.len() < 12 {
         return None;
     }

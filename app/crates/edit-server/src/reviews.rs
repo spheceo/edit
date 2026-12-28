@@ -594,7 +594,7 @@ async fn own_mark(app: &App, project: &Project) -> Option<String> {
 
 /// A project's review for the UI: its link, versions, and every note with its frame.
 pub async fn view(app: &Arc<App>, id: &str) -> Value {
-    let live = app.store.get(id);
+    let live = app.store.load(id).await;
     let state = read(app);
     let shared = shared_of(&state, id);
     let mut notes: Vec<&Value> = notes_of(&state)
@@ -889,7 +889,7 @@ pub async fn share(
         return Err("sharing needs Edit's cloud (the relay token)".into());
     }
     drop(reserve_share(app, project)?);
-    let live = app.store.get(project).ok_or("no such project")?;
+    let live = app.store.require(project).await?;
     let chosen = if let Share::Existing(path) = &source {
         let listed = app.exports.list(app.store.home(), project);
         Some(
@@ -923,7 +923,8 @@ pub async fn share(
     let _changing = reserve_share(app, project)?;
     if !app
         .store
-        .get(project)
+        .load(project)
+        .await
         .is_some_and(|now| Arc::ptr_eq(&live.project, &now.project))
     {
         return Err(
@@ -1156,7 +1157,11 @@ async fn run_share(app: &Arc<App>, project: &str) -> Result<Published, String> {
         crate::trace::Options {
             key: Some(key.clone()),
             subject: Some(project.to_owned()),
-            title: app.store.get(project).map(|live| live.project.name.clone()),
+            title: app
+                .store
+                .load(project)
+                .await
+                .map(|live| live.project.name.clone()),
             ..crate::trace::Options::default()
         },
     );
@@ -1528,7 +1533,7 @@ async fn export_step(
             let swapped = ready::smoothing(app, project, ready::MOST, Some(stop.as_ref())).await;
             app.reviews.halted(project)?;
             swapped?;
-            let live = app.store.get(project).ok_or("no such project")?;
+            let live = app.store.require(project).await?;
             if args
                 .unsigned("inspected")
                 .is_some_and(|hash| hash != crate::wyhash::hash(live.json.as_bytes()))
@@ -1996,7 +2001,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         });
     }
     let resumed = share_job(app, project).is_some_and(|job| job.attempts > 0);
-    let live = app.store.get(project).ok_or("no such project")?;
+    let live = app.store.require(project).await?;
     let path = args.owned_string("path");
     let listed = app.exports.list(&home, project);
     let languages = languages_in(&args);
@@ -3913,7 +3918,8 @@ pub async fn poll(app: &Arc<App>) -> Result<(), String> {
     let inbox = review_notes::Inbox::Edit(app);
     let projects: HashSet<String> = app
         .store
-        .visible()
+        .visible_async()
+        .await
         .into_iter()
         .map(|summary| summary.id)
         .collect();
@@ -4034,7 +4040,8 @@ pub async fn reconcile(app: &Arc<App>) -> Vec<String> {
 async fn reconcile_round(app: &Arc<App>, round: Option<&crate::outages::Round<'_>>) -> Vec<String> {
     let projects: HashSet<String> = app
         .store
-        .visible()
+        .visible_async()
+        .await
         .into_iter()
         .map(|summary| summary.id)
         .collect();
@@ -4089,7 +4096,8 @@ async fn reconcile_round(app: &Arc<App>, round: Option<&crate::outages::Round<'_
         }
         let title = app
             .store
-            .get(project)
+            .load(project)
+            .await
             .map(|live| live.project.name.clone())
             .or_else(|| review.owned_string("title"))
             .unwrap_or_else(|| project.clone());
@@ -4436,7 +4444,8 @@ pub async fn remove_link(app: &Arc<App>, project: &str) -> Result<Value, String>
     let count = |name: &str| answer.unsigned(name).unwrap_or(0);
     let name = app
         .store
-        .get(project)
+        .load(project)
+        .await
         .map_or_else(|| project.to_owned(), |live| live.project.name.clone());
     crate::diag::info!(
         "review",

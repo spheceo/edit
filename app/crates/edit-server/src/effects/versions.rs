@@ -278,7 +278,7 @@ async fn one(app: &Arc<App>, project: &str, own: &super::Needed) -> Result<(), S
             if let Some(source) =
                 rendered.filter(|source| Some(*source) == target.source.as_deref())
             {
-                if let Some(live) = app.store.get(project).filter(|_| can_bridge()) {
+                if let Some(live) = app.store.load(project).await.filter(|_| can_bridge()) {
                     let key = app.effects.code_key(
                         &code(files),
                         Frame::of(&live.project),

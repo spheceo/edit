@@ -481,7 +481,7 @@ pub fn teaching_calls(entries: &[Value], since: u64) -> Vec<Value> {
 
 /// The project as the host lists it (here or in the cloud), never opened: `{id, short, name, channel, here, locked_by}`.
 async fn project_row(app: &Arc<App>, id: &str) -> ApiResult<Value> {
-    if let Some(live) = app.store.get(id) {
+    if let Some(live) = app.store.load(id).await {
         return Ok(json!({
             "id": id,
             "short": short_id(id),
@@ -1704,7 +1704,8 @@ async fn project_check_route(Target(app, id): Target, request: Request) -> Reply
     let items = draft_items(&draft, &entries);
     let summary = app
         .store
-        .get(&project_id)
+        .load(&project_id)
+        .await
         .map(|live| project_summary_of(&live.project));
     let prompt = check_prompt(
         &entries,

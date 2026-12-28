@@ -560,7 +560,7 @@ pub async fn report(app: &App, why: &str) -> String {
         out.extend(errors);
     }
     out.extend([String::new(), "Projects:".to_owned()]);
-    let projects = app.store.list();
+    let projects = app.store.list_async().await;
     out.extend(project_lines(app, &projects));
     let chats = projects
         .into_iter()
@@ -669,7 +669,8 @@ pub fn keep_latest(app: &Arc<App>) {
 pub async fn resume(app: &Arc<App>, id: &str) -> Result<String, String> {
     let Some(name) = app
         .store
-        .list()
+        .list_async()
+        .await
         .into_iter()
         .find(|summary| summary.id == id)
         .map(|summary| summary.name)

@@ -1424,7 +1424,8 @@ pub async fn find_camera_time_tool(call: ToolCall) -> ToolAnswer {
     let project = call
         .app
         .store
-        .get(&call.project)
+        .load(&call.project)
+        .await
         .map(|live| live.project)
         .ok_or("project vanished")?;
     let times = strings("times", call.args.get("times"))?;

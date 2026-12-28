@@ -640,7 +640,7 @@ pub async fn caption_speakers(
     from: i64,
     to: i64,
 ) -> Result<Value, String> {
-    let live = app.store.get(id).ok_or("no such project")?;
+    let live = app.store.require(id).await?;
     let project = Arc::clone(&live.project);
     let fps = project.fps();
     let (width, height) = (
@@ -1118,7 +1118,7 @@ pub async fn place_captions(
     to: i64,
     under: &HashMap<String, Under>,
 ) -> Result<Value, String> {
-    let live = app.store.get(id).ok_or("no such project")?;
+    let live = app.store.require(id).await?;
     let project = Arc::clone(&live.project);
     let fps = project.fps();
     let frame = (
@@ -1481,7 +1481,7 @@ pub struct Region {
 
 /// Tracks a box in the footage and keys clip `follow` to move with it (captions.ts `followRegion`).
 pub async fn follow_region(app: &Arc<App>, id: &str, asked: Region) -> Result<String, String> {
-    let live = app.store.get(id).ok_or("no such project")?;
+    let live = app.store.require(id).await?;
     let project = Arc::clone(&live.project);
     let fps = project.fps();
     let (width, height) = (
@@ -1950,7 +1950,7 @@ async fn captions_route(
     let body = Body::optional(request).await?;
     let start = optional_number(&body, "start")?;
     let end = optional_number(&body, "end")?;
-    let project = crate::routes::live_or_404(&app, &id)?.project;
+    let project = crate::routes::load_or_404(&app, &id).await?.project;
     let fps = project.fps();
     let (intro_from, intro_to) = intro_span(&project);
     let from = start.map_or(intro_from, |start| frame_of(start, fps));

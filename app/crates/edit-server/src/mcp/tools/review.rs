@@ -83,7 +83,7 @@ pub async fn build(
     include_skills: bool,
 ) -> Result<Value, String> {
     crate::skills::refresh(app).await;
-    let current = app.store.get(project).ok_or("no such project")?;
+    let current = app.store.require(project).await?;
     let found = &current.project;
     let effects_dir = crate::effects::root(&app.store, project);
     let channel = found

@@ -42,7 +42,7 @@ use crate::http::body::Body;
 use crate::http::error::bad;
 use crate::in_language::{known, language_name, LANGUAGE_NAMES, ORIGINAL};
 use crate::mcp::registry::{text, Answer, ToolCall};
-use crate::routes::{live_or_404, raw_json};
+use crate::routes::{load_or_404, raw_json};
 use crate::voice::{speak_in, VoiceProject, Voices};
 use crate::{diag, App, ResultMessage};
 
@@ -266,7 +266,8 @@ pub(crate) async fn translate_until(
         Ok(report) => {
             let name = app
                 .store
-                .get(id)
+                .load(id)
+                .await
                 .map_or_else(|| "The edit".to_owned(), |live| live.project.name.clone());
             // Dec 18: raw system notices opened Script Editor and bypassed the Dock badge.
             app.platform.window.notify(crate::window::Notice {
@@ -310,7 +311,7 @@ async fn translate_now(
             codes()
         ));
     }
-    let live = app.store.get(id).ok_or("no such project")?;
+    let live = app.store.require(id).await?;
     let project = live.project;
     let all = narration(&project);
     let narrated: HashSet<String> = all.iter().map(|line| line.clip.id.clone()).collect();
@@ -979,7 +980,7 @@ fn items_of(answer: &Value) -> Vec<(usize, Value)> {
 
 /// Typed notes kept in `code` still wider than their window: fitted now.
 async fn fitted(app: &App, id: &str, code: &str) -> Result<(), String> {
-    let Some(live) = app.store.get(id) else {
+    let Some(live) = app.store.load(id).await else {
         return Ok(());
     };
     let project = live.project;
@@ -1492,7 +1493,8 @@ async fn speak_line(
         .ok_or_else(|| format!("cut-in {cut_in}'s take couldn't be imported"))?;
     let seconds = app
         .store
-        .get(&project.id)
+        .load(&project.id)
+        .await
         .and_then(|live| live.project.media(&media).map(|one| one.duration))
         .ok_or_else(|| format!("cut-in {cut_in}'s take is gone from the project"))?;
     Ok((media, seconds))
@@ -1629,7 +1631,7 @@ pub fn routes() -> Router<Arc<App>> {
 }
 
 async fn languages_now(Target(app, id): Target) -> Reply {
-    live_or_404(&app, &id)?;
+    load_or_404(&app, &id).await?;
     Ok(raw_json(StatusCode::OK, state_of(&id).to_string()))
 }
 
@@ -1643,7 +1645,7 @@ async fn add_language(Target(app, id): Target, request: Request) -> Reply {
     if !known(&code) {
         return Err(bad(format!("Edit doesn't make edits in \"{code}\"")));
     }
-    live_or_404(&app, &id)?;
+    load_or_404(&app, &id).await?;
     // Said on the page as it goes (the `languages` event) and when it's done; a failure is kept for the page.
     let (worker, project, language) = (Arc::clone(&app), id.clone(), code);
     tokio::spawn(async move {

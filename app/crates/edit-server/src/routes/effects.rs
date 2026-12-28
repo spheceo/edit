@@ -62,10 +62,7 @@ async fn list(Target(app, id): Target) -> Reply {
 }
 
 async fn start(Target(app, id): Target, request: Request) -> Reply {
-    {
-        let (app, id) = (Arc::clone(&app), id.clone());
-        blocking(move || live_or_404(&app, &id).map(|_| ())).await??;
-    }
+    crate::routes::load_or_404(&app, &id).await?;
     let (name, force) = asked(request).await;
     let started = render::start_renders(
         &app,
@@ -82,10 +79,7 @@ async fn start(Target(app, id): Target, request: Request) -> Reply {
 }
 
 async fn cancel(Target(app, id): Target, request: Request) -> Reply {
-    {
-        let (app, id) = (Arc::clone(&app), id.clone());
-        blocking(move || live_or_404(&app, &id).map(|_| ())).await??;
-    }
+    crate::routes::load_or_404(&app, &id).await?;
     let (name, _) = asked(request).await;
     let cancelled = app.effects.renders.cancel(&id, name.as_deref());
     Ok(raw_json(

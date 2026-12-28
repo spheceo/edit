@@ -91,7 +91,8 @@ pub(crate) fn teacher_only(app: &App, what: &str) -> Result<(), String> {
 pub async fn place_here(app: &Arc<App>, project: &str) -> Vec<String> {
     tokio::join!(skills::refresh(app), crate::channels::refresh(app));
     app.store
-        .get(project)
+        .load(project)
+        .await
         .map(|live| skills::places_of_project(&live.project))
         .unwrap_or_default()
 }

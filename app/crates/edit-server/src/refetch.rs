@@ -1198,10 +1198,7 @@ pub async fn look(app: &Arc<App>, id: &str) {
     if !may_heal_here(app, id) {
         return;
     }
-    let project = {
-        let (app, id) = (Arc::clone(app), id.to_owned());
-        crate::blocking_option(move || app.store.get(&id).map(|live| live.project)).await
-    };
+    let project = app.store.load(id).await.map(|live| live.project);
     let Some(project) = project else {
         return;
     };

@@ -1085,7 +1085,8 @@ fn smooth_stretch(
 async fn smooth_one(app: &Arc<App>, project_id: &str, clip_id: &str) -> Result<Value, Unsmoothed> {
     let live = app
         .store
-        .get(project_id)
+        .load(project_id)
+        .await
         .ok_or("no such project".to_owned())?;
     let project = live.project;
     let clip = project
@@ -1184,7 +1185,8 @@ async fn smooth_one(app: &Arc<App>, project_id: &str, clip_id: &str) -> Result<V
             // A queued request may already be obsolete: never minutes on it.
             let now = app
                 .store
-                .get(project_id)
+                .load(project_id)
+                .await
                 .ok_or("project vanished".to_owned())?;
             let current = now.project.clip(clip_id).ok_or_else(|| {
                 Unsmoothed::Superseded("clip was removed before smoothing".to_owned())
@@ -1258,7 +1260,8 @@ async fn swap_in_smooth(
     };
     let before = app
         .store
-        .get(project_id)
+        .load(project_id)
+        .await
         .ok_or("project vanished".to_owned())?;
     let now = before
         .project

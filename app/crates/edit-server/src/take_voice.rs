@@ -276,7 +276,7 @@ fn save(app: &App, id: &str, records: HashMap<String, SpokenBy>) -> bool {
 }
 
 async fn narration(Target(app, id): Target) -> Reply {
-    if app.store.get(&id).is_none() {
+    if app.store.load(&id).await.is_none() {
         return Err(not_found("no such project"));
     }
     // Its channel's voice as the channel says it now (bounded), and its takes' voices looked for once.
@@ -284,7 +284,8 @@ async fn narration(Target(app, id): Target) -> Reply {
     fill(&app, &id).await;
     let live = app
         .store
-        .get(&id)
+        .load(&id)
+        .await
         .ok_or_else(|| not_found("no such project"))?;
     let wanted = channel_voice(&app, &live.project);
     Ok(Json(json!({

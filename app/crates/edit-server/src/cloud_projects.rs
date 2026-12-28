@@ -2291,9 +2291,7 @@ async fn push(app: &Arc<App>, id: &str) -> Result<(), String> {
     }) else {
         return Ok(());
     };
-    let worker = Arc::clone(app);
-    let owned = id.to_owned();
-    let live = crate::blocking(move || worker.store.get(&owned)).await?;
+    let live = app.store.read_live(id).await?;
     let Some(live) = live else {
         projects.forget(id);
         return Ok(());
@@ -2632,23 +2630,17 @@ pub async fn open(app: &Arc<App>, id: &str, client: &str) -> Result<Value, Refus
     if !projects.on() {
         return Ok(projects.status(id));
     }
-    let here = {
-        let (worker, owned) = (Arc::clone(app), id.to_owned());
-        crate::spawn_blocking(move || worker.store.get(&owned).is_some())
-            .await
-            .unwrap_or(false)
-    };
-    if !here {
+    if app.store.load(id).await.is_none() {
         download(app, id).await?;
     }
+    if let Some(why) = app
+        .store
+        .read_live(id)
+        .await
+        .map_err(|error| Refused::new(500, error))?
+        .and_then(|live| app.store.unavailable_of(&live.project))
     {
-        let (worker, owned) = (Arc::clone(app), id.to_owned());
-        let why = crate::spawn_blocking(move || worker.store.unavailable(&owned))
-            .await
-            .unwrap_or(None);
-        if let Some(why) = why {
-            return Err(Refused::new(403, why));
-        }
+        return Err(Refused::new(403, why));
     }
     {
         let (app, id) = (Arc::clone(app), id.to_owned());
@@ -2714,14 +2706,7 @@ pub async fn open(app: &Arc<App>, id: &str, client: &str) -> Result<Value, Refus
 
 /// A project only the cloud has, brought here as opening it does, without opening it.
 pub async fn fetch_here(app: &Arc<App>, id: &str) -> Result<(), Refused> {
-    if !projects_of(app).on() || app.store.cached(id).is_some() {
-        return Ok(());
-    }
-    let (worker, owned) = (Arc::clone(app), id.to_owned());
-    let here = crate::spawn_blocking(move || worker.store.get(&owned).is_some())
-        .await
-        .unwrap_or(false);
-    if here {
+    if !projects_of(app).on() || app.store.load(id).await.is_some() {
         return Ok(());
     }
     download(app, id).await
@@ -2832,10 +2817,7 @@ pub fn made_on(app: &Arc<App>, id: &str) -> Option<String> {
 /// `edit take <id>`: a cloud project brought to this machine as opening it does, and who's editing it now.
 pub async fn take_here(app: &Arc<App>, id: &str) -> Result<Value, Refused> {
     let projects = projects_of(app);
-    let (worker, owned) = (Arc::clone(app), id.to_owned());
-    let here = crate::spawn_blocking(move || worker.store.get(&owned).is_some())
-        .await
-        .unwrap_or(false);
+    let here = app.store.load(id).await.is_some();
     if !projects.on() {
         if here {
             return Ok(json!({ "brought": false, "cloud": false, "holder": null }));
@@ -2906,12 +2888,7 @@ pub async fn move_to_cloud(app: &Arc<App>, id: &str, footage: bool) -> Result<Va
 /// Deletes `id` from the cloud (before it's deleted here); whether the cloud had it.
 pub async fn remove(app: &Arc<App>, id: &str) -> Result<bool, String> {
     let projects = projects_of(app);
-    let local = app.store.cached(id).is_some() || {
-        let (worker, owned) = (Arc::clone(app), id.to_owned());
-        crate::spawn_blocking(move || worker.store.get(&owned).is_some())
-            .await
-            .unwrap_or(false)
-    };
+    let local = app.store.read_live(id).await?.is_some();
     if !projects.on() || !crate::store::valid_id(id) {
         projects.forget(id);
         return Ok(false);

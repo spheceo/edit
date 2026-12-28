@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 
 use crate::http::body::{bad_shape, Body};
 use crate::http::error::{bad, bad_if, bad_query, not_found, ApiError, ApiResult};
-use crate::routes::live_or_404;
+use crate::routes::load_or_404;
 use crate::script::preview;
 use crate::{project_script, research, App};
 
@@ -84,7 +84,7 @@ async fn attach(Target(app, id): Target, request: Request) -> Reply {
             "a script is importing into this project: wait for it, or make a new project",
         ));
     }
-    if let Some(live) = app.store.get(&id) {
+    if let Some(live) = app.store.load(&id).await {
         if project_script::laid_out(&live.project) {
             return Err(ApiError::conflict("this project already has a script laid out: make a new project for another script, or Re-cut this one",
             ));
@@ -130,7 +130,7 @@ fn project_reply(app: &App, id: &str, live: &crate::store::Live) -> Response {
 /// save is a revision of its own (undo brings the script back). A script it was made from no longer names
 /// it as its edit, and its import's job is forgotten; the script itself is never touched.
 async fn detach(Target(app, id): Target) -> Reply {
-    live_or_404(&app, &id)?;
+    load_or_404(&app, &id).await?;
     if app.project_scripts.working(&id) {
         return Err(ApiError::conflict(
             "its script is importing now: wait for it (edit wait import), then detach",
@@ -175,7 +175,7 @@ async fn detach(Target(app, id): Target) -> Reply {
 
 /// The narration held, or let go: a yes isn't held again by the channel's add-on.
 async fn narration_hold(Target(app, id): Target, request: Request) -> Reply {
-    live_or_404(&app, &id)?;
+    load_or_404(&app, &id).await?;
     let given = loose(request).await;
     let hold = given.get("hold") != Some(&json!(false));
     let home = app.store.home().to_path_buf();
@@ -193,7 +193,7 @@ async fn narration_hold(Target(app, id): Target, request: Request) -> Reply {
 }
 
 async fn job(Target(app, id): Target) -> Reply {
-    let live = live_or_404(&app, &id)?;
+    let live = load_or_404(&app, &id).await?;
     Ok(Json(
         json!({"job": job_of(&app, &id), "unfinished": project_script::unfinished(&live.project)}),
     )
@@ -222,9 +222,9 @@ fn recut_of(query: Option<&str>) -> ApiResult<bool> {
 /// The import carried on, or the edit laid out again (`recut`).
 async fn resume(Target(app, id): Target, RawQuery(query): RawQuery) -> Reply {
     let recut = recut_of(query.as_deref())?;
-    live_or_404(&app, &id)?;
+    load_or_404(&app, &id).await?;
     may_write(&app, &id).await?.map_err(ApiError::locked)?;
-    let live = live_or_404(&app, &id)?;
+    let live = load_or_404(&app, &id).await?;
     if !recut
         && project_script::laid_out(&live.project)
         && !project_script::pending_case(&live.project)
@@ -251,7 +251,7 @@ async fn pull(Target(app, id): Target, request: Request) -> Reply {
 
 /// Footage the import couldn't fetch: another link for it (`url`), or go on without it (`skip`).
 async fn footage(Target(app, id): Target, request: Request) -> Reply {
-    live_or_404(&app, &id)?;
+    load_or_404(&app, &id).await?;
     let given = loose(request).await;
     let file = given.text("file").to_owned();
     may_write(&app, &id).await?.map_err(bad)?;
@@ -266,7 +266,7 @@ async fn footage(Target(app, id): Target, request: Request) -> Reply {
 }
 
 async fn research_list(Target(app, id): Target) -> Reply {
-    live_or_404(&app, &id)?;
+    load_or_404(&app, &id).await?;
     let home = app.store.home().to_path_buf();
     let collecting = app.research.collecting(&id);
     let id_read = id.clone();
@@ -309,7 +309,7 @@ async fn research_collect(Target(app, id): Target, request: Request) -> Reply {
         }
     };
     let per_query = body.u64("per_query")?;
-    live_or_404(&app, &id)?;
+    load_or_404(&app, &id).await?;
     let queries: Vec<String> = queries
         .into_iter()
         .filter(|query| !query.is_empty())
@@ -341,7 +341,7 @@ async fn research_review(
     let item = research::review_found(&app, &id, &item, &status, &origin)
         .await
         .map_err(bad)?;
-    let live = live_or_404(&app, &id)?;
+    let live = load_or_404(&app, &id).await?;
     Ok(crate::routes::raw_json(
         StatusCode::OK,
         format!(
@@ -356,7 +356,7 @@ async fn research_image(
     method: Method,
     headers: HeaderMap,
 ) -> Reply {
-    live_or_404(&app, &id)?;
+    load_or_404(&app, &id).await?;
     let found = research::items(app.store.home(), &id)
         .into_iter()
         .find(|own| own.string("id") == Some(item.as_str()))

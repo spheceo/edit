@@ -243,7 +243,7 @@ fn fail(app: &App, id: &str, error: &str) {
 
 /// Project `id`'s import, from where it is: what's missing fetched and cut, the script laid out, then what follows.
 async fn run(app: Arc<App>, id: String, recut: bool) {
-    let Some(live) = app.store.get(&id) else {
+    let Some(live) = app.store.load(&id).await else {
         return;
     };
     let case = match crate::script_layout::pending_case_id(&live.project) {
@@ -348,7 +348,7 @@ async fn import(
     id: &str,
     recut: bool,
 ) -> Result<Option<Settled>, String> {
-    let live = app.store.get(id).ok_or("the project is gone")?;
+    let live = app.store.load(id).await.ok_or("the project is gone")?;
     let project = Arc::clone(&live.project);
     let files = missing_files(&project);
     let mut done: Vec<(String, Vec<Excerpt>)> = Vec::new();
@@ -1751,7 +1751,7 @@ fn ripple_range(
 /// Lays out again every placed range at its words (after a transcript came in): each footage clip's in and out
 /// moved to its cut, what follows rippled. What changed.
 pub async fn realign(app: &Arc<App>, id: &str) -> Result<Vec<Value>, String> {
-    let live = app.store.get(id).ok_or("no such project")?;
+    let live = app.store.require(id).await?;
     let heard = hear(app, &live.project, None).await;
     let (_, changed) = app
         .store
@@ -2084,7 +2084,7 @@ async fn follow_on(
     tries: u64,
 ) -> Option<Settled> {
     set_state(app, id, "voicing");
-    let live = app.store.get(id)?;
+    let live = app.store.load(id).await?;
     let mut wait = None;
     if let narration @ ("recording" | "house") = narration_of(app, &live.project) {
         if narration == "recording" {
@@ -2157,7 +2157,8 @@ async fn follow_on(
             });
     let wants = app
         .store
-        .get(id)
+        .load(id)
+        .await
         .is_some_and(|live| crate::addons::has(&live.project, "case-research"));
     if !recut && case.is_none() && !researched && wants {
         match crate::agent::send(app, id, RESEARCH).await {

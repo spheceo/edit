@@ -242,11 +242,7 @@ pub async fn effect_footage(call: Call) -> Answer {
     let (from, to) = (seconds("start"), seconds("end"));
     let as_given = call.args.nonempty("as");
     let app: &Arc<App> = &call.app;
-    let project = app
-        .store
-        .get(&call.project)
-        .ok_or("no such project")?
-        .project;
+    let project = app.store.require(&call.project).await?.project;
     let media = project
         .media(&media_id)
         .ok_or_else(|| format!("no media {media_id}"))?
@@ -495,7 +491,7 @@ async fn track(
     span: (Option<f64>, Option<f64>),
     as_name: &str,
 ) -> Result<String, String> {
-    let project = app.store.get(project_id).ok_or("no such project")?.project;
+    let project = app.store.require(project_id).await?.project;
     let dir: PathBuf = crate::effects::folder(&app.store, project_id, name)?;
     if !dir.join(crate::effects::ENTRY).is_file() {
         return Err(format!(

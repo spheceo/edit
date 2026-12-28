@@ -792,7 +792,7 @@ pub async fn remove_music(
     from: Option<f64>,
     to: Option<f64>,
 ) -> Result<Value, String> {
-    let live = app.store.get(id).ok_or("no such project")?;
+    let live = app.store.require(id).await?;
     let project = &live.project;
     let (asked, until) = span_frames(project.fps(), from, to)?;
     let muted = muted_tracks(project);
@@ -926,7 +926,7 @@ async fn clean_source(
     first: i64,
     last: i64,
 ) -> Result<(f64, usize), String> {
-    let Some(live) = app.store.get(id) else {
+    let Some(live) = app.store.load(id).await else {
         return Ok((0.0, 0));
     };
     let project = live.project;
@@ -1870,11 +1870,7 @@ pub async fn bring_back_sound(call: ToolCall) -> Answer {
     };
     let fade_seconds = seconds_arg(call.args.get("fade"), "fade")?;
     let undo = call.flag("undo") == Some(true);
-    let live = call
-        .app
-        .store
-        .get(&call.project)
-        .ok_or_else(|| "no such project".to_owned())?;
+    let live = call.app.store.require(&call.project).await?;
     let rate = live.project.fps();
     #[allow(clippy::cast_possible_truncation)]
     let (start_frame, end_frame) = ((start * rate).round() as i64, (end * rate).round() as i64);

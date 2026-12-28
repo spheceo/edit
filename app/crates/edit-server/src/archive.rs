@@ -193,12 +193,7 @@ pub async fn poll(app: &Arc<App>) -> Result<(), String> {
             continue;
         };
         know(app, id, row.get("footageCleared"));
-        let exists = {
-            let (app, id) = (Arc::clone(app), id.to_owned());
-            crate::spawn_blocking(move || app.store.get(&id).is_some())
-                .await
-                .unwrap_or(false)
-        };
+        let exists = app.store.load(id).await.is_some();
         if !exists {
             continue;
         }

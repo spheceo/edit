@@ -216,7 +216,7 @@ pub async fn sides(
 
 /// Puts the project's one-sided speech in both ears where no side was said; how many clips changed.
 pub async fn fix(app: &Arc<App>, id: &str) -> Result<usize, String> {
-    let Some(live) = app.store.get(id) else {
+    let Some(live) = app.store.load(id).await else {
         return Ok(0);
     };
     let mut wanted = unsided(&live.project);

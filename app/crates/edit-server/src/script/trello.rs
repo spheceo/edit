@@ -1207,7 +1207,7 @@ fn stage_list<'a>(lists: &'a [String], wanted: &[&str]) -> Option<&'a str> {
 
 /// The id of the card a project is from: its script's, or the one it was made from itself.
 pub(crate) async fn card_of(app: &App, project: &str) -> Option<String> {
-    let live = app.store.get(project)?;
+    let live = app.store.load(project).await?;
     let source = live.project.script.as_ref()?.source.as_deref()?;
     if let Some(id) = crate::project_script::script_of_source(source) {
         let script = crate::script_handoff::fetch_script(app, id).await.ok()?;

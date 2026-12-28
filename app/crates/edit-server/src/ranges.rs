@@ -356,7 +356,7 @@ fn spawn(
 
 /// Carries on a batch a restart cut short (the export resumer): the stretches made are kept, and those left are made.
 pub async fn carry_on(app: &Arc<App>, job: Job) -> Result<(), Resume> {
-    if app.store.get(&job.project).is_none() {
+    if app.store.load(&job.project).await.is_none() {
         return Err(Resume::Gone("the project is gone".to_owned()));
     }
     let running = app

@@ -187,7 +187,7 @@ fn watch(app: &Arc<App>, project: &str) {
                 }
                 asked(&state, &project).as_ref() == Some(&wake.asked)
             };
-            if !current || app.store.get(&project).is_none() {
+            if !current || app.store.load(&project).await.is_none() {
                 if done(&app, &project, &wake) {
                     return;
                 }

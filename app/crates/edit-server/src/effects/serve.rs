@@ -21,7 +21,7 @@ use axum::response::{IntoResponse, Response};
 use parking_lot::Mutex;
 
 use super::{folder, fonts, FACES, FONTS, RUNTIME, WATCH};
-use crate::http::error::{bad, not_found, ApiError, ApiResult};
+use crate::http::error::{bad, not_found, ApiResult};
 use crate::App;
 
 /// Where a page fetches the still it just drew from (`edit-look/<handle>` in its own folder).
@@ -324,12 +324,7 @@ pub async fn file(
     if *key != effects.key {
         return Err(not_found("no such effect"));
     }
-    if app.store.get(project).is_none() {
-        return Err(not_found("no such project"));
-    }
-    if let Some(why) = app.store.unavailable(project) {
-        return Err(ApiError::forbidden(why));
-    }
+    crate::routes::load_or_404(app, project).await?;
     let dir = folder(&app.store, project, name).map_err(|_| not_found("no such effect"))?;
     if parts.is_empty() || parts.len() > 8 {
         return Err(not_found("no such file"));

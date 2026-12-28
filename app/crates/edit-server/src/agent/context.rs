@@ -215,7 +215,7 @@ pub async fn message_context(
     playhead: Option<f64>,
     notes: bool,
 ) -> String {
-    let Some(live) = app.store.get(id) else {
+    let Some(live) = app.store.load(id).await else {
         return String::new();
     };
     let project = Arc::clone(&live.project);

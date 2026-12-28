@@ -238,7 +238,8 @@ pub async fn other_channels(call: ToolCall) -> Answer {
     }
     let mine = app
         .store
-        .get(&call.project)
+        .load(&call.project)
+        .await
         .and_then(|live| live.project.channel.clone())
         .filter(|channel| !channel.is_empty())
         .ok_or("This project isn't a channel's: other_channels is for a channel's project.")?;

@@ -308,6 +308,66 @@ impl Store {
             .collect()
     }
 
+    /// A cached read stays on this thread. Cold reads may wait for a writer,
+    /// read a large file, validate it and build the saved JSON.
+    pub(crate) async fn read_live(self: &Arc<Self>, id: &str) -> Result<Option<Live>, String> {
+        if !valid_id(id) {
+            return Ok(None);
+        }
+        if let Some(live) = self.cached(id) {
+            return Ok(Some(live));
+        }
+        let store = Arc::clone(self);
+        let id = id.to_owned();
+        crate::blocking(move || store.get(&id)).await
+    }
+
+    pub(crate) async fn load(self: &Arc<Self>, id: &str) -> Option<Live> {
+        self.read_live(id).await.unwrap_or_else(|error| {
+            crate::diag::warn!("store", "reading {id}: {error}");
+            None
+        })
+    }
+
+    pub(crate) async fn require(self: &Arc<Self>, id: &str) -> Result<Live, String> {
+        self.read_live(id)
+            .await?
+            .ok_or_else(|| "no such project".to_owned())
+    }
+
+    pub(crate) async fn list_async(self: &Arc<Self>) -> Vec<ProjectSummary> {
+        let store = Arc::clone(self);
+        crate::spawn_blocking(move || store.list())
+            .await
+            .unwrap_or_default()
+    }
+
+    pub(crate) async fn visible_async(self: &Arc<Self>) -> Vec<ProjectSummary> {
+        let store = Arc::clone(self);
+        crate::spawn_blocking(move || store.visible())
+            .await
+            .unwrap_or_default()
+    }
+
+    pub(crate) async fn resolve_async(
+        self: &Arc<Self>,
+        id: Option<&str>,
+    ) -> Result<String, String> {
+        if let Some(id) = id.filter(|id| !id.is_empty()) {
+            return self.resolve_named(id, self.read_live(id).await?);
+        }
+        let store = Arc::clone(self);
+        crate::blocking(move || store.resolve(None)).await?
+    }
+
+    fn resolve_named(&self, id: &str, live: Option<Live>) -> Result<String, String> {
+        let live = live.ok_or_else(|| format!("no project {id}"))?;
+        if let Some(why) = self.unavailable_of(&live.project) {
+            return Err(why);
+        }
+        Ok(id.to_owned())
+    }
+
     /// The project as saved now, loaded from its file the first time.
     pub fn get(&self, id: &str) -> Option<Live> {
         if !valid_id(id) {
@@ -657,10 +717,13 @@ impl Store {
 
     /// `unavailable` for a project already read.
     pub fn unavailable_of(&self, project: &Project) -> Option<String> {
-        let shape = shape_of(project);
+        let who = self.signed.snapshot();
+        let channel = project.channel.as_deref();
         let sub = project.created_by.as_ref().map(|by| by.sub.as_str());
-        (!self.signed.snapshot().sees_edit(&shape, sub))
-            .then(|| crate::kinds::UNAVAILABLE.to_owned())
+        (!who.can_edit(channel, sub, || {
+            crate::kinds::may_work(&shape_of(project), who.granted.as_deref())
+        }))
+        .then(|| crate::kinds::UNAVAILABLE.to_owned())
     }
 
     /// Whether someone is signed in whose grants can hide projects (not an admin, not signed out).
@@ -1006,13 +1069,7 @@ impl Store {
     /// An explicit id, else the project the UI has open, else the most recent.
     pub fn resolve(&self, id: Option<&str>) -> Result<String, String> {
         if let Some(id) = id.filter(|id| !id.is_empty()) {
-            if self.get(id).is_none() {
-                return Err(format!("no project {id}"));
-            }
-            return match self.unavailable(id) {
-                Some(why) => Err(why),
-                None => Ok(id.to_owned()),
-            };
+            return self.resolve_named(id, self.get(id));
         }
         let active = self.active.lock().clone();
         if let Some(active) = active.filter(|active| self.unavailable(active).is_none()) {
@@ -1351,6 +1408,41 @@ mod tests {
         check(&project, false, false);
     }
 
+    #[tokio::test]
+    async fn a_cold_project_waits_for_its_writer_without_blocking_other_requests() {
+        let home = tempfile::tempdir().unwrap();
+        let project = Project::new("cold".into(), "Test".into(), Settings::default());
+        Store::open(home.path())
+            .unwrap()
+            .put(project, "test")
+            .unwrap();
+        let store = Arc::new(Store::open(home.path()).unwrap());
+        let lock = store.lock_for("cold");
+        let (ready, held) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let _held = lock.lock();
+            ready.send(()).unwrap();
+            // Break a deadlock if the first read blocks this single-thread runtime.
+            wait.recv_timeout(std::time::Duration::from_secs(3)).is_ok()
+        });
+        held.await.unwrap();
+        let (opened, _) = tokio::join!(
+            biased;
+            store.load("cold"),
+            async { let _ = release.send(()); }
+        );
+        assert!(
+            writer.join().unwrap(),
+            "a cold read blocked the request thread"
+        );
+        let first = opened.expect("cold project");
+        let second = store.load("cold").await.expect("cached project");
+        assert!(Arc::ptr_eq(&first.project, &second.project));
+        assert!(store.load("../cold").await.is_none());
+        assert!(store.load("absent").await.is_none());
+    }
+
     #[test]
     fn everyone_asking_at_once_gets_every_project_from_one_reading() {
         let home = tempfile::tempdir().unwrap();
@@ -1447,8 +1539,8 @@ mod tests {
         assert_eq!(third("changed").name, "Afterwards");
     }
 
-    #[test]
-    fn visibility_applies_to_cached_edits_and_survives_another_person_saving() {
+    #[tokio::test]
+    async fn visibility_applies_to_cached_edits_and_survives_another_person_saving() {
         let home = tempfile::tempdir().unwrap();
         let store = Store::open(home.path()).unwrap();
         let person = |sub: &str| Creator {
@@ -1467,7 +1559,7 @@ mod tests {
         store.replace("other", None, saved, "test").unwrap();
         drop(store);
 
-        let store = Store::open(home.path()).unwrap();
+        let store = Arc::new(Store::open(home.path()).unwrap());
         let perms = ["channel.ted", "own.ted.edit"].map(String::from);
         store.signed.set(Some(perms.into()), Some(person("mine")));
         assert_eq!(
@@ -1479,8 +1571,19 @@ mod tests {
             ["mine"]
         );
         assert!(store.unavailable("mine").is_none());
+        assert_eq!(
+            store.resolve_async(Some("mine")).await.as_deref(),
+            Ok("mine")
+        );
+        assert_eq!(store.visible_async().await.len(), 1);
+        store.set_active("other");
+        assert_eq!(store.resolve_async(None).await.as_deref(), Ok("mine"));
         for hidden in ["other", "old"] {
             assert!(store.unavailable(hidden).is_some());
+            assert_eq!(
+                store.resolve_async(Some(hidden)).await,
+                Err(crate::kinds::UNAVAILABLE.to_owned())
+            );
             assert!(store.update(hidden, "test", |_| Ok(())).is_err());
         }
         store.signed.set(
@@ -1488,6 +1591,12 @@ mod tests {
             Some(person("mine")),
         );
         assert_eq!(store.visible().len(), 3);
+        assert_eq!(
+            store.resolve_async(Some("other")).await.as_deref(),
+            Ok("other")
+        );
+        store.signed.set(None, None);
+        assert_eq!(store.visible_async().await.len(), 3);
     }
 
     #[test]

@@ -339,7 +339,7 @@ const STOP_WAIT: Duration = Duration::from_secs(3);
 /// Everything a request can reach.
 pub struct App {
     pub(crate) storage: storage::Storage,
-    pub store: store::Store,
+    pub store: Arc<store::Store>,
     pub jobs: jobs::Jobs,
     pub feed: events::Feed,
     pub exports: exports::Exports,
@@ -426,7 +426,10 @@ impl App {
     pub fn open(config: &Config) -> std::io::Result<Arc<Self>> {
         std::fs::create_dir_all(&config.home)?;
         let storage = storage::Storage::open(&config.home)?;
-        let store = store::Store::with_folders(&config.home, storage.pause().is_none())?;
+        let store = Arc::new(store::Store::with_folders(
+            &config.home,
+            storage.pause().is_none(),
+        )?);
         let home = store.home().to_path_buf();
         diag::open(&home);
         trace::open_file(&home);

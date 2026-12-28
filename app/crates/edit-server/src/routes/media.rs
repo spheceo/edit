@@ -131,11 +131,7 @@ async fn upload_media(
     let place = query_param(&query, "place").as_deref() == Some("true");
     let background =
         transfer.is_some() && query_param(&query, "background").as_deref() == Some("true");
-    {
-        let app = Arc::clone(&app);
-        let id = id.clone();
-        blocking(move || live_or_404(&app, &id).map(|_| ())).await??;
-    }
+    crate::routes::load_or_404(&app, &id).await?;
 
     let name = std::path::Path::new(&given)
         .file_name()

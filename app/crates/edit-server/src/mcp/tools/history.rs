@@ -86,7 +86,7 @@ pub async fn undo_changes(call: ToolCall) -> Answer {
         }
         return Err(format!("no version kept aside named {kept}").into());
     }
-    if call.app.store.get(&call.project).is_none() {
+    if call.app.store.load(&call.project).await.is_none() {
         return Err("no such project".into());
     }
     let which = match back_to {

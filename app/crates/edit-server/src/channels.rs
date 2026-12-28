@@ -1042,10 +1042,7 @@ pub(crate) async fn destination(
 /// `{state: "ready"}`, `{state: "ready", moved: true}` or `{state: "choose-channel"}`.
 pub async fn prepare_edit(app: &Arc<App>, id: &str, choice: Option<Value>) -> ApiResult<Value> {
     let ready = json!({ "state": "ready" });
-    let live = {
-        let (app, id) = (Arc::clone(app), id.to_owned());
-        blocking(move || crate::routes::live_or_404(&app, &id)).await??
-    };
+    let live = crate::routes::load_or_404(app, id).await?;
     let project = &live.project;
     let has_channel = project
         .channel

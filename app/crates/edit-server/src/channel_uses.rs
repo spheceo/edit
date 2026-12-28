@@ -68,12 +68,13 @@ pub async fn channel_projects(app: &App, channel: &str) -> Option<Vec<(String, S
 pub async fn channel_edits(app: &Arc<App>, project: &str) -> Result<Edits, String> {
     let channel = app
         .store
-        .get(project)
+        .load(project)
+        .await
         .and_then(|live| live.project.channel.clone())
         .filter(|channel| !channel.is_empty())
         .ok_or("This project isn't a channel's: channel_uses reads a channel's other edits.")?;
     let mut found: HashMap<String, (String, u64)> = HashMap::new();
-    for one in app.store.visible() {
+    for one in app.store.visible_async().await {
         if one.channel.as_deref() == Some(channel.as_str())
             && one.id != project
             && !one.dev
@@ -92,7 +93,7 @@ pub async fn channel_edits(app: &Arc<App>, project: &str) -> Result<Edits, Strin
     let mut unread = newest.len().saturating_sub(READ_MOST);
     let mut edits = Vec::new();
     for (id, (name, _)) in newest.into_iter().take(READ_MOST) {
-        if let Some(here) = app.store.get(&id) {
+        if let Some(here) = app.store.load(&id).await {
             edits.push(Edit {
                 id,
                 name,
@@ -484,7 +485,7 @@ async fn bring_effect(
     effect: &str,
 ) -> Result<String, String> {
     let here = crate::effects::folder(&app.store, project, effect)?;
-    if let Some(there) = app.store.get(project).and_then(|live| {
+    if let Some(there) = app.store.load(project).await.and_then(|live| {
         live.project
             .media
             .iter()

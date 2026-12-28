@@ -76,7 +76,8 @@ pub async fn edit(call: ToolCall) -> Answer {
     let channel = call
         .app
         .store
-        .get(&call.project)
+        .load(&call.project)
+        .await
         .and_then(|live| live.project.channel.clone());
     Ok(answer(&call.app, channel.as_deref(), &call.tool, &call.args).await?)
 }

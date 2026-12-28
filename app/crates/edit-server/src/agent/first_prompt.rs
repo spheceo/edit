@@ -107,7 +107,7 @@ pub async fn send_ready(app: &Arc<App>) {
         .collect();
     order.sort_by_key(|(_, _, at)| *at);
     for (project, text, _) in order {
-        let Some(live) = app.store.get(&project) else {
+        let Some(live) = app.store.load(&project).await else {
             // The project went: its message goes with it.
             let (app, project) = (Arc::clone(app), project.clone());
             let _ = crate::spawn_blocking(move || forget(&app, &project)).await;

@@ -204,7 +204,7 @@ fn apply(project: &mut Project, adds: &Adds, kept: &[Kept], narration: &HashSet<
 /// Mutes and stars the house words over the whole timeline: what it did, or None when the edit was already right
 /// (nothing saved).
 pub async fn pass(app: &Arc<App>, id: &str) -> Result<Option<Passed>, String> {
-    let Some(live) = app.store.get(id) else {
+    let Some(live) = app.store.load(id).await else {
         return Ok(None);
     };
     let (own, project) = (Arc::clone(app), Arc::clone(&live.project));

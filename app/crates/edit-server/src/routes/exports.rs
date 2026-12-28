@@ -44,7 +44,7 @@ use crate::http::body::{bad_shape, kind_of, Body};
 use crate::http::error::{bad, bad_if, bad_query, not_found, ApiError, ApiResult};
 use crate::http::host::query_param;
 use crate::ranges::{self, Mode};
-use crate::routes::{blocking, live_or_404};
+use crate::routes::{blocking, load_or_404};
 use crate::App;
 
 /// The most frames `frames` draws in one call: a few seconds' work, a few hundred MB at most.
@@ -149,11 +149,7 @@ async fn start_export(Target(app, id): Target, request: Request) -> Reply {
         }
     }
     let options = options_from(&body)?;
-    let live = {
-        let app = Arc::clone(&app);
-        let id = id.clone();
-        blocking(move || live_or_404(&app, &id)).await??
-    };
+    let live = load_or_404(&app, &id).await?;
     let path = path.filter(|path| !path.trim().is_empty());
     let saved = path.is_some();
     let own = match path {
@@ -195,11 +191,7 @@ async fn cancel_export(Target(app, id): Target) -> Response {
 
 /// Runs a failed or cancelled export again, the way it was started, with the edit as it is now.
 async fn retry_export(Target(app, id): Target) -> Reply {
-    let live = {
-        let app = Arc::clone(&app);
-        let id = id.clone();
-        blocking(move || live_or_404(&app, &id)).await??
-    };
+    let live = load_or_404(&app, &id).await?;
     let Some((options, output, extra)) = app.exports.replay(&id).or_else(|| {
         let job = app.jobs.get(&crate::jobs::key_of("export", &id, ""))?;
         (job.state == crate::jobs::State::Failed && !ranges::is_batch(&job))
@@ -391,10 +383,7 @@ async fn frames_to_folder(Target(app, id): Target, request: Request) -> Reply {
         .string("prefix")?
         .unwrap_or_default()
         .replace(['/', '\\'], "-");
-    let live = {
-        let app = Arc::clone(&app);
-        blocking(move || live_or_404(&app, &id)).await??
-    };
+    let live = load_or_404(&app, &id).await?;
     reach(&app, &[&dir.to_string_lossy()]).await?;
     crate::cloud_media::restore_stills(&app, &live.project).await;
     let images = app

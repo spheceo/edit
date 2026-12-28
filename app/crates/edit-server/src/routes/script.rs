@@ -331,7 +331,8 @@ async fn prepare(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> R
         {
             linked = app
                 .store
-                .get(project)
+                .load(project)
+                .await
                 .and_then(|live| live.project.channel.clone())
                 .filter(|channel| !channel.is_empty());
             if linked.is_none() {

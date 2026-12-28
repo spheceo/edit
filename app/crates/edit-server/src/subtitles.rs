@@ -1643,7 +1643,7 @@ pub async fn repack_subtitles(
     project_id: &str,
     options: Options,
 ) -> Result<Value, String> {
-    let project = app.store.get(project_id).ok_or("no such project")?.project;
+    let project = app.store.require(project_id).await?.project;
     let run = begin_run(project_id);
     let project_ref: &Project = &project;
     let fps = project.fps();
@@ -2458,7 +2458,7 @@ pub async fn mute_house_words(
     keep: &[f64],
 ) -> Result<Value, String> {
     crate::reject_if(to <= from, "the span is empty")?;
-    let project = app.store.get(project_id).ok_or("no such project")?.project;
+    let project = app.store.require(project_id).await?.project;
     let fps = project.fps();
     let mut star_extras = starred_words(&project);
     star_extras.extend(extra.iter().cloned());

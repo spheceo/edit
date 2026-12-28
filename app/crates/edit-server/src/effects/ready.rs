@@ -28,7 +28,7 @@ pub async fn unready(
     project: &str,
     only: Option<&HashSet<String>>,
 ) -> Result<Vec<Needed>, String> {
-    if let Some(live) = app.store.get(project) {
+    if let Some(live) = app.store.load(project).await {
         if live.project.media.iter().any(|m| m.effect.is_some()) {
             super::versions::bring(app, project).await;
         }

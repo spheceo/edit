@@ -224,7 +224,7 @@ async fn drive_link(Target(app, id): Target) -> Reply {
 async fn drive_again(Target(app, id): Target, request: Request) -> Reply {
     let body = Body::read(request).await?;
     let path = body.required_string("path")?;
-    let Some(live) = app.store.get(&id) else {
+    let Some(live) = app.store.load(&id).await else {
         return Err(not_found("no such project"));
     };
     if !app.exports.exported(app.store.home(), &path) {
@@ -252,7 +252,7 @@ async fn export_to_drive(Target(app, id): Target, request: Request) -> Reply {
     let Some(into) = crate::drive::folder_id(&folder) else {
         return Err(bad("the Drive folder as its link or id"));
     };
-    let Some(live) = app.store.get(&id) else {
+    let Some(live) = app.store.load(&id).await else {
         return Err(not_found("no such project"));
     };
     let ext = std::path::Path::new(&path).extension().map_or_else(
@@ -289,7 +289,7 @@ async fn import_drive(Target(app, id): Target, request: Request) -> Reply {
     let imported = crate::drive_import::import(&app, &id, &url, place, &origin)
         .await
         .map_err(bad)?;
-    let project = app.store.get(&id).map(|live| live.json.clone());
+    let project = app.store.load(&id).await.map(|live| live.json.clone());
     let mut out = Map::new();
     out.insert("rev".to_owned(), json!(imported.rev));
     out.insert("added".to_owned(), json!(imported.added));

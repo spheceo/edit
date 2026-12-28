@@ -469,7 +469,7 @@ pub async fn dispatch(
             let asked = arguments.string("project_id");
             let brief = async {
                 let named = target_project(scope.as_deref(), asked, "get_project_brief")?;
-                let project = app.store.resolve(named.as_deref())?;
+                let project = app.store.resolve_async(named.as_deref()).await?;
                 let brief = tools::brief::build(
                     app,
                     &project,
@@ -657,12 +657,12 @@ pub async fn call(
                             .map_err(|why| why.message)?;
                     }
                 }
-                crate::blocking(move || worker.store.resolve(named.as_deref())).await?
+                worker.store.resolve_async(named.as_deref()).await
             },
         )
         .await?
     } else {
-        app.store.resolve(named.as_deref())?
+        app.store.resolve_async(named.as_deref()).await?
     };
     let Some(registered) = registered else {
         if registry::is_declared(name) {
@@ -670,7 +670,7 @@ pub async fn call(
         }
         return Err(format!("unknown tool {name}").into());
     };
-    let live = app.store.get(&project);
+    let live = app.store.load(&project).await;
     // An id of media since replaced: the media that took its place, said.
     let (given, swapped) = match &live {
         Some(live) => with_successors(&live.project, args),
@@ -763,7 +763,8 @@ async fn run_guarded(name: &str, handler: registry::Handler, call: ToolCall) -> 
     let project = call
         .app
         .store
-        .get(&call.project)
+        .load(&call.project)
+        .await
         .map(|live| crate::agent_library::KeptFrom::new(&call.project, &live.project.name));
     let work = crate::agent_library::KEPT_FROM.scope(project, handler(call));
     let task = tokio::spawn(crate::library_tools::with_template_source(name, work));

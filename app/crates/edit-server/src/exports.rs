@@ -1132,7 +1132,7 @@ fn cut_off_for(app: &App, project: &Project, start: i64, end: i64) -> Option<&'s
 
 /// Looks for footage of `id`'s export that the cloud lost, before it starts: what it waits for, being fetched back.
 async fn lost_for(app: &Arc<App>, id: &str) -> Result<Option<String>, String> {
-    let Some(live) = app.store.get(id) else {
+    let Some(live) = app.store.load(id).await else {
         return Ok(None);
     };
     crate::missing_media::before_export(app, &mut (*live.project).clone()).await;
@@ -1642,7 +1642,7 @@ async fn prepare(
     let project_id = preparing.id.clone();
     let id = project_id.as_str();
     let key = key_of("export", id, "");
-    let live = app.store.get(id).ok_or("no such project")?;
+    let live = app.store.require(id).await?;
     let language = extra
         .language
         .clone()
@@ -1785,7 +1785,7 @@ async fn prepare(
             if preparing.stop.load(Ordering::Acquire) {
                 return Err(WAIT_CANCELLED.to_owned());
             }
-            let mut edit = (*app.store.get(&id).ok_or("the project is gone")?.project).clone();
+            let mut edit = (*app.store.load(&id).await.ok_or("the project is gone")?.project).clone();
             let ready = crate::cloud_media::recover::wait(
                 &app,
                 &mut edit,

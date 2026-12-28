@@ -378,9 +378,7 @@ pub(crate) async fn take_live(
     edit: &mut Project,
     ids: &[String],
 ) -> Option<Arc<Project>> {
-    let (worker, id) = (Arc::clone(app), edit.id.clone());
-    let live =
-        crate::blocking_option(move || worker.store.get(&id).map(|live| live.project)).await?;
+    let live = app.store.load(&edit.id).await?.project;
     for media in edit.media.iter_mut().filter(|one| ids.contains(&one.id)) {
         if let Some(now) = live.media(&media.id).filter(|now| now.cloud.is_some()) {
             media.path.clone_from(&now.path);
@@ -697,7 +695,7 @@ async fn fetch_lost(app: &Arc<App>, id: &str, project: &Arc<Project>, asked: boo
 /// anything is still missing.
 pub async fn try_again(app: &Arc<App>, id: &str, asked: bool) -> Option<Value> {
     let asked = asked || crate::cloud_media::recover::waiting(app, id);
-    let live = app.store.get(id)?;
+    let live = app.store.load(id).await?;
     let mut project = (*live.project).clone();
     crate::cloud_media::recover::check(app, &mut project).await;
     fetch_lost(app, id, &live.project, asked).await;

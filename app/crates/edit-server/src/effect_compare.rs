@@ -150,7 +150,7 @@ fn read_reference<T>(path: &str, mut read: impl FnMut() -> Result<T, String>) ->
 }
 
 pub(super) async fn compare(call: &Call, name: &str) -> Answer {
-    let live = call.app.store.get(&call.project).ok_or("no such project")?;
+    let live = call.app.store.require(&call.project).await?;
     let p = &live.project;
     let fps = p.fps();
     let beside = call.args.get("beside").filter(|v| !v.is_null());

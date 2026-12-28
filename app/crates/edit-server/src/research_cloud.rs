@@ -216,10 +216,7 @@ pub fn start(app: &Arc<App>) {
                 .then(|| app.relay.outages.transfer_poll())
                 .flatten()
             {
-                let worker = Arc::clone(&app);
-                let projects = crate::spawn_blocking(move || worker.store.visible())
-                    .await
-                    .unwrap_or_default();
+                let projects = app.store.visible_async().await;
                 for summary in projects {
                     if let Err(why) = push(&app, &summary.id).await {
                         if round.quiet(&why) {

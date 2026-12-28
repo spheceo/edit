@@ -652,7 +652,7 @@ pub(crate) async fn place_chat_recording(
     id: &str,
     media: String,
 ) -> Result<(), String> {
-    let Some(live) = app.store.get(id) else {
+    let Some(live) = app.store.load(id).await else {
         return Ok(());
     };
     if crate::script_import::narration_of(app, &live.project) != "recording"
@@ -674,7 +674,7 @@ async fn place_recordings(
     given: Option<Vec<String>>,
     from_chat: bool,
 ) -> Result<Value, String> {
-    let live = app.store.get(id).ok_or("no such project")?;
+    let live = app.store.require(id).await?;
     let project = &live.project;
     let mut recordings: Vec<edit_core::Media> = match &given {
         Some(ids) => ids
@@ -951,7 +951,7 @@ async fn generate_selected(
     selected: Option<(&Project, &HashSet<String>)>,
     case: Option<&str>,
 ) -> Result<Value, String> {
-    let live = app.store.get(id).ok_or("no such project")?;
+    let live = app.store.require(id).await?;
     if let Some((expected, _)) = selected {
         unchanged_cut(&live.project, expected)?;
     }
@@ -1005,7 +1005,8 @@ async fn generate_selected(
     let report = send(app, &voice.id, id, &numbers, &targets, &live.project).await?;
     let now = app
         .store
-        .get(id)
+        .load(id)
+        .await
         .map(|live| narration_recovery(&live.project))
         .unwrap_or_default();
     Ok(json!({"result": report, "narration": now}))
@@ -1095,7 +1096,8 @@ async fn send(
     })?;
     if app
         .store
-        .get(id)
+        .load(id)
+        .await
         .is_some_and(|live| !unvoiced(&live.project))
     {
         voiced(app, id);
@@ -1151,7 +1153,7 @@ pub(crate) async fn revoice_for(
     stretch: bool,
     expected: Option<&Project>,
 ) -> Result<Value, String> {
-    let live = app.store.get(id).ok_or("no such project")?;
+    let live = app.store.require(id).await?;
     if let Some(expected) = expected {
         unchanged_cut(&live.project, expected)?;
     }
@@ -1505,7 +1507,7 @@ pub async fn tighten(
     dry_run: bool,
     footage: bool,
 ) -> Result<Value, String> {
-    let live = app.store.get(id).ok_or("no such project")?;
+    let live = app.store.require(id).await?;
     let project = &live.project;
     let fps = project.fps();
     let clips = if footage {

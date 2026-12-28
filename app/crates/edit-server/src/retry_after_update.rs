@@ -140,7 +140,7 @@ async fn allowed(app: &App, j: &Job) -> Result<(), String> {
         let listed = app.exports.list(app.store.home(), id);
         let chosen =
             reviews::shareable(&listed, j.args.string("path"), own).ok_or("export missing")?;
-        let live = app.store.get(id).ok_or("project gone")?;
+        let live = app.store.load(id).await.ok_or("project gone")?;
         if chosen.timeline.as_deref()
             != Some(
                 exports::timeline_hash(&crate::in_language::in_language(&live.project, own))
@@ -154,7 +154,7 @@ async fn allowed(app: &App, j: &Job) -> Result<(), String> {
         .list(app.store.home(), id)
         .iter()
         .any(|(r, _)| r.finished_ms > j.updated_ms)
-        || app.store.get(id).is_none()
+        || app.store.load(id).await.is_none()
     {
         return Err("project gone or exported since".into());
     }

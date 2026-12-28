@@ -302,7 +302,7 @@ pub fn launch(app: &Arc<App>, id: &str, before: Live) -> bool {
         if rows.is_empty()
             || agent::check_generation(&app, &id) != Some(generation)
             || app.agent.paused(&id)
-            || app.store.get(&id).is_none_or(|l| l.rev != live.rev)
+            || app.store.load(&id).await.is_none_or(|l| l.rev != live.rev)
         {
             agent::settle_later(&app, &id);
             return;

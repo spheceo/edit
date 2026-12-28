@@ -225,12 +225,7 @@ fn fold_scripts(app: &App) -> usize {
 }
 
 async fn fold_edits(app: &Arc<App>) -> usize {
-    let all = {
-        let app = Arc::clone(app);
-        crate::spawn_blocking(move || app.store.list())
-            .await
-            .unwrap_or_default()
-    };
+    let all = app.store.list_async().await;
     let copies: Vec<_> = all
         .iter()
         .filter(|summary| without_copy_marks(&summary.name).is_some())
@@ -263,7 +258,7 @@ async fn fold_edits(app: &Arc<App>) -> usize {
         .collect();
     let mut folded = 0;
     for copy in copies {
-        let Some(live) = app.store.get(&copy.id) else {
+        let Some(live) = app.store.load(&copy.id).await else {
             continue;
         };
         if busy_here(app, &copy.id) {

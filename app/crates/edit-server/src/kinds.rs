@@ -68,10 +68,22 @@ impl SignedIn {
     }
 
     pub fn sees_edit(&self, shape: &Shape, sub: Option<&str>) -> bool {
-        if on_channel(shape.channel.as_deref()) {
-            self.channel_allows(shape.channel.as_deref(), "edit", sub)
-        } else {
+        self.can_edit(shape.channel.as_deref(), sub, || {
             may_work(shape, self.granted.as_deref())
+        })
+    }
+
+    /// Only unassigned edits need classification by footage and subtitles.
+    pub(crate) fn can_edit(
+        &self,
+        channel: Option<&str>,
+        sub: Option<&str>,
+        legacy: impl FnOnce() -> bool,
+    ) -> bool {
+        if on_channel(channel) {
+            self.channel_allows(channel, "edit", sub)
+        } else {
+            self.granted.is_none() || legacy()
         }
     }
 }

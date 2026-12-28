@@ -597,7 +597,7 @@ pub async fn subtitles(
     missing_only: bool,
     burned_in: BurnedIn,
 ) -> Result<Value, String> {
-    let project = app.store.get(project_id).ok_or("no such project")?.project;
+    let project = app.store.require(project_id).await?.project;
     let run = crate::subtitles::begin_run(project_id);
     let fps = project.fps();
     let (mut from, mut to) = (from, to);
@@ -1107,11 +1107,7 @@ pub async fn redo_speakers(call: ToolCall) -> Answer {
     if !crate::voices::on(app).await {
         return Ok(text("pyannote's voices aren't on for this relay (DIARIZE): the speakers stay as they are; watch_footage {force: true} then add_subtitles redo them from the current voices"));
     }
-    let project = app
-        .store
-        .get(&call.project)
-        .ok_or("no such project")?
-        .project;
+    let project = app.store.require(&call.project).await?.project;
     let footage: Vec<&edit_core::Media> = project
         .media
         .iter()

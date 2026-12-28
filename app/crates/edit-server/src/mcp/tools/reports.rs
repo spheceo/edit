@@ -45,7 +45,7 @@ pub async fn read_render_log(call: ToolCall) -> Answer {
                 lines.floor().clamp(1.0, 200.0) as usize
             }
         });
-    let project = call.app.store.get(&call.project);
+    let project = call.app.store.load(&call.project).await;
     let mut names = vec![call.project.clone()];
     if let Some(name) = project.as_ref().map(|live| live.project.name.clone()) {
         crate::push_unique(&mut names, name);

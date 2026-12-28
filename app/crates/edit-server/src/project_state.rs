@@ -585,7 +585,7 @@ async fn share_of(app: &Arc<App>, id: &str) -> Option<String> {
 
 /// `id`'s state, the cloud's locks and its share read first.
 async fn state_now(app: &Arc<App>, id: &str, holders: Holders) -> ApiResult<Option<Value>> {
-    if app.store.get(id).is_none() {
+    if app.store.load(id).await.is_none() {
         return Ok(None);
     }
     let share = share_of(app, id).await;
@@ -702,7 +702,8 @@ async fn inflight_route(State(app): State<Arc<App>>) -> Reply {
 pub async fn answer(app: &Arc<App>, id: &str, question: &str, value: &str) -> ApiResult<String> {
     let live = app
         .store
-        .get(id)
+        .load(id)
+        .await
         .ok_or_else(|| not_found("no such project"))?;
     let asked = questions_of(app, &live.project);
     let wanted = question.trim().to_lowercase();
@@ -938,7 +939,8 @@ fn round_tenth(value: f64) -> f64 {
 pub async fn feedback_of(app: &Arc<App>, id: &str) -> ApiResult<Vec<Value>> {
     let live = app
         .store
-        .get(id)
+        .load(id)
+        .await
         .ok_or_else(|| not_found("no such project"))?;
     let project = &live.project;
     let fps = project.fps();

@@ -569,7 +569,7 @@ fn is_subtitle(clip: &Clip, from: i64, to: i64) -> bool {
 
 /// Moves the labelled subtitles between frames `from` and `to` off the faces under them (see the header).
 pub async fn place_subtitles(app: &App, id: &str, from: i64, to: i64) -> Result<Value, String> {
-    let project = app.store.get(id).ok_or("no such project")?.project;
+    let project = app.store.require(id).await?.project;
     let (width, height) = (project.settings.width, project.settings.height);
     let frame = (f64::from(width), f64::from(height));
     let house = crate::captions_core::subtitle_row((width as f32, height as f32));

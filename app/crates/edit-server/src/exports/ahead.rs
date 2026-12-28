@@ -267,7 +267,8 @@ async fn until_free(app: &Arc<App>, project: &str, stop: &AtomicBool) -> Result<
         stopped(stop)?;
         let settled = !app
             .store
-            .get(project)
+            .load(project)
+            .await
             .is_some_and(|live| any_coming(app, &live.project.media));
         let room = if settled {
             let headroom = &app.platform.headroom;
@@ -295,7 +296,7 @@ async fn make(app: &Arc<App>, project: &str, stop: &Arc<AtomicBool>) -> Result<b
 pub async fn now(app: &Arc<App>, project: &str, stop: &Arc<AtomicBool>) -> Result<bool, String> {
     let idle =
         |app: &App| !app.exports.busy(project) && !crate::agent::work_continues(app, project);
-    if !idle(app) || app.store.get(project).is_none() {
+    if !idle(app) || app.store.load(project).await.is_none() {
         return Ok(false);
     }
     use crate::effects::ready;
@@ -303,7 +304,7 @@ pub async fn now(app: &Arc<App>, project: &str, stop: &Arc<AtomicBool>) -> Resul
         ready::renders(app, project, None, ready::MOST, Some(stop)).await?;
     }
     ready::smoothing(app, project, ready::MOST, Some(stop)).await?;
-    let Some(live) = app.store.get(project).filter(|_| idle(app)) else {
+    let Some(live) = app.store.load(project).await.filter(|_| idle(app)) else {
         return Ok(false);
     };
     let (options, watermark) = crate::reviews::next_export(app, &live.project).await?;

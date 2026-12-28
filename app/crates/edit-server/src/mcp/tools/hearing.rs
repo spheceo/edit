@@ -902,12 +902,7 @@ pub fn listen_to(app: &App, media: &Media, start: f64, end: f64) -> Result<Strin
 }
 
 pub async fn listen(call: ToolCall) -> Answer {
-    let project = call
-        .app
-        .store
-        .get(&call.project)
-        .ok_or("no such project")?
-        .project;
+    let project = call.app.store.require(&call.project).await?.project;
     let media = media_arg(&project, &call)?.clone();
     let start = number(&call, "start").unwrap_or(0.0);
     let end = number(&call, "end").unwrap_or_else(|| media.duration.min(start + LISTEN_MOST));

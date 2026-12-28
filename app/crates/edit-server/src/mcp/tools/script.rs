@@ -636,7 +636,7 @@ pub fn cleared(project: &mut Project) -> Result<(), String> {
 
 /// Resets project `id`'s edit (one save, the edit before kept), then puts the voice-overs back on the cut-ins.
 pub async fn reset(app: &std::sync::Arc<App>, id: &str) -> Result<(usize, String), String> {
-    let before = app.store.get(id).ok_or("no such project")?;
+    let before = app.store.require(id).await?;
     crate::local::keep_now(app.store.home(), id, &before.project)?;
     let (saved, ()) = app.store.update(id, "agent", cleared)?;
     let voiceover = match crate::voiceover::generate(app, id, false).await {
@@ -645,7 +645,8 @@ pub async fn reset(app: &std::sync::Arc<App>, id: &str) -> Result<(usize, String
     };
     let clips = app
         .store
-        .get(id)
+        .load(id)
+        .await
         .map_or(saved.project.clips.len(), |live| live.project.clips.len());
     crate::diag::info!(
         "reset",

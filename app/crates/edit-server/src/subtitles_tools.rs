@@ -24,7 +24,7 @@ use crate::http::error::{bad, ApiResult};
 use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::mcp::stable_stringify;
 use crate::mcp::tools::common::{live, save};
-use crate::routes::{live_or_404, raw_json};
+use crate::routes::{load_or_404, raw_json};
 use crate::subtitles::{self, Options, UnderFaces, DEFAULT_HOLD_MS};
 use crate::App;
 
@@ -320,7 +320,7 @@ async fn repack_route(Target(app, id): Target, request: Request) -> Reply {
     let neglect = body.boolean("neglect")?.unwrap_or(false);
     let hold = optional_number(&body, "hold_ms")?;
     let overlap = body.boolean("overlap")?.unwrap_or(false);
-    let project = live_or_404(&app, &id)?.project;
+    let project = load_or_404(&app, &id).await?.project;
     let fps = project.fps();
     let options = Options {
         from: start.map_or(0, |at| frame_of(at, fps)),

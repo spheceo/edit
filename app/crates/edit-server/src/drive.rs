@@ -772,7 +772,7 @@ async fn exists(app: &App, file_id: &str) -> Result<bool, String> {
 /// The project's Drive link, after checking (at most every few minutes) that the file is still there; a link to a
 /// deleted or trashed file is cleared.
 pub async fn checked(app: &App, id: &str) -> Result<Option<DriveFile>, String> {
-    let live = app.store.get(id).ok_or("no such project")?;
+    let live = app.store.require(id).await?;
     let Some(file) = live.project.drive.clone() else {
         return Ok(None);
     };

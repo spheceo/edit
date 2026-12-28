@@ -319,7 +319,7 @@ async fn rendered(app: &Arc<App>, id: &str, name: &str, media: &str) -> Result<(
             crate::blocking(move || worker.effects.code_now(&worker.store, &project, &own, true))
                 .await?
                 .ok_or("its copy is gone")?;
-        let live = app.store.get(id).ok_or("no such project")?;
+        let live = app.store.require(id).await?;
         let placed = live
             .project
             .media(media)

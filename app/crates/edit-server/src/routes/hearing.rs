@@ -29,7 +29,8 @@ pub fn routes() -> Router<Arc<App>> {
 async fn transcribe(Target(app, (id, media)): Target<(String, String)>) -> Reply {
     let live = app
         .store
-        .get(&id)
+        .load(&id)
+        .await
         .ok_or_else(|| not_found("no such project"))?;
     let media = live
         .project

@@ -33,7 +33,7 @@ use crate::people;
 const BUDGET: usize = 36_000;
 
 pub async fn list_projects(call: ToolCall) -> Answer {
-    let visible = call.app.store.visible();
+    let visible = call.app.store.visible_async().await;
     Ok(text(
         serde_json::to_string_pretty(&visible).unwrap_or_default(),
     ))

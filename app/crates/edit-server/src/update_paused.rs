@@ -249,7 +249,7 @@ pub async fn carry_on(app: &Arc<App>) {
     for (key, error) in crate::agent::carry_on(app, &keys).await {
         diag::warn!("remote", "carrying on {key} after the update: {error}");
         let project = crate::agent::project_of(&key).to_owned();
-        let Some(live) = app.store.get(&project) else {
+        let Some(live) = app.store.load(&project).await else {
             continue;
         };
         app.platform.window.notify(crate::window::Notice {
@@ -285,7 +285,7 @@ pub fn keep_renders(app: &App) {
 async fn draw_on(app: &Arc<App>, projects: Vec<String>) {
     use crate::effects::render::{start_renders, Trigger};
     for project in projects {
-        if app.store.get(&project).is_none() {
+        if app.store.load(&project).await.is_none() {
             continue;
         }
         let mut why = String::new();

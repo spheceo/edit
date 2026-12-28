@@ -324,10 +324,7 @@ async fn frame(
     let keep = query
         .as_deref()
         .is_some_and(|query| query_param(query, "v").is_some());
-    let live = {
-        let app = Arc::clone(&app);
-        blocking(move || live_or_404(&app, &id)).await??
-    };
+    let live = crate::routes::load_or_404(&app, &id).await?;
     // A coded effect whose render isn't of its code yet is drawn live from its code (effects/live.rs).
     let (images, drawn_live) =
         crate::render::frames_with_effects(&app, &live, vec![number], max.unwrap_or(0))

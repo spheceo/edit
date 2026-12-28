@@ -734,7 +734,7 @@ async fn read_doc(app: &App, doc: &str) -> Result<Vec<ScriptBlock>, String> {
 
 /// What the editor's bar shows: the Doc read at most once a minute; an edit not made from a Doc has nothing.
 pub async fn changes(app: &App, id: &str) -> Result<Value, String> {
-    let live = app.store.get(id).ok_or("no such project")?;
+    let live = app.store.require(id).await?;
     let source = live
         .project
         .script
@@ -765,7 +765,7 @@ pub async fn changes(app: &App, id: &str) -> Result<Value, String> {
 
 /// Dec 18: pulling a Doc in the Rust port saved its new ranges but left the timeline on the old cuts.
 pub async fn pull(app: &Arc<App>, id: &str, apply: bool) -> Result<Value, String> {
-    let live = app.store.get(id).ok_or("no such project")?;
+    let live = app.store.require(id).await?;
     let source = live
         .project
         .script
@@ -910,7 +910,7 @@ async fn apply_doc(
     // The words of the new ranges come first, on a copy: transcribing takes a while, and the new times and the cuts
     // they make are one save. Saved apart, a cut that couldn't be made left the script saying the shot was shorter
     // and the timeline with the old one, and pulling again found nothing to change (Dec 21).
-    let mut ahead = (*app.store.get(id).ok_or("no such project")?.project).clone();
+    let mut ahead = (*app.store.require(id).await?.project).clone();
     let (_, touched, _) = revise(&mut ahead);
     let heard = crate::script_import::hear(app, &ahead, Some(&touched)).await;
     let (_, report) = app.store.update(id, "agent", |project| {

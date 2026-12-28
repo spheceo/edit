@@ -66,7 +66,7 @@ use crate::files::now_ms;
 use crate::headroom::{Headroom, Power};
 use crate::http::body::Body;
 use crate::http::error::{bad, bad_if, failed, ApiResult};
-use crate::routes::{blocking, live_or_404};
+use crate::routes::{blocking, load_or_404};
 use crate::window::Notice;
 use crate::{diag, App, ResultMessage};
 
@@ -608,7 +608,7 @@ async fn space(State(app): State<Arc<App>>) -> Reply {
 /// of videos on a small disk makes room for the next as each is finished (#267).
 async fn free_space(State(app): State<Arc<App>>, request: Request) -> Reply {
     if let Some(project) = Body::read(request).await?.string("project")? {
-        live_or_404(&app, &project)?;
+        load_or_404(&app, &project).await?;
         let let_go = blocking(move || {
             let mut said = crate::footage_map::evict(&app, &project);
             if let Some(said) = said.as_object_mut() {
@@ -711,10 +711,7 @@ async fn frame(Target(app, id): Target, RawQuery(query): RawQuery) -> Reply {
     };
     let at = asked("at").ok_or_else(|| bad("at is a time in seconds"))?;
     let max = asked("max").map_or(1024, |max| (max as u32).clamp(160, FRAME_MOST));
-    let live = {
-        let app = Arc::clone(&app);
-        blocking(move || live_or_404(&app, &id)).await??
-    };
+    let live = load_or_404(&app, &id).await?;
     let fps = live.project.fps();
     let length = live.project.duration();
     let number = (at * fps).round() as i64;
@@ -770,10 +767,7 @@ async fn clip(Target(app, id): Target, request: axum::extract::Request) -> Reply
             if sound { "audio" } else { "video" }
         )));
     }
-    let live = {
-        let (app, id) = (Arc::clone(&app), id.clone());
-        blocking(move || live_or_404(&app, &id)).await??
-    };
+    let live = load_or_404(&app, &id).await?;
     let fps = live.project.fps();
     let from = (start * fps).round() as i64;
     let to = live.project.duration().min((end * fps).round() as i64);
@@ -885,7 +879,7 @@ async fn report(State(app): State<Arc<App>>, request: axum::extract::Request) ->
     // Names the public issue mustn't have; the relay takes them out.
     let mut hide = vec![app.machine.clone()];
     if let Some(id) = work.as_deref().and_then(|work| work.strip_prefix("edit:")) {
-        if let Some(live) = app.store.get(id) {
+        if let Some(live) = app.store.load(id).await {
             hide.push(live.project.name.clone());
         }
     }

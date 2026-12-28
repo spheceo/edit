@@ -71,7 +71,7 @@ async fn run(app: &Arc<App>, project: &str) -> Result<bool, String> {
         return Ok(false);
     };
     let changed = |live: &crate::store::Live| from.rev != live.rev;
-    if !app.store.get(project).as_ref().is_some_and(changed) {
+    if !app.store.load(project).await.as_ref().is_some_and(changed) {
         return Ok(false);
     }
     if let Some(passed) = crate::house_pass::pass(app, project).await? {

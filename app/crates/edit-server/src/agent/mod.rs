@@ -1353,7 +1353,7 @@ async fn resume_pending(app: &Arc<App>, key: &str, pending: Pending, plan: bool)
             return;
         }
     }
-    if app.store.get(project_of(key)).is_none() {
+    if app.store.load(project_of(key)).await.is_none() {
         return;
     }
     let outcome: Result<(), String> = async {
@@ -1545,7 +1545,10 @@ pub(crate) async fn send_turn(
     key: &str,
     mut turn: Turn,
 ) -> Result<Option<Queued>, String> {
-    crate::reject_if(app.store.get(project_of(key)).is_none(), "no such project")?;
+    crate::reject_if(
+        app.store.load(project_of(key)).await.is_none(),
+        "no such project",
+    )?;
     ensure_loaded(app, key).await;
     let queued = turn.queue_if_busy(&mut app.agent.state.lock(), app, key);
     if queued.is_some() {
@@ -1696,7 +1699,7 @@ async fn start_turn(
 ) -> Result<(), String> {
     ensure_current_turn(app, key, generation)?;
     let project = project_of(key).to_owned();
-    let live = app.store.get(&project).ok_or("no such project")?;
+    let live = app.store.require(&project).await?;
     // The attached pictures as pictures, the rest named.
     let attached = turn.item.attachments.as_deref().unwrap_or_default();
     let given = pictures::attached(app, &live.project, attached).await;
@@ -2561,7 +2564,8 @@ async fn follow_session(app: Arc<App>, mut run: Follow, mut session: Running) {
             );
             let brief = chat::handoff_brief(
                 app.store
-                    .get(project_of(key))
+                    .load(project_of(key))
+                    .await
                     .map(|live| live.project)
                     .as_deref(),
             );
@@ -2975,7 +2979,10 @@ async fn until_ended(app: &Arc<App>, key: &str) -> Result<(), String> {
 /// Steer: the running turn stopped, and once it has ended the queued message `id` sent at once, in the same
 /// conversation. With nothing running it's sent now.
 pub async fn steer(app: &Arc<App>, key: &str, id: &str) -> Result<(), String> {
-    crate::reject_if(app.store.get(project_of(key)).is_none(), "no such project")?;
+    crate::reject_if(
+        app.store.load(project_of(key)).await.is_none(),
+        "no such project",
+    )?;
     ensure_loaded(app, key).await;
     {
         let mut state = app.agent.state.lock();
@@ -3095,7 +3102,7 @@ fn abandon(app: &Arc<App>, key: &str, error: &str) {
 /// Pause (#134): the running turn interrupted after its current call, its conversation and queue kept.
 pub async fn pause(app: &Arc<App>, key: &str) -> Result<(), String> {
     let root = project_of(key);
-    crate::reject_if(app.store.get(root).is_none(), "no such project")?;
+    crate::reject_if(app.store.load(root).await.is_none(), "no such project")?;
     {
         let mut state = app.agent.state.lock();
         state.paused.insert(root.to_owned());
@@ -3378,7 +3385,7 @@ pub fn resumers(app: &Arc<App>) -> Resumers {
 
 async fn resume_turn(app: &Arc<App>, job: &Job) -> Result<(), Resume> {
     let key = chat_of_job(job);
-    if app.store.get(project_of(&key)).is_none() {
+    if app.store.load(project_of(&key)).await.is_none() {
         return Err(Resume::Gone("the project is gone".to_owned()));
     }
     let away = now_ms().saturating_sub(job.updated_ms);

@@ -933,7 +933,7 @@ pub async fn add(app: &Arc<App>, project: &str, name: &str) -> Result<(String, f
             (first.duration, first.typing)
         }
     };
-    let existing = app.store.get(project).and_then(|live| {
+    let existing = app.store.load(project).await.and_then(|live| {
         live.project
             .media
             .iter()

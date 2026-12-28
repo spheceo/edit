@@ -161,10 +161,7 @@ async fn every_project(app: &Arc<App>) -> Vec<(String, String, f64)> {
         (Some(frames), Some(fps)) if fps > 0.0 => frames / fps,
         _ => 0.0,
     };
-    let worker = Arc::clone(app);
-    let here = crate::spawn_blocking(move || worker.store.visible())
-        .await
-        .unwrap_or_default();
+    let here = app.store.visible_async().await;
     let mut rows: BTreeMap<String, (u64, String, f64)> = BTreeMap::new();
     for one in here {
         let seconds = length(Some(one.duration_frames as f64), Some(f64::from(one.fps)));
@@ -267,7 +264,7 @@ pub(crate) fn made<'a>(
     until: Option<i64>,
 ) -> Pin<Box<dyn Future<Output = Made> + Send + 'a>> {
     Box::pin(async move {
-        let project = app.store.get(id).ok_or("no such project")?.project;
+        let project = app.store.require(id).await?.project;
         let played = candidates(&project, code);
         let mut entries = BTreeMap::new();
         if played.is_empty() {
@@ -321,7 +318,7 @@ async fn same_cut(app: &Arc<App>, ids: &[String], media: &Media) -> Result<Strin
             let why = why.message;
             diag::warn!("languages", "{id}: bringing it here: {why}");
         }
-        let Some(live) = app.store.get(id) else {
+        let Some(live) = app.store.load(id).await else {
             continue;
         };
         let length = live.project.duration() as f64 / live.project.fps();
@@ -375,7 +372,7 @@ async fn earlier_in(
     let folder = app.store.uploads_dir(&project.id).join("languages");
     let output = folder.join(&file);
     let _pin = crate::file_pins::pin([&output]);
-    let named = app.store.get(&project.id).and_then(|live| {
+    let named = app.store.load(&project.id).await.and_then(|live| {
         live.project
             .media
             .iter()
@@ -488,7 +485,12 @@ async fn export(
     let started = loop {
         // Another language's export of it (Spanish and German made side by side) is waited for, not refused.
         export_over(app, id).await?;
-        let project = app.store.get(id).ok_or("its project is gone")?.project;
+        let project = app
+            .store
+            .load(id)
+            .await
+            .ok_or("its project is gone")?
+            .project;
         let (worker, options, part) = (Arc::clone(app), options.clone(), part.clone());
         let extra = Extra {
             keep_local: true,

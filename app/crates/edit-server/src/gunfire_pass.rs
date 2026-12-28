@@ -322,7 +322,7 @@ async fn listen(
 
 /// Lowers the gunfire over the whole timeline: what it did, or None when the edit was already right (nothing saved).
 pub async fn pass(app: &Arc<App>, id: &str) -> Result<Option<Passed>, String> {
-    let Some(live) = app.store.get(id) else {
+    let Some(live) = app.store.load(id).await else {
         return Ok(None);
     };
     let (heard, _) = listen(app, &live.project).await?;

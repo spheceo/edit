@@ -191,7 +191,7 @@ async fn send(Target(app, id): Target, request: Request) -> ApiResult<Json<Value
         )
         .await
         .map_err(|_| failed("that message is still being taken; try again"))?;
-        if app.store.get(&id).is_some() {
+        if app.store.load(&id).await.is_some() {
             agent::ensure_loaded(&app, &id).await;
             if let Some(before) = app.agent.sent_before(&id, token) {
                 return Ok(Json(taken_json(before)));
@@ -305,7 +305,8 @@ async fn stop(Target(app, id): Target, RawQuery(query): RawQuery) -> Reply {
 async fn pause(Target(app, id): Target) -> Reply {
     let id = app
         .store
-        .resolve(Some(&id))
+        .resolve_async(Some(&id))
+        .await
         .map_err(|_| not_found("no such project"))?;
     agent::pause(&app, &id).await.map_err(failed)?;
     Ok(Json(json!({ "ok": true, "paused": true })).into_response())
@@ -314,7 +315,8 @@ async fn pause(Target(app, id): Target) -> Reply {
 async fn resume(Target(app, id): Target) -> Reply {
     let id = app
         .store
-        .resolve(Some(&id))
+        .resolve_async(Some(&id))
+        .await
         .map_err(|_| not_found("no such project"))?;
     agent::resume(&app, &id).await.map_err(failed)?;
     Ok(Json(json!({ "ok": true, "paused": false })).into_response())

@@ -809,7 +809,7 @@ async fn import_now(
         args
     });
     // Carried on after a restart: what the cut import put on the timeline stays, and only the rest is placed.
-    let live = app.store.get(id);
+    let live = app.store.load(id).await;
     let place_all = place
         && (!resumed
             || live

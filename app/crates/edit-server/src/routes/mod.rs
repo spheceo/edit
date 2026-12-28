@@ -92,11 +92,13 @@ pub fn routes() -> Router<Arc<App>> {
 pub async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> ApiResult<T> {
-    crate::spawn_blocking(work).await.map_err(|error| {
-        failed(format!(
-            "this request crashed ({error}); this is a bug in Edit"
-        ))
-    })
+    crate::spawn_blocking(work).await.map_err(request_failure)
+}
+
+fn request_failure(error: impl std::fmt::Display) -> crate::http::error::ApiError {
+    failed(format!(
+        "this request crashed ({error}); this is a bug in Edit"
+    ))
 }
 
 /// JSON text answered as it is.
@@ -115,11 +117,17 @@ pub fn live_json(live: &Live) -> Response {
 /// The project, or 404 "no such project"; 403 when it's of a kind the signed-in person can't work on (hidden, not
 /// read-only: kinds.rs).
 pub fn live_or_404(app: &App, id: &str) -> ApiResult<Live> {
-    let live = app
-        .store
-        .get(id)
-        .ok_or_else(|| not_found("no such project"))?;
-    if let Some(why) = app.store.unavailable(id) {
+    accessible(app, app.store.get(id))
+}
+
+pub(crate) async fn load_or_404(app: &App, id: &str) -> ApiResult<Live> {
+    let live = app.store.read_live(id).await.map_err(request_failure)?;
+    accessible(app, live)
+}
+
+fn accessible(app: &App, live: Option<Live>) -> ApiResult<Live> {
+    let live = live.ok_or_else(|| not_found("no such project"))?;
+    if let Some(why) = app.store.unavailable_of(&live.project) {
         return Err(crate::http::error::ApiError::forbidden(why));
     }
     Ok(live)
@@ -175,12 +183,9 @@ pub async fn project_guard(
     if !app.store.restricted() {
         return next.run(request).await;
     }
-    let live = match app.store.cached(&id) {
-        Some(live) => Some(live),
-        None => {
-            let store_app = Arc::clone(&app);
-            crate::blocking_option(move || store_app.store.get(&id)).await
-        }
+    let live = match app.store.read_live(&id).await {
+        Ok(live) => live,
+        Err(error) => return request_failure(error).into_response(),
     };
     if let Some(why) = live.and_then(|live| app.store.unavailable_of(&live.project)) {
         return crate::http::error::ApiError::forbidden(why).into_response();

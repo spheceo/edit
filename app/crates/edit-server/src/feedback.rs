@@ -595,7 +595,7 @@ pub async fn done_review(
     by: &str,
     which: &Which,
 ) -> Result<(Value, Fix), String> {
-    crate::reject_if(app.store.get(project).is_none(), "no such project")?;
+    crate::reject_if(app.store.load(project).await.is_none(), "no such project")?;
     let id = note_id_of(app, project, given)?;
     let note = note_of(app, &id)
         .filter(|note| note_project(note) == project)
@@ -681,7 +681,8 @@ pub async fn resolve_carried(app: &App, project: Option<&str>) -> Result<(), Str
             .unwrap_or(Value::Null);
         let fps = app
             .store
-            .get(note_project(&note))
+            .load(note_project(&note))
+            .await
             .map_or(30.0, |live| live.project.fps());
         let fix = note.get("fix").cloned().unwrap_or_default();
         let ranges: Vec<Value> = fix
@@ -1232,7 +1233,8 @@ pub async fn adopt(app: &App, project: &str) -> Result<Option<Value>, String> {
         .await?;
     let fallback = app
         .store
-        .get(project)
+        .load(project)
+        .await
         .map_or(30.0, |live| live.project.fps());
     let versions: Vec<Value> = review.items("versions").iter()
         .filter(|one| one.get("n").is_some_and(Value::is_number) && one.get("deleted") != Some(&Value::Bool(true)))
@@ -1964,7 +1966,7 @@ pub async fn pull_feedback(call: ToolCall) -> Answer {
 
 /// The review's notes already fixed, each with what was done for it, taking nothing.
 pub async fn done_feedback(app: &Arc<App>, project: &str) -> Result<String, String> {
-    crate::reject_if(app.store.get(project).is_none(), "no such project")?;
+    crate::reject_if(app.store.load(project).await.is_none(), "no such project")?;
     if app.cloud.enabled() {
         if let Err(error) = reviews::poll(app).await {
             diag::warn!(
@@ -2041,7 +2043,7 @@ pub async fn pull(
     caller: &Caller,
     peek: bool,
 ) -> Result<String, String> {
-    let live = app.store.get(project).ok_or("no such project")?;
+    let live = app.store.require(project).await?;
     if !app.cloud.enabled() {
         return Err("pulling the feedback needs Edit's cloud (sign in)".to_owned());
     }
@@ -2215,7 +2217,7 @@ pub async fn pull(
 
 /// pull_feedback {peek: true}: the open notes read back as pull_feedback would give them, nothing taken.
 async fn peek_feedback(app: &Arc<App>, project: &str, again: bool) -> Result<String, String> {
-    let live = app.store.get(project).ok_or("no such project")?;
+    let live = app.store.require(project).await?;
     let own: Vec<Value> = app_notes(app, project)
         .await?
         .into_iter()
@@ -2333,7 +2335,8 @@ async fn follow_fix(app: &Arc<App>, project: &str, ids: &[String]) -> Result<(),
     }
     let after = app
         .store
-        .get(project)
+        .load(project)
+        .await
         .ok_or("the project went while it was being fixed")?;
     let state = reviews::read(app);
     let unanswered: Vec<String> = ids
@@ -2433,7 +2436,7 @@ pub fn dev_share_note(relay: &str) -> String {
 pub async fn share_for_review(call: ToolCall) -> Answer {
     let app = &call.app;
     let project = call.project.clone();
-    crate::reject_if(app.store.get(&project).is_none(), "no such project")?;
+    crate::reject_if(app.store.load(&project).await.is_none(), "no such project")?;
     if let Err(error) = adopt(app, &project).await {
         diag::warn!(
             "review",

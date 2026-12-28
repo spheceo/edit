@@ -1549,7 +1549,7 @@ fn rounded(value: f64, places: i32) -> f64 {
 #[allow(clippy::too_many_lines)]
 async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result<Value, String> {
     let background = crate::speakers::BACKGROUND;
-    let live = app.store.get(project_id).ok_or("no such project")?;
+    let live = app.store.require(project_id).await?;
     let project = Arc::clone(&live.project);
     let fps = project.fps();
     let duration = project.duration();
@@ -1708,7 +1708,7 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
         .and_then(|value| value.get("report").cloned());
         if let Some(mut report) = kept {
             if let Some(fields) = report.as_object_mut() {
-                let now = app.store.get(project_id).ok_or("no such project")?;
+                let now = app.store.require(project_id).await?;
                 let windows = fields.get("windows").cloned().unwrap_or_else(|| json!(0));
                 fields.insert("cached".to_owned(), windows);
                 fields.insert("rev".to_owned(), json!(now.rev));
@@ -2421,7 +2421,7 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
         }
         saved.rev
     } else {
-        app.store.get(project_id).ok_or("no such project")?.rev
+        app.store.require(project_id).await?.rev
     };
     if !failed.is_empty() {
         diag::warn!("watch", "{project_id}: {} windows failed", failed.len());
@@ -2488,7 +2488,7 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
         .iter()
         .any(|entry| entry.get("decided") == Some(&Value::Null));
     if failed.is_empty() && cast_failed.is_none() && !unsettled && segments_written {
-        if let Some(current) = app.store.get(project_id) {
+        if let Some(current) = app.store.load(project_id).await {
             if watched_uses(&current.project) == watched_uses(&project) {
                 // The corrected words from disk, not the pre-watch snapshots.
                 let mut after = transcripts.clone();

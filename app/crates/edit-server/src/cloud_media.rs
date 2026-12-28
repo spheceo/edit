@@ -3209,12 +3209,7 @@ impl From<String> for Backfill {
 
 /// `POST /api/projects/{id}/cloud/backfill`: a backfill now, failed files tried again; answers what it did.
 pub async fn backfill(app: &Arc<App>, id: &str) -> Result<Value, String> {
-    let here = {
-        let (app, id) = (Arc::clone(app), id.to_owned());
-        crate::spawn_blocking(move || app.store.get(&id).is_some())
-            .await
-            .unwrap_or(false)
-    };
+    let here = app.store.load(id).await.is_some();
     crate::reject_if(!here, "no such project")?;
     if !app.cloud.enabled() {
         return Err("cloud is off here (this build has no cloud token)".to_owned());

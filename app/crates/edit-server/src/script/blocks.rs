@@ -66,13 +66,6 @@ pub fn edit_note(text: &str) -> Result<String, String> {
         .join_text("\n"))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Side {
-    Text,
-    Before,
-    After,
-}
-
 /// A word as the script prints it: its correction, else what was heard.
 pub(crate) fn word_text<'a>(script: &'a Value, word: &'a Value) -> &'a str {
     let id = word.text("id");
@@ -83,39 +76,12 @@ pub(crate) fn word_text<'a>(script: &'a Value, word: &'a Value) -> &'a str {
         .unwrap_or_else(|| word.text("text"))
 }
 
-/// A footage clip's words as its block shows them: each word's index.
-fn word_indexes(script: &Value, clip: &Value, side: Side) -> Vec<usize> {
-    let words = store::words(script);
-    let (from, to) = (clip.number_or_zero("startMs"), clip.number_or_zero("endMs"));
-    match side {
-        Side::Text => words
-            .iter()
-            .enumerate()
-            .filter(|(_, word)| {
-                word.number_or_zero("startMs") < to && word.number_or_zero("endMs") > from
-            })
-            .map(|(at, _)| at)
-            .collect(),
-        Side::Before => {
-            let all: Vec<usize> = words
-                .iter()
-                .enumerate()
-                .filter(|(_, word)| word.number_or_zero("endMs") <= from)
-                .map(|(at, _)| at)
-                .collect();
-            all.iter()
-                .skip(all.len().saturating_sub(CONTEXT_WORDS))
-                .copied()
-                .collect()
-        }
-        Side::After => words
-            .iter()
-            .enumerate()
-            .filter(|(_, word)| word.number_or_zero("startMs") >= to)
-            .map(|(at, _)| at)
-            .take(CONTEXT_WORDS)
-            .collect(),
-    }
+/// A footage block includes any part of a word. Its context is the
+/// nearest words entirely to the left and right, in transcript order.
+fn overlapping(times: &store::WordIndex, from: f64, to: f64) -> Vec<usize> {
+    times
+        .indexes(move |_, end| end <= from, move |start, _| start < to)
+        .collect()
 }
 
 fn spoken(script: &Value, indexes: &[usize]) -> String {
@@ -145,8 +111,17 @@ pub(crate) fn note_anchor(
     let said = if store::is_cut_in(clip) {
         clip.text("narration").to_owned()
     } else {
-        spoken(script, &word_indexes(script, clip, Side::Text))
+        let from = clip.number_or_zero("startMs");
+        let to = clip.number_or_zero("endMs");
+        spoken(
+            script,
+            &overlapping(&store::WordIndex::new(script), from, to),
+        )
     };
+    anchor_in(&said, on, near)
+}
+
+fn anchor_in(said: &str, on: &str, near: Option<usize>) -> Option<Value> {
     let quote = on.trim();
     if quote.is_empty() {
         return None;
@@ -173,16 +148,9 @@ pub use edit_formats::time::clock_ms as stamp;
 /// A clip's range as the Doc prints it: on its own recording's clock in a joined case, marked when that recording is
 /// sound only.
 pub fn range(start: f64, end: f64, parts: &[Value]) -> String {
-    let part = (parts.len() > 1).then(|| {
-        parts
-            .iter()
-            .position(|one| {
-                start < one.number_or_zero("startMs") + one.number_or_zero("durationMs")
-            })
-            .and_then(|at| parts.get(at))
-            .or_else(|| parts.last())
-    });
-    let part = part.flatten();
+    let part = (parts.len() > 1)
+        .then(|| parts.get(super::tidy::part_at(parts, start)))
+        .flatten();
     let offset = part.map_or(0.0, |one| one.number_or_zero("startMs"));
     let audio = if part.is_some_and(|one| one.get("audio") == Some(&json!(true))) {
         "Audio "
@@ -198,18 +166,54 @@ pub fn range(start: f64, end: f64, parts: &[Value]) -> String {
 
 /// The script's blocks: each timeline item, in order.
 pub fn blocks_of(script: &Value) -> Vec<Value> {
+    let times = store::WordIndex::new(script);
     store::clips(script)
         .iter()
         .map(|clip| {
+            let id = clip.text("id");
+            let mut block = if store::is_cut_in(clip) {
+                let text = clip.text("narration");
+                let read = read_ms(text);
+                json!({"id": id, "kind": "narration", "text": text, "readMs": read, "durationMs": read})
+            } else {
+                let (start, end) = (clip.number_or_zero("startMs"), clip.number_or_zero("endMs"));
+                let inside = overlapping(&times,start,end);
+                let mut block = json!({
+                    "id": id,
+                    "kind": "footage",
+                    "label": range(start, end, store::parts(script)),
+                    "text": spoken(script, &inside),
+                });
+                let fields = store::object(&mut block);
+                let mut before: Vec<_> = times.indexes(|_,_|false, |_,b|b<=start).rev().take(CONTEXT_WORDS).collect();
+                before.reverse();
+                let after = times.indexes(|a,_|a<end,|_,_|true).take(CONTEXT_WORDS).collect();
+                for (name, found) in [("before",before),("after",after)] {
+                    if !found.is_empty() {
+                        fields.insert(name.to_owned(), json!(spoken(script, &found)));
+                    }
+                }
+                fields.insert("previewMs".to_owned(), json!([start, end]));
+                if !inside.is_empty() {
+                    let words = store::words(script);
+                    let times: Vec<Value> = inside
+                        .iter()
+                        .filter_map(|at| words.get(*at))
+                        .map(|word| json!([word.get("startMs").cloned().unwrap_or(json!(0)), word.get("endMs").cloned().unwrap_or(json!(0))]))
+                        .collect();
+                    fields.insert("words".to_owned(), json!(times));
+                }
+                fields.insert("durationMs".to_owned(), json!((end - start).max(0.0)));
+                block
+            };
             let mut notes = Map::new();
             let mut edit_notes: Vec<String> = Vec::new();
             let mut marks: Vec<Value> = Vec::new();
             for note in clip.items("notes")
             {
                 let on = note.get("anchor").and_then(|anchor| {
-                    note_anchor(
-                        script,
-                        clip,
+                    anchor_in(
+                        block.text("text"),
                         anchor.text("quote"),
                         anchor.unsigned("start")
                             .map(|at| at as usize),
@@ -232,40 +236,6 @@ pub fn blocks_of(script: &Value) -> Vec<Value> {
             if !marks.is_empty() {
                 notes.insert("editMarks".to_owned(), json!(marks));
             }
-            let id = clip.text("id");
-            let mut block = if store::is_cut_in(clip) {
-                let text = clip.text("narration");
-                let read = read_ms(text);
-                json!({"id": id, "kind": "narration", "text": text, "readMs": read, "durationMs": read})
-            } else {
-                let inside = word_indexes(script, clip, Side::Text);
-                let (start, end) = (clip.number_or_zero("startMs"), clip.number_or_zero("endMs"));
-                let mut block = json!({
-                    "id": id,
-                    "kind": "footage",
-                    "label": range(start, end, store::parts(script)),
-                    "text": spoken(script, &inside),
-                });
-                let fields = store::object(&mut block);
-                for (side, name) in [(Side::Before, "before"), (Side::After, "after")] {
-                    let found = word_indexes(script, clip, side);
-                    if !found.is_empty() {
-                        fields.insert(name.to_owned(), json!(spoken(script, &found)));
-                    }
-                }
-                fields.insert("previewMs".to_owned(), json!([start, end]));
-                if !inside.is_empty() {
-                    let words = store::words(script);
-                    let times: Vec<Value> = inside
-                        .iter()
-                        .filter_map(|at| words.get(*at))
-                        .map(|word| json!([word.get("startMs").cloned().unwrap_or(json!(0)), word.get("endMs").cloned().unwrap_or(json!(0))]))
-                        .collect();
-                    fields.insert("words".to_owned(), json!(times));
-                }
-                fields.insert("durationMs".to_owned(), json!((end - start).max(0.0)));
-                block
-            };
             store::object(&mut block).extend(notes);
             block
         })
@@ -435,6 +405,56 @@ pub fn length(text: &str) -> usize {
 #[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_speakers_and_notes_keep_saved_word_order() {
+        let script = json!({
+            "words": [
+                {"id":"a","text":"👋","startMs":50,"endMs":195},
+                {"id":"b","text":"hi","startMs":70,"endMs":120},
+                {"id":"c","text":"before","startMs":0,"endMs":100},
+                {"id":"d","text":"after","startMs":200,"endMs":300},
+                {"id":"e","text":"then","startMs":110,"endMs":190}
+            ],
+            "corrections":{"b":"there"},
+            "clips":[{"startMs":100,"endMs":200,"notes":[{"text":"edit: cut", "anchor":{"quote":"there","start":3}}]}]
+        });
+        let block = &blocks_of(&script)[0];
+        assert_eq!(block["text"], "👋 there then");
+        assert_eq!(block["before"], "before");
+        assert_eq!(block["after"], "after");
+        assert_eq!(
+            block["editMarks"][0],
+            json!({"note":0,"start":3,"end":8,"quote":"there"})
+        );
+        // The outline counts whole words by midpoint and stops at the end.
+        assert_eq!(
+            store::WordIndex::new(&script)
+                .centered(100., 200.)
+                .collect::<Vec<_>>(),
+            [0]
+        );
+    }
+
+    #[test]
+    fn ordered_context_is_limited_to_the_nearest_words_on_each_side() {
+        let words = (0..62)
+            .map(|i| json!({"text":i.to_string(),"startMs":i,"endMs":i+1}))
+            .collect::<Vec<_>>();
+        let script = json!({"words":words,"clips":[{"startMs":30,"endMs":32}]});
+        let block = &blocks_of(&script)[0];
+        assert_eq!(block["text"], "30 31");
+        assert_eq!(
+            block["before"],
+            (5..30).map(|i| i.to_string()).join_text(" ")
+        );
+        assert_eq!(
+            block["after"],
+            (32..57).map(|i| i.to_string()).join_text(" ")
+        );
+        let times = store::WordIndex::new(&script);
+        assert_eq!(times.centered(30.25, 32.).collect::<Vec<_>>(), [31]);
+    }
 
     #[test]
     fn a_footage_script_as_its_review_blocks() {

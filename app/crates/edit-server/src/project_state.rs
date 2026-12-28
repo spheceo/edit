@@ -1400,18 +1400,9 @@ pub fn script_outline(data: &Path, id: &str) -> ApiResult<Value> {
     let roles = purposes(&script);
     let parts = script_store::parts(&script);
     let words = script_store::words(&script);
-    let corrections = script.object("corrections");
+    let times = script_store::WordIndex::new(&script);
     let ms = |value: &Value, key: &str| value.number_or_zero(key);
-    let shown_word = |word: &Value| -> String {
-        let id = word.text("id");
-        corrections
-            .and_then(|corrections| corrections.get(id))
-            .and_then(Value::as_str)
-            .or_else(|| word.string("text"))
-            .unwrap_or("")
-            .to_owned()
-    };
-    let proposals = script.items("proposals").to_vec();
+    let proposals = script.items("proposals");
     let mut cue = 0;
     let clips = script_store::clips(&script);
     let items: Vec<Value> = clips
@@ -1438,21 +1429,15 @@ pub fn script_outline(data: &Path, id: &str) -> ApiResult<Value> {
                         json!({ "id": proposal.get("id"), "after": proposal.get("after") }),
                     );
                 }
-                if let Some(fields) = item.as_object_mut() {
-                    fields.insert("notes".to_owned(), json!(notes_of(clip)));
-                }
+                item.put_if_object("notes", json!(notes_of(clip)));
                 return item;
             }
             let (start, end) = (ms(clip, "startMs"), ms(clip, "endMs"));
-            let mut said: Vec<String> = Vec::new();
-            for word in words {
-                let mid = ((ms(word, "startMs") + ms(word, "endMs")) / 2.0).floor();
-                if mid >= start && mid < end {
-                    said.push(shown_word(word));
-                } else if ms(word, "startMs") >= end {
-                    break;
-                }
-            }
+            let said: Vec<_> = times
+                .centered(start, end)
+                .filter_map(|at| words.get(at))
+                .map(|word| crate::script::blocks::word_text(&script, word))
+                .collect();
             let part = if parts.len() > 1 {
                 parts
                     .iter()

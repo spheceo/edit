@@ -12,6 +12,7 @@ use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
+use super::blocks::{units, word_text};
 use super::store;
 
 /// A word of the transcript: as heard (`text`) and as the script prints it (`said`, its correction when it has one).
@@ -96,7 +97,6 @@ use crate::ids::uuid as new_id;
 
 /// The script's words, each with its correction.
 pub fn words_of(script: &Value) -> Vec<Word> {
-    let corrections = script.get("corrections");
     store::words(script)
         .iter()
         .map(|word| {
@@ -105,11 +105,7 @@ pub fn words_of(script: &Value) -> Vec<Word> {
             Word {
                 id: id.to_owned(),
                 text: text.to_owned(),
-                said: corrections
-                    .and_then(|all| all.get(id))
-                    .and_then(Value::as_str)
-                    .unwrap_or(text)
-                    .to_owned(),
+                said: word_text(script, word).to_owned(),
                 start: word.number_or_zero("startMs"),
                 end: word.number_or_zero("endMs"),
                 speaker: word.owned_string("speaker"),
@@ -124,10 +120,6 @@ pub fn clips_of(clips: &[Value]) -> Vec<Clip> {
 
 pub fn values_of(clips: &[Clip]) -> Vec<Value> {
     clips.iter().map(Clip::value).collect()
-}
-
-fn units(text: &str) -> usize {
-    text.encode_utf16().count()
 }
 
 // ── Notes follow their words ──

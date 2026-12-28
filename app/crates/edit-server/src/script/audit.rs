@@ -679,19 +679,21 @@ pub(crate) fn text_flags(
     flags
 }
 
-fn said_in(script: &Value, clip: &Value) -> Vec<String> {
-    let (from, to) = (clip.number_or_zero("startMs"), clip.number_or_zero("endMs"));
-    store::words(script)
-        .iter()
-        .filter(|word| {
-            word.number_or_zero("startMs") >= from - 50.0 && word.number_or_zero("startMs") < to
-        })
-        .map(|word| word.text("text").to_owned())
-        .collect()
-}
-
 /// The opening and the pacing, as the producers revised them.
 pub(crate) fn pace_flags(script: &Value, clips: &[Value], single: bool) -> Vec<String> {
+    let times = store::WordIndex::new(script);
+    let words = store::words(script);
+    let said_in = |clip: &Value| -> Vec<&str> {
+        let (from, to) = (
+            clip.number_or_zero("startMs") - 50.,
+            clip.number_or_zero("endMs"),
+        );
+        times
+            .indexes(|a, _| a < from, |a, _| a < to)
+            .filter_map(|i| words.get(i))
+            .map(|word| word.text("text"))
+            .collect()
+    };
     let mut flags = Vec::new();
     let footage: Vec<&Value> = clips
         .iter()
@@ -707,7 +709,7 @@ pub(crate) fn pace_flags(script: &Value, clips: &[Value], single: bool) -> Vec<S
         })
     };
     if let Some(first) = footage.first().filter(|first| sound_only(first)) {
-        flags.push(format!("The video opens on a sound-only recording ({}). The first clip is the title's moment with picture: the person confronted with what the title promises; a sound-only clip can come later in the intro, with an edit note saying what it is.", quote(&said_in(script, first).join(" "))));
+        flags.push(format!("The video opens on a sound-only recording ({}). The first clip is the title's moment with picture: the person confronted with what the title promises; a sound-only clip can come later in the intro, with an edit note saying what it is.", quote(&said_in(first).join(" "))));
     }
     let mut blocks: Vec<(f64, f64)> = Vec::new();
     let (mut run, mut played) = ((0.0, 0.0), 0.0);
@@ -749,7 +751,7 @@ pub(crate) fn pace_flags(script: &Value, clips: &[Value], single: bool) -> Vec<S
     let crumbs: Vec<String> = footage
         .iter()
         .filter(|clip| {
-            let said: Vec<String> = said_in(script, clip)
+            let said: Vec<String> = said_in(clip)
                 .iter()
                 .map(|word| {
                     word.to_lowercase()
@@ -765,7 +767,7 @@ pub(crate) fn pace_flags(script: &Value, clips: &[Value], single: bool) -> Vec<S
                     .all(|word| word.is_empty() || PACE_FILLER.contains(&word.as_str()))
         })
         .take(6)
-        .map(|clip| quote(&said_in(script, clip).join(" ")))
+        .map(|clip| quote(&said_in(clip).join(" ")))
         .collect();
     flags.extend(edit_formats::list_note!(
         crumbs,
@@ -825,13 +827,13 @@ pub(crate) fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Ve
     };
     let length =
         |clip: &Value| (clip.number_or_zero("endMs") - clip.number_or_zero("startMs")).max(0.0);
-    let words_in = |clip: &Value| -> Vec<&Value> {
-        store::words(script)
-            .iter()
-            .filter(|word| {
-                word.number_or_zero("startMs") >= clip.number_or_zero("startMs")
-                    && word.number_or_zero("endMs") <= clip.number_or_zero("endMs")
-            })
+    let times = store::WordIndex::new(script);
+    let words = store::words(script);
+    let words_in = |clip: &Value| -> Vec<_> {
+        let (from, to) = (clip.number_or_zero("startMs"), clip.number_or_zero("endMs"));
+        times
+            .indexes(|a, _| a < from, |_, b| b <= to)
+            .filter_map(|i| words.get(i))
             .collect()
     };
     let parts = store::parts(script);

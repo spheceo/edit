@@ -299,6 +299,64 @@ pub fn words(script: &Value) -> &[Value] {
     script.items("words")
 }
 
+/// Search a script's timings once per layout. Old projects can have overlapping
+/// speakers and words out of order. Keep their saved order, including ties.
+pub(crate) struct WordIndex {
+    times: Vec<(f64, f64)>,
+    ordered: bool,
+}
+
+impl WordIndex {
+    pub(crate) fn new(script: &Value) -> Self {
+        let times: Vec<_> = words(script)
+            .iter()
+            .map(|word| (word.number_or_zero("startMs"), word.number_or_zero("endMs")))
+            .collect();
+        let ordered = times.iter().all(|(a, b)| a <= b)
+            && times.is_sorted_by(|a, b| a.0 <= b.0 && a.1 <= b.1);
+        Self { times, ordered }
+    }
+
+    /// Both predicates describe prefixes when the timings are ordered.
+    pub(super) fn indexes<'a>(
+        &'a self,
+        before: impl Fn(f64, f64) -> bool + 'a,
+        through: impl Fn(f64, f64) -> bool + 'a,
+    ) -> impl DoubleEndedIterator<Item = usize> + 'a {
+        let (lo, hi) = if self.ordered {
+            (
+                self.times.partition_point(|&(a, b)| before(a, b)),
+                self.times.partition_point(|&(a, b)| through(a, b)),
+            )
+        } else {
+            (0, self.times.len())
+        };
+        self.times
+            .iter()
+            .enumerate()
+            .take(hi)
+            .skip(lo)
+            .filter(move |&(_, &(a, b))| self.ordered || (!before(a, b) && through(a, b)))
+            .map(|(at, _)| at)
+    }
+
+    /// The outline and revision use rounded-down word midpoints. A malformed
+    /// saved transcript still stops at the first non-match past the clip.
+    pub(crate) fn centered(&self, from: f64, to: f64) -> impl Iterator<Item = usize> + '_ {
+        let mid = |a: f64, b: f64| ((a + b) / 2.).floor();
+        let stop = if self.ordered {
+            self.times.len()
+        } else {
+            self.times
+                .iter()
+                .position(|&(a, b)| a >= to && !(mid(a, b) >= from && mid(a, b) < to))
+                .unwrap_or(self.times.len())
+        };
+        self.indexes(move |a, b| mid(a, b) < from, move |a, b| mid(a, b) < to)
+            .take_while(move |&at| at < stop)
+    }
+}
+
 /// Cloud restores can replace a recording without changing the local revision.
 pub(super) fn same_recordings(now: &Value, expected: &Value) -> bool {
     now.get("revision") == expected.get("revision")

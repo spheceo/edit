@@ -207,20 +207,6 @@ pub enum Words {
     None,
 }
 
-/// The words a clip plays, by the middle of each word: first and last indexes.
-fn inside(words: &[Word], start: f64, end: f64) -> Option<(usize, usize)> {
-    let mut found = None;
-    for (index, word) in words.iter().enumerate() {
-        let mid = ((word.start + word.end) / 2.0).floor();
-        if mid >= start && mid < end {
-            found = Some((found.map_or(index, |(first, _)| first), index));
-        } else if word.start >= end {
-            break;
-        }
-    }
-    found
-}
-
 fn said(words: &[Word], from: usize, to: usize) -> String {
     words
         .get(from..to.min(words.len()))
@@ -244,6 +230,7 @@ pub fn current(script: &Value, format: &Format, shown: Words) -> String {
     let words = tidy::words_of(script);
     let parts = store::parts(script);
     let roles = audit::layout_roles(clips, format);
+    let times = store::WordIndex::new(script);
     let issues = if shown == Words::Ends {
         tidy::boundary_issues(&tidy::clips_of(clips), &words)
     } else {
@@ -308,7 +295,11 @@ pub fn current(script: &Value, format: &Format, shown: Words) -> String {
         } else {
             String::new()
         };
-        let spoken = match (inside(&words, start, end), shown) {
+        let mut inside = times.centered(start, end);
+        let ends = inside
+            .next()
+            .map(|first| (first, inside.last().unwrap_or(first)));
+        let spoken = match (ends, shown) {
             (_, Words::None) => String::new(),
             (None, _) => " (no words)".to_owned(),
             (Some((first, last)), Words::All) => {

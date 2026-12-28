@@ -3,6 +3,23 @@ pub mod dates;
 pub mod time;
 pub mod uri;
 
+/// Thousands separators for a non-negative integer or the CLI's number text.
+pub fn grouped(number: impl ToString) -> String {
+    let digits = number.to_string();
+    let n = digits.len();
+    if n <= 3 {
+        return digits;
+    }
+    let mut out = String::with_capacity(n + (n - 1) / 3);
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (n - at).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
 /// Two lowercase digits per byte, including leading zeroes.
 pub fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;

@@ -29,19 +29,11 @@ fn day(ms: u64) -> String {
 
 /// A computer's name as its reports are kept under: `JJ's MacBook Pro` is `jj-s-macbook-pro`.
 pub fn slug(text: &str) -> String {
-    let mut out = String::new();
-    for char in text.to_lowercase().chars() {
-        if char.is_ascii_lowercase() || char.is_ascii_digit() {
-            out.push(char);
-        } else if !out.ends_with('-') {
-            out.push('-');
-        }
-    }
-    let out: String = out.trim_matches('-').chars().take(40).collect();
-    if out.is_empty() {
+    let name = crate::files::slug_prefix(text, 40);
+    if name.is_empty() {
         "mac".to_owned()
     } else {
-        out
+        name
     }
 }
 

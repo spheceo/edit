@@ -64,17 +64,7 @@ pub fn changed_most(most: usize, before: usize) -> usize {
 }
 
 /// `n` as en-US writes it (1,234).
-pub fn grouped(n: usize) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (at, digit) in digits.chars().enumerate() {
-        if at > 0 && (digits.len() - at).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
-}
+pub use edit_formats::grouped;
 
 /// How many characters JavaScript counts in `text` (UTF-16 units).
 pub fn js_len(text: &str) -> usize {

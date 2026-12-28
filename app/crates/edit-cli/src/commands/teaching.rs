@@ -1144,14 +1144,8 @@ fn counted(items: &J) -> String {
 /// `1234567` as `1,234,567`.
 fn grouped(number: f64) -> String {
     let digits = J::number_text(number.trunc().abs());
-    let mut out = String::new();
-    for (at, one) in digits.chars().enumerate() {
-        if at > 0 && (digits.len() - at).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(one);
-    }
-    format!("{}{out}", if number < 0.0 { "-" } else { "" })
+    let sign = if number < 0.0 { "-" } else { "" };
+    format!("{sign}{}", edit_formats::grouped(digits))
 }
 
 fn look_words(look: &J) -> String {

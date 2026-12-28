@@ -47,25 +47,11 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
 
 /// The page's name for a given file: the media's name (or `as`), lower-case words joined by hyphens.
 fn stem_of(given: &str) -> String {
-    crate::re!(EXTENSION, r"\.[A-Za-z0-9]+$");
-    let bare = EXTENSION.as_ref().map_or_else(
-        || given.to_owned(),
-        |extension| extension.replace(given, "").into_owned(),
-    );
-    let mut out = String::new();
-    for c in bare.to_lowercase().chars() {
-        if c.is_ascii_lowercase() || c.is_ascii_digit() {
-            out.push(c);
-        } else if !out.ends_with('-') {
-            out.push('-');
-        }
-    }
-    let out: String = out.trim_matches('-').chars().take(40).collect();
-    let out = out.trim_end_matches('-').to_owned();
-    if out.is_empty() {
+    let name = crate::files::slug(crate::files::effect_stem(given), 40);
+    if name.is_empty() {
         "footage".to_owned()
     } else {
-        out
+        name
     }
 }
 

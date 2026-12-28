@@ -1379,20 +1379,7 @@ fn carried_out(
 
 /// A lesson's name as the library keeps it.
 fn slug(text: &str) -> String {
-    let plain: String = text
-        .to_lowercase()
-        .chars()
-        .map(|char| {
-            if char.is_ascii_alphanumeric() {
-                char
-            } else {
-                ' '
-            }
-        })
-        .collect();
-    let joined = plain.split_whitespace().join_text("-");
-    let short: String = joined.chars().take(60).collect();
-    short.trim_end_matches('-').to_owned()
+    crate::files::slug(text, 60)
 }
 
 /// Keeps a lesson an answer carried (lesson_note.ts), in the script's channel's Script lane: the line to add to the

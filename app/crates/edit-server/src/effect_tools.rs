@@ -662,28 +662,11 @@ fn long_line(duration: f64, frames: f64) -> String {
 
 /// A file's stem as effects.ts names a picture handed to an effect: lower-case words and hyphens, at most 40.
 fn stem_of(given: &str) -> String {
-    let without = match given.rsplit_once('.') {
-        Some((stem, extension))
-            if !extension.is_empty()
-                && extension.bytes().all(|byte| byte.is_ascii_alphanumeric()) =>
-        {
-            stem
-        }
-        _ => given,
-    };
-    let mut stem = String::new();
-    for char in without.to_lowercase().chars() {
-        if char.is_ascii_lowercase() || char.is_ascii_digit() {
-            stem.push(char);
-        } else if !stem.ends_with('-') {
-            stem.push('-');
-        }
-    }
-    let stem: String = stem.trim_matches('-').chars().take(40).collect();
-    if stem.is_empty() {
+    let name = crate::files::slug_prefix(crate::files::effect_stem(given), 40);
+    if name.is_empty() {
         "picture".to_owned()
     } else {
-        stem
+        name
     }
 }
 

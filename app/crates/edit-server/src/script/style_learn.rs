@@ -157,17 +157,7 @@ pub fn references_in(text: &str) -> (Vec<Reference>, String) {
 }
 
 /// "100,000".
-fn grouped(count: usize) -> String {
-    let digits = count.to_string();
-    let mut out = String::new();
-    for (at, digit) in digits.chars().enumerate() {
-        if at > 0 && (digits.len() - at).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
-}
+use edit_formats::grouped;
 
 /// A message's ask and the script pasted in it ("" for none). A script is many short lines, so the ask is told by what
 /// it says: its first or last paragraph (its first or last line, with no blank lines) that asks for a way of writing or

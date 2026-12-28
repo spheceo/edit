@@ -75,17 +75,7 @@ pub fn label_of(path: &str) -> String {
 pub use edit_formats::time::rounded_clock as clock;
 
 /// A count with thousands marked: "4,208".
-pub fn count(n: usize) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (at, char) in digits.chars().enumerate() {
-        if at > 0 && (digits.len() - at).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(char);
-    }
-    out
-}
+pub use edit_formats::grouped as count;
 
 /// A duration of work: "8 s", "2 min 35 s".
 pub fn took(ms: u64) -> String {

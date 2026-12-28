@@ -403,17 +403,7 @@ pub fn preview_line(state: &Value, now: u64) -> String {
     }
 }
 
-fn thousands(value: u64) -> String {
-    let digits = value.to_string();
-    let mut out = String::new();
-    for (at, char) in digits.chars().enumerate() {
-        if at > 0 && (digits.len() - at).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(char);
-    }
-    out
-}
+use edit_formats::grouped as thousands;
 
 /// The scripts' data folder of this app.
 pub fn data_of(app: &App) -> PathBuf {

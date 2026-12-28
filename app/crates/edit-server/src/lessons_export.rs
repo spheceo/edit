@@ -91,17 +91,12 @@ async fn export_route(State(app): State<Arc<App>>, request: Request) -> Reply {
 
 /// A name as a folder's: lower-case letters and digits joined by hyphens.
 fn slug(name: &str) -> String {
-    let mut out = String::new();
-    for char in name.to_lowercase().chars() {
-        if char.is_ascii_alphanumeric() {
-            out.push(char);
-        } else if char != '\'' && char != '’' && !out.is_empty() && !out.ends_with('-') {
-            out.push('-');
-        }
+    let name = crate::files::slug(&name.replace(['\'', '’'], ""), 40);
+    if name.is_empty() {
+        "channel".to_owned()
+    } else {
+        name
     }
-    let cut: String = out.chars().take(40).collect();
-    let cut = cut.trim_end_matches('-');
-    if cut.is_empty() { "channel" } else { cut }.to_owned()
 }
 
 /// A file that couldn't be written here, as a route says it.

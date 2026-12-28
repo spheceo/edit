@@ -9,6 +9,50 @@ use serde_json::Value;
 pub(crate) use edit_engine::util::time_ms;
 pub use edit_engine::util::{next_file_id, now_ms, write_atomic, write_cache};
 
+/// Lowercase ASCII words joined by one dash. Existing picture and support
+/// paths keep a dash that lands exactly at the truncation boundary.
+pub(crate) fn slug_prefix(text: &str, limit: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(limit));
+    let mut gap = false;
+    for c in text.to_lowercase().chars() {
+        if !c.is_ascii_alphanumeric() {
+            gap = true;
+            continue;
+        }
+        if gap && !out.is_empty() {
+            out.push('-');
+        }
+        if out.len() == limit {
+            break;
+        }
+        out.push(c);
+        if out.len() == limit {
+            break;
+        }
+        gap = false;
+    }
+    out
+}
+
+/// A complete folder name never ends with a dash.
+pub(crate) fn slug(text: &str, limit: usize) -> String {
+    let mut out = slug_prefix(text, limit);
+    if out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+/// Strip a single ASCII extension for the file handed to an effect page.
+pub(crate) fn effect_stem(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !ext.is_empty() && ext.bytes().all(|c| c.is_ascii_alphanumeric()) => {
+            stem
+        }
+        _ => name,
+    }
+}
+
 /// A private folder for one piece of work, gone with it.
 pub struct Scratch(tempfile::TempDir);
 
@@ -256,4 +300,18 @@ mod tests {
         assert!(path.is_dir());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
+}
+
+#[test]
+fn old_paths_keep_their_separator_and_extension_rules() {
+    let name = format!("{} / clip.mp4", "A".repeat(39));
+    assert_eq!(
+        slug_prefix(effect_stem(&name), 40),
+        format!("{}-", "a".repeat(39))
+    );
+    assert_eq!(slug(effect_stem(&name), 40), "a".repeat(39));
+    assert_eq!(slug(" ...Reenie,  Beanie / 2 ’", 60), "reenie-beanie-2");
+    assert_eq!(slug("ÄÄÄ", 60), "");
+    assert_eq!(effect_stem("one.two.mp4"), "one.two");
+    assert_eq!(effect_stem("one.two 3"), "one.two 3");
 }

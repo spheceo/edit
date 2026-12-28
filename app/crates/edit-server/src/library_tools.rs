@@ -521,16 +521,7 @@ pub fn slugify(name: &str) -> String {
         Some((stem, ext)) if !ext.is_empty() && !ext.contains(' ') => stem,
         _ => name,
     };
-    let mut out = String::new();
-    for one in stem.to_lowercase().chars() {
-        if one.is_ascii_lowercase() || one.is_ascii_digit() {
-            out.push(one);
-        } else if !out.ends_with('-') {
-            out.push('-');
-        }
-    }
-    let out: String = out.trim_matches('-').chars().take(60).collect();
-    out.trim_end_matches('-').to_owned()
+    crate::files::slug(stem, 60)
 }
 
 fn extension_in(filename: &str) -> Option<String> {

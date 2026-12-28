@@ -58,24 +58,7 @@ pub const MANIFEST: &str = "font.json";
 
 /// A family's folder name: "Reenie Beanie" → "reenie-beanie".
 pub fn slug_of(family: &str) -> String {
-    let mut out = String::new();
-    let mut dash = false;
-    for char in family.to_lowercase().chars() {
-        if char.is_ascii_lowercase() || char.is_ascii_digit() {
-            if dash && !out.is_empty() {
-                out.push('-');
-            }
-            dash = false;
-            out.push(char);
-        } else {
-            dash = true;
-        }
-    }
-    out.chars()
-        .take(60)
-        .collect::<String>()
-        .trim_end_matches('-')
-        .to_owned()
+    crate::files::slug(family, 60)
 }
 
 /// A project's own fonts' folder.

@@ -63,8 +63,7 @@ pub(crate) async fn preview(
     with_astra: bool,
     options: Option<overlays::Options>,
 ) -> Result<Value, String> {
-    let cancel = Arc::new(AtomicBool::new(false));
-    let _held = super::CancelOnDrop(Some(cancel.clone()));
+    let (_held, cancel) = crate::stop::CancelOnDrop::pair();
     let started = Instant::now();
     let [start, end] = span;
     if let Some(opts) = &options {

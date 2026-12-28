@@ -9,48 +9,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub use crate::stop::Stop;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use tokio::sync::watch;
 
 use crate::{claude, diag, App};
-
-/// Stops a run: told once, heard by whoever waits on it.
-#[derive(Clone)]
-pub struct Stop(Arc<watch::Sender<bool>>);
-
-impl Default for Stop {
-    fn default() -> Self {
-        Self(Arc::new(watch::channel(false).0))
-    }
-}
-
-impl Stop {
-    pub fn stop(&self) {
-        self.0.send_replace(true);
-    }
-
-    pub fn stopped(&self) -> bool {
-        *self.0.borrow()
-    }
-
-    /// Resolves once stopped.
-    pub async fn wait(&self) {
-        let mut seen = self.0.subscribe();
-        let _ = seen.wait_for(|stopped| *stopped).await;
-    }
-
-    /// `ms` of nothing, ended early (an error) when stopped.
-    pub async fn rest(&self, ms: u64) -> Result<(), String> {
-        if self.stopped() {
-            return Err("Stopped.".to_owned());
-        }
-        tokio::select! {
-            () = tokio::time::sleep(Duration::from_millis(ms)) => Ok(()),
-            () = self.wait() => Err("Stopped.".to_owned()),
-        }
-    }
-}
 
 /// A tool as the live turn shows it.
 #[derive(Clone, Debug)]

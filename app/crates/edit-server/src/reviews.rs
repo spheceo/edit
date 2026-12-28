@@ -42,6 +42,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::stop::Stop;
 use edit_core::{ClipContent, Project};
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
@@ -103,11 +104,8 @@ impl Default for Timing {
     }
 }
 
-/// A share's Cancel: checked between its stages, and its tools and upload are ended by it.
-#[derive(Default)]
-struct Stop {
-    flag: Arc<AtomicBool>,
-    notify: Notify,
+fn check_stop(flag: &AtomicBool) -> Result<(), String> {
+    crate::reject_if(flag.load(Ordering::Acquire), CANCELLED)
 }
 
 /// The reviews' state in this process: the file as last read, what each share running here says now, its Cancel.
@@ -116,7 +114,7 @@ pub struct Reviews {
     kept: Mutex<Option<(PathBuf, String, Arc<Value>)>>,
     writing: Mutex<()>,
     sharing: Mutex<HashMap<String, String>>,
-    stops: Mutex<HashMap<String, Arc<Stop>>>,
+    stops: Mutex<HashMap<String, Stop>>,
     dropped: Mutex<HashSet<String>>,
     changing: crate::keyed_locks::KeyedLocks<String>,
     /// What a share makes and sends while its exports render (ahead.rs), by project and language.
@@ -209,8 +207,8 @@ impl Reviews {
         }
     }
 
-    fn stop_of(&self, id: &str) -> Arc<Stop> {
-        Arc::clone(self.stops.lock().entry(id.to_owned()).or_default())
+    fn stop_of(&self, id: &str) -> Stop {
+        self.stops.lock().entry(id.to_owned()).or_default().clone()
     }
 
     fn halted(&self, id: &str) -> Result<(), String> {
@@ -1039,9 +1037,7 @@ pub fn cancel_share(app: &App, project: &str) -> bool {
     }
     if here {
         app.reviews.dropped.lock().insert(project.to_owned());
-        let stop = app.reviews.stop_of(project);
-        stop.flag.store(true, Ordering::Release);
-        stop.notify.notify_waiters();
+        app.reviews.stop_of(project).stop();
         app.reviews.say(project, "cancelling");
     } else if listed {
         // Cut short by a restart and not carried on yet: nothing runs to stop, so its listing goes.
@@ -1110,16 +1106,10 @@ async fn until_cancelled<T>(
     work: impl std::future::Future<Output = T>,
 ) -> Result<T, String> {
     let stop = app.reviews.stop_of(project);
-    tokio::pin!(work);
-    loop {
-        if stop.flag.load(Ordering::Acquire) {
-            return Err(CANCELLED.to_owned());
-        }
-        tokio::select! {
-            done = &mut work => return Ok(done),
-            () = stop.notify.notified() => {}
-            () = tokio::time::sleep(Duration::from_secs(1)) => {}
-        }
+    tokio::select! {
+        biased;
+        () = stop.wait() => Err(CANCELLED.to_owned()),
+        done = work => Ok(done),
     }
 }
 
@@ -1432,12 +1422,8 @@ pub(crate) fn copy_ahead(
     copy: &Path,
     stop: &Arc<AtomicBool>,
 ) -> Result<bool, String> {
-    let stop = Arc::new(Stop {
-        flag: Arc::clone(stop),
-        notify: Notify::default(),
-    });
     let runtime = tokio::runtime::Handle::try_current().map_err(|error| error.to_string())?;
-    runtime.block_on(copy::pieces(folder, exported, copy, &stop, None))
+    runtime.block_on(copy::pieces(folder, exported, copy, stop, None))
 }
 
 /// An edit made ahead (exports/ahead.rs) readied as its next share would, up to the link: its copy checked against its
@@ -1453,20 +1439,14 @@ pub(crate) async fn send_ahead(
 ) -> Result<(), String> {
     let [exported, copy, waveform] = files;
     if !sent.checked {
-        let stop = Arc::new(Stop {
-            flag: Arc::clone(stop),
-            notify: Notify::default(),
-        });
         let lengths = lengths_of(exported).await;
-        let wrong = review_copy_problem(copy, &lengths, edit.fps(), &stop).await;
-        if stop.flag.load(Ordering::Acquire) {
-            return Err(CANCELLED.to_owned());
-        }
+        let wrong = review_copy_problem(copy, &lengths, edit.fps(), stop).await;
+        check_stop(stop)?;
         if let Some(why) = wrong {
             let _ = std::fs::remove_file(copy);
             return Err(format!("its review copy: {why}"));
         }
-        if let Ok(peaks) = peaks_of(copy, &stop).await {
+        if let Ok(peaks) = peaks_of(copy, stop).await {
             crate::files::write_atomic(waveform, &peaks).map_err(|error| error.to_string())?;
         }
         sent.checked = true;
@@ -1550,17 +1530,16 @@ async fn export_step(
         }
         None => {
             // Never a clear picture where a graphic is, or a slowed shot half smoothed.
-            let stop = app.reviews.stop_of(project);
+            let stop = app.reviews.stop_of(project).flag();
             if !ready::unready(app, project, None).await?.is_empty() {
                 app.reviews.say(project, "waiting for its graphics");
                 let drawn =
-                    ready::renders(app, project, None, ready::MOST, Some(stop.flag.as_ref())).await;
+                    ready::renders(app, project, None, ready::MOST, Some(stop.as_ref())).await;
                 app.reviews.halted(project)?;
                 drawn?;
             }
             app.reviews.say(project, "waiting for slowed shots");
-            let swapped =
-                ready::smoothing(app, project, ready::MOST, Some(stop.flag.as_ref())).await;
+            let swapped = ready::smoothing(app, project, ready::MOST, Some(stop.as_ref())).await;
             app.reviews.halted(project)?;
             swapped?;
             let live = app.store.get(project).ok_or("no such project")?;
@@ -1768,6 +1747,20 @@ enum Ended {
     Silent,
 }
 
+fn export_outcome(state: &str, path: Option<&str>, error: Option<&str>) -> Option<Ended> {
+    match state {
+        "done" => path
+            .filter(|p| !p.is_empty())
+            .map(|p| Ended::File(p.to_owned())),
+        "cancelled" => Some(Ended::Failed(EXPORT_CANCELLED.to_owned())),
+        "failed" => Some(Ended::Failed(format!(
+            "{EXPORT_FAILED}{}",
+            error.unwrap_or("see the log")
+        ))),
+        _ => None,
+    }
+}
+
 /// How the project's running export ends: its `export` events, and a look now and then that it still runs.
 async fn export_end(
     app: &App,
@@ -1776,12 +1769,20 @@ async fn export_end(
 ) -> Ended {
     let every = Duration::from_millis(app.reviews.timing.read().export_look_ms.max(50));
     let stop = app.reviews.stop_of(project);
+    // Project events share a channel. Traffic from other edits must not restart the timer.
+    let mut look = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        let look = tokio::time::sleep(every);
-        tokio::pin!(look);
-        let stopped = stop.notify.notified();
-        tokio::pin!(stopped);
         tokio::select! {
+            biased;
+            () = stop.wait() => return Ended::Failed(CANCELLED.to_owned()),
+            _ = look.tick() => {
+                if app.exports.running_for(project).is_none() {
+                    return app.exports.now(project).and_then(|now|
+                        export_outcome(now.state, Some(&now.path), now.error.as_deref())
+                    ).unwrap_or(Ended::Silent);
+                }
+            }
             got = events.recv() => {
                 let event = match got {
                     Ok(event) => event,
@@ -1792,41 +1793,12 @@ async fn export_end(
                 if value.string("type") != Some("export") || value.string("id") != Some(project) {
                     continue;
                 }
-                app.reviews.export_status(project,&value);
-                match value.string("state") {
-                    Some("running") => app.jobs.beat(&share_key(project)),
-                    Some("done") => {
-                        if let Some(path) = value.string("path") {
-                            return Ended::File(path.to_owned());
-                        }
-                    }
-                    Some("cancelled") => return Ended::Failed(EXPORT_CANCELLED.to_owned()),
-                    Some("failed") => {
-                        return Ended::Failed(format!(
-                            "{EXPORT_FAILED}{}",
-                            value.string("error").unwrap_or("see the log")
-                        ))
-                    }
-                    _ => {}
-                }
-            }
-            () = &mut look => {
-                if app.exports.running_for(project).is_none() {
-                    // Its end came between the look and the event: the registry says how.
-                    if let Some(now) = app.exports.now(project) {
-                        match now.state {
-                            "done" if !now.path.is_empty() => return Ended::File(now.path),
-                            "cancelled" => return Ended::Failed(EXPORT_CANCELLED.to_owned()),
-                            "failed" => return Ended::Failed(format!("{EXPORT_FAILED}{}", now.error.unwrap_or_else(|| "see the log".to_owned()))),
-                            _ => {}
-                        }
-                    }
-                    return Ended::Silent;
-                }
-            }
-            () = &mut stopped => {
-                if stop.flag.load(Ordering::Acquire) {
-                    return Ended::Failed(CANCELLED.to_owned());
+                app.reviews.export_status(project, &value);
+                let Some(state) = value.string("state") else { continue };
+                if state == "running" {
+                    app.jobs.beat(&share_key(project));
+                } else if let Some(end) = export_outcome(state, value.string("path"), value.string("error")) {
+                    return end;
                 }
             }
         }
@@ -1920,7 +1892,7 @@ fn begin_ahead(
             video,
             full: full_key_of(&beside, output),
         },
-        app.reviews.stop_of(project),
+        app.reviews.stop_of(project).flag(),
     ))
 }
 
@@ -2141,7 +2113,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
     std::fs::create_dir_all(&work).map_err(|error| error.to_string())?;
     let copy = work.join(format!("{made_of}.mp4"));
     let poster = work.join(format!("{made_of}.jpg"));
-    let stop = app.reviews.stop_of(project);
+    let stop = app.reviews.stop_of(project).flag();
     // The review link keeps its video and poster keys. Everything referenced
     // through metadata can change atomically, including same-size downloads.
     let share_id = args.text("id");
@@ -2240,7 +2212,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
             });
             let sent = app
                 .cloud
-                .upload_file(&copy, &video_key, Some(report), Some(stop.flag.as_ref()))
+                .upload_file(&copy, &video_key, Some(report), Some(stop.as_ref()))
                 .await;
             app.waits.clear_upload(&share_key(project));
             sent.map_err(|error| stopped_or(&stop, error.to_string()))?;
@@ -2250,7 +2222,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         let poster_key = format!("{prefix}/poster.jpg");
         if !(resumed && !replace && already_up(app, &poster_key, &poster).await) {
             app.cloud
-                .upload_file(&poster, &poster_key, None, Some(stop.flag.as_ref()))
+                .upload_file(&poster, &poster_key, None, Some(stop.as_ref()))
                 .await
                 .map_err(|error| stopped_or(&stop, error.to_string()))?;
         }
@@ -2602,8 +2574,8 @@ fn published(
     }
 }
 
-fn stopped_or(stop: &Stop, message: String) -> String {
-    if stop.flag.load(Ordering::Acquire) {
+fn stopped_or(stop: &AtomicBool, message: String) -> String {
+    if stop.load(Ordering::Acquire) {
         CANCELLED.to_owned()
     } else {
         message
@@ -2704,7 +2676,7 @@ async fn good_copy(
     exported: &Path,
     copy: &Path,
     fps: f64,
-    stop: &Arc<Stop>,
+    stop: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     let _encoder = crate::encoder::review();
     let _pins = crate::file_pins::pin([exported, copy]);
@@ -2785,7 +2757,7 @@ async fn poster_of(
     seconds: f64,
     exported: &Path,
     poster: &Path,
-    stop: &Arc<Stop>,
+    stop: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     let at = format!("{:.2}", poster_second(edit, seconds));
     let (from, to) = (exported.to_string_lossy(), poster.to_string_lossy());
@@ -2804,7 +2776,7 @@ async fn language_up(
     code: &str,
     prefix: &str,
     work: &Path,
-    stop: &Arc<Stop>,
+    stop: &Arc<AtomicBool>,
 ) -> Result<(String, Value), String> {
     let args = args_of(app, project)?;
     let kept = |name: &str| args.get(name).and_then(|kept| kept.get(code)).cloned();
@@ -2858,7 +2830,7 @@ async fn language_up(
             }
         });
         app.cloud
-            .upload_file(file, key, Some(report), Some(stop.flag.as_ref()))
+            .upload_file(file, key, Some(report), Some(stop.as_ref()))
             .await
             .map_err(|error| stopped_or(stop, error.to_string()))?;
         app.reviews.halted(project)?;
@@ -2887,13 +2859,17 @@ fn ffmpeg() -> String {
 }
 
 /// Runs a share's tool to its end (its stdout), ended by the share's Cancel or past `most`.
-async fn run_tool(argv: Vec<String>, stop: &Arc<Stop>, most: Duration) -> Result<Vec<u8>, String> {
+async fn run_tool(
+    argv: Vec<String>,
+    stop: &Arc<AtomicBool>,
+    most: Duration,
+) -> Result<Vec<u8>, String> {
     run_tool_reporting(argv, stop, most, None).await
 }
 
 async fn run_tool_reporting(
     argv: Vec<String>,
-    stop: &Arc<Stop>,
+    stop: &Arc<AtomicBool>,
     most: Duration,
     progress: Option<copy::Progress>,
 ) -> Result<Vec<u8>, String> {
@@ -2939,7 +2915,7 @@ async fn run_tool_reporting(
         );
         let began = Instant::now();
         let status = loop {
-            if stop.flag.load(Ordering::Acquire) {
+            if stop.load(Ordering::Acquire) {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(CANCELLED.to_owned());
@@ -3088,7 +3064,7 @@ pub fn copy_problem(copy: &Lengths, exported: &Lengths, fps: f64) -> Option<Stri
 
 /// Why `path` doesn't decode, or `None`: its picture and sound decoded for 2 s at its start, its end and three points
 /// between (whole when it's short), FFmpeg stopping at the first error.
-async fn decode_problem(path: &Path, seconds: f64, stop: &Arc<Stop>) -> Option<String> {
+async fn decode_problem(path: &Path, seconds: f64, stop: &Arc<AtomicBool>) -> Option<String> {
     let points: Vec<Option<f64>> = if seconds <= WHOLE {
         vec![None]
     } else {
@@ -3138,7 +3114,7 @@ async fn review_copy_problem(
     path: &Path,
     exported: &Lengths,
     fps: f64,
-    stop: &Arc<Stop>,
+    stop: &Arc<AtomicBool>,
 ) -> Option<String> {
     let copy = lengths_of(path).await;
     if let Some(problem) = copy_problem(&copy, exported, fps) {
@@ -3278,7 +3254,7 @@ async fn describe(
     copy: &Path,
     prefix: &str,
     clips: &Value,
-    stop: &Arc<Stop>,
+    stop: &Arc<AtomicBool>,
 ) -> Result<Map<String, Value>, String> {
     let fps = project.fps();
     let ms = |frame: f64| (frame / fps * 1000.0).round() as i64;
@@ -3376,7 +3352,7 @@ async fn describe(
 }
 
 /// The waveform of a review copy's sound, as the page reads it: its loudest sample every 100 ms, 0–100.
-async fn peaks_of(copy: &Path, stop: &Arc<Stop>) -> Result<Vec<u8>, String> {
+async fn peaks_of(copy: &Path, stop: &Arc<AtomicBool>) -> Result<Vec<u8>, String> {
     let pcm = run_tool(
         vec![
             ffmpeg(),
@@ -4669,6 +4645,22 @@ pub async fn review_target(app: &App, input: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_finished_export_with_a_path_can_be_shared() {
+        assert!(export_outcome("running", Some("temp"), None).is_none());
+        assert!(export_outcome("done", None, None).is_none());
+        assert!(export_outcome("done", Some(""), None).is_none());
+        assert!(
+            matches!(export_outcome("done", Some("file"), None), Some(Ended::File(p)) if p == "file")
+        );
+        assert!(
+            matches!(export_outcome("cancelled", Some("file"), None), Some(Ended::Failed(e)) if e == EXPORT_CANCELLED)
+        );
+        assert!(
+            matches!(export_outcome("failed", None, Some("reason")), Some(Ended::Failed(e)) if e == format!("{EXPORT_FAILED}reason"))
+        );
+    }
 
     #[test]
     fn a_resumed_opening_never_reuses_the_whole_video_or_a_different_span() {

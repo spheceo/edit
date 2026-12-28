@@ -11,7 +11,7 @@
 //! always did, on the finished files: a copy that isn't there or doesn't check out is made then, and an early part
 //! whose bytes aren't the finished file's is sent again.
 
-use super::{copy, Arc, Path, PathBuf, Stop, TOOL_MOST};
+use super::{copy, Arc, Path, PathBuf, TOOL_MOST};
 use crate::cloud::growing::{Growing, Written};
 use crate::App;
 use futures_util::StreamExt;
@@ -84,7 +84,7 @@ impl Ahead {
         folder: PathBuf,
         copy: PathBuf,
         keys: Keys,
-        stop: Arc<Stop>,
+        stop: Arc<AtomicBool>,
     ) -> Self {
         let before = joining(&folder);
         let exported = Arc::new(parking_lot::Mutex::new(None));
@@ -135,13 +135,7 @@ impl Ahead {
         let name = project.to_owned();
         let copy = tokio::spawn(async move {
             // However it ends, the copy's upload stops waiting for more of it.
-            struct Over(Arc<AtomicBool>);
-            impl Drop for Over {
-                fn drop(&mut self) {
-                    self.0.store(true, Ordering::Release);
-                }
-            }
-            let _over = Over(copied);
+            let _over = crate::stop::CancelOnDrop::new(copied);
             let one = loop {
                 // Asked before the look: an export that's there at once (made ahead, or the last one's file again)
                 // ends without a render to follow.
@@ -162,7 +156,7 @@ impl Ahead {
                 Ok(()) => true,
                 Err(why) => {
                     let _ = std::fs::remove_file(&making.growing);
-                    if !making.stop.flag.load(Ordering::Acquire) {
+                    if !making.stop.load(Ordering::Acquire) {
                         crate::diag::warn!("review", "{name}: the review copy wasn't made beside its export ({why}); making it after");
                     }
                     false
@@ -237,7 +231,7 @@ struct Making {
     folder: PathBuf,
     copy: PathBuf,
     growing: PathBuf,
-    stop: Arc<Stop>,
+    stop: Arc<AtomicBool>,
     exported: Arc<parking_lot::Mutex<Option<PathBuf>>>,
     ended: Arc<AtomicBool>,
 }
@@ -245,7 +239,7 @@ struct Making {
 impl Making {
     /// Nothing more comes: the export ended without a file, or the share was cancelled.
     fn over(&self) -> bool {
-        self.stop.flag.load(Ordering::Acquire)
+        self.stop.load(Ordering::Acquire)
             || (self.ended.load(Ordering::Acquire) && self.exported.lock().is_none())
     }
 

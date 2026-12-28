@@ -11,7 +11,6 @@
 
 use crate::fields::{Fields as _, OptionalFields as _};
 use crate::http::{Reply, Target};
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use axum::extract::Request;
@@ -21,7 +20,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use serde_json::{json, Map, Value};
 
-use crate::clean::{self, Args, CancelOnDrop, RunAsk};
+use crate::clean::{self, Args, RunAsk};
 use crate::http::body::{bad_shape, json_bytes, kind_of};
 use crate::http::error::{bad, failed, not_found, ApiResult};
 use crate::jobs::{chunk_progress, key_of};
@@ -152,14 +151,13 @@ async fn remove(Target(app, id): Target, request: Request) -> Reply {
         blocking(move || project_exists(&app, &id)).await??;
     }
     let args = args_of(request).await?;
-    let flag = Arc::new(AtomicBool::new(false));
-    let mut held = CancelOnDrop(Some(Arc::clone(&flag)));
+    let (held, flag) = crate::stop::CancelOnDrop::pair();
     let asked = RunAsk {
         flag: Some(flag),
         ..RunAsk::default()
     };
     let items = blocking(move || clean::clean_project_media(&app, &id, &args, asked)).await?;
     // Answered: the run is over, so letting go of it cancels nothing.
-    held.0 = None;
+    held.disarm();
     Ok(answer(&json!({ "items": items.map_err(bad)? })))
 }

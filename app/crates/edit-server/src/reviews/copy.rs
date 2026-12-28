@@ -1,9 +1,8 @@
 // Cache video-only pieces by the exporter's frame hash. Join them with the
 // current export's audio so a sound-only fix never reuses an old soundtrack.
-use super::{ffmpeg, run_tool_reporting, Arc, Path, Stop, TOOL_MOST};
+use super::{ffmpeg, run_tool_reporting, Arc, AtomicBool, Path, TOOL_MOST};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 
 #[derive(Clone)]
 pub(super) struct Progress {
@@ -49,7 +48,7 @@ pub(super) async fn piece(
     frames: i64,
     piece: &Path,
     behind: bool,
-    stop: &Arc<Stop>,
+    stop: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     let mut args = command();
     if let Some(at) = at {
@@ -79,7 +78,7 @@ async fn encode(
     mut args: Vec<String>,
     output: &Path,
     hardware: bool,
-    stop: &Arc<Stop>,
+    stop: &Arc<AtomicBool>,
     progress: Option<&Progress>,
 ) -> Result<(), String> {
     let partial = output.with_extension("partial.mp4");
@@ -96,7 +95,7 @@ pub(super) async fn finish(
     mut args: Vec<String>,
     partial: &Path,
     output: &Path,
-    stop: &Arc<Stop>,
+    stop: &Arc<AtomicBool>,
     progress: Option<&Progress>,
 ) -> Result<(), String> {
     if progress.is_some() {
@@ -125,7 +124,7 @@ pub(super) fn command() -> Vec<String> {
 pub(super) async fn whole(
     source: &Path,
     dest: &Path,
-    stop: &Arc<Stop>,
+    stop: &Arc<AtomicBool>,
     hardware: bool,
     progress: Option<&Progress>,
 ) -> Result<(), String> {
@@ -155,9 +154,7 @@ pub(super) async fn whole(
     {
         return Ok(());
     }
-    if stop.flag.load(Ordering::Acquire) {
-        return Err("the share was cancelled".into());
-    }
+    super::check_stop(stop)?;
     encode(args, dest, false, stop, progress).await
 }
 
@@ -206,12 +203,10 @@ fn odd_pieces(setups: &[Setup]) -> Vec<usize> {
         .collect()
 }
 
-pub(super) fn check_pieces(paths: &[PathBuf], stop: &Stop) -> Result<(), String> {
+pub(super) fn check_pieces(paths: &[PathBuf], stop: &AtomicBool) -> Result<(), String> {
     let mut setups = Vec::with_capacity(paths.len());
     for piece in paths {
-        if stop.flag.load(Ordering::Acquire) {
-            return Err("the share was cancelled".into());
-        }
+        super::check_stop(stop)?;
         setups.push(setup_of(piece)?);
     }
     let odd = odd_pieces(&setups);
@@ -234,7 +229,7 @@ pub(super) async fn pieces(
     folder: &Path,
     source: &Path,
     dest: &Path,
-    stop: &Arc<Stop>,
+    stop: &Arc<AtomicBool>,
     progress: Option<&Progress>,
 ) -> Result<bool, String> {
     let Some(last) = crate::export_bar::last_chunks(folder) else {
@@ -254,9 +249,7 @@ pub(super) async fn pieces(
     let mut at = 0i64;
     let mut keep = std::collections::HashSet::new();
     for (key, start, frames) in last.chunks {
-        if stop.flag.load(Ordering::Acquire) {
-            return Err("the share was cancelled".into());
-        }
+        super::check_stop(stop)?;
         if key.is_empty()
             || !key
                 .bytes()

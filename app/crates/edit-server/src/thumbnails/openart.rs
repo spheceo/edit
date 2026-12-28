@@ -1069,9 +1069,7 @@ pub fn out_of_credits(error: &str) -> bool {
 /// instead of paying again; a new one goes on the account `pick` keeps, and once more on another that can afford it
 /// when OpenArt refuses it for credit.
 pub async fn make(app: &App, request: &Request, stop: &Stop) -> Result<Made, String> {
-    if stop.stopped() {
-        return Err("Stopped.".into());
-    }
+    stop.check()?;
     let _active = Generating::take(&app.thumbnails.openart, request)?;
     let pending = pending_list(app)?;
     for one in ACCOUNTS {
@@ -1172,9 +1170,7 @@ async fn make_on(
             &references,
             &request.options,
         )?;
-        if stop.stopped() {
-            return Err("Stopped.".into());
-        }
+        stop.check()?;
         // A disconnect, cancellation or process death after submission is
         // ambiguous. Persist intent first, then replace it with the remote ID.
         keep_pending(

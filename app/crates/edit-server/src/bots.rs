@@ -747,14 +747,6 @@ pub const AUDIO_SECONDS: f64 = 600.0;
 /// A clip not made by now is given up on.
 const CLIP_WAIT: Duration = Duration::from_secs(240);
 
-/// Stops the render when nobody waits for it any more.
-struct Stop(Arc<AtomicBool>);
-impl Drop for Stop {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
 async fn clip(Target(app, id): Target, request: axum::extract::Request) -> Reply {
     let body = Body::read(request).await?;
     let number = |name: &str| -> ApiResult<f64> {
@@ -812,8 +804,7 @@ async fn clip(Target(app, id): Target, request: axum::extract::Request) -> Reply
         ..Default::default()
     };
     let name = if sound { "clip.mp3" } else { "clip.mp4" };
-    let stop = Stop(Arc::default());
-    let cancel = Arc::clone(&stop.0);
+    let (_guard, cancel) = crate::stop::CancelOnDrop::pair();
     let worker = Arc::clone(&app);
     let project = Arc::clone(&live.project);
     let made = tokio::time::timeout(

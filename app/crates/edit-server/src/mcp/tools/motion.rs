@@ -10,11 +10,8 @@
 
 use edit_engine::export::{ExportOptions, Format, Quality};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::LazyLock;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
 use std::time::Duration;
 
 use serde_json::json;
@@ -37,13 +34,6 @@ impl Drop for Reading {
     }
 }
 
-struct Stop(Arc<AtomicBool>);
-impl Drop for Stop {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
 fn options(from: i64, to: i64) -> ExportOptions {
     ExportOptions {
         format: Format::H264,
@@ -61,8 +51,7 @@ async fn render(call: &ToolCall, sample: &Sample) -> Result<tempfile::TempDir, S
     let project = sample.project.clone();
     let options = options(sample.from, sample.to);
     let dir = sample.dir.clone();
-    let stop = Stop(Arc::new(AtomicBool::new(false)));
-    let cancel = stop.0.clone();
+    let (_guard, cancel) = crate::stop::CancelOnDrop::pair();
     let work = super::common::blocking(move || {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let scratch = tempfile::tempdir_in(dir).map_err(|e| e.to_string())?;

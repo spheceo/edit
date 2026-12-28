@@ -506,9 +506,7 @@ impl<S: Workspace> Context<'_, S> {
     /// A late step must never replace a completed turn, or a newer turn on
     /// this same machine. Recheck against the copy returned by the cloud.
     pub async fn step(&self, text: &str) -> Result<S, String> {
-        if self.running.stop.stopped() {
-            return Err("Stopped.".into());
-        }
+        self.running.stop.check()?;
         *self.running.step.lock() = text.to_owned();
         let holder = self.app.machine.clone();
         let started = self.running.started_at;

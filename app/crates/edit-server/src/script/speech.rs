@@ -87,13 +87,6 @@ pub(super) fn apple_stage(said: &str) -> Option<String> {
     }
 }
 
-struct Cancel(Arc<AtomicBool>);
-impl Drop for Cancel {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
 /// Hears `file` with Apple's recogniser and writes its transcript to `target`; the helper's reason when it can't.
 pub async fn hear(
     file: &Path,
@@ -105,8 +98,7 @@ pub async fn hear(
     // The blocking worker retains the turn until the helper really exits.
     // Dropping this future stops that worker even after spawn_blocking starts.
     let turn = TURN.lock().await;
-    let cancel = Cancel(Arc::new(AtomicBool::new(false)));
-    let stop = Arc::clone(&cancel.0);
+    let (_guard, stop) = crate::stop::CancelOnDrop::pair();
     let (file, target) = (file.to_path_buf(), target.to_path_buf());
     crate::blocking(move || {
         let _turn = turn;

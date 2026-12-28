@@ -1053,6 +1053,50 @@ pub fn interactive_thread() {
     }
 }
 
+/// A full pipe must not block the child while the owner waits for it. Collect
+/// on a dedicated thread. As before, keep any output read before an I/O error.
+/// The caller joins only after exit. Dropping a reader never waits for a child.
+fn drain<R: Read + Send + 'static, T: Default + Send + 'static>(
+    pipe: Option<R>,
+    read: fn(&mut R, &mut T) -> std::io::Result<usize>,
+) -> Option<std::thread::JoinHandle<T>> {
+    pipe.map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut output = T::default();
+            let _ = read(&mut pipe, &mut output);
+            output
+        })
+    })
+}
+
+pub fn drain_text(
+    pipe: Option<impl Read + Send + 'static>,
+) -> Option<std::thread::JoinHandle<String>> {
+    drain(pipe, Read::read_to_string)
+}
+
+pub fn drain_bytes(
+    pipe: Option<impl Read + Send + 'static>,
+) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+    drain(pipe, Read::read_to_end)
+}
+
+pub fn drained<T: Default>(reader: Option<std::thread::JoinHandle<T>>) -> T {
+    reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default()
+}
+
+/// A tool's final non-empty diagnostic, without the surrounding whitespace.
+pub fn last_line<'a>(stderr: &'a str, fallback: &'a str) -> &'a str {
+    stderr
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or(fallback)
+        .trim()
+}
+
 /// What FFmpeg said that names why it failed, from its stderr: its first
 /// lines that aren't the knock-on ones every failure ends with ("Nothing was
 /// written into output file", "Task finished with error code"…), each without
@@ -1125,6 +1169,26 @@ pub fn ffmpeg_said(stderr: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn readers_preserve_binary_and_partial_output_without_waiting_on_missing_pipes() {
+        struct Failed;
+        impl std::io::Read for Failed {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("stopped"))
+            }
+        }
+        let bytes = (0..=255u8).cycle().take(256 * 1024).collect::<Vec<_>>();
+        let binary = drain_bytes(Some(std::io::Cursor::new(bytes.clone()).chain(Failed)));
+        let text = drain_text(Some("before the error".as_bytes().chain(Failed)));
+        assert_eq!(drained(binary), bytes);
+        assert_eq!(drained(text), "before the error");
+        assert_eq!(drained(drain_text(Some(&b"bad\xff"[..]))), "");
+        assert!(drain_text(None::<std::io::Empty>).is_none());
+        assert_eq!(last_line("one\n two \r\n   \n", "fallback"), "two");
+        assert_eq!(last_line("\n   \n", " fallback "), "fallback");
+    }
+
     #[test]
     fn another_writers_file_and_the_last_save_survive_a_failed_write() {
         let home = std::env::temp_dir().join(format!(

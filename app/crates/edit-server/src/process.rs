@@ -17,7 +17,6 @@
 //! - A child killed outright (SIGKILL: the OOM killer's, oomd's) fails with
 //!   words that say it's tried again by itself (`killed_words`).
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -203,13 +202,7 @@ pub fn killed_words(what: &str) -> String {
 
 /// The last non-empty line a tool wrote: what it says went wrong.
 pub fn last_line(stderr: &str, fallback: &str) -> String {
-    stderr
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or(fallback)
-        .trim()
-        .to_owned()
+    edit_engine::util::last_line(stderr, fallback).to_owned()
 }
 
 /// A child ended when dropped before it exits, with its descendants if it has a private group.
@@ -324,17 +317,6 @@ impl Output {
     }
 }
 
-/// Collects what a pipe says on a thread of its own, so a full pipe never holds the child.
-fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut out = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut out);
-        }
-        out
-    })
-}
-
 /// Arguments for Edit's engine-selected FFmpeg, including the executable.
 pub(crate) fn ffmpeg_argv(rest: &[&str]) -> Vec<String> {
     let mut argv = Vec::with_capacity(1 + rest.len());
@@ -369,8 +351,8 @@ pub fn run(argv: &[String], time: Duration) -> std::io::Result<Output> {
     let mut command = Group::command(argv)?;
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut group = Group::spawn(command)?;
-    let stdout = drain(group.child().stdout.take());
-    let stderr = drain(group.child().stderr.take());
+    let stdout = edit_engine::util::drain_bytes(group.child().stdout.take());
+    let stderr = edit_engine::util::drain_bytes(group.child().stderr.take());
     let status = group.wait_until(Instant::now() + time)?;
     let Some(status) = status else {
         group.kill();
@@ -385,8 +367,8 @@ pub fn run(argv: &[String], time: Duration) -> std::io::Result<Output> {
     };
     Ok(Output {
         status,
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
+        stdout: edit_engine::util::drained(stdout),
+        stderr: edit_engine::util::drained(stderr),
     })
 }
 

@@ -1749,19 +1749,11 @@ fn decode_ffmpeg(
         .map_err(|error| format!("ffmpeg: {error}"))?;
     let mut stdout = child.stdout.take().ok_or("ffmpeg stdout")?;
     // Drained beside the frames so a talkative decoder can't stall the pipe.
-    let stderr = child.stderr.take().map(|mut stderr| {
-        std::thread::spawn(move || {
-            let mut text = String::new();
-            let _ = stderr.read_to_string(&mut text);
-            text
-        })
-    });
+    let stderr = crate::util::drain_text(child.stderr.take());
     let mut pixels = Vec::new();
     let read = stdout.read_to_end(&mut pixels);
     let status = child.wait().map_err(|error| format!("ffmpeg: {error}"))?;
-    let errors = stderr
-        .and_then(|reader| reader.join().ok())
-        .unwrap_or_default();
+    let errors = crate::util::drained(stderr);
     read.map_err(|error| error.to_string())?;
     // A decode that stopped short is a failure, not the footage's end: the
     // track would end there without saying so.

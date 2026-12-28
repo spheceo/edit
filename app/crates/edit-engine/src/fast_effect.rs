@@ -440,12 +440,8 @@ pub fn render_to(
         .spawn()
         .map_err(|error| format!("ffmpeg: {error}"))?;
     let mut stdin = child.stdin.take().ok_or("ffmpeg: no input")?;
-    let mut stderr = child.stderr.take().ok_or("ffmpeg: no log")?;
-    let said = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = std::io::Read::read_to_string(&mut stderr, &mut text);
-        text
-    });
+    let stderr = child.stderr.take().ok_or("ffmpeg: no log")?;
+    let said = crate::util::drain_text(Some(stderr));
     // Frames go to FFmpeg from a thread of their own, a few queued, so
     // drawing never waits on a write; their buffers come back to be reused.
     let (send, frames) = mpsc::sync_channel::<Vec<u8>>(IN_FLIGHT);
@@ -473,19 +469,13 @@ pub fn render_to(
         .join()
         .map_err(|_| "the frame writer crashed".to_owned())?;
     let status = child.wait().map_err(|error| format!("ffmpeg: {error}"))?;
-    let said = said.join().unwrap_or_default();
+    let said = crate::util::drained(said);
     let failed = |why: String| {
         let _ = std::fs::remove_file(out);
         Err(why)
     };
     if !status.success() {
-        let last = said
-            .lines()
-            .rev()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or("it stopped")
-            .trim()
-            .to_owned();
+        let last = crate::util::last_line(&said, "it stopped");
         return failed(format!("ffmpeg: {last}"));
     }
     if let Err(error) = drawn {

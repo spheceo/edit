@@ -470,21 +470,13 @@ fn analyse(path: &Path) -> Result<Blocks, String> {
     let stdout = child.stdout.take().ok_or("ffmpeg stdout")?;
     // Drained beside the decode: a file FFmpeg complains about at length
     // would otherwise fill the pipe (64 KB) and stall both ends for good.
-    let stderr = child.stderr.take().map(|mut stderr| {
-        std::thread::spawn(move || {
-            let mut text = Vec::new();
-            let _ = stderr.read_to_end(&mut text);
-            text
-        })
-    });
+    let stderr = crate::util::drain_bytes(child.stderr.take());
     let read = analyse_wav(BufReader::with_capacity(1 << 20, stdout));
     if read.is_err() {
         let _ = child.kill();
     }
     let status = child.wait().map_err(|error| format!("ffmpeg: {error}"))?;
-    let errors = stderr
-        .and_then(|reader| reader.join().ok())
-        .unwrap_or_default();
+    let errors = crate::util::drained(stderr);
     let blocks = read?;
     if !status.success() && blocks.energy.is_empty() {
         let errors = String::from_utf8_lossy(&errors);

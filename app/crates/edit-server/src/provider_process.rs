@@ -218,19 +218,12 @@ pub(crate) fn check(
     let Ok(mut group) = crate::process::Group::spawn(command) else {
         return (None, String::new());
     };
-    let stdout = group.child().stdout.take();
-    let reader = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        if let Some(mut pipe) = stdout {
-            let _ = std::io::Read::read_to_end(&mut pipe, &mut out);
-        }
-        out
-    });
+    let reader = edit_engine::util::drain_bytes(group.child().stdout.take());
     let status = group.wait_until(Instant::now() + time).ok().flatten();
     if status.is_none() {
         group.kill();
     }
-    let out = String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned();
+    let out = String::from_utf8_lossy(&edit_engine::util::drained(reader)).into_owned();
     (status.and_then(|status| status.code()), out)
 }
 

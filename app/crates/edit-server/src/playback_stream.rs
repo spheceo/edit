@@ -367,22 +367,8 @@ fn ffmpeg_bytes(
                 let _ = stdin.write_all(&bytes);
             })
         });
-    let stdout = group.child().stdout.take();
-    let stderr = group.child().stderr.take();
-    let out = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(mut pipe) = stdout {
-            let _ = pipe.read_to_end(&mut bytes);
-        }
-        bytes
-    });
-    let said = std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(mut pipe) = stderr {
-            let _ = pipe.read_to_string(&mut text);
-        }
-        text
-    });
+    let out = edit_engine::util::drain_bytes(group.child().stdout.take());
+    let said = edit_engine::util::drain_text(group.child().stderr.take());
     let status = group.wait_until(Instant::now() + CHUNK_TIME).or_message()?;
     let Some(status) = status else {
         group.kill();
@@ -392,9 +378,9 @@ fn ffmpeg_bytes(
         let _ = writer.join();
     }
     Ok((
-        out.join().unwrap_or_default(),
+        edit_engine::util::drained(out),
         status.success(),
-        said.join().unwrap_or_default(),
+        edit_engine::util::drained(said),
     ))
 }
 

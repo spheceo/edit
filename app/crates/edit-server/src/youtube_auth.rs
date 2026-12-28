@@ -19,7 +19,6 @@
 //!
 //! All of it blocks (files, SQLite, a subprocess): callers run it on a blocking thread.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
@@ -665,14 +664,7 @@ fn run(binary: &Path, args: &[String], bun: bool) -> std::io::Result<String> {
         command.env("BUN_BE_BUN", "1");
     }
     let mut child = command.spawn()?;
-    let stderr = child.stderr.take();
-    let reader = std::thread::spawn(move || {
-        let mut said = String::new();
-        if let Some(mut stderr) = stderr {
-            let _ = stderr.read_to_string(&mut said);
-        }
-        said
-    });
+    let reader = edit_engine::util::drain_text(child.stderr.take());
     let deadline = Instant::now() + CHECK_TIMEOUT;
     loop {
         if child.try_wait()?.is_some() {
@@ -685,7 +677,7 @@ fn run(binary: &Path, args: &[String], bun: bool) -> std::io::Result<String> {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    Ok(reader.join().unwrap_or_default())
+    Ok(edit_engine::util::drained(reader))
 }
 
 /// Turns the sign-in on, or checks it again: finds the profile signed in to YouTube and has yt-dlp read it now

@@ -8,7 +8,7 @@
 //! or runs past twice the audio's length (at least ten minutes), is stopped and Scribe hears the file instead.
 
 use crate::fields::Fields as _;
-use std::io::{BufRead, Read};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -156,13 +156,7 @@ fn run(
             }
         })
     };
-    let output = std::thread::spawn(move || {
-        let mut out = String::new();
-        if let Some(mut stdout) = stdout {
-            let _ = stdout.read_to_string(&mut out);
-        }
-        out
-    });
+    let output = edit_engine::util::drain_text(stdout);
     let cap = if length_ms > 0.0 {
         LEAST.max(Duration::from_millis((length_ms * 2.0) as u64))
     } else {
@@ -202,7 +196,7 @@ fn run(
             Err(error) => return Err(error.to_string()),
         }
     };
-    let out = output.join().unwrap_or_default();
+    let out = edit_engine::util::drained(output);
     let _ = reader.join();
     if !status.success() {
         let said = lines.lock().clone();

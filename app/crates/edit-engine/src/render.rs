@@ -4594,14 +4594,7 @@ fn render_picture(
             .map_err(|error| format!("ffmpeg: {error}"))?,
     );
     let stdin = encoder.child.stdin.take().ok_or("ffmpeg stdin")?;
-    let stderr = encoder.child.stderr.take();
-    let stderr_thread = std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(mut stderr) = stderr {
-            let _ = stderr.read_to_string(&mut text);
-        }
-        text
-    });
+    let stderr_thread = crate::util::drain_text(encoder.child.stderr.take());
     let sink = Sink::Pipe {
         stdin: BufWriter::with_capacity(1 << 20, stdin),
         width,
@@ -4621,7 +4614,7 @@ fn render_picture(
         encoder.stop();
     }
     let status = encoder.wait().map_err(|error| error.to_string())?;
-    let stderr = stderr_thread.join().unwrap_or_default();
+    let stderr = crate::util::drained(stderr_thread);
     let said = crate::util::ffmpeg_said(&stderr);
     // A refused encoder shows here only as the frames' "stopped early": FFmpeg's reason with it (not after a
     // failure of the render's own, where FFmpeg was ended for it).

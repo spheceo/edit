@@ -37,7 +37,6 @@ mod copy;
 pub mod timeline;
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -2864,17 +2863,8 @@ async fn run_tool_reporting(
             .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|error| format!("{program}: {error}"))?;
-        let drain = |pipe: Option<Box<dyn Read + Send>>| {
-            std::thread::spawn(move || {
-                let mut out = Vec::new();
-                if let Some(mut pipe) = pipe {
-                    let _ = pipe.read_to_end(&mut out);
-                }
-                out
-            })
-        };
         let stdout = match (progress, child.stdout.take()) {
-            (Some(progress), Some(pipe)) => std::thread::spawn(move || {
+            (Some(progress), Some(pipe)) => Some(std::thread::spawn(move || {
                 use std::io::{BufRead, BufReader};
                 for line in BufReader::new(pipe).lines().map_while(Result::ok) {
                     if let Some(us) = line
@@ -2885,15 +2875,10 @@ async fn run_tool_reporting(
                     }
                 }
                 Vec::new()
-            }),
-            (_, pipe) => drain(pipe.map(|pipe| Box::new(pipe) as Box<dyn Read + Send>)),
+            })),
+            (_, pipe) => edit_engine::util::drain_bytes(pipe),
         };
-        let stderr = drain(
-            child
-                .stderr
-                .take()
-                .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
-        );
+        let stderr = edit_engine::util::drain_bytes(child.stderr.take());
         let began = Instant::now();
         let status = loop {
             if stop.load(Ordering::Acquire) {
@@ -2915,8 +2900,8 @@ async fn run_tool_reporting(
                 Err(error) => return Err(error.to_string()),
             }
         };
-        let out = stdout.join().unwrap_or_default();
-        let said = String::from_utf8_lossy(&stderr.join().unwrap_or_default()).into_owned();
+        let out = edit_engine::util::drained(stdout);
+        let said = String::from_utf8_lossy(&edit_engine::util::drained(stderr)).into_owned();
         if status.success() {
             Ok(out)
         } else {

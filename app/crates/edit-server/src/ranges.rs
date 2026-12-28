@@ -425,14 +425,7 @@ fn ffmpeg(args: &[&str], time: Duration, stop: &AtomicBool) -> Result<(), String
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
     let mut group = crate::process::Group::spawn(command).or_message()?;
-    let stderr = group.child().stderr.take();
-    let said = std::thread::spawn(move || {
-        let mut out = String::new();
-        if let Some(mut pipe) = stderr {
-            let _ = std::io::Read::read_to_string(&mut pipe, &mut out);
-        }
-        out
-    });
+    let said = edit_engine::util::drain_text(group.child().stderr.take());
     let deadline = std::time::Instant::now() + time;
     loop {
         if stop.load(Ordering::Acquire) {
@@ -447,7 +440,7 @@ fn ffmpeg(args: &[&str], time: Duration, stop: &AtomicBool) -> Result<(), String
         match group.wait_until(wait.min(deadline)) {
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(_)) => {
-                let said = said.join().unwrap_or_default();
+                let said = edit_engine::util::drained(said);
                 return Err(crate::process::last_line(&said, "FFmpeg failed"));
             }
             Ok(None) => {}

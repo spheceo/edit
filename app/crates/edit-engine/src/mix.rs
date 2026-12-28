@@ -289,13 +289,7 @@ impl FfmpegSource {
             .spawn()
             .map_err(|error| format!("ffmpeg: {error}"))?;
         let stdout = child.stdout.take().ok_or("ffmpeg stdout")?;
-        let stderr = child.stderr.take().map(|mut pipe| {
-            std::thread::spawn(move || {
-                let mut text = String::new();
-                let _ = pipe.read_to_string(&mut text);
-                text
-            })
-        });
+        let stderr = crate::util::drain_text(child.stderr.take());
         Ok(Self {
             child: crate::util::Watched::new(child),
             stdout: BufReader::with_capacity(1 << 16, stdout),
@@ -322,11 +316,7 @@ impl FfmpegSource {
         if status.success() {
             return Ok(());
         }
-        let stderr = self
-            .stderr
-            .take()
-            .and_then(|thread| thread.join().ok())
-            .unwrap_or_default();
+        let stderr = crate::util::drained(self.stderr.take());
         if crate::util::is_url(&self.path) {
             if status.code().is_some() {
                 crate::util::cloud_read_failed(&self.path);
@@ -336,11 +326,8 @@ impl FfmpegSource {
                 "could not decode the sound of cloud footage ({status})"
             ));
         }
-        let why = stderr
-            .lines()
-            .rev()
-            .find(|line| !line.trim().is_empty())
-            .map_or_else(|| status.to_string(), |line| line.trim().to_owned());
+        let status = status.to_string();
+        let why = crate::util::last_line(&stderr, &status);
         Err(format!(
             "could not decode the sound of {}: {why}",
             self.path.display()
@@ -985,19 +972,12 @@ impl FfmpegSink {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|error| format!("ffmpeg: {error}"))?;
-        let stderr = child.stderr.take();
-        let stderr = std::thread::spawn(move || {
-            let mut text = String::new();
-            if let Some(mut stderr) = stderr {
-                let _ = stderr.read_to_string(&mut text);
-            }
-            text
-        });
+        let stderr = crate::util::drain_text(child.stderr.take());
         let stdin = child.stdin.take().ok_or("the sound encoder has no input")?;
         Ok(Self {
             child: crate::util::Watched::new(child),
             stdin: Some(BufWriter::with_capacity(1 << 20, stdin)),
-            stderr: Some(stderr),
+            stderr,
             bytes: Vec::new(),
         })
     }
@@ -1023,19 +1003,9 @@ impl Sink for FfmpegSink {
                 .map_err(|_| "the sound encoder stopped early".to_owned())?;
         }
         let status = self.child.wait().map_err(|error| error.to_string())?;
-        let stderr = self
-            .stderr
-            .take()
-            .and_then(|thread| thread.join().ok())
-            .unwrap_or_default();
+        let stderr = crate::util::drained(self.stderr.take());
         if !status.success() {
-            return Err(stderr
-                .lines()
-                .rev()
-                .find(|line| !line.trim().is_empty())
-                .unwrap_or("sound encode failed")
-                .trim()
-                .to_owned());
+            return Err(crate::util::last_line(&stderr, "sound encode failed").to_owned());
         }
         Ok(())
     }
@@ -1321,12 +1291,7 @@ fn encode_block(
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
             "encoding the sound: {}",
-            stderr
-                .lines()
-                .rev()
-                .find(|line| !line.trim().is_empty())
-                .unwrap_or("ffmpeg failed")
-                .trim()
+            crate::util::last_line(&stderr, "ffmpeg failed")
         ));
     }
     let all = adts_frames(&output.stdout)?;
@@ -1889,12 +1854,7 @@ fn render_kept_in(
         let stderr = String::from_utf8_lossy(&made.stderr);
         return Err(format!(
             "putting the sound together: {}",
-            stderr
-                .lines()
-                .rev()
-                .find(|line| !line.trim().is_empty())
-                .unwrap_or("ffmpeg failed")
-                .trim()
+            crate::util::last_line(&stderr, "ffmpeg failed")
         ));
     }
     progress(1.0);

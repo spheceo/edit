@@ -11,7 +11,7 @@
 
 use crate::export::EncoderProfile;
 
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::process::{ChildStdin, Stdio};
 
@@ -192,13 +192,7 @@ impl Writer {
             .spawn()
             .map_err(|error| format!("ffmpeg: {error}"))?;
         let stdin = child.stdin.take().ok_or("ffmpeg stdin")?;
-        let stderr = child.stderr.take().map(|mut stderr| {
-            std::thread::spawn(move || {
-                let mut text = String::new();
-                let _ = stderr.read_to_string(&mut text);
-                text
-            })
-        });
+        let stderr = crate::util::drain_text(child.stderr.take());
         Ok(Self {
             child: crate::util::Watched::new(child),
             _card: card,
@@ -279,11 +273,7 @@ impl Writer {
     fn failed(&mut self, what: &str) -> String {
         self.stdin = None;
         let _ = self.child.wait();
-        let said = self
-            .stderr
-            .take()
-            .and_then(|thread| thread.join().ok())
-            .and_then(|text| crate::util::ffmpeg_said(&text));
+        let said = crate::util::ffmpeg_said(&crate::util::drained(self.stderr.take()));
         match said {
             Some(line) => format!("{what}: {line}"),
             None => what.to_owned(),

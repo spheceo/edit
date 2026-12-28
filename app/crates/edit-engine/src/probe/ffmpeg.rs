@@ -18,7 +18,7 @@
 //! - **Keyframes:** decoding only keyframes (`-skip_frame nokey`) through
 //!   `showinfo`, as ffprobe's `-skip_frame nokey -show_frames` did.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::mpsc;
@@ -85,13 +85,7 @@ fn run(
         }
         false
     });
-    let reader = output.map(|mut output| {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = output.read_to_end(&mut bytes);
-            bytes
-        })
-    });
+    let reader = crate::util::drain_bytes(output);
     let mut lines = Vec::new();
     let mut stopped = false;
     let mut log = BufReader::new(stderr);
@@ -128,9 +122,7 @@ fn run(
     }
     let _ = done.send(());
     let timed_out = watch.join().unwrap_or(false);
-    let stdout = reader
-        .and_then(|reader| reader.join().ok())
-        .unwrap_or_default();
+    let stdout = crate::util::drained(reader);
     crate::util::check_cancel()?;
     if timed_out {
         return Err(format!("reading it took over {} s", limit.as_secs()));

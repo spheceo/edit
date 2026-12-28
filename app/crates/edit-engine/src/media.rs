@@ -414,15 +414,6 @@ fn run_watched(
         .spawn()
         .map_err(|error| format!("ffmpeg is not available ({error}); install FFmpeg"))?;
     // Both pipes read as they fill, so a full one never blocks the child.
-    let drain = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut bytes);
-            }
-            bytes
-        })
-    };
     let Some(stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
@@ -430,7 +421,7 @@ fn run_watched(
     };
     let out = if let Some(watch) = watch.as_ref() {
         let frame = watch.frame.clone();
-        std::thread::spawn(move || {
+        Some(std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if let Some(n) = line
                     .strip_prefix("frame=")
@@ -440,16 +431,11 @@ fn run_watched(
                 }
             }
             Vec::new()
-        })
+        }))
     } else {
-        drain(Some(Box::new(stdout)))
+        crate::util::drain_bytes(Some(stdout))
     };
-    let err = drain(
-        child
-            .stderr
-            .take()
-            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
-    );
+    let err = crate::util::drain_bytes(child.stderr.take());
     struct Paused(i32, bool);
     impl Paused {
         fn set(&mut self, stop: bool) {
@@ -499,19 +485,14 @@ fn run_watched(
         std::thread::sleep(Duration::from_millis(200));
     };
     drop(paused);
-    let stdout = out.join().unwrap_or_default();
-    let stderr = err.join().unwrap_or_default();
+    let stdout = crate::util::drained(out);
+    let stderr = crate::util::drained(err);
     if watch.is_some_and(|w| w.stalled) {
         return Err("VideoToolbox stopped advancing frames".into());
     }
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr);
-        let last = stderr
-            .lines()
-            .rev()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or("ffmpeg failed");
-        return Err(last.trim().to_owned());
+        return Err(crate::util::last_line(&stderr, "ffmpeg failed").to_owned());
     }
     Ok(stdout)
 }
@@ -523,12 +504,7 @@ pub fn run(command: &mut Command) -> Result<Vec<u8>, String> {
         .map_err(|error| format!("ffmpeg is not available ({error}); install FFmpeg"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let last = stderr
-            .lines()
-            .rev()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or("ffmpeg failed");
-        return Err(last.trim().to_owned());
+        return Err(crate::util::last_line(&stderr, "ffmpeg failed").to_owned());
     }
     Ok(output.stdout)
 }
@@ -827,14 +803,7 @@ pub fn make_proxy(
     let mut child = command
         .spawn()
         .map_err(|error| format!("ffmpeg is not available ({error}); install FFmpeg"))?;
-    let stderr = child.stderr.take();
-    let stderr_thread = std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(mut stderr) = stderr {
-            let _ = stderr.read_to_string(&mut text);
-        }
-        text
-    });
+    let stderr_thread = crate::util::drain_text(child.stderr.take());
     let mut last_emit = Instant::now() - Duration::from_secs(1);
     if let Some(stdout) = child.stdout.take() {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -849,16 +818,12 @@ pub fn make_proxy(
         }
     }
     let status = child.wait().map_err(|error| error.to_string())?;
-    let stderr = stderr_thread.join().unwrap_or_default();
+    let stderr = crate::util::drained(stderr_thread);
     if !status.success() {
         let _ = std::fs::remove_file(&video_tmp);
         let _ = std::fs::remove_file(&audio_tmp);
-        let last = stderr
-            .lines()
-            .rev()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or("proxy encode failed");
-        return Err(format!("proxy: {}", last.trim()));
+        let last = crate::util::last_line(&stderr, "proxy encode failed");
+        return Err(format!("proxy: {last}"));
     }
     for (tmp, out, wanted) in [
         (&video_tmp, &paths.proxy, video),

@@ -381,7 +381,7 @@ impl<T> Output<T> {
 
 pub(crate) struct Process {
     pub stdin: Arc<Input>,
-    child: Mutex<Option<Child>>,
+    child: tokio::sync::Mutex<Option<Child>>,
     pub pid: Option<u32>,
     stderr: Arc<Mutex<String>>,
     closed: AtomicBool,
@@ -432,7 +432,7 @@ impl Process {
                 stdin,
                 stderr,
                 pid: child.id(),
-                child: Mutex::new(Some(child)),
+                child: tokio::sync::Mutex::new(Some(child)),
                 closed: AtomicBool::new(false),
             },
             Messages {
@@ -445,15 +445,14 @@ impl Process {
     /// How the process exited once its output ended, when that wasn't normally; one still there after `EXIT_GRACE`
     /// is left for `finish` to end.
     pub async fn exit_failure(&self) -> Option<String> {
-        let mut child = self.child.lock().take()?;
-        match tokio::time::timeout(EXIT_GRACE, child.wait()).await {
-            Ok(Ok(status)) => (!status.success()).then(|| status.to_string()),
-            Ok(Err(_)) => None,
-            Err(_) => {
-                *self.child.lock() = Some(child);
-                None
-            }
-        }
+        // A cancelled read (e.g. another chat message was selected first)
+        // must not drop a kill-on-drop child or lose its exit status.
+        let status = tokio::time::timeout(EXIT_GRACE, async {
+            self.child.lock().await.as_mut()?.wait().await.ok()
+        })
+        .await
+        .ok()??;
+        (!status.success()).then(|| status.to_string())
     }
 
     /// Used after the provider's interrupt request or when it has no such request.
@@ -466,12 +465,17 @@ impl Process {
     }
 
     async fn wait(&self, time: Duration) {
-        let child = self.child.lock().take();
-        if let Some(mut child) = child {
-            if tokio::time::timeout(time, child.wait()).await.is_err() {
-                self.kill_group();
-                let _ = child.start_kill();
+        let wait = async {
+            let mut slot = self.child.lock().await;
+            if let Some(child) = slot.as_mut() {
                 let _ = child.wait().await;
+            }
+            slot.take();
+        };
+        if tokio::time::timeout(time, wait).await.is_err() {
+            self.kill_group();
+            if let Some(mut child) = self.child.lock().await.take() {
+                let _ = child.kill().await;
             }
         }
     }
@@ -487,7 +491,7 @@ impl Process {
             return;
         }
         self.kill_group();
-        if let Some(mut child) = self.child.lock().take() {
+        if let Some(mut child) = self.child.try_lock().ok().and_then(|mut slot| slot.take()) {
             let _ = child.start_kill();
             tokio::spawn(async move {
                 let _ = child.wait().await;
@@ -622,6 +626,20 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn cancelling_an_exit_check_keeps_the_real_status() {
+        let (process, _out) = Process::spawn(shell("read line; exit 19"), "Test").unwrap();
+        tokio::select! {
+            biased;
+            _=process.exit_failure()=>panic!("exited before input"),
+            _=std::future::ready(())=>{}
+        }
+        process.end_input().await;
+        assert!(process.exit_failure().await.unwrap().contains("19"));
+        process.finish().await;
+        assert!(process.child.lock().await.is_none());
+    }
+
     fn shell(script: &str) -> Command {
         let mut command = Command::new("sh");
         command.args(["-c", script]);
@@ -665,7 +683,7 @@ mod tests {
                 tokio::task::yield_now().await;
             }
             process.finish_within(Duration::from_millis(30)).await;
-            assert!(process.child.lock().is_none());
+            assert!(process.child.lock().await.is_none());
             assert!(writing.await.unwrap().is_err());
             assert!(process.stdin.pipe.lock().await.is_none());
         })
@@ -696,7 +714,7 @@ mod tests {
         tokio::time::timeout(EXIT_GRACE, process.interrupt(Duration::from_secs(1)))
             .await
             .unwrap();
-        assert!(process.child.lock().is_none());
+        assert!(process.child.lock().await.is_none());
         process.interrupt(Duration::from_secs(1)).await;
         process.finish().await;
     }

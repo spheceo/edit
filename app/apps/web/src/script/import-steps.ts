@@ -1,4 +1,4 @@
-import type { ImportProgress } from "./types";
+import { quietImport, type ImportProgress } from "@edit/types/script";
 import { timeOfDay } from "../lib/import_progress";
 import { thisMachine } from "../lib/platform";
 
@@ -45,8 +45,6 @@ const MINUTE = 60_000;
 const MOVING_MS = 20_000;
 /** At most this many points ahead of the server's own number. */
 const AHEAD = 4;
-/** Not moved for this long: the import's line says nothing has come in since (a slow line still moves bytes every few seconds). */
-export const STILL_MS = 5 * 60_000;
 /** Kept on this browser, so a reload carries on rather than dropping back to the server's number. */
 const KEPT = "edit.import.creep";
 function kept(id: string): { said: number; from: number; since: number; shown: number } | undefined {
@@ -93,10 +91,10 @@ export function creeping(id: string, said: number, now = Date.now(), movedAt?: n
 }
 
 /**
- * The line an import shows once the server hasn't seen it move for `STILL_MS` (no byte, frame or step), in place of
+ * The line an import shows once the server hasn't seen it move for five minutes (no byte, frame or step), in place of
  * its own: since when, and that Edit keeps at it by itself; null while it moves, or when the server didn't say.
  */
 export function stillLine(movedAt: number | undefined, now = Date.now()): string | null {
-  if (movedAt === undefined || !Number.isFinite(movedAt) || now - movedAt < STILL_MS) return null;
+  if (!quietImport(movedAt, now)) return null;
   return `Nothing has come in since ${timeOfDay(movedAt)}. Edit keeps trying by itself.`;
 }

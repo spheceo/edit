@@ -2,6 +2,7 @@
 // same way whatever Edit keeps underneath. Named `kind:id`; a link into Edit is taken too.
 
 import { isCard } from "@edit/types/cards";
+import { quietImport } from "@edit/types/script";
 import { ask, computersOf, forNew, Missing, NONE_ONLINE, onlineOf, pick, reach, Refused, slug, type Ctx, type Row } from "./computers";
 import { livePortCtx } from "../db/port-kit";
 import { answerOf } from "../db/ports";
@@ -57,13 +58,19 @@ export interface Seen {
 /** An idea's or thumbnail's document in the page's answer. */
 export const doc = (work: Work, row: Row): Row => (work.kind === "thumbnail" ? inner(row, "thumb") : inner(row, "idea")) ?? row;
 
+// Current scripts say processing. Earlier builds also report importing or queued.
+const importingScript = (stage: string | null) => stage === "processing" || stage === "importing" || stage === "queued";
+
 function seenOf(work: Work, computer: Listed, row: Row): Seen {
   if (work.kind === "edit") {
     const agent = inner(row, "agent");
     const importing = ["done", "failed", null].includes(text(inner(row, "import"), "state")) === false;
     return { computer, row, running: agent?.running === true || importing || inner(row, "export") !== null || text(row, "share") !== null, holds: inner(row, "lock")?.here === true };
   }
-  if (work.kind === "script") return { computer, row, running: ["writing", "importing", "queued"].includes(text(row, "status") ?? ""), holds: true };
+  if (work.kind === "script") {
+    const stage = text(row, "status");
+    return { computer, row, running: stage === "writing" || (importingScript(stage) && !row.stoppedAt), holds: true };
+  }
   const run = inner(doc(work, row), "run");
   // The run's holder is a computer's name: the one it's going on is the one whose step it is.
   return { computer, row, running: text(run, "state") === "running" && (text(run, "holder") ?? "").includes(computer.name), holds: false };
@@ -317,6 +324,24 @@ export async function unreachable(ctx: Ctx, work: Work, seen: Seen | null, away:
   };
 }
 
+/** Read just this script's progress. The chat stays empty until its first build. */
+async function scriptImport(ctx: Ctx, work: Work, computer: Listed) {
+  const all = await askList(ctx, computer, "/api/script/progress");
+  const one = rows(all).find(entry => entry.id === work.id);
+  if (!one) return { doing: ["Importing footage"] };
+  const stage = text(one, "stage") ?? "Importing footage";
+  const detail = text(one, "detail");
+  const percent = typeof one.percent === "number" ? one.percent : undefined;
+  const at = when(one.movedAt);
+  const retries_at = when(one.retryAt);
+  const progress = [{ stage, percent, at, started_at: when(one.startedAt), detail }];
+  const doing = [one.queued && detail ? detail : stage + (percent === undefined ? "" : " (" + percent + "%)")];
+  if (retries_at) return { doing, progress, state: "retrying" as const, problems: [{ what: "import", why: detail ?? stage, retries_at }] };
+  if (!one.queued && quietImport(one.movedAt, ctx.now()))
+    return { doing, progress, problems: [{ what: "import", why: "No progress reported since " + at + ". Edit is still trying." }] };
+  return { doing, progress };
+}
+
 /** Where a work stands: what it's doing, what it waits on, when Edit tries again, what it asks, what it last said. */
 export async function status(ctx: Ctx, work: Work, seen: Seen): Promise<Status> {
   const { computer, row } = seen;
@@ -360,19 +385,25 @@ export async function status(ctx: Ctx, work: Work, seen: Seen): Promise<Status> 
     return { ...base, name: row.name, state, doing, ...(rows(row.progress).length === 0 ? {} : { progress: rows(row.progress).map(({ at, ...one }) => ({ ...one, at: when(at) })) }), queued_messages: agent?.queued ?? 0, problems, ...(earlier.length ? { earlier_failures: earlier } : {}), waiting_on: waiting, ...(asks === null ? {} : { asks, answer_with: "send_message" }), questions, review_link: review, ...(review === null || full === null ? {} : { full_quality: full }), last_reply: last ? { text: cut(last.text, 2_000), at: last.at } : null };
   }
   if (work.kind === "script") {
-    const said = await conversation(ctx, work, seen);
-    const last = said.filter((one) => one.who === "agent").at(-1);
     const stage = text(row, "status");
+    const [said, importing] = await Promise.all([
+      conversation(ctx, work, seen),
+      seen.running && importingScript(stage) ? scriptImport(ctx, work, computer) : null,
+    ]);
+    const last = said.filter((one) => one.who === "agent").at(-1);
+    const asks = stage === "needs_choice" ? text(inner(row, "decision"), "summary") ?? "Choose how to continue the import in Edit." : null;
     const error = text(row, "error") ?? text(inner(row, "shareFailed"), "error");
     const review = inner(row, "review");
     return {
       ...base,
       name: row.title,
-      state: seen.running ? "working" : stage === "failed" || error !== null ? "failed" : "idle",
+      state: seen.running ? "working" : row.stoppedAt ? "paused" : asks ? "needs_answer" : stage === "error" || stage === "failed" || error !== null ? "failed" : "idle",
       stage,
+      ...(asks ? { asks } : {}),
       ...(editOf(row) === null ? {} : { edit: editOf(row) }),
       doing: seen.running ? [text(row, "stage") ?? "writing"] : [],
       problems: error === null ? [] : [{ why: error }],
+      ...importing,
       review_link: text(review, "url"),
       proposals: Array.isArray(row.proposals) ? row.proposals.length : 0,
       last_reply: last ? { text: cut(last.text, 2_000), at: last.at } : null,

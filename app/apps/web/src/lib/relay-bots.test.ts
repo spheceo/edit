@@ -302,6 +302,37 @@ describe("its tools", () => {
     expect((await use("list_computers")).note).not.toContain("update_computer");
   });
 
+  it("reports the import before a Kanban script starts writing, including delays, retries and decisions", async () => {
+    const id = "script-1";
+    clock = Date.now();
+    const get = use.bind(null, "get_status", { work: "script:" + id });
+    let script: Json = { id, title: "Cut", status: "processing", stage: "reading", firstBuild: { note: "" } };
+    let progress: Json = { id, percent: 72, stage: "Checking speakers", movedAt: clock, startedAt: clock - 27 * 60_000 };
+    answers["GET /api/script/scripts/" + id] = () => script;
+    answers["GET /api/script/scripts/" + id + "/chat"] = () => [];
+    answers["GET /api/script/progress"] = () => [{ id: "other", stage: "Private" }, progress];
+    const active = await get();
+    expect(active).toMatchObject({
+      state: "working", stage: "processing", doing: ["Checking speakers (72%)"], problems: [],
+      progress: [{ stage: "Checking speakers", percent: 72, at: new Date(clock).toISOString() }],
+    });
+    expect(JSON.stringify(active)).not.toContain("Private");
+    progress.movedAt -= 5 * 60_000;
+    expect(await get()).toMatchObject({ state: "working", problems: [{ what: "import", why: expect.stringContaining("No progress") }] });
+    progress = { ...progress, queued: true, stage: "Queued", detail: "Second in line" };
+    expect(await get()).toMatchObject({ state: "working", doing: ["Second in line"], problems: [] });
+    progress = { id, detail: "Offline", stage: "Download", retryAt: clock + 4_000 };
+    expect(await get()).toMatchObject({ state: "retrying", problems: [{ why: "Offline", retries_at: new Date(clock + 4_000).toISOString() }] });
+    answers["GET /api/script/progress"] = () => [];
+    expect(await get()).toMatchObject({ state: "working", doing: ["Importing footage"] });
+    script = { id, status: "needs_choice", decision: { summary: "Which source?" } };
+    expect(await get()).toMatchObject({ state: "needs_answer", asks: "Which source?" });
+    script = { id, status: "writing", stage: "Narration" };
+    expect(await get()).toMatchObject({ state: "working", doing: ["Narration"], problems: [] });
+    script = { id, status: "error", error: "Missing footage" };
+    expect(await get()).toMatchObject({ state: "failed", problems: [{ why: "Missing footage" }] });
+  });
+
   it("start work from a card on Kanban, and say where work sits there and move it", async () => {
     const link = "https://kanban.spheceo.com/b/BoArD001/a-board?card=CaRd0001";
     const [board, list, review, card] = ["1", "2", "3", "4"].map((one) => one.repeat(24));

@@ -306,6 +306,11 @@ export type Summary = {
   createdAt: number;
 };
 
+/** Only observed movement counts. A slow download can still report bytes between steps. */
+export function quietImport(movedAt: unknown, now: number): movedAt is number {
+  return typeof movedAt === "number" && Number.isFinite(movedAt) && now - movedAt >= 5 * 60_000;
+}
+
 export type ImportProgress = {
   /** Waiting for an import slot, with no running progress clock yet. */
   queued?: boolean;

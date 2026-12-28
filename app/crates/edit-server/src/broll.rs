@@ -24,6 +24,7 @@ use std::sync::Arc;
 use serde_json::{json, Map, Value};
 
 use crate::coming::{self, Kind};
+use crate::limited::ordered;
 use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::mcp::stable_stringify;
 use crate::mcp::tools::common::blocking;
@@ -275,36 +276,28 @@ pub async fn source(app: &App, id: &str, dir: &Path) -> Result<(Value, bool), St
 // The tools
 
 pub async fn search_broll(call: ToolCall) -> Answer {
-    let queries: Vec<String> = match call.arg("queries").and_then(Value::as_array) {
-        Some(list)
-            if list.len() <= 8
-                && list
-                    .iter()
-                    .all(|one| one.as_str().is_some_and(|query| !query.trim().is_empty())) =>
-        {
-            list.iter().filter_map(Value::as_str).map(str::to_owned).collect()
-        }
-        _ => {
-            return Err(
-                "queries must contain 0–8 specific visual searches (empty lists saved sources and observations)".into(),
-            )
-        }
+    let Some(queries) = call.array("queries").filter(|list| {
+        list.len() <= 8
+            && list
+                .iter()
+                .all(|one| one.as_str().is_some_and(|q| !q.trim().is_empty()))
+    }) else {
+        return Err("queries must contain 0–8 specific visual searches (empty lists saved sources and observations)".into());
     };
     let (app, project) = (&call.app, call.project.as_str());
     call.live().await?;
     if queries.is_empty() {
-        return Ok(text(stable_stringify(&json!({
-            "inventory": Value::Object(kept(app, project)),
-        }))));
+        let inventory = crate::blocking(move || kept(&call.app, &call.project)).await?;
+        return Ok(text(stable_stringify(&json!({"inventory":inventory}))));
     }
     let limit = call
         .number("per_query")
         .filter(|limit| *limit >= 1.0)
         .map_or(5, |limit| limit.min(8.0) as u64);
-    let mut results = Vec::new();
-    // Two searches at a time, not one round trip for each beat.
-    for pair in queries.chunks(2) {
-        let found = futures_util::future::join_all(pair.iter().map(|query| async move {
+    let searches = queries
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|query| async move {
             match search(app, query, limit).await {
                 Ok(videos) => {
                     let _ = keep_off(
@@ -318,10 +311,8 @@ pub async fn search_broll(call: ToolCall) -> Answer {
                 }
                 Err(error) => json!({ "query": query, "error": error }),
             }
-        }))
-        .await;
-        results.extend(found);
-    }
+        });
+    let results = ordered(searches.collect(), 2).await;
     Ok(text(stable_stringify(&json!({
         "results": results,
         "next": "Titles are leads, not visual verification. Read likely sources, import chosen ranges, then inspect their frames before placing. Prefer primary uploads and distinct scenes matching the narration.",
@@ -403,45 +394,49 @@ pub fn is_post(url: &str) -> bool {
 /// A range as asked, checked: a post's whole video unless a range is given; a YouTube range at most 240 s.
 pub fn range_of(value: &Value) -> Result<Range, String> {
     let url = value.text("url");
-    let purpose = value.string("purpose").map(str::trim).unwrap_or_default();
-    let start = value.number("start");
-    let end = value.number("end");
+    let purpose = value.text("purpose").trim();
+    let start = value.number("start").filter(|s| s.is_finite() && *s >= 0.);
+    let end = value
+        .number("end")
+        .filter(|e| e.is_finite() && *e > start.unwrap_or(0.));
     if is_post(url) {
-        let start = start
-            .filter(|start| start.is_finite() && *start >= 0.0)
-            .unwrap_or(0.0);
-        let end = end
-            .filter(|end| end.is_finite() && *end > start)
-            .unwrap_or(f64::INFINITY);
-        if purpose.is_empty() {
-            return Err("each B-roll range needs its narration purpose".to_owned());
-        }
-        return Ok(Range {
-            url: url.to_owned(),
-            start,
-            end,
-            purpose: purpose.to_owned(),
-        });
+        crate::reject_if(
+            purpose.is_empty(),
+            "each B-roll range needs its narration purpose",
+        )?;
+    } else if purpose.is_empty()
+        || crate::links::video_id(url).is_none()
+        || start.zip(end).is_none_or(|(s, e)| e - s > 240.)
+    {
+        return Err("each B-roll range needs a YouTube url, start/end in source seconds (at most 240 s), and its narration purpose".to_owned());
     }
-    match (start, end) {
-        (Some(start), Some(end))
-            if crate::script::sources::video_id(url).is_some()
-                && start.is_finite()
-                && start >= 0.0
-                && end.is_finite()
-                && end > start
-                && end - start <= 240.0
-                && !purpose.is_empty() =>
-        {
-            Ok(Range {
-                url: url.to_owned(),
-                start,
-                end,
-                purpose: purpose.to_owned(),
-            })
+    Ok(Range {
+        url: url.to_owned(),
+        start: start.unwrap_or(0.),
+        end: end.unwrap_or(f64::INFINITY),
+        purpose: purpose.to_owned(),
+    })
+}
+
+type VideoRanges = (String, Vec<Range>);
+
+/// Keep the order of the first mention and each video's ranges. Even a
+/// second URL for the same video should only start one download.
+fn by_source(ranges: Vec<Range>) -> (Vec<Range>, Vec<VideoRanges>) {
+    let mut videos: Vec<VideoRanges> = Vec::new();
+    let mut posts = Vec::new();
+    for range in ranges {
+        if let Some(id) = crate::links::video_id(&range.url) {
+            if let Some((_, picks)) = videos.iter_mut().find(|(key, _)| *key == id) {
+                picks.push(range);
+            } else {
+                videos.push((id, vec![range]));
+            }
+        } else {
+            posts.push(range);
         }
-        _ => Err("each B-roll range needs a YouTube url, start/end in source seconds (at most 240 s), and its narration purpose".to_owned()),
     }
+    (posts, videos)
 }
 
 /// The excerpt holding a range's start that reaches furthest, else `None` (one a little short of the asked end still
@@ -551,14 +546,7 @@ pub async fn import_broll(call: ToolCall) -> Answer {
     let ranges: Vec<Range> = ranges.iter().map(range_of).collect::<Result<_, _>>()?;
     let (app, project) = (&call.app, call.project.as_str());
     call.live().await?;
-    let (posts, videos): (Vec<Range>, Vec<Range>) =
-        ranges.into_iter().partition(|range| is_post(&range.url));
-    let mut sources: Vec<String> = Vec::new();
-    for range in &videos {
-        if let Some(id) = crate::script::sources::video_id(&range.url) {
-            crate::push_unique(&mut sources, id);
-        }
-    }
+    let (posts, videos) = by_source(ranges);
     // In flight for `wait {for: ["import"]}`: YouTube takes one to four minutes a video.
     let coming = coming::begin(
         app,
@@ -566,39 +554,28 @@ pub async fn import_broll(call: ToolCall) -> Answer {
         project,
         &format!("broll:{}", crate::files::now_ms()),
     );
-    let mut results = Vec::new();
-    for three in posts.chunks(3) {
-        coming.say(format!(
-            "a B-roll import downloading {} post{}",
-            three.len(),
-            if three.len() == 1 { "" } else { "s" }
-        ));
-        results.extend(
-            futures_util::future::join_all(
-                three.iter().map(|pick| import_post(app, project, pick)),
-            )
-            .await,
-        );
-    }
-    for two in sources.chunks(2) {
-        coming.say(format!(
-            "a B-roll import downloading {} YouTube video{}",
-            two.len(),
-            if two.len() == 1 { "" } else { "s" }
-        ));
-        let done = futures_util::future::join_all(two.iter().map(|id| {
-            let picks: Vec<Range> = videos
-                .iter()
-                .filter(|range| {
-                    crate::script::sources::video_id(&range.url).as_deref() == Some(id.as_str())
-                })
-                .cloned()
-                .collect();
-            async move { import_video(app, project, id, &picks).await }
-        }))
-        .await;
-        results.extend(done.into_iter().flatten());
-    }
+    let say = |count: usize, kind: &str| {
+        if count > 0 {
+            coming.say(format!(
+                "a B-roll import downloading {count} {kind}{}",
+                if count == 1 { "" } else { "s" }
+            ));
+        }
+    };
+    say(posts.len(), "post");
+    let mut results = ordered(
+        posts
+            .iter()
+            .map(|pick| import_post(app, project, pick))
+            .collect(),
+        3,
+    )
+    .await;
+    say(videos.len(), "YouTube video");
+    let work = videos
+        .iter()
+        .map(|(id, picks)| import_video(app, project, id, picks));
+    results.extend(ordered(work.collect(), 2).await.into_iter().flatten());
     drop(coming);
     Ok(text(stable_stringify(&json!({
         "results": results,
@@ -723,6 +700,27 @@ mod tests {
         assert!(post.is_ok_and(|range| range.end.is_infinite()));
         assert!(!is_post("http://example.com/a"));
         assert!(!is_post("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+    }
+
+    #[test]
+    fn group_video_aliases_and_preserve_the_order_of_each_set_of_ranges() {
+        let ask = |url, at: i32| {
+            range_of(&json!({"url":url,"start":at,"end":at+2,"purpose":"test"})).unwrap()
+        };
+        let (posts, videos) = by_source(vec![
+            ask("https://youtu.be/Abcdef12345", 7),
+            ask("https://example.org/clip", 1),
+            ask("https://youtu.be/abcdef12345", 3),
+            ask("https://youtube.com/watch?v=Abcdef12345", 5),
+        ]);
+        assert_eq!(posts.len(), 1);
+        assert_eq!(videos.len(), 2);
+        assert_eq!(videos[0].0, "Abcdef12345");
+        assert_eq!(
+            videos[0].1.iter().map(|p| p.start).collect::<Vec<_>>(),
+            [7., 5.]
+        );
+        assert_eq!(videos[1].0, "abcdef12345");
     }
 
     #[test]

@@ -7,8 +7,6 @@
 
 use std::collections::BTreeMap;
 
-use futures_util::future::join_all;
-
 use crate::drive_import::{self, Found};
 use crate::mcp::registry::{text, Answer, Content, ToolCall};
 use crate::mcp::tools::common::{blocking, strings};
@@ -225,16 +223,12 @@ pub async fn case_files(call: ToolCall) -> Answer {
         if ids.is_empty() || ids.len() > LOOKED_AT {
             return Err(format!("look takes 1 to {LOOKED_AT} photos' ids").into());
         }
-        let mut out = Vec::new();
-        for some in ids.chunks(4) {
-            out.extend(
-                join_all(some.iter().map(|id| photo(app, id)))
-                    .await
-                    .into_iter()
-                    .flatten(),
-            );
-        }
-        return Ok(out);
+        let work = ids.iter().map(|id| photo(app, id)).collect();
+        return Ok(crate::limited::ordered(work, 4)
+            .await
+            .into_iter()
+            .flatten()
+            .collect());
     }
     if let Some(id) = call.string("read") {
         let (dir, path) = fetched(app, id).await?;

@@ -43,6 +43,7 @@ export async function fetchRetrying(url: string, init?: RequestInit, patienceMs 
   const active = machine === undefined || machine === selected;
   const retryable = !init?.method || ["GET", "HEAD", "OPTIONS"].includes(init.method.toUpperCase());
   for (let attempt = 0; ; attempt++) {
+    init?.signal?.throwIfAborted();
     let response: Response | null = null;
     const route = routeOf(init?.method ?? "GET", url);
     try {
@@ -60,10 +61,11 @@ export async function fetchRetrying(url: string, init?: RequestInit, patienceMs 
         return response;
       }
     } catch (error) {
+      if (init?.signal?.aborted) throw error;
       note("warn", "http", `${route}: no response (${error})`);
       // A lost response does not mean the server didn't apply a mutation.
       // Retrying POST can duplicate paid work, projects or media imports.
-      if (!retryable || init?.signal?.aborted) throw error;
+      if (!retryable) throw error;
     }
     if (Date.now() - started > patienceMs) {
       if (response) return response;
@@ -100,9 +102,10 @@ export interface ScriptChanges {
   recut?: unknown[];
 }
 
-export async function request<T>(method: string, url: string, body?: unknown, machine?: Machine): Promise<T> {
+export async function request<T>(method: string, url: string, body?: unknown, machine?: Machine, signal?: AbortSignal): Promise<T> {
   const response = await fetchRetrying(url, {
     method,
+    signal,
     headers: body === undefined ? undefined : { "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   }, undefined, machine);
@@ -266,6 +269,9 @@ export interface BackgroundLine {
   unit?: string;
 }
 
+const readProject = <T>(path: string) => (id: string, signal?: AbortSignal) =>
+  request<T>("GET", `/api/projects/${id}/${path}`, undefined, undefined, signal);
+
 export const api = {
   projects: () => request<{ projects: ProjectSummary[] }>("GET", "/api/projects"),
   /** Home's New project: a person's (`byPerson`). */
@@ -287,18 +293,18 @@ export const api = {
   /** Footage from a Google Drive folder or file link: downloaded on the machine running Edit, then imported. */
   importDrive: (id: string, url: string, place: boolean, origin: string) =>
     request<{ rev: number; added: string[]; errors: string[]; project: Project }>("POST", `/api/projects/${id}/import-drive`, { url, place, origin }),
-  mediaStatus: (id: string) => request<{ media: Record<string, MediaStatus> }>("GET", `/api/projects/${id}/media-status`),
+  mediaStatus: readProject<{ media: Record<string, MediaStatus> }>("media-status"),
   /** What changed in the script Doc since the edit was made from it (read at most once a minute). */
-  scriptChanges: (id: string) => request<ScriptChanges>("GET", `/api/projects/${id}/script/pull`),
+  scriptChanges: readProject<ScriptChanges>("script/pull"),
   /** Takes the Doc's changed ranges and cuts their clips again; the rest is left for the agent. */
   pullScript: (id: string) => request<ScriptChanges>("POST", `/api/projects/${id}/script/pull`, { apply: true }),
   /** What runs on in the background (a channel's end-of-turn check): the chat's waiting row. */
-  background: (id: string) => request<Background>("GET", `/api/projects/${id}/background`),
+  background: readProject<Background>("background"),
   /** A waiting row's Stop: nothing more is done (what's done stays), and nobody is woken for it. */
   stopBackground: (id: string, key: string) => request<Background>("POST", `/api/projects/${id}/background/${key}/stop`),
   /** The footage the timeline plays that isn't on this machine and can't be fetched. */
   /** Footage the timeline uses that isn't here (missing_media.ts): Edit tries it again by itself meanwhile. */
-  missingFootage: (id: string) => request<EditMissing>("GET", `/api/projects/${id}/missing`),
+  missingFootage: readProject<EditMissing>("missing"),
   retryMissingFootage: (id: string) => request<EditMissing>("POST", `/api/projects/${id}/missing/retry`),
   /** A folder on the machine running Edit: its folders and media, or (`extensions`) its files with those extensions. */
   browse: (path?: string, extensions: string[] = []) => {
@@ -322,7 +328,7 @@ export const api = {
   exportHere: (id: string, options: ExportOptions, watermark: string | null, language = "en") =>
     request<{ path: string }>("POST", `/api/projects/${id}/export`, { options, drive: false, keepLocal: true, ...(watermark === null ? {} : { watermark }), ...(language === "en" ? {} : { language }) }),
   /** The project's languages being made now, and why one failed (the server's languages.ts). */
-  languages: (id: string) => request<{ running: string[]; failed: Record<string, string> }>("GET", `/api/projects/${id}/languages`),
+  languages: readProject<{ running: string[]; failed: Record<string, string> }>("languages"),
   /** Makes the edit in `language` (or brings it up to date): in the background, the page told as it goes. */
   addLanguage: (id: string, language: string) => request<{ running: string[]; failed: Record<string, string> }>("POST", `/api/projects/${id}/languages`, { language }),
   /** The folder exports are written into (export_folder.ts). `chosen` is false until someone picks one. */
@@ -331,7 +337,7 @@ export const api = {
   setExportFolder: (path: string) => request<ExportFolder>("POST", "/api/exports/folder", { path }),
   /** Shows a finished export in Finder on the machine running Edit. */
   /** The project's Drive link, checked that the file is still there (null once it's gone). */
-  driveLink: (id: string) => request<{ drive: DriveFile | null }>("GET", `/api/projects/${id}/drive`),
+  driveLink: readProject<{ drive: DriveFile | null }>("drive"),
   /** Uploads a finished export of a subtitled video to Drive again. */
   driveUpload: (id: string, path: string) => request<{ ok: boolean }>("POST", `/api/projects/${id}/drive`, { path }),
   /** Shows a file Edit made on this Mac (an export, a saved picture) in Finder. */
@@ -346,8 +352,8 @@ export const api = {
   /** Deletes it: the bytes freed, and the disk's free now. */
   freeSpace: () => request<{ bytes: number; free: number | null }>("POST", "/api/storage/space"),
   /** The project's exports on the machine running Edit, newest first. */
-  exports: (id: string) => request<ExportRecord[]>("GET", `/api/projects/${id}/exports`),
-  exportActivity: () => request<ExportActivity[]>("GET", "/api/exports/activity"),
+  exports: readProject<ExportRecord[]>("exports"),
+  exportActivity: (signal?: AbortSignal) => request<ExportActivity[]>("GET", "/api/exports/activity", undefined, undefined, signal),
   /** Every export on this computer whose file is still here, newest first, and when its Exports view was last opened (exports_view.ts). */
   exportsHere: () => request<{ viewed_ms: number; exports: Exported[] }>("GET", "/api/exports/list"),
   /** The Exports view opened (or left): what finished before isn't new any more. */
@@ -363,17 +369,16 @@ export const api = {
   exportRanges: (id: string, mode: RangesMode, options: ExportOptions, watermark: string | null) =>
     request<RangesBatch>("POST", `/api/projects/${id}/export-ranges`, { mode, options, watermark }),
   /** How the marked stretches' export is going; a finished one only while no export of the edit has come after it, else null. */
-  rangesExport: (id: string) => request<RangesBatch | null>("GET", `/api/projects/${id}/export-ranges`),
+  rangesExport: readProject<RangesBatch | null>("export-ranges"),
   cancelRanges: (id: string) => request<{ cancelled: boolean }>("DELETE", `/api/projects/${id}/export-ranges`),
   /** Runs a failed or cancelled export again, the way it was started. A share's export is shared again. */
   retryExport: (id: string) => request<{ path?: string; started?: boolean }>("POST", `/api/projects/${id}/export/retry`),
   /** Stops a share, and this project's export when one is running. */
   cancelShare: (id: string) => request<{ cancelled: boolean }>("POST", `/api/projects/${id}/share/cancel`),
   /** Smooth playback (playback_render.ts): what's rendered, and asking for the edit as it is now. */
-  playback: (id: string) => request<PlaybackStatus>("GET", `/api/projects/${id}/playback`),
+  playback: readProject<PlaybackStatus>("playback"),
   /** What Edit.app's native preview decodes each picture from and reads each sound from, the local excerpts of streamed ones, the media cache, what each media named is in the server's edit (`of`: kind and file), and whether a file it names still comes down here (`coming`: ask again) (routes.ts `nativeSources`). */
-  nativeSources: (id: string) =>
-    request<{ cache: string; sources: Record<string, string>; sounds?: Record<string, string>; excerpts?: Record<string, { from: number; to: number; path: string }[]>; of?: Record<string, string>; unavailable?: Record<string, string>; coming?: boolean }>("GET", `/api/projects/${id}/native-sources`),
+  nativeSources: readProject<{ cache: string; sources: Record<string, string>; sounds?: Record<string, string>; excerpts?: Record<string, { from: number; to: number; path: string }[]>; of?: Record<string, string>; unavailable?: Record<string, string>; coming?: boolean }>("native-sources"),
   /**
    * The viewer is at `frame` (an open, a jump, a play under way): its footage from there comes first. `playing`
    * (true while a play runs, false at its pause): the server's background work gives way to it (playing.ts).
@@ -386,7 +391,7 @@ export const api = {
    * The stretches of the timeline (frames) whose every picture and sound is here to play from, and whether this Mac
    * can keep footage at all (`keeping` false: its disk is at Edit's floor, so a play waits for nothing).
    */
-  playbackReady: (id: string) => request<{ ready: [number, number][]; keeping?: boolean }>("GET", `/api/projects/${id}/playback/ready`),
+  playbackReady: readProject<{ ready: [number, number][]; keeping?: boolean }>("playback/ready"),
   /**
    * Whether the project's footage is here enough to play smoothly from the start, and how far its coming here has
    * got (footage_ready.ts). `waiting`: its dialog is up, so the edit's first minutes come first.
@@ -416,7 +421,7 @@ export const api = {
     }>("POST", "/api/scripts/preview", { url }, machine),
   /** Attaches a Doc's script to a project and starts downloading its footage. */
   attachScript: (id: string, url: string, recordingError?: string, machine?: Machine) => request<{ rev: number; project: Project; job: ScriptJob | null }>("POST", `/api/projects/${id}/script`, { url, recording_error: recordingError }, machine),
-  scriptJob: (id: string) => request<{ job: ScriptJob | null; unfinished: boolean }>("GET", `/api/projects/${id}/script/job`),
+  scriptJob: readProject<{ job: ScriptJob | null; unfinished: boolean }>("script/job"),
   /** Picks up a stopped import; `recut` lays the script out again from fresh transcript cuts. */
   /** Footage the import couldn't fetch: another link for it, or go on without it. */
   answerFootage: (id: string, file: string, answer: { url: string } | { skip: true }) =>
@@ -427,13 +432,13 @@ export const api = {
   /** A new project's first message to its agent, sent when its import is done. */
   firstPrompt: (id: string, text: string, machine?: Machine) => request<{ ok: boolean }>("POST", `/api/projects/${id}/first-prompt`, { text }, machine),
   /** The team's own notes on the edit, left at the playhead (never on the review), with where each is now. */
-  notes: (id: string) => request<AppNote[]>("GET", `/api/projects/${id}/notes`),
+  notes: readProject<AppNote[]>("notes"),
   /** Leaves a note at `frame` (the In–Out span when the frame is in it), queued for the agent. */
   addNote: (id: string, note: { text: string; frame: number; box?: NoteBox | null }) => request<AppNote>("POST", `/api/projects/${id}/notes`, note),
   editNote: (id: string, note: string, text: string) => request<AppNote>("PUT", `/api/projects/${id}/notes/${note}`, { text }),
   removeNote: (id: string, note: string) => request<{ removed: boolean }>("DELETE", `/api/projects/${id}/notes/${note}`),
   /** The project's Repack review: its link, its notes with their frames, the agent's fixes. */
-  review: (id: string) => request<Review>("GET", `/api/projects/${id}/review`),
+  review: readProject<Review>("review"),
   /** Shares a whole export for review (the newest without `path`); `started` while it uploads. */
   shareReview: (id: string, path?: string, reviewed?: string) =>
     request<ShareResult>("POST", `/api/projects/${id}/review/share`, { path, reviewed }),
@@ -449,7 +454,7 @@ export const api = {
   watermarks: (project?: string) =>
     request<{ channel: { key: string; name: string } | null; channels: { id: string; code: string; name: string }[]; usual?: string | null }>("GET", `/api/watermarks${project ? `?project=${encodeURIComponent(project)}` : ""}`),
   /** A reset the agent is asking about (`reset_edit`), and the user's answer to it. */
-  resetAsked: (id: string) => request<{ pending: { asked_ms: number } | null }>("GET", `/api/projects/${id}/reset`),
+  resetAsked: readProject<{ pending: { asked_ms: number } | null }>("reset"),
   answerReset: (id: string, accept: boolean) => request<{ answered: boolean }>("POST", `/api/projects/${id}/reset`, { accept }),
   approveReview: (id: string) => request<{ version: number; deleted: string[] }>("POST", `/api/projects/${id}/review/approve`),
   /** Deletes the project's review link for good: the page, every version and every note go (the exports here stay). */
@@ -457,7 +462,7 @@ export const api = {
   /** Brings an archived project's footage back from Drive and YouTube. */
   restoreProject: (id: string) => request<{ started: boolean }>("POST", `/api/projects/${id}/restore`),
   /** Whether the footage sweep cleared the project's footage (Done and left untouched), and its bringing back if that's going here. */
-  footageCleared: (id: string) => request<{ cleared: { at: number; media: { id: string; name: string }[] } | null; job: ScriptJob | null }>("GET", `/api/projects/${id}/footage`),
+  footageCleared: readProject<{ cleared: { at: number; media: { id: string; name: string }[] } | null; job: ScriptJob | null }>("footage"),
   /** Fetches footage gone from the cloud again, each source from where it came from or the link given for it. */
   bringFootageBack: (id: string, replacements: Record<string, string> = {}) => request<{ started: boolean }>("POST", `/api/projects/${id}/footage/back`, { replacements }),
   /** script mode's scripts in the cloud, newest first, each with the project made from it here. */

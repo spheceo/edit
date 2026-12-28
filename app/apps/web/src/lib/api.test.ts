@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fetchRetrying, mediaHostFor, mediaUrl, useConnection } from "./api";
+import { api, fetchRetrying, mediaHostFor, mediaUrl, useConnection } from "./api";
 
 describe("media host", () => {
   it("reads media from the other loopback name, so media and API get separate connection pools", () => {
@@ -36,6 +36,19 @@ describe("request retries", () => {
     const fetch = vi.fn().mockRejectedValue(new Error("connection reset")); vi.stubGlobal("fetch", fetch);
     await expect(fetchRetrying("/api/projects", { method: "POST", body: "{}" })).rejects.toThrow("connection reset");
     expect(fetch).toHaveBeenCalledOnce();
+  });
+  it("stops retrying a closed project's read during a server restart", async () => {
+    vi.useFakeTimers();
+    const fetch = vi.fn().mockRejectedValueOnce(new Error("offline")).mockResolvedValue(Response.json({}));
+    vi.stubGlobal("fetch", fetch);
+    const controller = new AbortController();
+    const check = expect(api.review("p1", controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+    await vi.advanceTimersByTimeAsync(100);
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(200);
+    await check;
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(fetch).toHaveBeenCalledWith("/api/projects/p1/review", expect.objectContaining({ signal: controller.signal }));
   });
   it("retries a read after the server restarts", async () => {
     vi.useFakeTimers();

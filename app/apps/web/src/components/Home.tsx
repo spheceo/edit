@@ -1,3 +1,4 @@
+import { useNow } from "../lib/now";
 import { ComputerPicker, useWhere, type Where as Computer } from "./Devices";
 import { poll } from "../lib/poll";
 import { getProgress, listScripts } from "../script/api";
@@ -1363,7 +1364,7 @@ export function ImportDialog({ id, writing, issues, onClose }: { id: string | nu
   const last = useRef<ImportProgress | null>(null);
   if (live) last.current = live;
   const shown: ImportProgress | null = live ?? (stopped ? { id: stopped.id, title: stopped.title, stage: stopped.stage, percent: stopped.progress ?? 0, detail: "" } : last.current);
-  const [now, setNow] = useState(() => Date.now());
+  const now = useNow(id !== null);
   const step = shown ? stepOf(shown) : "download";
   useEffect(() => {
     last.current = null;
@@ -1376,11 +1377,6 @@ export function ImportDialog({ id, writing, issues, onClose }: { id: string | nu
     SEEN.set(shown.id, seen);
   }
   const began = seen;
-  useEffect(() => {
-    if (id === null) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [id]);
   const done = id !== null && live === null && stopped === null && last.current !== null;
   // Why, said plainly (problems.ts): the original words are the log's.
   const problem = stopped ? explain(stopped.decision?.summary ?? stopped.error ?? "", "finish the import") : null;

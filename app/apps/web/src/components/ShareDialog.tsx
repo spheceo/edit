@@ -1,7 +1,8 @@
+import { poll } from "../lib/poll";
 import { copyText } from "../lib/clipboard";
 import { machinePath } from "../lib/devices";
 import { Copy, Download, Ellipsis, ExternalLink, FolderSearch, HardDriveDownload, Link2, MessageSquareText, Trash2 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 
 import type { ExportSteps as Steps } from "@edit/types/export_steps";
 import { languageName, languagesOf, ORIGINAL } from "@edit/types/languages";
@@ -159,25 +160,13 @@ function ProjectShare({ project, open, onClose }: ShareProps & { project: Projec
   }, [open]);
   useEffect(() => {
     if (!open || !project.id) return;
-    let live = true;
-    const look = () =>
-      void api.rangesExport(project.id).then(
-        (given) => {
-          if (!live) return;
-          setBatch(given);
-          // Finished: shown once as the dialog opens (after a reload too, Nov 12), until its Done has been seen and closed.
-          const seen = given !== null && given.finished && readSetting(batchSeenKey(project.id)) === String(given.finished_ms);
-          if (given !== null && (!given.finished || (!openedRef.current && !seen))) setBatchShown(true);
-          openedRef.current = true;
-        },
-        () => {},
-      );
-    look();
-    const timer = setInterval(look, batchRunning ? 1000 : 10_000);
-    return () => {
-      live = false;
-      clearInterval(timer);
-    };
+    return poll(batchRunning ? 1000 : 10_000, (signal) => api.rangesExport(project.id, signal), (given) => {
+      setBatch(given);
+      // Finished: shown once as the dialog opens, until its Done has been seen and closed.
+      const seen = given !== null && given.finished && readSetting(batchSeenKey(project.id)) === String(given.finished_ms);
+      if (given !== null && (!given.finished || (!openedRef.current && !seen))) setBatchShown(true);
+      openedRef.current = true;
+    }, { whileHidden: true });
   }, [open, project.id, batchRunning]);
   const sections = preview.sections;
   const chapters = useMemo(() => scriptChapters(project, sections), [project, sections]);
@@ -188,19 +177,7 @@ function ProjectShare({ project, open, onClose }: ShareProps & { project: Projec
   const lastShare = review?.share ?? null;
   useEffect(() => {
     if (!open || !id) return;
-    let live = true;
-    const look = () =>
-      void api
-        .review(id)
-        .then((given) => live && setReview(given))
-        // Noted by api.ts; the next look asks again.
-        .catch(() => {});
-    look();
-    const timer = setInterval(look, sharing !== null || starting ? 1500 : 10_000);
-    return () => {
-      live = false;
-      clearInterval(timer);
-    };
+    return poll(sharing !== null || starting ? 1500 : 10_000, (signal) => api.review(id, signal), setReview, { whileHidden: true });
   }, [open, id, sharing, starting]);
 
   // While it runs, its steps: the same row of the Exports queue the sidebar's card reads (the server's export_steps.ts).
@@ -237,24 +214,11 @@ function ProjectShare({ project, open, onClose }: ShareProps & { project: Projec
       };
     }
     setDoneSteps(null);
-    let live = true;
-    const look = () =>
-      void api.exportActivity().then(
-        (rows) => {
-          if (!live) return;
-          const row = rows.find((one) => one.id === id && (one.kind ?? "edit") === "edit" && (one.state === "queued" || one.state === "running"));
-          setSteps(row?.steps ?? null);
-          if (row?.steps) lastSteps.current = row.steps;
-        },
-        // The next look asks again.
-        () => {},
-      );
-    look();
-    const timer = setInterval(look, 1000);
-    return () => {
-      live = false;
-      clearInterval(timer);
-    };
+    return poll(1000, api.exportActivity, (rows) => {
+      const row = rows.find((one) => one.id === id && (one.kind ?? "edit") === "edit" && (one.state === "queued" || one.state === "running"));
+      setSteps(row?.steps ?? null);
+      if (row?.steps) lastSteps.current = row.steps;
+    }, { whileHidden: true });
   }, [open, id, going]);
 
   // A share under way (begun here, from Home, or by the agent) is what the dialog says, not an Export before it.
@@ -301,10 +265,10 @@ function ProjectShare({ project, open, onClose }: ShareProps & { project: Projec
   }, [review, sharing, latest, said, toast]);
 
   const failedNow = exportState?.state === "failed" || lastShare?.state === "failed";
+  // Only as it fails: what's picked after is the change.
+  const selection = useEffectEvent(() => `${where}|${what}|${marked ? channel : ""}`);
   useEffect(() => {
-    setEndedWith(failedNow ? `${where}|${what}|${marked ? channel : ""}` : null);
-    // Only as it fails: what's picked after is the change.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    setEndedWith(failedNow ? selection() : null);
   }, [failedNow, open]);
 
   // A finished stretches' export whose Done is showing: remembered as seen once the dialog closes.

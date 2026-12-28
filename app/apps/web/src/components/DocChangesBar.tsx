@@ -6,11 +6,12 @@
 // out go to the agent.
 
 import { FileText } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 
 import { sendToAgent } from "../lib/agent";
 import { api, type ScriptChanges } from "../lib/api";
 import { readOnly } from "../lib/cloud";
+import { poll } from "../lib/poll";
 import { useEditor } from "../lib/store";
 import { Button } from "./ui";
 
@@ -56,26 +57,15 @@ export function DocChangesButton() {
   const [handled, setHandled] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const check = useCallback(() => {
-    if (id === "" || !fromDoc) return;
-    api
-      .scriptChanges(id)
-      .then(setChanges)
-      .catch(() => setChanges(null));
-  }, [id, fromDoc]);
-
   useEffect(() => {
     setChanges(null);
     setHandled(null);
-    check();
-    const timer = window.setInterval(check, CHECK_EVERY_MS);
-    const onFocus = () => document.visibilityState === "visible" && check();
-    document.addEventListener("visibilitychange", onFocus);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", onFocus);
-    };
-  }, [check]);
+    if (!id || !fromDoc) return;
+    return poll(CHECK_EVERY_MS, (signal) => api.scriptChanges(id, signal), setChanges, {
+      onReturn: true,
+      failed: () => setChanges(null),
+    });
+  }, [id, fromDoc]);
 
   if (changes === null) return null;
   const said = changesSaid(changes);

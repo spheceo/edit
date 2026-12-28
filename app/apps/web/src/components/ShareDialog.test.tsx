@@ -2,7 +2,7 @@
 import { act } from "react";
 import { thisMachine } from "../lib/platform";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useAccount } from "../lib/account";
 import { api, ApiError, type Review } from "../lib/api";
@@ -15,12 +15,16 @@ import { ShareDialog } from "./ShareDialog";
 delete (Element.prototype as { animate?: unknown }).animate;
 
 let root: Root | null = null;
+beforeEach(() => {
+  vi.spyOn(api, "exportActivity").mockResolvedValue([]);
+});
 afterEach(() => {
   act(() => root?.unmount());
   root = null;
   document.body.innerHTML = "";
   localStorage.clear();
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 const settle = () => act(async () => { for (let n = 0; n < 8; n++) await Promise.resolve(); });
@@ -545,4 +549,22 @@ describe("a finished stretches' export (the 1957 murder edit, Nov 28: its Done c
     expect(document.body.textContent).not.toContain("Saved to");
     expect(document.body.textContent).toContain("Export");
   });
+});
+
+it("waits for slow review and range checks, then checks again after a failure", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  await open(project(), { channel: null, channels: PICTURES });
+  const review = vi.mocked(api.review);
+  const ranges = vi.mocked(api.rangesExport);
+  let offline!: () => void;
+  const waiting = new Promise<never>((_, reject) => { offline = () => reject(new Error("offline")); });
+  review.mockReturnValueOnce(waiting);
+  ranges.mockReturnValueOnce(waiting);
+  await act(async () => vi.advanceTimersByTimeAsync(30_000));
+  expect(review).toHaveBeenCalledTimes(2);
+  expect(ranges).toHaveBeenCalledTimes(2);
+  await act(async () => offline());
+  await act(async () => vi.advanceTimersByTimeAsync(10_000));
+  expect(review).toHaveBeenCalledTimes(3);
+  expect(ranges).toHaveBeenCalledTimes(3);
 });

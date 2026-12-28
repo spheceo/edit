@@ -1,6 +1,7 @@
 // The account menu and its dialogs. Settings covers the account, notifications,
 // how Edit runs on this computer, YouTube, exports, storage, the app's icon, and the person's computers with their updates.
 
+import { poll } from "../lib/poll";
 import { hosted, machineFetch, selected } from "../lib/devices";
 import { ChevronDown, Ellipsis, LogIn, LogOut, ScrollText, Settings, UserRound } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -119,23 +120,14 @@ function LogsView() {
   const stuck = useRef(true);
   useEffect(() => {
     let since = 0;
-    let alive = true;
-    const pull = async () => {
-      try {
-        const answer = (await (await machineFetch(`/api/logs?since=${since}`)).json()) as { lines: LogLine[] };
-        if (!alive || answer.lines.length === 0) return;
-        since = answer.lines.at(-1)!.at;
-        setLines((old) => [...old, ...answer.lines].slice(-2000));
-      } catch {
-        // The server restarting: the next look catches up.
-      }
-    };
-    void pull();
-    const timer = setInterval(() => void pull(), 1500);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
+    return poll(1500, async (signal) => {
+      const response = await machineFetch(`/api/logs?since=${since}`, { signal });
+      return (await response.json() as { lines: LogLine[] }).lines;
+    }, (lines) => {
+      if (!lines?.length) return;
+      since = lines.at(-1)!.at;
+      setLines((old) => [...old, ...lines].slice(-2000));
+    }, { whileHidden: true });
   }, []);
   const areas = useMemo(() => ["all", ...[...new Set(lines.map((line) => line.area))].sort()], [lines]);
   const shown = lines.filter(

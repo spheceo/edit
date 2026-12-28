@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useNow } from "../lib/now";
+import { useRef, useState } from "react";
 import type { ImportProgress } from "./types";
 import { Dialog } from "./ui";
 import { elapsed, STEPS, stepOf, stillLine } from "./import-steps";
@@ -21,7 +22,7 @@ export function ImportScreen({ item, onLeave }: { item: (ImportProgress & { move
   const shown = useRef(item);
   if (item) shown.current = item;
   const current = shown.current;
-  const [now, setNow] = useState(() => Date.now());
+  const now = useNow(item !== null);
   const [stopping, setStopping] = useState(false);
   const [refused, setRefused] = useState<string | null>(null);
   const stop = async () => {
@@ -40,12 +41,6 @@ export function ImportScreen({ item, onLeave }: { item: (ImportProgress & { move
   const step = current ? stepOf(current) : "download";
   const startedAt = current?.startedAt;
   const still = current && current.retryAt === undefined ? stillLine(current.movedAt, now) : null;
-  const showing = item !== null;
-  useEffect(() => {
-    if (!showing) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [showing]);
   const at = STEPS.findIndex((candidate) => candidate.key === step);
   const percent = Math.max(0, Math.min(100, current?.percent ?? 0));
   return (

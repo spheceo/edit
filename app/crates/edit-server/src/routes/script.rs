@@ -34,7 +34,7 @@ use std::sync::Arc;
 use axum::body::Bytes;
 use axum::extract::{RawQuery, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde_json::{json, Value};
@@ -149,32 +149,17 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/scripts/preview", post(preview))
 }
 
-fn ok(value: Value) -> Response {
-    Json(value).into_response()
-}
+type Reply = ApiResult<Json<Value>>;
 
-/// A route's refusal, answered as it is (boxed: a `Response` is large).
-type Refused = Box<Response>;
+/// Scripts accept any JSON value and treat a null body as an empty object.
+/// prepare checks whether a choice is needed before interpreting its body.
+struct Given(Value);
 
-fn reply(result: Result<Value, Refused>) -> Response {
-    result.map_or_else(|response| *response, ok)
-}
-
-/// A route's work, its plain errors answered as 400s.
-fn said(message: String) -> Response {
-    bad(message).into_response()
-}
-
-fn refused(error: ApiError) -> Response {
-    error.into_response()
-}
-
-/// A JSON body as `body()` reads it: null is `{}`.
-fn given(headers: &HeaderMap, bytes: &Bytes) -> Result<Value, Refused> {
-    match crate::mcp::read_json(headers, bytes) {
-        Ok(Value::Null) => Ok(json!({})),
-        Ok(value) => Ok(value),
-        Err(response) => Err(response),
+impl axum::extract::FromRequest<Arc<App>> for Given {
+    type Rejection = ApiError;
+    async fn from_request(request: Request, _: &Arc<App>) -> Result<Self, Self::Rejection> {
+        let body = crate::http::body::read_json(request).await?;
+        Ok(Self(if body.is_null() { json!({}) } else { body }))
     }
 }
 
@@ -202,75 +187,80 @@ fn revision(body: &Value) -> f64 {
 async fn run<T: Send + 'static>(
     app: &Arc<App>,
     work: impl FnOnce(&Arc<App>, &std::path::Path) -> ApiResult<T> + Send + 'static,
-) -> Result<T, Refused> {
+) -> ApiResult<T> {
     let app = Arc::clone(app);
     crate::routes::blocking(move || {
         let data = script::data_of(&app);
         work(&app, &data)
     })
+    .await?
+}
+
+/// The same visibility check for asynchronous operations as for on_script.
+/// Looking up a script can hit disk, including on the first request after syncing.
+async fn checked(app: &Arc<App>, id: &str) -> ApiResult<PathBuf> {
+    let id = id.to_owned();
+    run(app, move |app, data| {
+        app.script.check_for(app, data, &id)?;
+        Ok(data.to_owned())
+    })
     .await
-    .and_then(|done| done)
-    .map_err(|error| Box::new(refused(error)))
+}
+
+async fn read_script(app: &Arc<App>, id: &str) -> ApiResult<Value> {
+    let id = id.to_owned();
+    run(app, move |app, data| app.script.read_for(app, data, &id)).await
 }
 
 fn plain<T>(result: Result<T, String>) -> ApiResult<T> {
     result.map_err(bad)
 }
 
-async fn list(State(app): State<Arc<App>>) -> Response {
-    reply(
-        run(&app, |app, data| {
-            let who = app.store.signed.snapshot();
-            let rows = app.script.lists.list(data);
-            let rows: Vec<Value> = rows
-                .into_iter()
-                .filter(|row| can::sees(row, &who))
-                .map(|mut row| {
-                    let id = row.text("id").to_owned();
-                    let building = app.script.jobs.running(&id);
-                    let written = row.number_or_zero("cutInCount") > 0.0
-                        || row.get("builtAt").is_some_and(|at| !at.is_null());
-                    let failed = row.get("runFailed").is_some_and(|failed| !failed.is_null());
-                    let status =
-                        store::writing_status(row.text("status"), written, building, failed);
-                    let share = app.script.share_state(&id);
-                    let refusal = app.script.sync.refused(&id);
-                    let fields = store::object(&mut row);
-                    fields.insert("status".to_owned(), json!(status));
-                    fields.insert("building".to_owned(), json!(building));
-                    if let Some(share) = share.as_object() {
-                        for (name, value) in share {
-                            fields.insert(name.clone(), value.clone());
-                        }
+async fn list(State(app): State<Arc<App>>) -> Reply {
+    run(&app, |app, data| {
+        let who = app.store.signed.snapshot();
+        let rows = app.script.lists.list(data);
+        let rows: Vec<Value> = rows
+            .into_iter()
+            .filter(|row| can::sees(row, &who))
+            .map(|mut row| {
+                let id = row.text("id").to_owned();
+                let building = app.script.jobs.running(&id);
+                let written = row.number_or_zero("cutInCount") > 0.0
+                    || row.get("builtAt").is_some_and(|at| !at.is_null());
+                let failed = row.get("runFailed").is_some_and(|failed| !failed.is_null());
+                let status = store::writing_status(row.text("status"), written, building, failed);
+                let share = app.script.share_state(&id);
+                let refusal = app.script.sync.refused(&id);
+                let fields = store::object(&mut row);
+                fields.insert("status".to_owned(), json!(status));
+                fields.insert("building".to_owned(), json!(building));
+                if let Some(share) = share.as_object() {
+                    for (name, value) in share {
+                        fields.insert(name.clone(), value.clone());
                     }
-                    fields.put_some("cloudRefused", refusal);
-                    row
-                })
-                .collect();
-            Ok(json!(rows))
-        })
-        .await,
-    )
+                }
+                fields.put_some("cloudRefused", refusal);
+                row
+            })
+            .collect();
+        Ok(json!(rows))
+    })
+    .await
+    .map(Json)
 }
 
-async fn read(Target(app, id): Target) -> Response {
-    reply(
-        run(&app, move |app, data| {
-            let script = app.script.read_for(app, data, &id)?;
-            Ok(app.script.detail(app, data, script))
-        })
-        .await,
-    )
+async fn read(Target(app, id): Target) -> Reply {
+    run(&app, move |app, data| {
+        let script = app.script.read_for(app, data, &id)?;
+        Ok(app.script.detail(app, data, script))
+    })
+    .await
+    .map(Json)
 }
 
-async fn remove(Target(app, id): Target) -> Response {
-    let checked = {
-        let id = id.clone();
-        run(&app, move |app, data| app.script.check_for(app, data, &id)).await
-    };
-    if let Err(response) = checked {
-        return *response;
-    }
+async fn remove(Target(app, id): Target) -> Reply {
+    checked(&app, &id).await?;
     // Whatever runs on it, its import (running or in line) or Claude, is stopped first, its row crossed off.
     if app.script.imports_stop(&id) || app.jobs.get(&script::imports::key_of(&id)).is_some() {
         app.jobs.cancelled(&script::imports::key_of(&id));
@@ -282,7 +272,9 @@ async fn remove(Target(app, id): Target) -> Response {
         .stop_and_wait(&id, std::time::Duration::from_secs(30))
         .await
     {
-        return said("Claude is still stopping on this script. Try again in a moment.".to_owned());
+        return Err(bad(
+            "Claude is still stopping on this script. Try again in a moment.",
+        ));
     }
     if !app
         .script
@@ -290,36 +282,31 @@ async fn remove(Target(app, id): Target) -> Response {
         .stop_and_wait(&id, std::time::Duration::from_secs(30))
         .await
     {
-        return said("Its footage is still being fetched. Try again in a moment.".to_owned());
+        return Err(bad(
+            "Its footage is still being fetched. Try again in a moment.",
+        ));
     }
-    reply(
-        run(&app, move |app, data| {
-            // The cloud's delete is recorded first: a crash between the two can't bring the script back.
-            cloud::deleted(app, data, &id);
-            store::remove(data, &id)?;
-            if let Ok(dir) = store::script_dir(data, &id) {
-                app.script.lists.forget(&dir);
-            }
-            Ok(json!({"ok": true}))
-        })
-        .await,
-    )
+    run(&app, move |app, data| {
+        // The cloud's delete is recorded first: a crash between the two can't bring the script back.
+        cloud::deleted(app, data, &id);
+        store::remove(data, &id)?;
+        if let Ok(dir) = store::script_dir(data, &id) {
+            app.script.lists.forget(&dir);
+        }
+        Ok(json!({"ok": true}))
+    })
+    .await
+    .map(Json)
 }
 
 const READY: &str = "ready";
 
-async fn prepare(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
+async fn prepare(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Reply {
     let ready = json!({"state": READY});
-    let script = {
-        let id = id.clone();
-        match run(&app, move |app, data| app.script.read_for(app, data, &id)).await {
-            Ok(script) => script,
-            Err(response) => return *response,
-        }
-    };
+    let script = read_script(&app, &id).await?;
     let data = script::data_of(&app);
     let Ok(dir) = store::script_dir(&data, &id) else {
-        return refused(not_found("Unknown script."));
+        return Err(not_found("Unknown script."));
     };
     let has_channel = !script.text("channel").is_empty();
     if has_channel
@@ -327,12 +314,10 @@ async fn prepare(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> R
         || archive::archived(&data, &id)
         || !app.cloud.enabled()
     {
-        return ok(ready);
+        return Ok(Json(ready));
     }
-    let body = match given(&headers, &bytes) {
-        Ok(body) => body,
-        Err(response) => return *response,
-    };
+    crate::http::body::require_json(&headers)?;
+    let body = crate::http::body::parse_json(&bytes)?;
     let choice = body.get("channel").cloned();
     let project = script
         .pointer("/edit/project")
@@ -350,24 +335,19 @@ async fn prepare(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> R
                 .and_then(|live| live.project.channel.clone())
                 .filter(|channel| !channel.is_empty());
             if linked.is_none() {
-                match crate::channels::linked_channel(
+                linked = crate::channels::linked_channel(
                     &app,
                     "edit:getProject",
-                    json!({"projectId": project}),
+                    json!({"projectId":project}),
                 )
-                .await
-                {
-                    Ok(found) => linked = found,
-                    Err(error) => return refused(error),
-                }
+                .await?;
             }
         }
     }
-    let channel = match crate::channels::destination(&app, choice.as_ref(), linked.as_deref()).await
-    {
-        Ok(Some(channel)) => channel,
-        Ok(None) => return ok(json!({"state": "choose-channel"})),
-        Err(error) => return refused(error),
+    let Some(channel) =
+        crate::channels::destination(&app, choice.as_ref(), linked.as_deref()).await?
+    else {
+        return Ok(Json(json!({"state":"choose-channel"})));
     };
     let key = crate::channels::key_of(&channel).to_owned();
     let busy = |app: &App| {
@@ -378,13 +358,11 @@ async fn prepare(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> R
                 .get("sharing")
                 .is_some_and(|one| !one.is_null())
     };
-    let conflict = |message: &str| refused(ApiError::new(StatusCode::CONFLICT, message));
+    let conflict = |message: &str| Err(ApiError::new(StatusCode::CONFLICT, message));
     if busy(&app) {
         return conflict("Work is running on this script. Try again once it's finished.");
     }
-    if let Err(error) = locks::reserve_channel_move(&app, &id, &cloud::lock_holder(&app)).await {
-        return refused(error);
-    }
+    locks::reserve_channel_move(&app, &id, &cloud::lock_holder(&app)).await?;
     // The background sync may still have a newer revision to bring down.
     let row = match cloud::convex(&app, "query", "scripts:getScript", json!({"scriptId": id})).await
     {
@@ -392,29 +370,23 @@ async fn prepare(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> R
         _ => return conflict("Couldn't check the saved script. Try again in a moment."),
     };
     if row.get("deletedAt").is_some_and(|at| !at.is_null()) {
-        return refused(not_found("That script has been deleted."));
+        return Err(not_found("That script has been deleted."));
     }
     if row.get("archived").is_some_and(|one| !one.is_null()) {
-        return ok(ready);
+        return Ok(Json(ready));
     }
     let remote = row.signed("rev");
     if remote != app.script.sync.rev_of(&data, &id) {
         app.script.sync.sync_soon();
         return conflict("A newer copy of this script is syncing. Try again in a moment.");
     }
-    let current = {
-        let id = id.clone();
-        match run(&app, move |app, data| app.script.read_for(app, data, &id)).await {
-            Ok(script) => script,
-            Err(response) => return *response,
-        }
-    };
+    let current = read_script(&app, &id).await?;
     let now = current.text("channel");
     if !now.is_empty() {
         if now != key {
             return conflict("This script already has a channel. Open it again.");
         }
-        return ok(ready);
+        return Ok(Json(ready));
     }
     if choice.is_none()
         && current
@@ -425,85 +397,53 @@ async fn prepare(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> R
     {
         return conflict("This script's linked edit changed. Try again.");
     }
-    if let Err(error) = locks::require_channel_lease(&app, &id) {
-        return refused(error);
-    }
+    locks::require_channel_lease(&app, &id)?;
     if busy(&app) {
         return conflict("Work is running on this script. Try again once it's finished.");
     }
-    if let Err(error) = app.script.assign_channel(&dir, &key) {
-        return refused(error);
-    }
+    app.script.assign_channel(&dir, &key)?;
     app.script.sync.sync_soon();
-    ok(json!({"state": READY, "moved": true}))
+    Ok(Json(json!({"state": READY, "moved": true})))
 }
 
 fn client_of(body: &Value) -> String {
     body.string("client").unwrap_or("page").to_owned()
 }
 
-async fn open(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
-    let body = match given(&headers, &bytes) {
-        Ok(body) => body,
-        Err(response) => return *response,
-    };
+async fn open(Target(app, id): Target, Given(body): Given) -> Reply {
     app.script.locks.viewing(&id, &client_of(&body));
     // Footage it's missing (an archive's, or gone) comes back behind it, on the Mac working on it (script/archive.rs).
     tokio::spawn(archive::on_open(Arc::clone(&app), id.clone()));
-    ok(app.script.locks.status(&id, &app.script.timing()))
+    Ok(Json(app.script.locks.status(&id, &app.script.timing())))
 }
 
-async fn close(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
-    let body = match given(&headers, &bytes) {
-        Ok(body) => body,
-        Err(response) => return *response,
-    };
+async fn close(Target(app, id): Target, Given(body): Given) -> Reply {
     app.script.locks.closed(&id, &client_of(&body));
-    ok(json!({"ok": true}))
+    Ok(Json(json!({"ok": true})))
 }
 
-async fn takeover(Target(app, id): Target) -> Response {
-    ok(locks::take_over(&app, &id, &cloud::lock_holder(&app)).await)
+async fn takeover(Target(app, id): Target) -> Reply {
+    Ok(Json(
+        locks::take_over(&app, &id, &cloud::lock_holder(&app)).await,
+    ))
 }
 
-/// A body-taking route's work on one script, the person's right to it checked first.
-async fn with_body(
-    app: Arc<App>,
-    id: String,
-    headers: HeaderMap,
-    bytes: Bytes,
-    work: impl FnOnce(&Arc<App>, &std::path::Path, &str, Value) -> ApiResult<Value> + Send + 'static,
-) -> Response {
-    let body = match given(&headers, &bytes) {
-        Ok(body) => body,
-        Err(response) => return *response,
-    };
-    reply(
-        run(&app, move |app, data| {
-            app.script.check_for(app, data, &id)?;
-            work(app, data, &id, body)
-        })
-        .await,
-    )
-}
-
-/// A route's work on one script with no body, the person's right to it checked first.
+/// A route's work on one script, the person's right to it checked first.
 async fn on_script(
     app: Arc<App>,
     id: String,
     work: impl FnOnce(&Arc<App>, &std::path::Path, &str) -> ApiResult<Value> + Send + 'static,
-) -> Response {
-    reply(
-        run(&app, move |app, data| {
-            app.script.check_for(app, data, &id)?;
-            work(app, data, &id)
-        })
-        .await,
-    )
+) -> Reply {
+    run(&app, move |app, data| {
+        app.script.check_for(app, data, &id)?;
+        work(app, data, &id)
+    })
+    .await
+    .map(Json)
 }
 
-async fn title(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
-    with_body(app, id, headers, bytes, |app, data, id, body| {
+async fn title(Target(app, id): Target, Given(body): Given) -> Reply {
+    on_script(app, id, move |app, data, id| {
         let script = edits::rename(&app.script, data, id, &field_text(&body, "title"))?;
         Ok(app.script.detail(app, data, script))
     })
@@ -511,7 +451,7 @@ async fn title(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Res
 }
 
 /// A script marked a test one, brought forth, hidden again, or promoted.
-async fn mark(app: Arc<App>, id: String, how: &'static str) -> Response {
+async fn mark(app: Arc<App>, id: String, how: &'static str) -> Reply {
     on_script(app, id, move |_, data, id| {
         let dir = store::script_dir(data, id)?;
         if (how == "show" || how == "hide") && !store::read_test(&dir).0 {
@@ -523,24 +463,24 @@ async fn mark(app: Arc<App>, id: String, how: &'static str) -> Response {
     .await
 }
 
-async fn mark_test(Target(app, id): Target) -> Response {
+async fn mark_test(Target(app, id): Target) -> Reply {
     mark(app, id, "test").await
 }
 
-async fn mark_show(Target(app, id): Target) -> Response {
+async fn mark_show(Target(app, id): Target) -> Reply {
     mark(app, id, "show").await
 }
 
-async fn mark_hide(Target(app, id): Target) -> Response {
+async fn mark_hide(Target(app, id): Target) -> Reply {
     mark(app, id, "hide").await
 }
 
-async fn mark_promote(Target(app, id): Target) -> Response {
+async fn mark_promote(Target(app, id): Target) -> Reply {
     mark(app, id, "promote").await
 }
 
-async fn note(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
-    with_body(app, id, headers, bytes, |_, data, id, body| {
+async fn note(Target(app, id): Target, Given(body): Given) -> Reply {
+    on_script(app, id, move |_, data, id| {
         let given = body.text("note");
         Ok(json!({"note": store::write_note(&store::script_dir(data, id)?, given)?}))
     })
@@ -554,8 +494,8 @@ fn idle(app: &App, id: &str) -> ApiResult<()> {
     Ok(())
 }
 
-async fn clips(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
-    with_body(app, id, headers, bytes, |app, data, id, body| {
+async fn clips(Target(app, id): Target, Given(body): Given) -> Reply {
+    on_script(app, id, move |app, data, id| {
         idle(app, id)?;
         let given = body.items("clips").to_vec();
         let script = edits::save_clips(&app.script, data, id, revision(&body), given)?;
@@ -564,8 +504,8 @@ async fn clips(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Res
     .await
 }
 
-async fn corrections(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
-    with_body(app, id, headers, bytes, |app, data, id, body| {
+async fn corrections(Target(app, id): Target, Given(body): Given) -> Reply {
+    on_script(app, id, move |app, data, id| {
         let script = edits::correct_word(
             &app.script,
             data,
@@ -579,8 +519,8 @@ async fn corrections(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) 
     .await
 }
 
-async fn heading(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
-    with_body(app, id, headers, bytes, |app, data, id, body| {
+async fn heading(Target(app, id): Target, Given(body): Given) -> Reply {
+    on_script(app, id, move |app, data, id| {
         let script = edits::set_heading(
             &app.script,
             data,
@@ -593,14 +533,14 @@ async fn heading(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> R
     .await
 }
 
-async fn version_list(Target(app, id): Target) -> Response {
+async fn version_list(Target(app, id): Target) -> Reply {
     on_script(app, id, |_, data, id| {
         Ok(json!(versions::list(&store::script_dir(data, id)?)))
     })
     .await
 }
 
-async fn version(Target(app, (id, version)): Target<(String, String)>) -> Response {
+async fn version(Target(app, (id, version)): Target<(String, String)>) -> Reply {
     on_script(app, id, move |_, data, id| {
         plain(versions::read(&store::script_dir(data, id)?, &version))
     })
@@ -616,10 +556,9 @@ fn not_while_claude(app: &App, id: &str) -> ApiResult<()> {
 
 async fn restore_version(
     Target(app, (id, version)): Target<(String, String)>,
-    headers: HeaderMap,
-    bytes: Bytes,
-) -> Response {
-    with_body(app, id, headers, bytes, move |app, data, id, body| {
+    Given(body): Given,
+) -> Reply {
+    on_script(app, id, move |app, data, id| {
         not_while_claude(app, id)?;
         let script = edits::restore_version(&app.script, data, id, revision(&body), &version)?;
         Ok(app.script.detail(app, data, script))
@@ -627,21 +566,14 @@ async fn restore_version(
     .await
 }
 
-async fn proposals(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
-    with_body(app, id, headers, bytes, |app, data, id, body| {
+async fn proposals(Target(app, id): Target, Given(body): Given) -> Reply {
+    on_script(app, id, move |app, data, id| {
         if app.script.working(id) {
             return Err(bad(
                 "Wait for the current work to finish before reviewing changes.",
             ));
         }
-        let ids: Vec<String> = body
-            .array("proposals")
-            .map(|all| {
-                all.iter()
-                    .map(|one| one.as_str().map_or_else(|| one.to_string(), str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let ids = text_list(&body, "proposals");
         let accept = body.get("accept") == Some(&json!(true));
         let script =
             edits::resolve_proposals(&app.script, data, id, revision(&body), &ids, accept)?;
@@ -650,14 +582,14 @@ async fn proposals(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) ->
     .await
 }
 
-async fn chat_read(Target(app, id): Target) -> Response {
+async fn chat_read(Target(app, id): Target) -> Reply {
     on_script(app, id, |_, data, id| {
         Ok(json!(chat::read(&store::script_dir(data, id)?)))
     })
     .await
 }
 
-async fn chat_clear(Target(app, id): Target) -> Response {
+async fn chat_clear(Target(app, id): Target) -> Reply {
     on_script(app, id, |app, data, id| {
         not_while_claude(app, id)?;
         chat::clear(&store::script_dir(data, id)?);
@@ -666,8 +598,8 @@ async fn chat_clear(Target(app, id): Target) -> Response {
     .await
 }
 
-async fn reset(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
-    with_body(app, id, headers, bytes, |app, data, id, body| {
+async fn reset(Target(app, id): Target, Given(body): Given) -> Reply {
+    on_script(app, id, move |app, data, id| {
         not_while_claude(app, id)?;
         let script = edits::reset_script(
             &app.script,
@@ -680,14 +612,14 @@ async fn reset(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Res
     .await
 }
 
-async fn build(Target(app, id): Target) -> Response {
+async fn build(Target(app, id): Target) -> Reply {
     on_script(app, id, |app, data, id| {
         Ok(app.script.jobs.status(data, id).unwrap_or(Value::Null))
     })
     .await
 }
 
-async fn build_stop(Target(app, id): Target) -> Response {
+async fn build_stop(Target(app, id): Target) -> Reply {
     on_script(app, id, |app, _, id| {
         plain(script::recovery::stop(app, id))?;
         Ok(json!({"ok": true}))
@@ -697,8 +629,8 @@ async fn build_stop(Target(app, id): Target) -> Response {
 
 /// Tries a script's missing footage again now (the page's Retry), with a link to the same video for what `links` names
 /// by where it starts on the footage's clock (ms).
-async fn restore(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
-    with_body(app, id, headers, bytes, |app, data, id, body| {
+async fn restore(Target(app, id): Target, Given(body): Given) -> Reply {
+    on_script(app, id, move |app, data, id| {
         let links = body
             .object("links")
             .into_iter()
@@ -712,7 +644,7 @@ async fn restore(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> R
     .await
 }
 
-async fn edit_project(Target(app, id): Target) -> Response {
+async fn edit_project(Target(app, id): Target) -> Reply {
     on_script(app, id, |app, _, id| {
         Ok(json!({"project": app.script.edit_project(app, id)}))
     })
@@ -720,7 +652,7 @@ async fn edit_project(Target(app, id): Target) -> Response {
 }
 
 /// The preview: the file on this Mac, a range at a time; one made on another Mac is played from the cloud.
-async fn proxy(Target(app, id): Target, method: Method, headers: HeaderMap) -> Response {
+async fn proxy(Target(app, id): Target, method: Method, headers: HeaderMap) -> ApiResult<Response> {
     let found = {
         let id = id.clone();
         run(&app, move |app, data| {
@@ -729,33 +661,22 @@ async fn proxy(Target(app, id): Target, method: Method, headers: HeaderMap) -> R
         })
         .await
     };
-    let path: PathBuf = match found {
-        Ok(path) => path,
-        Err(response) => return *response,
-    };
+    let path = found?;
     if path.is_file() {
-        return crate::http::files::serve_file(&method, &headers, path).await;
+        return Ok(crate::http::files::serve_file(&method, &headers, path).await);
     }
     let range = headers
         .get(header::RANGE)
         .and_then(|value| value.to_str().ok());
     let data = script::data_of(&app);
-    match cloud::stream(&app, &data, &id, range).await {
-        Some(response) => response,
-        None => refused(not_found("No preview here.")),
-    }
+    cloud::stream(&app, &data, &id, range)
+        .await
+        .ok_or_else(|| not_found("No preview here."))
 }
 
-async fn docs_export(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
-    let body = match given(&headers, &bytes) {
-        Ok(body) => body,
-        Err(response) => return *response,
-    };
-    let data = script::data_of(&app);
-    if let Err(error) = app.script.check_for(&app, &data, &id) {
-        return refused(error);
-    }
-    match docs::export_doc(
+async fn docs_export(Target(app, id): Target, Given(body): Given) -> Reply {
+    let data = checked(&app, &id).await?;
+    docs::export_doc(
         &app,
         &app.script,
         &data,
@@ -764,55 +685,45 @@ async fn docs_export(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) 
         &field_text(&body, "docx"),
     )
     .await
-    {
-        Ok(doc) => ok(doc),
-        Err(message) => said(message),
-    }
+    .map(Json)
+    .map_err(bad)
 }
 
-async fn docs_list(Target(app, id): Target) -> Response {
-    let data = script::data_of(&app);
-    if let Err(error) = app.script.check_for(&app, &data, &id) {
-        return refused(error);
-    }
-    docs::list_docs(&app, &id).await.map_or_else(said, ok)
+async fn docs_list(Target(app, id): Target) -> Reply {
+    checked(&app, &id).await?;
+    docs::list_docs(&app, &id).await.map(Json).map_err(bad)
 }
 
-async fn docs_comments(Target(app, id): Target) -> Response {
-    let data = script::data_of(&app);
-    if let Err(error) = app.script.check_for(&app, &data, &id) {
-        return refused(error);
-    }
+async fn docs_comments(Target(app, id): Target) -> Reply {
+    let data = checked(&app, &id).await?;
     docs::doc_comments(&app, &data, &id, None)
         .await
-        .map_or_else(said, ok)
+        .map(Json)
+        .map_err(bad)
 }
 
-async fn doc_comments(Target(app, (id, doc)): Target<(String, String)>) -> Response {
-    let data = script::data_of(&app);
-    if let Err(error) = app.script.check_for(&app, &data, &id) {
-        return refused(error);
-    }
+async fn doc_comments(Target(app, (id, doc)): Target<(String, String)>) -> Reply {
+    let data = checked(&app, &id).await?;
     docs::doc_comments(&app, &data, &id, Some(&doc))
         .await
-        .map_or_else(said, ok)
+        .map(Json)
+        .map_err(bad)
 }
 
 /// The imports running here, each as the page follows it: only scripts this person may see.
-async fn progress(State(app): State<Arc<App>>) -> Response {
-    reply(
-        run(&app, |app, data| {
-            Ok(json!(script::imports::progress(app)
-                .into_iter()
-                .filter(|one| app.script.sees(app, data, one.text("id")))
-                .collect::<Vec<_>>()))
-        })
-        .await,
-    )
+async fn progress(State(app): State<Arc<App>>) -> Reply {
+    run(&app, |app, data| {
+        Ok(json!(script::imports::progress(app)
+            .into_iter()
+            .filter(|one| app.script.sees(app, data, one.text("id")))
+            .collect::<Vec<_>>()))
+    })
+    .await
+    .map(Json)
 }
 
 /// Claude Code's state, as Script mode's page shows it.
-async fn claude(State(_app): State<Arc<App>>) -> Response {
+async fn claude(State(_app): State<Arc<App>>) -> Reply {
     let found = crate::routes::blocking(|| {
         let Some(binary) = crate::claude::find(None) else {
             return json!({"installed": false, "loggedIn": false, "subscription": null, "message": "Install Claude Code and sign in. Edit uses that login, not an API key."});
@@ -836,10 +747,7 @@ async fn claude(State(_app): State<Arc<App>>) -> Response {
         json!({"installed": true, "loggedIn": logged_in, "subscription": subscription, "message": message})
     })
     .await;
-    match found {
-        Ok(value) => ok(value),
-        Err(error) => refused(error),
-    }
+    found.map(Json)
 }
 
 /// The scripts already made, lowercased, so a Trello card with one is marked.
@@ -854,154 +762,89 @@ fn titles(app: &App, data: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
-async fn trello_card(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Response {
-    let body = match given(&headers, &bytes) {
-        Ok(body) => body,
-        Err(response) => return *response,
-    };
+async fn trello_card(State(app): State<Arc<App>>, Given(body): Given) -> Reply {
     let data = script::data_of(&app);
-    let known = {
-        let (app, data) = (Arc::clone(&app), data.clone());
-        crate::routes::blocking(move || titles(&app, &data))
-            .await
-            .unwrap_or_default()
-    };
+    let known = run(&app, |app, data| Ok(titles(app, data)))
+        .await
+        .unwrap_or_default();
     trello::card(&app, &data, &field_text(&body, "link"), &known)
         .await
-        .map_or_else(said, ok)
+        .map(Json)
+        .map_err(bad)
 }
 
-async fn trello_move(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Response {
-    let body = match given(&headers, &bytes) {
-        Ok(body) => body,
-        Err(response) => return *response,
-    };
+async fn trello_move(State(app): State<Arc<App>>, Given(body): Given) -> Reply {
     trello::move_card(&app, &field_text(&body, "link"), &field_text(&body, "list"))
         .await
-        .map_or_else(said, ok)
+        .map(Json)
+        .map_err(bad)
 }
 
-async fn trello_remember(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    bytes: Bytes,
-) -> Response {
-    let body = match given(&headers, &bytes) {
-        Ok(body) => body,
-        Err(response) => return *response,
-    };
+async fn trello_remember(State(app): State<Arc<App>>, Given(body): Given) -> Reply {
     let key = field_text(&body, "channel");
-    match crate::channels::get(&app, &key).await {
-        Ok(Some(_)) => {}
-        Ok(None) => return said("no such channel".to_owned()),
-        Err(error) => return refused(error),
-    }
+    crate::channels::get(&app, &key)
+        .await?
+        .ok_or_else(|| bad("no such channel"))?;
     app.script
         .trello
         .remember(&script::data_of(&app), &body, &key);
-    ok(json!({"ok": true}))
+    Ok(Json(json!({"ok": true})))
 }
 
-async fn trello_list(Target(app, list): Target) -> Response {
+async fn trello_list(Target(app, list): Target) -> Reply {
     let data = script::data_of(&app);
-    let known = {
-        let (app, data) = (Arc::clone(&app), data.clone());
-        crate::routes::blocking(move || titles(&app, &data))
-            .await
-            .unwrap_or_default()
-    };
+    let known = run(&app, |app, data| Ok(titles(app, data)))
+        .await
+        .unwrap_or_default();
     trello::cards(&app, &data, &list, &known)
         .await
-        .map_or_else(said, ok)
+        .map(Json)
+        .map_err(bad)
 }
 
 /// A script from a YouTube video: made at once, its footage, preview and words following as an import.
-async fn from_youtube(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Response {
-    let body = match given(&headers, &bytes) {
-        Ok(body) => body,
-        Err(response) => return *response,
-    };
-    match script::imports::from_youtube(&app, &body).await {
-        Ok(script) => {
-            let data = script::data_of(&app);
-            ok(app.script.detail(&app, &data, script))
-        }
-        Err(error) => refused(error),
-    }
+async fn from_youtube(State(app): State<Arc<App>>, Given(body): Given) -> Reply {
+    made(&app, script::imports::from_youtube(&app, &body).await).await
 }
 
 /// A Doc's (or a card's) script, read as the import would read it: its summary.
-async fn preview(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Response {
-    let body = match given(&headers, &bytes) {
-        Ok(body) => body,
-        Err(response) => return *response,
-    };
+async fn preview(State(app): State<Arc<App>>, Given(body): Given) -> Reply {
     let Some(url) = body.string("url") else {
-        return refused(crate::http::body::bad_shape(if body.get("url").is_some() {
+        return Err(crate::http::body::bad_shape(if body.get("url").is_some() {
             "url: invalid type: expected a string"
         } else {
             "missing field `url`"
         }));
     };
-    match script::preview::read(&app, url).await {
-        Ok(parsed) => ok(script::preview::summary(&parsed)),
-        Err(message) => said(message),
-    }
+    let parsed = script::preview::read(&app, url).await.map_err(bad)?;
+    Ok(Json(script::preview::summary(&parsed)))
 }
 
 /// A script made by an import route, as the page reads it.
-async fn made(app: &Arc<App>, done: ApiResult<Value>) -> Response {
-    match done {
-        Ok(script) => {
-            let app = Arc::clone(app);
-            reply(
-                run(&app, move |app, data| {
-                    Ok(app.script.detail(app, data, script))
-                })
-                .await,
-            )
-        }
-        Err(error) => refused(error),
-    }
+async fn made(app: &Arc<App>, done: ApiResult<Value>) -> Reply {
+    let script = done?;
+    run(app, move |app, data| {
+        Ok(app.script.detail(app, data, script))
+    })
+    .await
+    .map(Json)
 }
 
 /// A script from a Drive file, or a folder of recordings joined in name order.
-async fn from_drive(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Response {
-    let body = match given(&headers, &bytes) {
-        Ok(body) => body,
-        Err(response) => return *response,
-    };
+async fn from_drive(State(app): State<Arc<App>>, Given(body): Given) -> Reply {
     let done = script::imports::from_drive(&app, &body).await;
     made(&app, done).await
 }
 
 /// A compilation (or one Courtroom case across videos): each source once, the duplicates dropped said (#201).
-async fn from_compilation(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    bytes: Bytes,
-) -> Response {
-    let body = match given(&headers, &bytes) {
-        Ok(body) => body,
-        Err(response) => return *response,
-    };
+async fn from_compilation(State(app): State<Arc<App>>, Given(body): Given) -> Reply {
     let done = script::imports::from_compilation(&app, &body).await;
     made(&app, done).await
 }
 
 /// Answers a paused import, or retries one that failed or was stopped.
-async fn resume(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
-    let body = match given(&headers, &bytes) {
-        Ok(body) => body,
-        Err(response) => return *response,
-    };
-    let checked = {
-        let id = id.clone();
-        run(&app, move |app, data| app.script.check_for(app, data, &id)).await
-    };
-    if let Err(response) = checked {
-        return *response;
-    }
+async fn resume(Target(app, id): Target, Given(body): Given) -> Reply {
+    checked(&app, &id).await?;
     let done = script::imports::resume(&app, &id, &body).await;
     made(&app, done).await
 }
@@ -1011,55 +854,34 @@ async fn job_on(
     app: Arc<App>,
     id: String,
     start: impl FnOnce(&Arc<App>, &str) -> Result<Value, String>,
-) -> Response {
-    let checked = {
-        let id = id.clone();
-        run(&app, move |app, data| app.script.check_for(app, data, &id)).await
-    };
-    if let Err(response) = checked {
-        return *response;
-    }
-    start(&app, &id).map_or_else(said, ok)
+) -> Reply {
+    checked(&app, &id).await?;
+    start(&app, &id).map(Json).map_err(bad)
 }
 
-async fn complete_transcription(Target(app, id): Target) -> Response {
+async fn complete_transcription(Target(app, id): Target) -> Reply {
     job_on(app, id, script::work::complete).await
 }
 
-async fn exact(Target(app, id): Target) -> Response {
+async fn exact(Target(app, id): Target) -> Reply {
     job_on(app, id, script::exact::start).await
 }
 
-async fn speakers_retry(Target(app, id): Target) -> Response {
+async fn speakers_retry(Target(app, id): Target) -> Reply {
     job_on(app, id, script::work::retry_speakers).await
 }
 
 /// A compilation's reused cases' videos, brought in for its opening's intro clips (all not yet in, by default).
-async fn reuses(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
-    let body = match given(&headers, &bytes) {
-        Ok(body) => body,
-        Err(response) => return *response,
-    };
-    let urls: Vec<String> = body
-        .array("urls")
-        .map(|all| {
-            all.iter()
-                .map(|one| one.as_str().map_or_else(|| one.to_string(), str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
-    let read = {
-        let id = id.clone();
-        run(&app, move |app, data| app.script.read_for(app, data, &id)).await
-    };
-    if let Err(response) = read {
-        return *response;
-    }
-    script::reuse::start(&app, &id, &urls).map_or_else(said, ok)
+async fn reuses(Target(app, id): Target, Given(body): Given) -> Reply {
+    let urls = text_list(&body, "urls");
+    read_script(&app, &id).await?;
+    script::reuse::start(&app, &id, &urls)
+        .map(Json)
+        .map_err(bad)
 }
 
 /// Stops whatever runs on the script (its import, running or in line, and Claude) without deleting it (#202).
-async fn stop(Target(app, id): Target) -> Response {
+async fn stop(Target(app, id): Target) -> Reply {
     on_script(app, id, |app, data, id| {
         script::imports::stop(app, data, id, "stopped from the script")
     })
@@ -1067,7 +889,7 @@ async fn stop(Target(app, id): Target) -> Response {
 }
 
 /// A file attached to a message in the script's chat, streamed here until the message adds it to the footage.
-async fn upload(Target(app, id): Target, RawQuery(query): RawQuery, request: Request) -> Response {
+async fn upload(Target(app, id): Target, RawQuery(query): RawQuery, request: Request) -> Reply {
     let query = query.unwrap_or_default();
     let name = crate::http::host::query_param(&query, "name").unwrap_or_default();
     let size = crate::http::host::query_param(&query, "size");
@@ -1098,10 +920,7 @@ async fn upload(Target(app, id): Target, RawQuery(query): RawQuery, request: Req
         })
         .await
     };
-    let (upload, name, folder, size) = match prepared {
-        Ok(prepared) => prepared,
-        Err(response) => return *response,
-    };
+    let (upload, name, folder, size) = prepared?;
     let partial = folder.join(format!("{name}.uploading"));
     let pieces = {
         use futures_util::StreamExt;
@@ -1126,20 +945,20 @@ async fn upload(Target(app, id): Target, RawQuery(query): RawQuery, request: Req
     };
     if let Err(error) = received {
         let _ = tokio::fs::remove_dir_all(&folder).await;
-        return said(format!("{name} didn't come through: {error}"));
+        return Err(bad(format!("{name} didn't come through: {error}")));
     }
     if let Err(error) = tokio::fs::rename(&partial, folder.join(&name)).await {
         let _ = tokio::fs::remove_dir_all(&folder).await;
-        return said(error.to_string());
+        return Err(bad(error.to_string()));
     }
-    match script::work::check_upload(&folder, &name).await {
-        Ok(()) => ok(json!({"upload": upload, "name": name})),
-        Err(message) => said(message),
-    }
+    script::work::check_upload(&folder, &name)
+        .await
+        .map_err(bad)?;
+    Ok(Json(json!({"upload":upload,"name":name})))
 }
 
 /// The case's research as the page shows it (`null`: none yet).
-async fn research(Target(app, id): Target) -> Response {
+async fn research(Target(app, id): Target) -> Reply {
     on_script(app, id, |_, data, id| {
         Ok(script::research::shown(&store::script_dir(data, id)?))
     })
@@ -1147,181 +966,129 @@ async fn research(Target(app, id): Target) -> Response {
 }
 
 /// Looks for the case's news again.
-async fn research_again(Target(app, id): Target) -> Response {
-    let data = script::data_of(&app);
-    if let Err(error) = app.script.check_for(&app, &data, &id) {
-        return refused(error);
-    }
+async fn research_again(Target(app, id): Target) -> Reply {
+    let data = checked(&app, &id).await?;
     script::research::again(&app, &data, &id)
         .await
-        .map_or_else(said, ok)
+        .map(Json)
+        .map_err(bad)
 }
 
 /// What a reviewer would flag on the script as it is, and the Letter pages its Doc runs: shown before sharing.
-async fn audit(Target(app, id): Target) -> Response {
-    reply(
-        run(&app, move |app, data| {
-            let script = app.script.read_for(app, data, &id)?;
-            Ok(json!({
-                "measures": null,
-                "pages": script::audit::page_count(&script),
-                "flags": script::audit::audit(&script),
-            }))
-        })
-        .await,
-    )
+async fn audit(Target(app, id): Target) -> Reply {
+    run(&app, move |app, data| {
+        let script = app.script.read_for(app, data, &id)?;
+        Ok(json!({
+            "measures": null,
+            "pages": script::audit::page_count(&script),
+            "flags": script::audit::audit(&script),
+        }))
+    })
+    .await
+    .map(Json)
 }
 
 /// Shares the script for review: it runs on its own; refused at once says so, else the script says it's sharing.
-async fn share(Target(app, id): Target) -> Response {
-    let data = script::data_of(&app);
-    if let Err(error) = app.script.check_for(&app, &data, &id) {
-        return refused(error);
-    }
-    let done = match script::reviews::start_share(&app, &data, &id) {
-        Ok(done) => done,
-        Err(message) => return said(message),
-    };
+async fn share(Target(app, id): Target) -> Reply {
+    let data = checked(&app, &id).await?;
+    let done = script::reviews::start_share(&app, &data, &id).map_err(bad)?;
     let first = tokio::time::timeout(std::time::Duration::from_millis(300), done).await;
     let script = match first {
-        Ok(Ok(Ok(script))) => script,
-        Ok(Ok(Err(stopped))) => return said(stopped.message()),
-        _ => {
-            let id = id.clone();
-            match run(&app, move |app, data| app.script.read_for(app, data, &id)).await {
-                Ok(script) => script,
-                Err(response) => return *response,
-            }
-        }
+        Ok(Ok(Ok(script))) => Ok(script),
+        Ok(Ok(Err(stopped))) => Err(bad(stopped.message())),
+        _ => read_script(&app, &id).await,
     };
-    reply(
-        run(&app, move |app, data| {
-            Ok(app.script.detail(app, data, script))
-        })
-        .await,
-    )
+    made(&app, script).await
 }
 
-async fn share_cancel(Target(app, id): Target) -> Response {
-    ok(json!({"cancelled": app.script.reviews.cancel(&id)}))
+async fn share_cancel(Target(app, id): Target) -> Reply {
+    checked(&app, &id).await?;
+    Ok(Json(json!({"cancelled": app.script.reviews.cancel(&id)})))
 }
 
 /// A script's review as the page shows it: its notes, its blocks as shared, its approval.
-async fn review(Target(app, id): Target) -> Response {
-    let data = script::data_of(&app);
-    if let Err(error) = app.script.check_for(&app, &data, &id) {
-        return refused(error);
-    }
+async fn review(Target(app, id): Target) -> Reply {
+    let data = checked(&app, &id).await?;
     script::reviews::review_state(&app, &data, &id)
         .await
-        .map_or_else(said, ok)
+        .map(Json)
+        .map_err(bad)
 }
 
 /// Deletes the script's review link for good: reviewers lose the page and their notes.
-async fn review_remove(Target(app, id): Target) -> Response {
-    let data = script::data_of(&app);
-    if let Err(error) = app.script.check_for(&app, &data, &id) {
-        return refused(error);
-    }
-    match script::reviews::remove_link(&app, &data, &id).await {
-        Ok(script) => ok(app.script.detail(&app, &data, script)),
-        Err(message) => said(message),
-    }
+async fn review_remove(Target(app, id): Target) -> Reply {
+    let data = checked(&app, &id).await?;
+    made(
+        &app,
+        script::reviews::remove_link(&app, &data, &id)
+            .await
+            .map_err(bad),
+    )
+    .await
 }
 
 /// Makes the script as it is now the review's only version, v1, on the same link.
-async fn review_compress(Target(app, id): Target) -> Response {
-    let data = script::data_of(&app);
-    if let Err(error) = app.script.check_for(&app, &data, &id) {
-        return refused(error);
-    }
-    match script::reviews::compress(&app, &data, &id).await {
-        Ok(script) => ok(app.script.detail(&app, &data, script)),
-        Err(message) => said(message),
-    }
+async fn review_compress(Target(app, id): Target) -> Reply {
+    let data = checked(&app, &id).await?;
+    made(
+        &app,
+        script::reviews::compress(&app, &data, &id)
+            .await
+            .map_err(bad),
+    )
+    .await
 }
 
 /// `{approve}`: approves the latest shared version (`false` takes it back); the review as it stands after.
-async fn review_approval(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
-    let body = match given(&headers, &bytes) {
-        Ok(body) => body,
-        Err(response) => return *response,
-    };
-    let data = script::data_of(&app);
-    if let Err(error) = app.script.check_for(&app, &data, &id) {
-        return refused(error);
-    }
+async fn review_approval(Target(app, id): Target, Given(body): Given) -> Reply {
+    let data = checked(&app, &id).await?;
     let done = if body.get("approve") == Some(&json!(false)) {
         script::reviews::unapprove(&app, &data, &id).await
     } else {
         script::reviews::approve(&app, &data, &id).await.map(|_| ())
     };
-    if let Err(message) = done {
-        return said(message);
-    }
+    done.map_err(bad)?;
     script::reviews::review_state(&app, &data, &id)
         .await
-        .map_or_else(said, ok)
+        .map(Json)
+        .map_err(bad)
 }
 
 /// A note left from Edit on the review page, as a reviewer leaves one.
-async fn review_note(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> Response {
-    let body = match given(&headers, &bytes) {
-        Ok(body) => body,
-        Err(response) => return *response,
-    };
-    let data = script::data_of(&app);
-    if let Err(error) = app.script.check_for(&app, &data, &id) {
-        return refused(error);
-    }
+async fn review_note(Target(app, id): Target, Given(body): Given) -> Reply {
+    let data = checked(&app, &id).await?;
     let details = body.get("details").cloned().unwrap_or_else(|| json!({}));
     script::reviews::add_note(&app, &data, &id, &field_text(&body, "text"), &details)
         .await
-        .map_or_else(said, |()| ok(json!({"ok": true})))
+        .map_err(bad)?;
+    Ok(Json(json!({"ok":true})))
 }
 
-async fn review_note_delete(Target(app, (id, note)): Target<(String, String)>) -> Response {
-    let data = script::data_of(&app);
-    if let Err(error) = app.script.check_for(&app, &data, &id) {
-        return refused(error);
-    }
+async fn review_note_delete(Target(app, (id, note)): Target<(String, String)>) -> Reply {
+    let data = checked(&app, &id).await?;
     script::reviews::delete_note(&app, &data, &note)
         .await
-        .map_or_else(said, |()| ok(json!({"ok": true})))
+        .map_err(bad)?;
+    Ok(Json(json!({"ok":true})))
 }
 
 async fn review_reply(
     Target(app, (id, note)): Target<(String, String)>,
-    headers: HeaderMap,
-    bytes: Bytes,
-) -> Response {
-    let body = match given(&headers, &bytes) {
-        Ok(body) => body,
-        Err(response) => return *response,
-    };
-    let data = script::data_of(&app);
-    if let Err(error) = app.script.check_for(&app, &data, &id) {
-        return refused(error);
-    }
+    Given(body): Given,
+) -> Reply {
+    let data = checked(&app, &id).await?;
     script::reviews::reply(&app, &data, &note, &field_text(&body, "text"))
         .await
-        .map_or_else(said, |()| ok(json!({"ok": true})))
+        .map_err(bad)?;
+    Ok(Json(json!({"ok":true})))
 }
 
 /// `{verdict: "confirmed" | "notFixed", text?}`: a person's word on a fix.
 async fn review_check(
     Target(app, (id, note)): Target<(String, String)>,
-    headers: HeaderMap,
-    bytes: Bytes,
-) -> Response {
-    let body = match given(&headers, &bytes) {
-        Ok(body) => body,
-        Err(response) => return *response,
-    };
-    let data = script::data_of(&app);
-    if let Err(error) = app.script.check_for(&app, &data, &id) {
-        return refused(error);
-    }
+    Given(body): Given,
+) -> Reply {
+    let data = checked(&app, &id).await?;
     script::reviews::check(
         &app,
         &data,
@@ -1330,54 +1097,39 @@ async fn review_check(
         body.string("text"),
     )
     .await
-    .map_or_else(said, |()| ok(json!({"ok": true})))
+    .map_err(bad)?;
+    Ok(Json(json!({"ok":true})))
 }
 
 /// `{lines}`: each video checked before anything downloads (what it is, or why it can't be imported).
-async fn videos_check(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Response {
-    let body = match given(&headers, &bytes) {
-        Ok(body) => body,
-        Err(response) => return *response,
-    };
-    ok(json!(
-        script::imports::check_videos(&app, &lines_of(&body)).await
-    ))
+async fn videos_check(State(app): State<Arc<App>>, Given(body): Given) -> Reply {
+    Ok(Json(json!(
+        script::imports::check_videos(&app, &text_list(&body, "lines")).await
+    )))
 }
 
-fn lines_of(body: &Value) -> Vec<String> {
-    body.array("lines")
-        .map(|all| {
-            all.iter()
-                .map(|one| one.as_str().map_or_else(|| one.to_string(), str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default()
+fn text_list(body: &Value, field: &str) -> Vec<String> {
+    body.items(field)
+        .iter()
+        .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
+        .collect()
 }
 
 /// `{lines}`: the cases a paste numbers and gives no link for.
-async fn unlinked(headers: HeaderMap, bytes: Bytes) -> Response {
-    match given(&headers, &bytes) {
-        Ok(body) => ok(json!(trello::unlinked_in(&lines_of(&body)))),
-        Err(response) => *response,
-    }
+async fn unlinked(Given(body): Given) -> Reply {
+    Ok(Json(json!(trello::unlinked_in(&text_list(&body, "lines")))))
 }
 
 /// `{srcs}`: what Edit.app's window player reads the page's recordings from (only scripts this person may see).
-async fn window_sources(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Response {
-    let body = match given(&headers, &bytes) {
-        Ok(body) => body,
-        Err(response) => return *response,
-    };
-    let srcs: Vec<String> = body
-        .array("srcs")
-        .map(|all| {
-            all.iter()
-                .filter_map(|one| one.as_str().map(str::to_owned))
-                .take(200)
-                .collect()
-        })
-        .unwrap_or_default();
+async fn window_sources(State(app): State<Arc<App>>, Given(body): Given) -> Reply {
+    let srcs = body
+        .items("srcs")
+        .iter()
+        .filter_map(Value::as_str)
+        .take(200)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
     let data = script::data_of(&app);
     let found = script::window::sources(&app, &srcs, |id| app.script.sees(&app, &data, id)).await;
-    ok(found)
+    Ok(Json(found))
 }

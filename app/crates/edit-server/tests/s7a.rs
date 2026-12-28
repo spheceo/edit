@@ -1593,6 +1593,59 @@ async fn missing_script_body_waits_but_a_replacement_is_read_immediately() {
 }
 
 #[tokio::test]
+async fn script_routes_keep_json_errors_and_check_who_can_stop_a_share() {
+    let _turn = SERIAL.lock().await;
+    let home = Home::new();
+    let client = Client::open(&home);
+    put_script(&client, &bun_script(SCRIPT, "Interview"));
+    let path = format!("/api/script/scripts/{SCRIPT}/share/cancel");
+    assert_eq!(
+        client.post(&path, json!({})).await.json()["cancelled"],
+        false
+    );
+    let blank = client.post("/api/script/unlinked", Value::Null).await;
+    assert_eq!(blank.json(), json!([]));
+    for (kind, body, expected) in [
+        (
+            "text/plain",
+            "{}".into(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ),
+        ("application/json", "{".into(), StatusCode::BAD_REQUEST),
+        (
+            "application/json",
+            " ".repeat((2 << 20) + 1),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        let answer = client
+            .send(
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/script/unlinked")
+                    .header(header::HOST, common::HOST)
+                    .header("x-edit-token", &client.token)
+                    .header(header::CONTENT_TYPE, kind)
+                    .body(axum::body::Body::from(body))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(answer.status, expected, "{}", answer.text());
+    }
+    client.app.store.signed.set(Some(Default::default()), None);
+    for action in ["share", "review/notes", "share/cancel"] {
+        let route = format!("/api/script/scripts/{SCRIPT}/{action}");
+        let answer = client.post(&route, json!({})).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::FORBIDDEN,
+            "{route} gave {}",
+            answer.text()
+        );
+    }
+}
+
+#[tokio::test]
 async fn script_transfers_retry_small_files_and_keep_link_secrets_out_of_errors() {
     let _turn = SERIAL.lock().await;
     let (base, world) = mock().await;

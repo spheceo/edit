@@ -623,6 +623,27 @@ async fn watches_are_held_here_for_this_machines_command_only() {
 
 // ---------------------------------------------------------------- the feed
 
+#[test]
+fn a_finished_cancel_does_not_announce_a_late_failure() {
+    let home = Home::new();
+    let jobs = Jobs::new(home.path());
+    let (send, received) = std::sync::mpsc::channel();
+    jobs.on_notice(move |notice| send.send((notice.key.clone(), notice.why.clone())).unwrap());
+    let start = || jobs.begin("export", "p", Map::new(), "", None);
+    let key = start();
+    jobs.cancelled(&key);
+    jobs.end(&key);
+    jobs.settle(&key, State::Failed, Some("late"), None);
+    assert!(received.try_recv().is_err());
+    assert!(jobs.get(&key).is_none());
+    let next = start();
+    jobs.settle(&next, State::Failed, Some("disk full"), None);
+    assert_eq!(
+        received.try_recv().unwrap(),
+        (next, Some("disk full".into()))
+    );
+}
+
 #[tokio::test]
 async fn the_pages_events_and_stopped_jobs_are_said_on_the_feed() {
     let _one = SERIAL.lock().await;

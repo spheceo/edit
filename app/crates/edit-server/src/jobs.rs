@@ -577,25 +577,35 @@ impl Inner {
         value
     }
 
+    /// A crossing-off wins over a late worker. A missing key or an
+    /// inapplicable update never writes the file or triggers a notification.
+    fn update_job<T>(&self, key: &str, update: impl FnOnce(&mut Job) -> Option<T>) -> Option<T> {
+        self.change(|jobs| {
+            let result = jobs.iter_mut().find(|row| row.key == key).and_then(update);
+            (result.is_some(), result)
+        })
+    }
+
     /// Every row, as the table has it now.
     pub fn list(&self) -> Vec<Job> {
-        let mut cache = self.table.lock();
-        self.read_into(&mut cache);
-        cache.jobs.clone()
+        self.rows(|jobs| jobs.to_vec())
     }
 
-    /// The rows of one kind.
+    fn rows<T>(&self, read: impl FnOnce(&[Job]) -> T) -> T {
+        let mut cache = self.table.lock();
+        self.read_into(&mut cache);
+        read(&cache.jobs)
+    }
     pub fn list_kind(&self, kind: &str) -> Vec<Job> {
-        self.list()
-            .into_iter()
-            .filter(|job| job.kind == kind)
-            .collect()
+        self.rows(|jobs| {
+            jobs.iter()
+                .filter(|job| job.kind == kind)
+                .cloned()
+                .collect()
+        })
     }
-
     pub fn get(&self, key: &str) -> Option<Job> {
-        let mut cache = self.table.lock();
-        self.read_into(&mut cache);
-        cache.jobs.iter().find(|job| job.key == key).cloned()
+        self.rows(|jobs| jobs.iter().find(|job| job.key == key).cloned())
     }
 
     /// Set once Edit is about to restart itself, before it stops the programs its work runs: what that stop makes
@@ -755,6 +765,25 @@ fn fresh(
     }
 }
 
+// Keep the original table position and a live row's history both on
+// initial admission and when a completed job hands off to several others.
+fn insert_job(
+    jobs: &mut Vec<Job>,
+    key: &str,
+    kind: &str,
+    project: &str,
+    args: Map<String, Value>,
+    part: &str,
+    step: Option<&str>,
+) {
+    let listed = jobs.iter_mut().find(|job| job.key == key);
+    let next = fresh(kind, project, args, part, listed.as_deref(), step);
+    match listed {
+        Some(row) => *row = next,
+        None => jobs.push(next),
+    }
+}
+
 fn settled(job: &mut Job, state: State, fields: Settled) {
     job.state = state;
     job.retry_at = None;
@@ -786,6 +815,15 @@ fn settled(job: &mut Job, state: State, fields: Settled) {
     job.updated_ms = now_ms();
 }
 
+impl Job {
+    fn progressed(&mut self) {
+        self.attempts = 0;
+        self.put_off = None;
+        self.crashy = None;
+        self.args.remove("same_why");
+        self.args.remove("same_count");
+    }
+}
 impl Inner {
     /// Notes a job as running; returns its key. One already listed is replaced in place: a live one keeps its count,
     /// one that ended or was given up starts its count over.
@@ -800,19 +838,7 @@ impl Inner {
         let key = key_of(kind, project, part);
         self.own(&key);
         self.change(|jobs| {
-            let at = jobs.iter().position(|job| job.key == key);
-            let job = fresh(
-                kind,
-                project,
-                args,
-                part,
-                at.and_then(|at| jobs.get(at)),
-                step,
-            );
-            match at.and_then(|at| jobs.get_mut(at)) {
-                Some(slot) => *slot = job,
-                None => jobs.push(job),
-            }
+            insert_job(jobs, &key, kind, project, args, part, step);
             (true, ())
         });
         key
@@ -845,31 +871,34 @@ impl Inner {
     /// One step finished and the next begins: its `step` and what it made (`args`, merged) written first. Nothing
     /// when the job isn't listed (it was cancelled).
     pub fn step(&self, key: &str, step: &str, args: Map<String, Value>) {
-        self.change(|jobs| {
-            let Some(job) = jobs.iter_mut().find(|job| job.key == key) else {
-                return (false, ());
-            };
+        self.advance(key, State::Running, step, args);
+    }
+
+    /// Queuing alone doesn't count as getting further in a restart.
+    pub fn queued(&self, key: &str, step: &str, args: Map<String, Value>) {
+        self.advance(key, State::Queued, step, args);
+    }
+
+    fn advance(&self, key: &str, state: State, step: &str, args: Map<String, Value>) {
+        self.update_job(key, |job| {
+            if state == State::Queued && !job.live() {
+                return None;
+            }
             self.own(key);
-            // Getting further forgives its waits and restarts so far: a step this row has never reached before.
-            let seen = job.steps_seen();
-            if !seen.iter().any(|one| one == step) {
-                if job.step.as_deref() != Some(step) {
-                    job.attempts = 0;
-                    job.put_off = None;
-                    job.crashy = None;
-                    job.args.remove("same_why");
-                    job.args.remove("same_count");
+            if state == State::Running {
+                // Getting further forgives its waits and restarts so far: a step this row has never reached before.
+                let mut seen = job.steps_seen();
+                if !seen.iter().any(|one| one == step) {
+                    if job.step.as_deref() != Some(step) {
+                        job.progressed();
+                    }
+                    seen.push(step.to_owned());
+                    seen.drain(..seen.len().saturating_sub(STEPS_KEPT));
+                    job.args.insert("steps_seen".to_owned(), Value::from(seen));
                 }
-                let mut seen = seen;
-                seen.push(step.to_owned());
-                let skip = seen.len().saturating_sub(STEPS_KEPT);
-                job.args.insert(
-                    "steps_seen".to_owned(),
-                    Value::from(seen.into_iter().skip(skip).collect::<Vec<_>>()),
-                );
             }
             job.step = Some(step.to_owned());
-            job.state = State::Running;
+            job.state = state;
             job.retry_at = None;
             job.until = None;
             job.why = None;
@@ -879,25 +908,8 @@ impl Inner {
             }
             job.args.extend(args);
             job.updated_ms = now_ms();
-            (true, ())
-        });
-    }
 
-    /// Notes a job as queued in this run, with what place it holds (`step`), without making that a restart's progress.
-    pub fn queued(&self, key: &str, step: &str, args: Map<String, Value>) {
-        self.change(|jobs| {
-            let Some(job) = jobs.iter_mut().find(|job| job.key == key && job.live()) else {
-                return (false, ());
-            };
-            self.own(key);
-            job.step = Some(step.to_owned());
-            job.state = State::Queued;
-            job.retry_at = None;
-            job.until = None;
-            job.why = None;
-            job.args.extend(args);
-            job.updated_ms = now_ms();
-            (true, ())
+            Some(())
         });
     }
 
@@ -919,13 +931,15 @@ impl Inner {
         self.disown(key);
         let retry_at = fields.retry_at;
         let error = fields.error.clone();
-        let found = self.change(|jobs| {
-            let Some(job) = jobs.iter_mut().find(|job| job.key == key) else {
-                return (false, false);
-            };
-            settled(job, state, fields);
-            (true, true)
-        });
+        if self
+            .update_job(key, |job| {
+                settled(job, state, fields);
+                Some(())
+            })
+            .is_none()
+        {
+            return;
+        }
         if state == State::Waiting {
             if let Some(at) = retry_at {
                 self.wake_at(at);
@@ -939,7 +953,7 @@ impl Inner {
                 retry_at: None,
             });
         }
-        if found && matches!(state, State::Done | State::Failed) {
+        if matches!(state, State::Done | State::Failed) {
             self.tell_ended(&Ended {
                 key: key.to_owned(),
                 how: state.name(),
@@ -953,17 +967,13 @@ impl Inner {
     pub fn wait(&self, key: &str, failure: &Failure, step: Option<&str>) -> Option<u64> {
         self.disown(key);
         let encoder_busy = self.encoder_is_busy();
-        let outcome = self.change(|jobs| {
-            let Some(job) = jobs.iter_mut().find(|job| job.key == key) else {
-                return (false, None);
-            };
+        let (at, state, why) = self.update_job(key, |job| {
             let at = postpone(job, failure, encoder_busy);
             if let (Some(step), State::Waiting) = (step, job.state) {
                 job.step = Some(step.to_owned());
             }
-            (true, Some((at, job.state, job.why.clone())))
-        });
-        let (at, state, why) = outcome?;
+            Some((at, job.state, job.why.clone()))
+        })?;
         if let Some(at) = at {
             self.wake_at(at);
         }
@@ -1015,31 +1025,14 @@ impl Inner {
             .collect::<Vec<_>>();
         self.change(|jobs| {
             if let Some(at) = jobs.iter().position(|job| job.key == from) {
-                match keep {
-                    None => {
-                        jobs.remove(at);
-                    }
-                    Some(keep) => {
-                        if let Some(job) = jobs.get_mut(at) {
-                            settled(job, State::Done, keep);
-                        }
-                    }
+                if let (Some(fields), Some(job)) = (keep, jobs.get_mut(at)) {
+                    settled(job, State::Done, fields);
+                } else {
+                    jobs.remove(at);
                 }
             }
             for (key, part, args) in parts {
-                let listed = jobs.iter().position(|job| job.key == key);
-                let job = fresh(
-                    kind,
-                    project,
-                    args,
-                    part,
-                    listed.and_then(|at| jobs.get(at)),
-                    step,
-                );
-                match listed.and_then(|at| jobs.get_mut(at)) {
-                    Some(slot) => *slot = job,
-                    None => jobs.push(job),
-                }
+                insert_job(jobs, &key, kind, project, args, part, step);
             }
             (true, ())
         });
@@ -1048,34 +1041,24 @@ impl Inner {
     /// A job that got further this run than the last: its restarts so far don't count against it.
     pub fn progressed(&self, key: &str) {
         self.beat(key);
-        self.change(|jobs| {
-            let Some(job) = jobs.iter_mut().find(|job| job.key == key) else {
-                return (false, ());
-            };
+        self.update_job(key, |job| {
             if job.attempts == 0 && job.put_off.is_none() && !job.args.contains_key("same_count") {
-                return (false, ());
+                return None;
             }
-            job.attempts = 0;
-            job.put_off = None;
-            job.crashy = None;
-            job.args.remove("same_why");
-            job.args.remove("same_count");
-            (true, ())
+            job.progressed();
+            Some(())
         });
     }
 
     /// Still going (a turn's minute, an idea's lease): its time noted, its restarts so far forgiven.
     pub fn touch(&self, key: &str) {
-        self.change(|jobs| {
-            let Some(job) = jobs.iter_mut().find(|job| job.key == key) else {
-                return (false, ());
-            };
+        self.update_job(key, |job| {
             self.own(key);
             job.updated_ms = now_ms();
             job.attempts = 0;
             job.put_off = None;
             job.crashy = None;
-            (true, ())
+            Some(())
         });
     }
 
@@ -1091,40 +1074,31 @@ impl Inner {
             }
             beats.insert(key.to_owned(), now);
         }
-        self.change(|jobs| {
-            let Some(job) = jobs
-                .iter_mut()
-                .find(|job| job.key == key && job.state == State::Running)
-            else {
-                return (false, ());
-            };
+        self.update_job(key, |job| {
+            if job.state != State::Running {
+                return None;
+            }
             self.own(key);
             job.updated_ms = now;
-            (true, ())
+            Some(())
         });
     }
 
     /// Adds what a job made to its args (a durable remote receipt), without touching its count.
     pub fn patch(&self, key: &str, args: Map<String, Value>) {
-        self.change(|jobs| {
-            let Some(job) = jobs.iter_mut().find(|job| job.key == key) else {
-                return (false, ());
-            };
+        self.update_job(key, |job| {
             job.args.extend(args);
-            (true, ())
+            Some(())
         });
     }
 
     /// Consume only the failure we examined. A manual retry or a replacement while
     /// checking the cloud must never be overwritten. Resume the saved step only after checking the project.
     pub(crate) fn take_retry(&self, expected: &Job, resume_saved: bool) -> bool {
-        self.change(|jobs| {
-            let Some(row) = jobs
-                .iter_mut()
-                .find(|j| *j == expected && j.state == State::Failed && j.retry.is_some())
-            else {
-                return (false, false);
-            };
+        self.update_job(&expected.key, |row| {
+            if row != expected || row.state != State::Failed || row.retry.is_none() {
+                return None;
+            }
             row.retry = None;
             if resume_saved {
                 row.state = State::Running;
@@ -1134,21 +1108,19 @@ impl Inner {
                 row.updated_ms = now_ms();
                 self.own(&row.key);
             }
-            (true, true)
+            Some(())
         })
+        .is_some()
     }
 
     /// Marks or clears a failed job's retry on `build` (retry_after_update.ts).
     pub fn queue_retry(&self, key: &str, build: Option<&str>) {
-        self.change(|jobs| {
-            let Some(job) = jobs
-                .iter_mut()
-                .find(|job| job.key == key && job.state == State::Failed)
-            else {
-                return (false, ());
-            };
+        self.update_job(key, |job| {
+            if job.state != State::Failed {
+                return None;
+            }
             job.retry = build.map(str::to_owned);
-            (true, ())
+            Some(())
         });
     }
 }

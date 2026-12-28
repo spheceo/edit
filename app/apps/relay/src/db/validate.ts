@@ -85,20 +85,10 @@ export function checkArgs<S extends Shape>(args: Record<string, unknown>, shape:
 }
 
 /** A port's arguments checked against its validators (Convex's `args`), the relay's `token` left out. */
-export function parse<T = Record<string, unknown>>(shape: Record<string, Validator>, args: Record<string, unknown>): T {
+export function parse<S extends Shape>(shape: S, args: Record<string, unknown>): Parsed<S> {
   const { token: _token, ...rest } = args;
   checkObject(shape, rest, "");
-  return rest as T;
-}
-
-/**
- * A function's arguments checked against its validator, as `parse`, but given back whole: a top-level `token` (the
- * relay's to Convex, which the relay checks itself and never passes on) is let through, not checked.
- */
-export function validate<T = Record<string, unknown>>(args: Record<string, unknown>, shape: Record<string, Validator>): T {
-  const { token: _token, ...rest } = args;
-  checkObject(shape, rest, "");
-  return args as T;
+  return rest as Parsed<S>;
 }
 
 /** Who's asking (access.ts `callerArg`): optional. */

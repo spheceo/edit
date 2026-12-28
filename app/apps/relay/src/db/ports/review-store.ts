@@ -1,6 +1,7 @@
-import { byIndex, type Doc, type Docs } from "../docs";
+import { byIndex, snapshot, transact, type Doc, type Docs } from "../docs";
 import { decode } from "../ids";
-import { PortError, tableNumber, type PortCtx } from "../port-kit";
+import { PortError, tableNumber, type Port, type PortCtx } from "../port-kit";
+import { parse, type Parsed, type Shape } from "../validate";
 import { GUEST_NAME_MAX, guestName, isReviewApp, REVIEW_FILE_CLEANUP, reviewKeyAllowed, reviewPath, THUMBNAIL_APP, type ReviewApp, type SuggestionOutcome } from "./review-rules";
 import { SCRIPT_APP } from "../../script_names";
 
@@ -19,6 +20,19 @@ import { SCRIPT_APP } from "../../script_names";
  * What Convex read from its deployment's environment is fixed here, as dev's and prod's were on Dec 6: reviews open
  * at feedback.spheceo.com, sign-in is required on the review page, and approving doesn't wait for confirmed fixes.
  */
+
+/** Both review clients validate once before taking a snapshot or retrying a write.
+ * Announce changed reviews to live pages only after the batch commits. */
+export function reviewPort<S extends Shape>(kind: "query" | "mutation", shape: S, run: (docs: Docs, args: Parsed<S>) => Promise<unknown>): Port {
+  return {
+    kind,
+    async run(ctx, raw) {
+      const args = parse(shape, raw);
+      const work = (docs: Docs) => run(docs, args);
+      return kind === "query" ? snapshot(ctx, work) : transact(ctx, work, noticeReviews);
+    },
+  };
+}
 
 /** Convex's `REVIEW_SITE_URL` (dev and prod, Dec 6). */
 export const REVIEW_SITE = "https://feedback.spheceo.com";

@@ -284,14 +284,14 @@ export async function read<T>(ctx: PortCtx, work: (tx: Tx) => Promise<T>): Promi
 type Handler<S extends Shape> = (tx: Tx, args: Parsed<S>) => Promise<unknown>;
 
 export function queryPort<S extends Shape>(shape: S, run: Handler<S>): Port {
-  return { kind: "query", run: (ctx, raw) => read(ctx, (tx) => run(tx, parse<Parsed<S>>(shape, raw))) };
+  return { kind: "query", run: (ctx, raw) => read(ctx, (tx) => run(tx, parse(shape, raw))) };
 }
 
 export function mutationPort<S extends Shape>(shape: S, run: Handler<S>): Port {
   return {
     kind: "mutation",
     run(ctx, raw) {
-      const args = parse<Parsed<S>>(shape, raw);
+      const args = parse(shape, raw);
       return transact(ctx, (tx) => run(tx, args));
     },
   };

@@ -1,6 +1,6 @@
-import { byIndex, snapshot, transact, type Doc, type Docs } from "../docs";
-import type { Port, PortCtx } from "../port-kit";
-import { v, validate } from "../validate";
+import { byIndex, type Doc } from "../docs";
+import type { Port } from "../port-kit";
+import { v } from "../validate";
 import { cleanText, guestLimit, parseAnchor, parseDetails, REVIEW_LIMITS, reviewBlocks, reviewDuration, suggestionText, type ReviewApp, type ReviewKind } from "./review-rules";
 import {
   approvalView,
@@ -13,7 +13,7 @@ import {
   isLinkToken,
   metaKeys,
   normalizeId,
-  noticeReviews,
+  reviewPort,
   patchNote,
   reopenNote as reopen,
   reviewByToken,
@@ -174,258 +174,200 @@ function publicMeta(meta: unknown) {
   return withoutKeys(rest) as Record<string, unknown>;
 }
 
-type Args = Record<string, unknown>;
-const write = <T>(ctx: PortCtx, work: (docs: Docs) => Promise<T>) => transact(ctx, work, noticeReviews);
-const read = <T>(ctx: PortCtx, work: (docs: Docs) => Promise<T>) => snapshot(ctx, work);
+const page = reviewPort("query", { link: v.string() }, async (docs, args) => {
+  if (!mayRead()) return { access: "signin" as const };
+  if (!isLinkToken(args.link)) return null;
+  const { review, versions, notes } = await reviewWhole(docs, { token: args.link });
+  if (!review) return null;
+  if (review.access !== "open") return { access: "closed" as const, app: review.app as ReviewApp };
+  return {
+    access: "open" as const,
+    app: review.app as ReviewApp,
+    title: review.title,
+    currentVersion: review.currentVersion,
+    open: review.openCount,
+    approved: approvalView(review),
+    versions: versions.map((row) => ({
+      n: row.n,
+      kind: row.kind as ReviewKind,
+      deleted: !!row.deletedAt,
+      hasPoster: !!row.posterKey && !row.deletedAt,
+      sizeBytes: row.sizeBytes ?? null,
+      meta: pageMeta(row.kind, row.deletedAt ? null : row.meta),
+      createdAt: row.createdAt,
+    })),
+    notes: liveNotes(notes, docs.ctx.now()),
+  };
+});
 
-const page: Port = {
-  kind: "query",
-  async run(ctx, raw) {
-    const args = validate<Args & { link: string; token?: string }>(raw, { link: v.string(), token: v.optional(v.string()) });
-    return read(ctx, async (docs) => {
-      if (!mayRead()) return { access: "signin" as const };
-      if (!isLinkToken(args.link)) return null;
-      const { review, versions, notes } = await reviewWhole(docs, { token: args.link });
-      if (!review) return null;
-      if (review.access !== "open") return { access: "closed" as const, app: review.app as ReviewApp };
-      return {
-        access: "open" as const,
-        app: review.app as ReviewApp,
-        title: review.title,
-        currentVersion: review.currentVersion,
-        open: review.openCount,
-        approved: approvalView(review),
-        versions: versions.map((row) => ({
-          n: row.n,
-          kind: row.kind as ReviewKind,
-          deleted: !!row.deletedAt,
-          hasPoster: !!row.posterKey && !row.deletedAt,
-          sizeBytes: row.sizeBytes ?? null,
-          meta: pageMeta(row.kind, row.deletedAt ? null : row.meta),
-          createdAt: row.createdAt,
-        })),
-        notes: liveNotes(notes, ctx.now()),
-      };
-    });
-  },
-};
+const media = reviewPort("query", { link: v.string(), version: v.number() }, async (docs, args) => {
+  const review = await reviewByToken(docs, args.link);
+  if (review?.access !== "open") return null;
+  const row = await versionOf(docs, review._id, args.version);
+  return row && !row.deletedAt
+    ? { kind: row.kind as ReviewKind, key: row.key, posterKey: row.posterKey ?? null, title: review.title, keys: metaKeys(row.meta), meta: row.meta, sizeBytes: row.sizeBytes ?? null }
+    : null;
+});
 
-const media: Port = {
-  kind: "query",
-  async run(ctx, raw) {
-    const args = validate<Args & { link: string; version: number }>(raw, { link: v.string(), version: v.number() });
-    return read(ctx, async (docs) => {
-      const review = await reviewByToken(docs, args.link);
-      if (review?.access !== "open") return null;
-      const row = await versionOf(docs, review._id, args.version);
-      return row && !row.deletedAt
-        ? { kind: row.kind as ReviewKind, key: row.key, posterKey: row.posterKey ?? null, title: review.title, keys: metaKeys(row.meta), meta: row.meta, sizeBytes: row.sizeBytes ?? null }
-        : null;
-    });
-  },
-};
+const note = reviewPort("mutation", {
+  link: v.string(), guest: v.optional(v.string()), author: v.optional(v.string()), text: v.string(), version: v.optional(v.number()), anchor: v.optional(v.any()), parentId: v.optional(v.string()), reopen: v.optional(v.boolean()), language: v.optional(v.string()),
+  intent: v.optional(v.any()), scope: v.optional(v.any()), box: v.optional(v.any()), marks: v.optional(v.any()), layers: v.optional(v.any()), suggestion: v.optional(v.any()), replacement: v.optional(v.any()), context: v.optional(v.any()), group: v.optional(v.any()), action: v.optional(v.any()), general: v.optional(v.any()), pin: v.optional(v.any()),
+}, async (docs, args) => {
+  const writer = writerOf(docs.ctx, args);
+  const review = await reviewByToken(docs, args.link);
+  if (!review) throw fail("missing", "This link opens nothing.");
+  if (review.access !== "open") throw fail("closed", "This review is closed to new notes.");
+  const approved = approvalView(review);
+  if (approved) throw fail("closed", `v${approved.version} is approved; this review takes no new notes.`);
+  const author = writer.author;
+  // A suggestion may come without words: it is then said for it.
+  const suggesting = args.intent === "suggestion" && !args.parentId;
+  const text = cleanText(args.text, REVIEW_LIMITS.text);
+  if (!text && !(suggesting && !args.text?.trim())) throw fail("invalid", `A note is 1 to ${REVIEW_LIMITS.text} characters.`);
+  if ((review.noteCount as number) >= REVIEW_LIMITS.notesPerReview) throw fail("limited", "This review holds as many notes as it can.");
+  const now = docs.ctx.now();
+  const since = now - 86_400_000;
+  const recent =
+    "person" in writer
+      ? await docs.query("reviewNotes", 'SELECT * FROM "reviewNotes" WHERE "person" = ? AND "createdAt" > ? ORDER BY "createdAt", "_creationTime", "_id" LIMIT ?', [writer.person, since, REVIEW_LIMITS.guestPerDay], (doc) => doc.person === writer.person && (doc.createdAt as number) > since, byIndex(["person", "createdAt"]))
+      : await docs.query("reviewNotes", 'SELECT * FROM "reviewNotes" WHERE "guest" = ? AND "createdAt" > ? ORDER BY "createdAt", "_creationTime", "_id" LIMIT ?', [writer.guest, since, REVIEW_LIMITS.guestPerDay], (doc) => doc.guest === writer.guest && (doc.createdAt as number) > since, byIndex(["guest", "createdAt"]));
+  const limited = guestLimit(recent.slice(0, REVIEW_LIMITS.guestPerDay).map((row) => row.createdAt as number), now);
+  if (limited) throw fail("limited", limited);
+  const common = { reviewId: review._id, app: review.app as string, sourceId: review.sourceId, text: text ?? "", ...writer, fromApp: false, status: "open" };
+  if (args.parentId) {
+    const id = await normalizeId(docs, "reviewNotes", args.parentId);
+    const parent = id ? await docs.get("reviewNotes", id) : null;
+    if (!parent || parent.reviewId !== review._id || parent.deletedAt) throw fail("missing", "That note is not on this review.");
+    const root = await rootOf(docs, parent);
+    const replyId = await insertNote(docs, { ...common, version: review.currentVersion, parentId: root._id });
+    if (args.reopen && root.status === "done") await reopen(docs, root, author, review.currentVersion as number);
+    return { id: replyId, reviewId: review._id };
+  }
+  const n = args.version ?? (review.currentVersion as number);
+  const version = await versionOf(docs, review._id, n);
+  if (!version) throw fail("missing", "That version is not on this review.");
+  const general = args.general === true;
+  if (general && args.anchor !== undefined && args.anchor !== null) throw fail("invalid", "A general note has no anchor.");
+  // A thumbnail's note has no anchor: what it draws says where (parseDetails).
+  const unplaced = general || (version.kind === "image" && (args.anchor === undefined || args.anchor === null));
+  const anchor = unplaced ? null : parseAnchor(args.anchor, version.kind as ReviewKind, version.meta);
+  if (typeof anchor === "string") throw fail("invalid", anchor);
+  const details = parseDetails(
+    { intent: args.intent, scope: args.scope, box: args.box, marks: args.marks, layers: args.layers, suggestion: args.suggestion, replacement: args.replacement, context: args.context, group: args.group, action: args.action, general: args.general, pin: args.pin },
+    version.kind as ReviewKind,
+    anchor,
+    version.meta,
+  );
+  if (typeof details === "string") throw fail("invalid", details);
+  // Only about one of the version's languages (a reply's is ignored: it's its note's).
+  const language = noteLanguage(args.language, version.kind, version.meta);
+  if (typeof language === "string") throw fail("invalid", language);
+  const id = await insertNote(docs, {
+    ...common,
+    text: common.text || suggestionText(anchor?.kind === "text" ? anchor.quote : "", details.replacement ?? ""),
+    version: n,
+    ...(anchor ? { anchor } : {}),
+    ...details,
+    ...language,
+  });
+  return { id, reviewId: review._id };
+});
 
-const note: Port = {
-  kind: "mutation",
-  async run(ctx, raw) {
-    const args = validate<Args & { link: string; guest?: string; author?: string; text: string; version?: number; anchor?: unknown; parentId?: string; reopen?: boolean; language?: string } & Record<string, unknown>>(raw, {
-      link: v.string(), guest: v.optional(v.string()), author: v.optional(v.string()), text: v.string(), version: v.optional(v.number()), anchor: v.optional(v.any()), parentId: v.optional(v.string()), reopen: v.optional(v.boolean()), language: v.optional(v.string()),
-      intent: v.optional(v.any()), scope: v.optional(v.any()), box: v.optional(v.any()), marks: v.optional(v.any()), layers: v.optional(v.any()), suggestion: v.optional(v.any()), replacement: v.optional(v.any()), context: v.optional(v.any()), group: v.optional(v.any()), action: v.optional(v.any()), general: v.optional(v.any()), pin: v.optional(v.any()),
-    });
-    return write(ctx, async (docs) => {
-      const writer = writerOf(ctx, args);
-      const review = await reviewByToken(docs, args.link);
-      if (!review) throw fail("missing", "This link opens nothing.");
-      if (review.access !== "open") throw fail("closed", "This review is closed to new notes.");
-      const approved = approvalView(review);
-      if (approved) throw fail("closed", `v${approved.version} is approved; this review takes no new notes.`);
-      const author = writer.author;
-      // A suggestion may come without words: it is then said for it.
-      const suggesting = args.intent === "suggestion" && !args.parentId;
-      const text = cleanText(args.text, REVIEW_LIMITS.text);
-      if (!text && !(suggesting && !args.text?.trim())) throw fail("invalid", `A note is 1 to ${REVIEW_LIMITS.text} characters.`);
-      if ((review.noteCount as number) >= REVIEW_LIMITS.notesPerReview) throw fail("limited", "This review holds as many notes as it can.");
-      const now = ctx.now();
-      const since = now - 86_400_000;
-      const recent =
-        "person" in writer
-          ? await docs.query("reviewNotes", 'SELECT * FROM "reviewNotes" WHERE "person" = ? AND "createdAt" > ? ORDER BY "createdAt", "_creationTime", "_id" LIMIT ?', [writer.person, since, REVIEW_LIMITS.guestPerDay], (doc) => doc.person === writer.person && (doc.createdAt as number) > since, byIndex(["person", "createdAt"]))
-          : await docs.query("reviewNotes", 'SELECT * FROM "reviewNotes" WHERE "guest" = ? AND "createdAt" > ? ORDER BY "createdAt", "_creationTime", "_id" LIMIT ?', [writer.guest, since, REVIEW_LIMITS.guestPerDay], (doc) => doc.guest === writer.guest && (doc.createdAt as number) > since, byIndex(["guest", "createdAt"]));
-      const limited = guestLimit(recent.slice(0, REVIEW_LIMITS.guestPerDay).map((row) => row.createdAt as number), now);
-      if (limited) throw fail("limited", limited);
-      const common = { reviewId: review._id, app: review.app as string, sourceId: review.sourceId, text: text ?? "", ...writer, fromApp: false, status: "open" };
-      if (args.parentId) {
-        const id = await normalizeId(docs, "reviewNotes", args.parentId);
-        const parent = id ? await docs.get("reviewNotes", id) : null;
-        if (!parent || parent.reviewId !== review._id || parent.deletedAt) throw fail("missing", "That note is not on this review.");
-        const root = await rootOf(docs, parent);
-        const replyId = await insertNote(docs, { ...common, version: review.currentVersion, parentId: root._id });
-        if (args.reopen && root.status === "done") await reopen(docs, root, author, review.currentVersion as number);
-        return { id: replyId, reviewId: review._id };
-      }
-      const n = args.version ?? (review.currentVersion as number);
-      const version = await versionOf(docs, review._id, n);
-      if (!version) throw fail("missing", "That version is not on this review.");
-      const general = args.general === true;
-      if (general && args.anchor !== undefined && args.anchor !== null) throw fail("invalid", "A general note has no anchor.");
-      // A thumbnail's note has no anchor: what it draws says where (parseDetails).
-      const unplaced = general || (version.kind === "image" && (args.anchor === undefined || args.anchor === null));
-      const anchor = unplaced ? null : parseAnchor(args.anchor, version.kind as ReviewKind, version.meta);
-      if (typeof anchor === "string") throw fail("invalid", anchor);
-      const details = parseDetails(
-        { intent: args.intent, scope: args.scope, box: args.box, marks: args.marks, layers: args.layers, suggestion: args.suggestion, replacement: args.replacement, context: args.context, group: args.group, action: args.action, general: args.general, pin: args.pin },
-        version.kind as ReviewKind,
-        anchor,
-        version.meta,
-      );
-      if (typeof details === "string") throw fail("invalid", details);
-      // Only about one of the version's languages (a reply's is ignored: it's its note's).
-      const language = noteLanguage(args.language, version.kind, version.meta);
-      if (typeof language === "string") throw fail("invalid", language);
-      const id = await insertNote(docs, {
-        ...common,
-        text: common.text || suggestionText(anchor?.kind === "text" ? anchor.quote : "", details.replacement ?? ""),
-        version: n,
-        ...(anchor ? { anchor } : {}),
-        ...details,
-        ...language,
-      });
-      return { id, reviewId: review._id };
-    });
-  },
-};
+const list = reviewPort("query", {}, async (docs) => {
+  const rows = await docs.query("reviews", 'SELECT * FROM "reviews" ORDER BY "updatedAt" DESC, "_creationTime" DESC, "_id" DESC LIMIT 500', [], () => true, byIndex(["updatedAt"], true));
+  return rows.map((row) => ({
+    reviewId: row._id,
+    app: row.app as ReviewApp,
+    sourceId: row.sourceId,
+    title: row.title,
+    token: row.token,
+    url: reviewUrl(row.token as string),
+    access: row.access as "open" | "closed",
+    currentVersion: row.currentVersion,
+    open: row.openCount,
+    notes: row.noteCount,
+    approved: approvalView(row),
+    updatedAt: row.updatedAt,
+  }));
+});
 
-const list: Port = {
-  kind: "query",
-  async run(ctx, raw) {
-    validate(raw, {});
-    return read(ctx, async (docs) => {
-      const rows = await docs.query("reviews", 'SELECT * FROM "reviews" ORDER BY "updatedAt" DESC, "_creationTime" DESC, "_id" DESC LIMIT 500', [], () => true, byIndex(["updatedAt"], true));
-      return rows.map((row) => ({
-        reviewId: row._id,
-        app: row.app as ReviewApp,
-        sourceId: row.sourceId,
-        title: row.title,
-        token: row.token,
-        url: reviewUrl(row.token as string),
-        access: row.access as "open" | "closed",
-        currentVersion: row.currentVersion,
-        open: row.openCount,
-        notes: row.noteCount,
-        approved: approvalView(row),
-        updatedAt: row.updatedAt,
-      }));
-    });
-  },
-};
+const deleteNote = reviewPort("mutation", { link: v.string(), noteId: v.string(), guest: v.optional(v.string()) }, async (docs, args) => {
+  const review = await reviewByToken(docs, args.link);
+  const id = await normalizeId(docs, "reviewNotes", args.noteId);
+  const note = id ? await docs.get("reviewNotes", id) : null;
+  if (!review || !note || note.reviewId !== review._id || note.deletedAt) throw fail("missing", "That note is not on this review.");
+  const me = signedIn(docs.ctx);
+  const ownGuest = args.guest !== undefined && note.guest === args.guest;
+  if (me) {
+    if (note.person !== me.person && !ownGuest) throw fail("invalid", "Only its writer can delete a note.");
+  } else if (args.guest !== undefined) {
+    if (signInRequired()) throw fail("signin", "Sign in to change this review.");
+    if (!ownGuest) throw fail("invalid", "Only its writer can delete a note.");
+  }
+  if ((me || args.guest !== undefined) && (review.access !== "open" || review.approved)) throw fail("closed", "This review is closed; its notes stay as they are.");
+  await markDeleted(docs, note);
+  return { deleted: true, reviewId: review._id };
+});
 
-const deleteNote: Port = {
-  kind: "mutation",
-  async run(ctx, raw) {
-    const args = validate<Args & { link: string; noteId: string; guest?: string }>(raw, { link: v.string(), noteId: v.string(), guest: v.optional(v.string()) });
-    return write(ctx, async (docs) => {
-      const review = await reviewByToken(docs, args.link);
-      const id = await normalizeId(docs, "reviewNotes", args.noteId);
-      const note = id ? await docs.get("reviewNotes", id) : null;
-      if (!review || !note || note.reviewId !== review._id || note.deletedAt) throw fail("missing", "That note is not on this review.");
-      const me = signedIn(ctx);
-      const ownGuest = args.guest !== undefined && note.guest === args.guest;
-      if (me) {
-        if (note.person !== me.person && !ownGuest) throw fail("invalid", "Only its writer can delete a note.");
-      } else if (args.guest !== undefined) {
-        if (signInRequired()) throw fail("signin", "Sign in to change this review.");
-        if (!ownGuest) throw fail("invalid", "Only its writer can delete a note.");
-      }
-      if ((me || args.guest !== undefined) && (review.access !== "open" || review.approved)) throw fail("closed", "This review is closed; its notes stay as they are.");
-      await markDeleted(docs, note);
-      return { deleted: true, reviewId: review._id };
-    });
-  },
-};
+const approve = reviewPort("mutation", { link: v.string(), version: v.number(), by: v.string() }, async (docs, args) => {
+  const review = await reviewByToken(docs, args.link);
+  if (!review) throw fail("missing", "This link opens nothing.");
+  const by = args.by.trim().slice(0, 200) || "Repack";
+  return { ...(await approveVersion(docs, review, args.version, by)), reviewId: review._id };
+});
 
-const approve: Port = {
-  kind: "mutation",
-  async run(ctx, raw) {
-    const args = validate<Args & { link: string; version: number; by: string }>(raw, { link: v.string(), version: v.number(), by: v.string() });
-    return write(ctx, async (docs) => {
-      const review = await reviewByToken(docs, args.link);
-      if (!review) throw fail("missing", "This link opens nothing.");
-      const by = args.by.trim().slice(0, 200) || "Repack";
-      return { ...(await approveVersion(docs, review, args.version, by)), reviewId: review._id };
-    });
-  },
-};
+const check = reviewPort("mutation", {
+  link: v.string(), noteId: v.string(), guest: v.optional(v.string()), author: v.optional(v.string()), verdict: v.literal("confirmed", "notFixed"), text: v.optional(v.string()),
+}, async (docs, args) => {
+  const writer = writerOf(docs.ctx, args);
+  const review = await reviewByToken(docs, args.link);
+  if (!review) throw fail("missing", "This link opens nothing.");
+  if (review.access !== "open" || review.approved) throw fail("closed", "This review is closed; its notes stay as they are.");
+  const id = await normalizeId(docs, "reviewNotes", args.noteId);
+  const note = id ? await docs.get("reviewNotes", id) : null;
+  if (!note || note.reviewId !== review._id || note.deletedAt || note.parentId) throw fail("missing", "That note is not on this review.");
+  if (note.status !== "done") throw fail("invalid", "Only a fixed note can be checked.");
+  const author = writer.author;
+  const text = args.text === undefined ? null : cleanText(args.text, REVIEW_LIMITS.text);
+  if (args.text !== undefined && !text) throw fail("invalid", `A reply is 1 to ${REVIEW_LIMITS.text} characters.`);
+  if (text) {
+    if ((review.noteCount as number) >= REVIEW_LIMITS.notesPerReview) throw fail("limited", "This review holds as many notes as it can.");
+    await insertNote(docs, { reviewId: review._id, app: review.app as string, sourceId: review.sourceId, version: review.currentVersion, parentId: note._id, text, ...writer, fromApp: false, status: "open" });
+  }
+  if (args.verdict === "notFixed") await reopen(docs, note, author, review.currentVersion as number);
+  else await patchNote(docs, note, { confirmed: { by: author, at: docs.ctx.now() }, notFixed: undefined });
+  return { status: args.verdict === "notFixed" ? "open" : "done", reviewId: review._id };
+});
 
-const check: Port = {
-  kind: "mutation",
-  async run(ctx, raw) {
-    const args = validate<Args & { link: string; noteId: string; guest?: string; author?: string; verdict: "confirmed" | "notFixed"; text?: string }>(raw, {
-      link: v.string(), noteId: v.string(), guest: v.optional(v.string()), author: v.optional(v.string()), verdict: v.literal("confirmed", "notFixed"), text: v.optional(v.string()),
-    });
-    return write(ctx, async (docs) => {
-      const writer = writerOf(ctx, args);
-      const review = await reviewByToken(docs, args.link);
-      if (!review) throw fail("missing", "This link opens nothing.");
-      if (review.access !== "open" || review.approved) throw fail("closed", "This review is closed; its notes stay as they are.");
-      const id = await normalizeId(docs, "reviewNotes", args.noteId);
-      const note = id ? await docs.get("reviewNotes", id) : null;
-      if (!note || note.reviewId !== review._id || note.deletedAt || note.parentId) throw fail("missing", "That note is not on this review.");
-      if (note.status !== "done") throw fail("invalid", "Only a fixed note can be checked.");
-      const author = writer.author;
-      const text = args.text === undefined ? null : cleanText(args.text, REVIEW_LIMITS.text);
-      if (args.text !== undefined && !text) throw fail("invalid", `A reply is 1 to ${REVIEW_LIMITS.text} characters.`);
-      if (text) {
-        if ((review.noteCount as number) >= REVIEW_LIMITS.notesPerReview) throw fail("limited", "This review holds as many notes as it can.");
-        await insertNote(docs, { reviewId: review._id, app: review.app as string, sourceId: review.sourceId, version: review.currentVersion, parentId: note._id, text, ...writer, fromApp: false, status: "open" });
-      }
-      if (args.verdict === "notFixed") await reopen(docs, note, author, review.currentVersion as number);
-      else await patchNote(docs, note, { confirmed: { by: author, at: ctx.now() }, notFixed: undefined });
-      return { status: args.verdict === "notFixed" ? "open" : "done", reviewId: review._id };
-    });
-  },
-};
+const version = reviewPort("query", { link: v.string(), version: v.number() }, async (docs, args) => {
+  if (!mayRead()) return null;
+  const review = await reviewByToken(docs, args.link);
+  if (review?.access !== "open") return null;
+  const row = await versionOf(docs, review._id, args.version);
+  if (!row) return null;
+  return {
+    n: row.n,
+    kind: row.kind as ReviewKind,
+    deleted: !!row.deletedAt,
+    createdAt: row.createdAt,
+    createdBy: row.createdBy,
+    sourceRev: row.sourceRev ?? null,
+    sizeBytes: row.sizeBytes ?? null,
+    hasPoster: !!row.posterKey && !row.deletedAt,
+    meta: row.deletedAt ? {} : publicMeta(row.meta),
+    files: row.deletedAt ? [] : Object.keys(metaKeys(row.meta)),
+  };
+});
 
-const version: Port = {
-  kind: "query",
-  async run(ctx, raw) {
-    const args = validate<Args & { link: string; version: number; token?: string }>(raw, { link: v.string(), version: v.number(), token: v.optional(v.string()) });
-    return read(ctx, async (docs) => {
-      if (!mayRead()) return null;
-      const review = await reviewByToken(docs, args.link);
-      if (review?.access !== "open") return null;
-      const row = await versionOf(docs, review._id, args.version);
-      if (!row) return null;
-      return {
-        n: row.n,
-        kind: row.kind as ReviewKind,
-        deleted: !!row.deletedAt,
-        createdAt: row.createdAt,
-        createdBy: row.createdBy,
-        sourceRev: row.sourceRev ?? null,
-        sizeBytes: row.sizeBytes ?? null,
-        hasPoster: !!row.posterKey && !row.deletedAt,
-        meta: row.deletedAt ? {} : publicMeta(row.meta),
-        files: row.deletedAt ? [] : Object.keys(metaKeys(row.meta)),
-      };
-    });
-  },
-};
-
-const recordSize: Port = {
-  kind: "mutation",
-  async run(ctx, raw) {
-    const args = validate<Args & { link: string; version: number; sizeBytes: number }>(raw, { link: v.string(), version: v.number(), sizeBytes: v.number() });
-    return write(ctx, async (docs) => {
-      if (!Number.isInteger(args.sizeBytes) || args.sizeBytes < 0) throw fail("invalid", "sizeBytes is a whole number of bytes.");
-      const review = await reviewByToken(docs, args.link);
-      if (!review) throw fail("missing", "This link opens nothing.");
-      const row = await versionOf(docs, review._id, args.version);
-      if (!row || row.deletedAt) throw fail("missing", "That version has no file.");
-      await docs.patch("reviewVersions", row._id, { sizeBytes: args.sizeBytes });
-      return { sizeBytes: args.sizeBytes };
-    });
-  },
-};
+const recordSize = reviewPort("mutation", { link: v.string(), version: v.number(), sizeBytes: v.number() }, async (docs, args) => {
+  if (!Number.isInteger(args.sizeBytes) || args.sizeBytes < 0) throw fail("invalid", "sizeBytes is a whole number of bytes.");
+  const review = await reviewByToken(docs, args.link);
+  if (!review) throw fail("missing", "This link opens nothing.");
+  const row = await versionOf(docs, review._id, args.version);
+  if (!row || row.deletedAt) throw fail("missing", "That version has no file.");
+  await docs.patch("reviewVersions", row._id, { sizeBytes: args.sizeBytes });
+  return { sizeBytes: args.sizeBytes };
+});
 
 export const reviewPagePorts: [string, Port][] = [
   ["reviewPage:page", page],

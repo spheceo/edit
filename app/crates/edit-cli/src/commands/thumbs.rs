@@ -54,14 +54,14 @@ const START_MS: f64 = 60_000.0;
 pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
     let ideas = matches!(command, "ideas" | "idea");
-    if given.want_help() {
-        out(match command {
+    show_help!(
+        given,
+        match command {
             "overlay" => OVERLAY_USAGE,
             _ if ideas => IDEA_USAGE,
             _ => THUMB_USAGE,
-        });
-        return Ok(());
-    }
+        }
+    );
     let done = match command {
         "thumbs" => list(client, &given, "thumbnails", THUMB_USAGE).await,
         "ideas" => list(client, &given, "ideas", IDEA_USAGE).await,

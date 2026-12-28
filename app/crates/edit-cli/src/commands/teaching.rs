@@ -29,7 +29,7 @@ use crate::json::J;
 use crate::short_id::encode;
 use crate::table::{clip, table, table_fit, width, Fit, ANY};
 use crate::words::{ago, ago_of, duration, now_ms, to_fixed};
-use crate::{err, obj, out, Fail, Res};
+use crate::{err, obj, Fail, Res};
 
 const CHAT_USAGE: &str =
     "usage: edit chat <project|link> [--user] [--teaching] [--since 7d] [--last | -n N] [--json]";
@@ -59,15 +59,15 @@ const LOOK_RANGE: [(&str, f64, f64); 3] = [
 /// `edit chat|lessons|channels|channel|remember …`.
 pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
-    if given.want_help() {
-        out(match command {
+    show_help!(
+        given,
+        match command {
             "chat" => CHAT_USAGE,
             "lessons" => LESSONS_USAGE,
             "remember" => REMEMBER_USAGE,
             _ => CHANNEL_USAGE,
-        });
-        return Ok(());
-    }
+        }
+    );
     match command {
         "remember" => {
             given.check(

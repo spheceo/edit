@@ -483,10 +483,7 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
         );
         return Ok(());
     }
-    if given.want_help() {
-        out(SCRIPT_USAGE);
-        return Ok(());
-    }
+    show_help!(given, SCRIPT_USAGE);
     let (first, more) = given.rest.split_first().ok_or(SCRIPT_USAGE)?;
     match first.as_str() {
         "pull" => {

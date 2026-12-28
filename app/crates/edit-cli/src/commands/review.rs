@@ -6,17 +6,14 @@ use crate::client::Client;
 use crate::flags::Flags;
 use crate::json::J;
 use crate::short_id::encode;
-use crate::{obj, out, Fail, Res};
+use crate::{obj, Fail, Res};
 
 pub const USAGE: &str = "use edit review upload <project>, or edit review pull <project> [--full] (--full: the newest export only the cloud still holds, at full quality)";
 
 /// `edit review upload|pull <project> [--full]`.
 pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
-    if given.want_help() {
-        out(USAGE);
-        return Ok(());
-    }
+    show_help!(given, USAGE);
     let [what, query] = given.positionals(USAGE)?;
     edit_formats::reject_if(what != "upload" && what != "pull", USAGE)?;
     given.check(&["full"], USAGE)?;

@@ -651,14 +651,14 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
 }
 
 async fn run_given(client: &Client, command: &str, given: &Flags) -> Res<()> {
-    if given.want_help() {
-        out(if command == "watches" {
+    show_help!(
+        given,
+        if command == "watches" {
             WATCHES_USAGE
         } else {
             USAGE
-        });
-        return Ok(());
-    }
+        }
+    );
     if command == "watches" {
         given.check(&[], WATCHES_USAGE)?;
     } else {

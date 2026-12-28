@@ -218,14 +218,14 @@ async fn project_of(client: &Client, query: &str) -> Res<J> {
 /// `edit clips <project> …` or `edit media <project>`.
 pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
-    if given.want_help() {
-        out(if command == "clips" {
+    show_help!(
+        given,
+        if command == "clips" {
             CLIPS_USAGE
         } else {
             MEDIA_USAGE
-        });
-        return Ok(());
-    }
+        }
+    );
     if command == "media" {
         given.check(&[], MEDIA_USAGE)?;
         let query = given.rest.first().ok_or(MEDIA_USAGE)?;

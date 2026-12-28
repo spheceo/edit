@@ -19,14 +19,14 @@ const WORDS_USAGE: &str = "usage: edit words [--channel <name|key>] [--json] | e
 /// `edit transcribe|words …`.
 pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
-    if given.want_help() {
-        out(if command == "transcribe" {
+    show_help!(
+        given,
+        if command == "transcribe" {
             TRANSCRIBE_USAGE
         } else {
             WORDS_USAGE
-        });
-        return Ok(());
-    }
+        }
+    );
     if command == "transcribe" {
         transcribe(client, &given).await
     } else {

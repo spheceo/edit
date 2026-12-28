@@ -41,10 +41,7 @@ fn usage(command: &str) -> String {
 pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
     let usage = usage(command);
-    if given.want_help() {
-        out(&usage);
-        return Ok(());
-    }
+    show_help!(given, &usage);
     let allowed: &[&str] = match command {
         "login" => &["host"],
         "projects" => &["channel"],

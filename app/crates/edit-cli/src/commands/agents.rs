@@ -244,10 +244,7 @@ pub async fn control(client: &Client, command: &str, args: &[String]) -> Res<()>
 
 async fn pause_or_resume(client: &Client, command: &str, given: &Flags) -> Res<()> {
     let usage = format!("usage: edit {command} <project>");
-    if given.want_help() {
-        out(&usage);
-        return Ok(());
-    }
+    show_help!(given, &usage);
     let query = given.rest.first().ok_or(usage)?;
     let found = client.resolve_project(query).await?;
     let done = client

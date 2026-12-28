@@ -152,10 +152,7 @@ fn pull_words(one: &J) -> String {
 /// `edit footage …`.
 pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
-    if given.want_help() {
-        out(USAGE);
-        return Ok(());
-    }
+    show_help!(given, USAGE);
     let what = given.rest.first().map(String::as_str);
     if what == Some("idle") {
         given.check(&["fresh"], USAGE)?;

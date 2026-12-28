@@ -17,6 +17,17 @@
 //! which links the engine). The render farm is retired: `tasks`/`task`, and `--on`/`--anywhere` on frames, clip and
 //! thumb, are gone (`clean`'s are the server's to take or refuse).
 
+/// Match help before validation or any network request. Usage may depend
+/// on the subcommand and should only be built when the person asks.
+macro_rules! show_help {
+    ($given:expr, $usage:expr $(,)?) => {
+        if $given.want_help() {
+            $crate::out($usage);
+            return Ok(());
+        }
+    };
+}
+
 /// Evaluate only the selected output. Some commands build large tables or
 /// fetch display names for text, while JSON can use the server response as is.
 macro_rules! say {

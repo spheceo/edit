@@ -228,10 +228,7 @@ async fn tool(client: &Client, given: &Flags) -> Res<()> {
         return Ok(());
     }
     let Some(name) = name else {
-        if given.want_help() {
-            out(TOOL_USAGE);
-            return Ok(());
-        }
+        show_help!(given, TOOL_USAGE);
         return Err(Fail::new(TOOL_USAGE));
     };
     let one = tools()

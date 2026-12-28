@@ -33,10 +33,7 @@ pub async fn report(client: &Client, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
     const USAGE: &str =
         "edit report \"<what's wrong>\" [\"<what happened, and what should have>\"] [--project <id>] [--json]";
-    if given.want_help() {
-        out(&format!("usage: {USAGE}\nThe report is public: give the project's id, never a video's or person's name."));
-        return Ok(());
-    }
+    show_help!(given, &format!("usage: {USAGE}\nThe report is public: give the project's id, never a video's or person's name."));
     let Some(title) = given.rest.first().filter(|one| !one.trim().is_empty()) else {
         return Err(Fail::new(format!("Usage: {USAGE}")));
     };
@@ -58,10 +55,10 @@ pub async fn report(client: &Client, args: &[String]) -> Res<()> {
 
 pub async fn export(client: &Client, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
-    if given.want_help() {
-        out("usage: edit export <project> [--review] [--into <id>] [--wait] [--json]");
-        return Ok(());
-    }
+    show_help!(
+        given,
+        "usage: edit export <project> [--review] [--into <id>] [--wait] [--json]"
+    );
     let id = given
         .rest
         .first()
@@ -162,10 +159,7 @@ async fn attach(client: &Client, project: &str, pictures: &[PathBuf]) -> Res<Vec
 
 pub async fn do_turn(client: &Client, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
-    if given.want_help() {
-        out("usage: edit do <project> <instruction> [--image <file>]… [--model <name>] [--effort <level>] [--wait] [--json]");
-        return Ok(());
-    }
+    show_help!(given, "usage: edit do <project> <instruction> [--image <file>]… [--model <name>] [--effort <level>] [--wait] [--json]");
     let id = given.rest.first();
     let said = given.rest.get(1..).unwrap_or(&[]).join(" ");
     let Some(id) = id.filter(|_| !said.is_empty()) else {

@@ -296,14 +296,14 @@ fn shown(path: &Path) -> String {
 /// `edit stills|frames|clip …`.
 pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
-    if given.want_help() {
-        out(match command {
+    show_help!(
+        given,
+        match command {
             "stills" => STILLS_USAGE,
             "clip" => CLIP_USAGE,
             _ => FRAMES_USAGE,
-        });
-        return Ok(());
-    }
+        }
+    );
     match command {
         "stills" => stills(client, &given).await,
         // A failure of frames or clip exits 1 (cli_make.ts); a wait's own code is kept.

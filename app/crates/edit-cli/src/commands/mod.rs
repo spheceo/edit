@@ -4,10 +4,7 @@
 // choose their own usage after the initial parse.
 macro_rules! check_flags {
     ($given:expr, $usage:expr, $allowed:expr $(,)?) => {{
-        if $given.want_help() {
-            crate::out($usage);
-            return Ok(());
-        }
+        show_help!($given, $usage);
         $given.check($allowed, $usage)?;
     }};
 }

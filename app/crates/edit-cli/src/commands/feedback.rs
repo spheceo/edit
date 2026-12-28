@@ -203,10 +203,7 @@ fn width() -> usize {
 /// `edit feedback …`.
 pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     let given = Flags::parse_with(args, crate::wait::VALUED);
-    if given.want_help() {
-        out(USAGE);
-        return Ok(());
-    }
+    show_help!(given, USAGE);
     let (first, rest) = given.rest.split_first().ok_or(USAGE)?;
     let action = match first.as_str() {
         "done" => Some(("feedback_done", "summary")),

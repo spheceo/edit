@@ -350,10 +350,7 @@ pub fn clean_text(done: &J, project: Option<&str>) -> String {
 /// `edit cache [clean …]`.
 pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
-    if given.want_help() {
-        crate::out(USAGE);
-        return Ok(());
-    }
+    show_help!(given, USAGE);
     let what = given.rest.first().map(String::as_str);
     let Some(what) = what else {
         given.check(&[], USAGE)?;

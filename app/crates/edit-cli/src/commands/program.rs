@@ -74,10 +74,10 @@ pub fn remote(args: &[String]) -> Res<()> {
 /// `edit launcher`: `edit` first on PATH, and on Linux Edit in the desktop's apps.
 pub fn launcher(args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
-    if given.want_help() {
-        out("usage: edit launcher  (puts edit on PATH, and Edit in a Linux desktop's apps)");
-        return Ok(());
-    }
+    show_help!(
+        given,
+        "usage: edit launcher  (puts edit on PATH, and Edit in a Linux desktop's apps)"
+    );
     hand_over("launcher", &[])
 }
 
@@ -86,10 +86,7 @@ pub fn launcher(args: &[String]) -> Res<()> {
 /// `edit app`: Edit's window, on this home and port.
 pub async fn app(client: &Client, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
-    if given.want_help() {
-        out("usage: edit app [--port N] [--home DIR | --dev]  (Edit's window, its server started when none runs)");
-        return Ok(());
-    }
+    show_help!(given, "usage: edit app [--port N] [--home DIR | --dev]  (Edit's window, its server started when none runs)");
     given.check(&[], "usage: edit app [--port N] [--home DIR | --dev]")?;
     if cfg!(target_os = "macos") {
         return open_window(client);

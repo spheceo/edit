@@ -1504,9 +1504,12 @@ fn each_block(
     let decoders = crate::util::decoders();
     let _ = blocks;
     std::thread::scope(|scope| {
+        let (running, ended) = crate::util::completion();
         for _ in 0..workers {
             let decoders = decoders.clone();
+            let worker = running.clone();
             scope.spawn(|| {
+                let _running = worker;
                 crate::util::with_decoders(decoders, || loop {
                     if cancel.load(Ordering::Acquire) || failure.lock().is_some() {
                         return;
@@ -1533,12 +1536,15 @@ fn each_block(
                 })
             });
         }
+        drop(running);
         while finished.load(Ordering::Acquire) < todo.len()
             && failure.lock().is_none()
             && !cancel.load(Ordering::Acquire)
         {
             progress(finished.load(Ordering::Acquire) as f32 / todo.len() as f32);
-            std::thread::sleep(Duration::from_millis(200));
+            if ended(Duration::from_millis(200)) {
+                break;
+            }
         }
     });
     crate::util::check_cancel_flag(cancel)?;

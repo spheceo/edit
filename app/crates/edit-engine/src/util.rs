@@ -658,20 +658,54 @@ pub fn give_back_memory() {
     }
 }
 
+/// Keep a sender in each worker. Dropping the last one wakes the waiter even
+/// if a worker unwinds, without waiting out the rest of a progress interval.
+pub(crate) fn completion() -> (std::sync::mpsc::Sender<()>, impl Fn(Duration) -> bool) {
+    let (running, ended) = std::sync::mpsc::channel();
+    (running, move |limit| {
+        ended.recv_timeout(limit) != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    })
+}
+
+/// Mirror Stop until the owner returns. On panic, stop the workers before
+/// the scope joins them, including a decoder blocked in a read.
+pub(crate) fn watch_cancel<'a, 'env: 'a>(
+    scope: &'a std::thread::Scope<'a, 'env>,
+    cancel: &'a AtomicBool,
+    interval: Duration,
+    stop: impl Fn() + Copy + Send + 'a,
+) -> impl Drop + 'a {
+    struct Watch<F: Fn()> {
+        stop: F,
+        _running: std::sync::mpsc::Sender<()>,
+    }
+    impl<F: Fn()> Drop for Watch<F> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                (self.stop)();
+            }
+        }
+    }
+    let (running, ended) = completion();
+    scope.spawn(move || loop {
+        if cancel.load(Ordering::Acquire) {
+            stop();
+        }
+        if ended(interval) {
+            break;
+        }
+    });
+    Watch {
+        stop,
+        _running: running,
+    }
+}
+
 /// Runs `work` (an export), killing the decoders it starts once `cancel` is
 /// set, or once it panics. The watch ends however `work` does: ended only
 /// after it returned, a panic (a GPU validation error, Nov 17) left it watching
 /// and the export hung for good instead of failing.
 pub fn killed_on_cancel<T>(cancel: &std::sync::atomic::AtomicBool, work: impl FnOnce() -> T) -> T {
-    struct Done<'a>(&'a std::sync::atomic::AtomicBool, &'a Decoders);
-    impl Drop for Done<'_> {
-        fn drop(&mut self) {
-            if std::thread::panicking() {
-                self.1.kill_all();
-            }
-            self.0.store(true, Ordering::Release);
-        }
-    }
     let decoders = std::sync::Arc::new(Decoders {
         stalled_cloud: decoders()
             .map(|parent| parent.stalled_cloud.clone())
@@ -681,18 +715,11 @@ pub fn killed_on_cancel<T>(cancel: &std::sync::atomic::AtomicBool, work: impl Fn
     decoders
         .cancelled
         .store(cancel.load(Ordering::Acquire), Ordering::Release);
-    let done = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        scope.spawn(|| {
-            while !done.load(Ordering::Acquire) {
-                if cancel.load(Ordering::Acquire) {
-                    decoders.cancelled.store(true, Ordering::Release);
-                    decoders.kill_all();
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
+        let _watch = watch_cancel(scope, cancel, Duration::from_millis(100), || {
+            decoders.cancelled.store(true, Ordering::Release);
+            decoders.kill_all();
         });
-        let _done = Done(&done, &decoders);
         with_decoders(Some(std::sync::Arc::clone(&decoders)), work)
     })
 }
@@ -1254,6 +1281,33 @@ mod tests {
         super::use_give_back(counted);
         super::give_back_memory();
         assert!(CALLED.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn workers_wake_the_owner_only_when_every_worker_has_ended() {
+        let (first, ended) = completion();
+        let second = first.clone();
+        drop(first);
+        assert!(!ended(Duration::ZERO));
+        drop(second);
+        assert!(ended(Duration::ZERO));
+    }
+
+    #[test]
+    fn a_pre_cancelled_job_notifies_and_finishes_without_waiting_a_full_interval() {
+        let cancel = AtomicBool::new(true);
+        let called = AtomicBool::new(false);
+        let (sent, received) = std::sync::mpsc::channel();
+        let owner = std::thread::spawn(move || {
+            std::thread::scope(|scope| {
+                let _watch = watch_cancel(scope, &cancel, Duration::from_secs(60), || {
+                    called.store(true, Ordering::Release)
+                });
+            });
+            let _ = sent.send(called.load(Ordering::Acquire));
+        });
+        assert_eq!(received.recv_timeout(Duration::from_secs(5)), Ok(true));
+        owner.join().unwrap();
     }
 
     /// An export that panics fails (the panic comes back to `catch`) rather than hanging.

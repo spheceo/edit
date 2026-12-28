@@ -3700,31 +3700,15 @@ fn export_chunked(
             // both): a sound that couldn't be mixed let the whole picture render
             // before the export said so, a picture that failed waited out the mix.
             let stop = AtomicBool::new(false);
-            let ended = AtomicBool::new(false);
             let (sound, picture) = std::thread::scope(|scope| {
-                // However this ends, the mix is told to stop too: a panic in the picture's half ended the watch below, so
-                // the export waited out the whole mix with its Cancel never reaching it.
-                struct Ended<'a>(&'a AtomicBool, &'a AtomicBool);
-                impl Drop for Ended<'_> {
-                    fn drop(&mut self) {
-                        self.0.store(true, Ordering::Release);
-                        if std::thread::panicking() {
-                            self.1.store(true, Ordering::Release);
-                        }
-                    }
-                }
-                let _ended = Ended(&ended, &stop);
-                scope.spawn(|| {
-                    while !ended.load(Ordering::Acquire) {
-                        if cancel.load(Ordering::Acquire) {
-                            stop.store(true, Ordering::Release);
-                        }
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                });
-                // The export's decoders, so its Cancel ends the ones the mix starts too.
+                let _watch =
+                    crate::util::watch_cancel(scope, cancel, Duration::from_millis(50), || {
+                        stop.store(true, Ordering::Release)
+                    });
+                let (mixing, mixed) = crate::util::completion();
                 let decoders = crate::util::decoders();
                 let sound = scope.spawn(|| {
+                    let _mixing = mixing;
                     let run = || {
                         crate::util::with_decoders(decoders, || {
                             mix(&stop, &mut |done| {
@@ -3756,8 +3740,11 @@ fn export_chunked(
                 }
                 // The picture done first (all of it copied, a change heard alone): the bar follows the mix.
                 while !sound.is_finished() {
-                    std::thread::sleep(Duration::from_millis(200));
+                    let done = mixed(Duration::from_millis(200));
                     tell(if picture.is_ok() { 1.0 } else { picture_done });
+                    if done {
+                        break;
+                    }
                 }
                 let sound = sound
                     .join()
@@ -3795,7 +3782,9 @@ fn export_chunked(
             }
             let ends = Ends(feed);
             let decoders = crate::util::decoders();
+            let (writing, joined) = crate::util::completion();
             let joining = scope.spawn(|| {
+                let _writing = writing;
                 crate::util::with_decoders(decoders, || {
                     join(
                         options,
@@ -3816,11 +3805,10 @@ fn export_chunked(
             // A slow disk is behind the render: the bar says it's joining from here (edit-server's export_bar.rs),
             // which is what counts as moving.
             let rendered = Instant::now();
-            while !joining.is_finished() {
+            while !joined(Duration::from_millis(20)) {
                 if rendered.elapsed() > Duration::from_secs(1) && !concat.0.exists() {
                     std::fs::write(&concat.0, b"").map_err(|error| error.to_string())?;
                 }
-                std::thread::sleep(Duration::from_millis(20));
             }
             Ok(match joining.join() {
                 Ok(Ok(())) => true,
@@ -5406,12 +5394,15 @@ fn side_by_side(
     let started = Instant::now();
     std::thread::scope(|scope| {
         let (ranges, stop, failed) = (&ranges, &stop, &failed);
+        let (running, ended) = crate::util::completion();
         let drawing: Vec<_> = done
             .iter()
             .enumerate()
             .map(|(lane, done)| {
                 let (decoders, all) = (crate::util::decoders(), Arc::clone(&all));
+                let worker = running.clone();
                 scope.spawn(move || {
+                    let _running = worker;
                     // However it ends early, the others end with it.
                     struct Ends<'a>(&'a AtomicBool, bool);
                     impl Drop for Ends<'_> {
@@ -5445,11 +5436,9 @@ fn side_by_side(
                 })
             })
             .collect();
-        while !drawing
-            .iter()
-            .all(std::thread::ScopedJoinHandle::is_finished)
-        {
-            std::thread::sleep(Duration::from_millis(50));
+        drop(running);
+        loop {
+            let complete = ended(Duration::from_millis(50));
             if cancel.load(Ordering::Acquire) {
                 stop.store(true, Ordering::Release);
             }
@@ -5457,6 +5446,9 @@ fn side_by_side(
                 .iter()
                 .map(|one| f32::from_bits(one.load(Ordering::Relaxed)));
             progress(share.sum::<f32>().min(1.0));
+            if complete {
+                break;
+            }
         }
         for lane in drawing {
             if lane.join().is_err() {

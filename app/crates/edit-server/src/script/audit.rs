@@ -186,10 +186,6 @@ fn plural<'a>(count: usize, one: &'a str, many: &'a str) -> &'a str {
     }
 }
 
-fn get<T: Clone>(list: &[T], at: usize) -> Option<T> {
-    list.get(at).cloned()
-}
-
 /// An address, a room or a named school, hotel or business in a cut-in.
 fn places(said: &[&str], low: &[String]) -> Vec<String> {
     let mut found = Vec::new();
@@ -459,36 +455,71 @@ pub(super) fn opens_split(clips: &[Value], format: &Format) -> bool {
     let Some(rest) = blocks.next() else {
         return false;
     };
-    let later: Vec<_> = rest.iter().filter(|clip| !store::is_cut_in(clip)).collect();
-    second.iter().all(|clip| {
-        replayed_ms(clip, &later) * 2.0
-            >= clip.number_or_zero("endMs") - clip.number_or_zero("startMs")
-    })
+    second.iter().all(replayed_by(
+        rest.iter().filter(|clip| !store::is_cut_in(clip)),
+    ))
 }
 
 pub(crate) fn layout_roles(clips: &[Value], format: &Format) -> Vec<&'static str> {
     purposes(clips, format, opens_split(clips, format))
 }
 
-pub(crate) fn replayed_ms(clip: &Value, later: &[&Value]) -> f64 {
-    let (from, to) = (clip.number_or_zero("startMs"), clip.number_or_zero("endMs"));
-    let mut spans: Vec<(f64, f64)> = later
-        .iter()
-        .map(|other| {
-            (
-                other.number_or_zero("startMs").max(from),
-                other.number_or_zero("endMs").min(to),
-            )
-        })
-        .filter(|(start, end)| end > start)
+fn range(clip: &Value) -> String {
+    format!(
+        "({}-{})",
+        clock(clip.number_or_zero("startMs")),
+        clock(clip.number_or_zero("endMs"))
+    )
+}
+
+/// At least half of an intro must play again. Count each source moment only once,
+/// even when several body clips repeat it or straddle the same cut.
+fn replayed_by<'a>(body: impl Iterator<Item = &'a Value>) -> impl Fn(&Value) -> bool {
+    let mut spans: Vec<_> = body
+        .map(|clip| (clip.number_or_zero("startMs"), clip.number_or_zero("endMs")))
+        .filter(|(a, b)| b > a)
         .collect();
-    spans.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
-    let (mut total, mut reached) = (0.0, from);
-    for (start, end) in spans {
-        total += (end - start.max(reached)).max(0.0);
-        reached = reached.max(end);
+    spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    // Ends need not be ordered. Track the furthest end at each start to keep nested clips.
+    let mut end = f64::NEG_INFINITY;
+    let through: Vec<_> = spans
+        .iter()
+        .map(|&(_, to)| {
+            end = end.max(to);
+            end
+        })
+        .collect();
+    move |clip| {
+        let (from, to) = (clip.number_or_zero("startMs"), clip.number_or_zero("endMs"));
+        let first = through.partition_point(|end| *end <= from);
+        let mut inside: Vec<_> = spans
+            .iter()
+            .skip(first)
+            .take_while(|(a, _)| *a < to)
+            .map(|(a, b)| (a.max(from), b.min(to)))
+            .filter(|(a, b)| b > a)
+            .collect();
+        // Sort after clipping. Ties at the left edge affect rounding at the halfway mark.
+        inside.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let (mut played, mut reached) = (0.0, from);
+        for (start, end) in inside {
+            played += (end - start.max(reached)).max(0.0);
+            reached = reached.max(end);
+        }
+        played * 2.0 >= to - from
     }
-    total
+}
+
+pub(super) fn unplayed<'a>(
+    intros: impl Iterator<Item = &'a Value>,
+    body: impl Iterator<Item = &'a Value>,
+) -> Vec<String> {
+    let mut intros = intros.peekable();
+    if intros.peek().is_none() {
+        return Vec::new();
+    }
+    let plays = replayed_by(body);
+    intros.filter(|clip| !plays(clip)).map(range).collect()
 }
 
 struct CutIn<'a> {
@@ -796,117 +827,88 @@ pub(crate) fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Ve
         return Vec::new();
     }
     let roles = purposes(clips, format, false);
-    #[derive(Clone, Copy, PartialEq)]
-    enum Role {
-        Opening,
-        CaseIntro,
-        Body,
-    }
-    let mut kinds: Vec<Role> = Vec::new();
-    let (mut cue, mut role) = (0, Role::Opening);
-    for clip in clips {
-        if store::is_cut_in(clip) {
-            let purpose = roles.get(cue).copied().unwrap_or("");
-            role = match purpose {
-                "transition" => Role::CaseIntro,
-                "hook" if role == Role::Opening => Role::Opening,
-                "intro" => Role::CaseIntro,
-                _ => Role::Body,
-            };
-            cue += 1;
-        }
-        kinds.push(role);
-    }
-    let kind_at = |at: usize| kinds.get(at).copied().unwrap_or(Role::Body);
-    let range = |clip: &Value| {
-        format!(
-            "({}-{})",
-            clock(clip.number_or_zero("startMs")),
-            clock(clip.number_or_zero("endMs"))
-        )
-    };
     let length =
         |clip: &Value| (clip.number_or_zero("endMs") - clip.number_or_zero("startMs")).max(0.0);
     let times = store::WordIndex::new(script);
     let words = store::words(script);
-    let words_in = |clip: &Value| -> Vec<_> {
+    let parts = store::parts(script);
+    let mut blocks = clips.split(store::is_cut_in);
+    let opening = blocks.next().unwrap_or_default();
+    let mut intros: Vec<_> = opening.iter().collect();
+    let mut body = Vec::new();
+    let mut last: Option<&Value> = None;
+    let (mut long_intros, mut first_blocks, mut back) = (Vec::new(), Vec::new(), Vec::new());
+    // Each cut-in names the block after it. Duration limits apply to closed blocks only.
+    for (i, (block, &role)) in blocks.zip(&roles).enumerate() {
+        let intro = matches!(role, "transition" | "intro");
+        if i + 1 < roles.len() && (intro || role == "case-opening") {
+            let duration: f64 = block.iter().map(length).sum();
+            if let Some(first) = block.first() {
+                if intro && duration > CASE_INTRO_MS {
+                    long_intros.push(format!("{} from {} on", clock(duration), range(first)));
+                } else if !intro && duration > FIRST_BLOCK_MS {
+                    first_blocks.push(format!("{} from {}", clock(duration), range(first)));
+                }
+            }
+        }
+        if intro || role == "hook" {
+            intros.extend(block);
+            last = None;
+            continue;
+        }
+        for clip in block {
+            if let Some(before) = last {
+                let at = clip.number_or_zero("startMs");
+                let previous = before.number_or_zero("startMs");
+                if at + 2_000.0 < previous && part_at(parts, previous) == part_at(parts, at) {
+                    back.push(format!("{} after {}", range(clip), range(before)));
+                }
+            }
+            last = Some(clip);
+            body.push(clip);
+        }
+    }
+    let mut flags = Vec::new();
+    let (mut paused, mut filler, mut long) = (Vec::new(), Vec::new(), Vec::new());
+    for &clip in &intros {
         let (from, to) = (clip.number_or_zero("startMs"), clip.number_or_zero("endMs"));
-        times
+        let mut previous = None;
+        let mut longest = 0.0_f64;
+        let mut spoken = 0;
+        for word in times
             .indexes(|a, _| a < from, |_, b| b <= to)
             .filter_map(|i| words.get(i))
-            .collect()
-    };
-    let parts = store::parts(script);
-    let mut flags = Vec::new();
-    let paused: Vec<String> = clips
-        .iter()
-        .enumerate()
-        .filter(|(at, clip)| !store::is_cut_in(clip) && kind_at(*at) != Role::Body)
-        .filter_map(|(_, clip)| {
-            let inside = words_in(clip);
-            let longest = inside
-                .windows(2)
-                .map(|pair| match pair {
-                    [a, b] => b.number_or_zero("startMs") - a.number_or_zero("endMs"),
-                    _ => 0.0,
-                })
-                .fold(0.0, f64::max);
-            (longest > TEASER_PAUSE_MS)
-                .then(|| format!("{} ({:.1} s)", range(clip), longest / 1000.0))
-        })
-        .collect();
+        {
+            if let Some(end) = previous {
+                longest = longest.max(word.number_or_zero("startMs") - end);
+            }
+            previous = Some(word.number_or_zero("endMs"));
+            if spoken < 2 {
+                let lower = word.text("text").to_lowercase();
+                let text = lower.trim_matches(|c: char| !(c.is_alphanumeric() || c == '\''));
+                if !text.is_empty() && !FILLER.contains(&text) {
+                    spoken += 1;
+                }
+            }
+        }
+        if longest > TEASER_PAUSE_MS {
+            paused.push(format!("{} ({:.1} s)", range(clip), longest / 1000.0));
+        }
+        if spoken < 2 {
+            filler.push(range(clip));
+        }
+        if length(clip) > INTRO_CLIP_MS {
+            long.push(range(clip));
+        }
+    }
     if !paused.is_empty() {
         flags.push(format!("{} intro clips hold a pause over {:.1} s: {}. The team: \"Dead space like this must be removed.\" Cut each at its pause, or choose a tighter moment.", paused.len(), TEASER_PAUSE_MS / 1000.0, paused.iter().take(4).join_text(", ")));
     }
-    let opening: f64 = clips
-        .iter()
-        .take_while(|clip| !store::is_cut_in(clip))
-        .map(length)
-        .sum();
+    let opening: f64 = opening.iter().map(length).sum();
     if opening > OPENING_MS {
         flags.push(format!("The opening's clips run {} before the first cut-in. Keep it under {} s: the few strongest moments, each short.", clock(opening), OPENING_MS / 1000.0));
     }
-    let mut long_intros: Vec<String> = Vec::new();
-    let (mut run, mut first): (f64, Option<&Value>) = (0.0, None);
-    for (at, clip) in clips.iter().enumerate() {
-        if kind_at(at) == Role::CaseIntro && !store::is_cut_in(clip) {
-            first = first.or(Some(clip));
-            run += length(clip);
-        } else if store::is_cut_in(clip) {
-            if run > CASE_INTRO_MS {
-                long_intros.push(format!(
-                    "{} from {} on",
-                    clock(run),
-                    first.map(range).unwrap_or_default()
-                ));
-            }
-            run = 0.0;
-            first = None;
-        }
-    }
     flags.extend(edit_formats::list_note!(long_intros, "; ", "A case's intro clips run long ({}): two to five clips of 1-8 seconds each, the moments the transition promises."));
-    let mut back: Vec<String> = Vec::new();
-    let mut last: Option<&Value> = None;
-    for (at, clip) in clips.iter().enumerate() {
-        if store::is_cut_in(clip) {
-            if kind_at(at) != Role::Body {
-                last = None;
-            }
-            continue;
-        }
-        if kind_at(at) != Role::Body {
-            continue;
-        }
-        if let Some(before) = last {
-            if part_at(parts, before.number_or_zero("startMs"))
-                == part_at(parts, clip.number_or_zero("startMs"))
-                && clip.number_or_zero("startMs") + 2_000.0 < before.number_or_zero("startMs")
-            {
-                back.push(format!("{} after {}", range(clip), range(before)));
-            }
-        }
-        last = Some(clip);
-    }
     if !back.is_empty() {
         flags.push(format!("A case's footage goes back to a moment it already passed: {}. The team: \"It seems like there is some switching up in the footage that shouldn't be there.\" Play each case's footage in its own order; only the intro clips come from later.", back.iter().take(3).join_text("; ")));
     }
@@ -949,73 +951,17 @@ pub(crate) fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Ve
             .get(part_at(parts, clip.number_or_zero("startMs")))
             .is_some_and(|part| part.get("reuse").is_some())
     };
-    let intros: Vec<&Value> = clips
-        .iter()
-        .enumerate()
-        .filter(|(at, clip)| !store::is_cut_in(clip) && kind_at(*at) != Role::Body)
-        .map(|(_, clip)| clip)
-        .collect();
-    let long: Vec<String> = intros
-        .iter()
-        .filter(|clip| length(clip) > INTRO_CLIP_MS)
-        .map(|clip| range(clip))
-        .collect();
     flags.extend(edit_formats::list_note!(
         long,
         ", ",
         "Intro clips over 8 s: {}. Each intro clip is one strong moment of 1 to 8 seconds."
     ));
-    let filler: Vec<String> = intros
-        .iter()
-        .filter(|clip| {
-            words_in(clip)
-                .iter()
-                .map(|word| {
-                    word.text("text")
-                        .to_lowercase()
-                        .trim_matches(|char: char| !(char.is_alphanumeric() || char == '\''))
-                        .to_owned()
-                })
-                .filter(|word| !word.is_empty())
-                .filter(|word| !FILLER.contains(&word.as_str()))
-                .count()
-                < 2
-        })
-        .map(|clip| range(clip))
-        .collect();
     flags.extend(edit_formats::list_note!(filler, ", ", "Intro clips with no line in them: {}. An intro clip says something that lands, never a stammer or a stretch with no words."));
-    let body: Vec<&Value> = clips
-        .iter()
-        .enumerate()
-        .filter(|(at, clip)| !store::is_cut_in(clip) && kind_at(*at) == Role::Body)
-        .map(|(_, clip)| clip)
-        .collect();
-    let unplayed: Vec<String> = intros
-        .iter()
-        .filter(|clip| !reused(clip) && replayed_ms(clip, &body) * 2.0 < length(clip))
-        .map(|clip| range(clip))
-        .collect();
+    let unplayed = unplayed(
+        intros.into_iter().filter(|clip| !reused(clip)),
+        body.into_iter(),
+    );
     flags.extend(edit_formats::list_note!(unplayed, ", ", "Intro clips that never play in the body: {}. Every intro clip is a promise: its moment plays again in that case's body, where it happens."));
-    let mut first_blocks: Vec<String> = Vec::new();
-    let (mut after_opening, mut block, mut from, mut cue) = (false, 0.0, None::<&Value>, 0);
-    for clip in clips {
-        if store::is_cut_in(clip) {
-            if after_opening && block > FIRST_BLOCK_MS {
-                first_blocks.push(format!(
-                    "{} from {}",
-                    clock(block),
-                    from.map(range).unwrap_or_default()
-                ));
-            }
-            after_opening = roles.get(cue).copied() == Some("case-opening");
-            block = 0.0;
-            from = None;
-            cue += 1;
-        } else if after_opening {
-            from = from.or(Some(clip));
-            block += length(clip);
-        }
-    }
     flags.extend(edit_formats::list_note!(first_blocks, "; ", "A case's first block runs long ({}). After the case opening, the first block runs one to two minutes, then a cut-in."));
     let empty: Vec<String> = clips
         .iter()
@@ -1196,21 +1142,10 @@ fn asset_count(script: &Value) -> usize {
 }
 
 fn clip_range(clip: &Value, script: &Value) -> String {
-    let parts = store::parts(script);
-    let part = (parts.len() > 1)
-        .then(|| get(parts, part_at(parts, clip.number_or_zero("startMs"))))
-        .flatten();
-    let offset = part
-        .as_ref()
-        .map_or(0.0, |part| part.number_or_zero("startMs"));
-    let audio = part
-        .as_ref()
-        .is_some_and(|part| part.get("audio") == Some(&json!(true)));
-    format!(
-        "{}{}–{}",
-        if audio { "Audio " } else { "" },
-        clock((clip.number_or_zero("startMs") - offset).max(0.0)),
-        clock((clip.number_or_zero("endMs") - offset).max(0.0))
+    super::blocks::range(
+        clip.number_or_zero("startMs"),
+        clip.number_or_zero("endMs"),
+        store::parts(script),
     )
 }
 
@@ -1383,6 +1318,31 @@ pub fn with_mute_notes(script: &mut Value) -> usize {
 #[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_uses_the_union_and_preserves_halfway_rounding_on_fractional_cuts() {
+        let clip = |start: f64, end: f64| json!({"startMs":start,"endMs":end});
+        let opening = clip(100., 200.);
+        let repeated = [
+            clip(123., 149.),
+            clip(123., 140.),
+            clip(0., 123.),
+            clip(147., 149.),
+        ];
+        assert!(!replayed_by(repeated.iter())(&opening));
+        assert!(replayed_by(repeated.iter().chain([&clip(180., 181.)]))(
+            &opening
+        ));
+        let from = 126.33333333333333;
+        let crossing = 742.5378333333334;
+        let end = 1131.3796666666667;
+        let body = [
+            clip(from, end),
+            clip(crossing, end),
+            clip(crossing, 1418.1666666666665),
+        ];
+        assert!(!replayed_by(body.iter())(&clip(from, 2710.)));
+    }
 
     #[test]
     fn a_channels_script_has_no_flags_and_a_page_count() {

@@ -765,31 +765,9 @@ fn intro_blocks(format: &Format, opening: bool, cut_ins: usize) -> usize {
 
 /// The intro clips the body never plays, each as its range.
 fn intro_not_replayed(clips: &[Value], intro: usize) -> Vec<String> {
-    let mut block = 0;
-    let (mut opening, mut body): (Vec<&Value>, Vec<&Value>) = (Vec::new(), Vec::new());
-    for clip in clips {
-        if store::is_cut_in(clip) {
-            block += 1;
-        } else if block < intro {
-            opening.push(clip);
-        } else {
-            body.push(clip);
-        }
-    }
-    opening
-        .into_iter()
-        .filter(|clip| {
-            audit::replayed_ms(clip, &body) * 2.0
-                < clip.number_or_zero("endMs") - clip.number_or_zero("startMs")
-        })
-        .map(|clip| {
-            format!(
-                "({}-{})",
-                clock(clip.number_or_zero("startMs")),
-                clock(clip.number_or_zero("endMs"))
-            )
-        })
-        .collect()
+    let mut blocks = clips.split(store::is_cut_in);
+    let opening: Vec<_> = blocks.by_ref().take(intro).flatten().collect();
+    audit::unplayed(opening.into_iter(), blocks.flatten())
 }
 
 /// How a cut that passed misses its format's target, if it does: a compilation outside its pages, a FOIA cut under ten

@@ -138,14 +138,8 @@ fn text(card: &J, script: Option<&J>, project: &J, channel: Option<&J>) -> Strin
 /// `edit card <link> [--move <list>]`.
 pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
-    if given.want_help() {
-        out(CARD_USAGE);
-        return Ok(());
-    }
-    given.check(&["move"], CARD_USAGE)?;
-    let [link] = given.rest.as_slice() else {
-        return Err(Fail::new(CARD_USAGE));
-    };
+    check_flags!(given, CARD_USAGE, &["move"]);
+    let [link] = given.positionals(CARD_USAGE)?;
     let to = given.get("move");
     if given.has("move") && to.is_none() {
         return Err(Fail::new(CARD_USAGE));

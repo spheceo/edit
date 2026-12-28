@@ -150,9 +150,7 @@ pub fn ideas_table(rows: &[J], names: &[(String, String)], room: usize) -> Strin
 
 async fn list(client: &Client, given: &Flags, what: &str, usage: &str) -> Res<()> {
     given.check(&[], usage)?;
-    if !given.rest.is_empty() {
-        return Err(Fail::new(usage));
-    }
+    given.no_positionals(usage)?;
     let path = format!("/api/{what}");
     let (rows, names) = tokio::join!(client.api("GET", &path, None), client.channel_names());
     let rows = rows?.get(what).arr().to_vec();

@@ -8,7 +8,7 @@
 use crate::client::Client;
 use crate::flags::Flags;
 use crate::json::J;
-use crate::{obj, out, Fail, Res};
+use crate::{obj, out, Res};
 
 pub const DONE_USAGE: &str = "usage: edit done <project|script|review link> [--undo] [--json]";
 
@@ -42,14 +42,8 @@ async fn script_done(client: &Client, script: &J, undo: bool, json: bool) -> Res
 /// `edit done <ref> [--undo]`.
 pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
-    if given.want_help() {
-        out(DONE_USAGE);
-        return Ok(());
-    }
-    given.check(&["undo"], DONE_USAGE)?;
-    let [reference] = given.rest.as_slice() else {
-        return Err(Fail::new(DONE_USAGE));
-    };
+    check_flags!(given, DONE_USAGE, &["undo"]);
+    let [reference] = given.positionals(DONE_USAGE)?;
     let undo = given.has("undo");
     let project = match client.resolve_project(reference).await {
         Ok(project) => project,

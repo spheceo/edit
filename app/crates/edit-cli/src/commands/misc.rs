@@ -65,11 +65,7 @@ const ANSWER_USAGE: &str =
 /// `edit answer <project> <question> <value>`: what a project's import asks, answered.
 pub async fn answer(client: &Client, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
-    if given.want_help() {
-        out(ANSWER_USAGE);
-        return Ok(());
-    }
-    given.check(&[], ANSWER_USAGE)?;
+    check_flags!(given, ANSWER_USAGE, &[]);
     let [project, question, value @ ..] = given.rest.as_slice() else {
         return Err(Fail::new(ANSWER_USAGE));
     };
@@ -112,11 +108,7 @@ pub async fn import(client: &Client, args: &[String]) -> Res<()> {
 
 async fn import_given(client: &Client, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
-    if given.want_help() {
-        out(IMPORT_USAGE);
-        return Ok(());
-    }
-    given.check(&["place"], IMPORT_USAGE)?;
+    check_flags!(given, IMPORT_USAGE, &["place"]);
     let [query, things @ ..] = given.rest.as_slice() else {
         return Err(Fail::new(IMPORT_USAGE));
     };

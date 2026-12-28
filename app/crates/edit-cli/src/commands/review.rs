@@ -17,9 +17,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
         out(USAGE);
         return Ok(());
     }
-    let [what, query] = given.rest.as_slice() else {
-        return Err(Fail::new(USAGE));
-    };
+    let [what, query] = given.positionals(USAGE)?;
     if what != "upload" && what != "pull" {
         return Err(Fail::new(USAGE));
     }

@@ -170,6 +170,18 @@ impl Flags {
         self.given.iter().any(|(one, _)| *one == name)
     }
 
+    /// Fixed-arity commands reject both missing and extra arguments with their own usage.
+    pub fn positionals<const N: usize>(&self, usage: &str) -> Result<&[String; N], String> {
+        self.rest
+            .as_slice()
+            .try_into()
+            .map_err(|_| usage.to_owned())
+    }
+
+    pub fn no_positionals(&self, usage: &str) -> Result<(), String> {
+        self.positionals::<0>(usage).map(|_| ())
+    }
+
     /// Whether `--help` or `-h` was passed.
     pub fn want_help(&self) -> bool {
         self.has("help") || self.has("h")
@@ -202,6 +214,16 @@ mod tests {
 
     fn args(text: &[&str]) -> Vec<String> {
         text.iter().map(|one| (*one).to_owned()).collect()
+    }
+
+    #[test]
+    fn arguments_count_only_positionals_and_report_the_commands_usage() {
+        let args = Flags::parse(&args(&["--project", "abc", "--json", "intro"]));
+        let [name] = args.positionals("usage").unwrap();
+        assert_eq!(name, "intro");
+        assert_eq!(args.positionals::<2>("two").unwrap_err(), "two");
+        assert_eq!(args.no_positionals("none").unwrap_err(), "none");
+        assert!(Flags::default().no_positionals("none").is_ok());
     }
 
     #[test]

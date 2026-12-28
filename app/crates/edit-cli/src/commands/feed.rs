@@ -91,11 +91,11 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
 
 async fn run_given(client: &Client, args: &[String]) -> Res<()> {
     let given = Flags::parse_with(args, VALUED);
-    if given.want_help() {
-        out(USAGE);
-        return Ok(());
-    }
-    given.check(&["f", "follow", "project", "since", "changes"], USAGE)?;
+    check_flags!(
+        given,
+        USAGE,
+        &["f", "follow", "project", "since", "changes"]
+    );
     let follow = args.iter().any(|one| one == "-f") || given.has("follow");
     let back = match given.get("since") {
         None => 10.0 * 60_000.0,

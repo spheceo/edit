@@ -6,7 +6,7 @@ use crate::client::Client;
 use crate::flags::Flags;
 use crate::json::J;
 use crate::table::table;
-use crate::{obj, out, say, Fail, Res};
+use crate::{obj, say, Fail, Res};
 
 pub fn take_machine(args: &[String]) -> Res<(Option<&str>, Vec<String>)> {
     let mut rest = Vec::new();
@@ -192,14 +192,8 @@ pub fn choose(directory: &J, name: &str) -> Res<Chosen> {
 pub async fn list(client: &Client, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
     let usage = "usage: edit devices [--json]";
-    if given.want_help() {
-        out(usage);
-        return Ok(());
-    }
-    given.check(&[], usage)?;
-    if !given.rest.is_empty() {
-        return Err(Fail::new(usage));
-    }
+    check_flags!(given, usage, &[]);
+    given.no_positionals(usage)?;
     let directory = client.get("/api/devices").await?;
     let rows = directory.items("devices").iter().map(|one| {
         let local = one.get("machine") == directory.get("local");

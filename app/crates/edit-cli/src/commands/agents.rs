@@ -40,14 +40,8 @@ fn turn_of(one: &J) -> String {
 /// `edit agents`.
 pub async fn agents(client: &Client, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
-    if given.want_help() {
-        out(AGENTS_USAGE);
-        return Ok(());
-    }
-    given.check(&[], AGENTS_USAGE)?;
-    if !given.rest.is_empty() {
-        return Err(Fail::new(AGENTS_USAGE));
-    }
+    check_flags!(given, AGENTS_USAGE, &[]);
+    given.no_positionals(AGENTS_USAGE)?;
     let here = client.get("/api/host/agents").await?;
     if given.json {
         out(&obj! { "here" => here, "farm" => J::Arr(Vec::new()) }.pretty());
@@ -104,14 +98,8 @@ pub fn agents_text(here: &J, room: usize) -> String {
 /// `edit models [--refresh]`.
 pub async fn models(client: &Client, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
-    if given.want_help() {
-        out(MODELS_USAGE);
-        return Ok(());
-    }
-    given.check(&["refresh"], MODELS_USAGE)?;
-    if !given.rest.is_empty() {
-        return Err(Fail::new(MODELS_USAGE));
-    }
+    check_flags!(given, MODELS_USAGE, &["refresh"]);
+    given.no_positionals(MODELS_USAGE)?;
     let models = client
         .get(if given.has("refresh") {
             "/api/agent/models?refresh=true"
@@ -288,11 +276,7 @@ async fn pause_or_resume(client: &Client, command: &str, given: &Flags) -> Res<(
 }
 
 async fn steer(client: &Client, given: &Flags) -> Res<()> {
-    if given.want_help() {
-        out(STEER_USAGE);
-        return Ok(());
-    }
-    given.check(&[], STEER_USAGE)?;
+    check_flags!(given, STEER_USAGE, &[]);
     let (query, words) = given.rest.split_first().ok_or(STEER_USAGE)?;
     let text = words.join(" ").trim().to_owned();
     if text.is_empty() {
@@ -335,14 +319,8 @@ async fn steer(client: &Client, given: &Flags) -> Res<()> {
 }
 
 async fn queue(client: &Client, given: &Flags) -> Res<()> {
-    if given.want_help() {
-        out(QUEUE_USAGE);
-        return Ok(());
-    }
-    given.check(&["drop"], QUEUE_USAGE)?;
-    let [query] = given.rest.as_slice() else {
-        return Err(Fail::new(QUEUE_USAGE));
-    };
+    check_flags!(given, QUEUE_USAGE, &["drop"]);
+    let [query] = given.positionals(QUEUE_USAGE)?;
     let found = client.resolve_project(query).await?;
     let at = format!("/api/projects/{}/agent", encode(&found.id));
     let before = client.get(&at).await?;

@@ -611,11 +611,7 @@ async fn change(
 /// `edit effect <project> <name> [show|set|edit] …`.
 pub async fn effect(client: &Client, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
-    if given.want_help() {
-        out(EFFECT_USAGE);
-        return Ok(());
-    }
-    given.check(&["file"], EFFECT_USAGE)?;
+    check_flags!(given, EFFECT_USAGE, &["file"]);
     let [query, name, more @ ..] = given.rest.as_slice() else {
         return Err(Fail::new(EFFECT_USAGE));
     };

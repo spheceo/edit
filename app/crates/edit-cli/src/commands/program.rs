@@ -279,14 +279,11 @@ pub const UPDATE_USAGE: &str = "usage: edit update [--channel nightly|stable | -
 /// nothing and says so.
 pub async fn update(client: &Client, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
-    if given.want_help() {
-        out(UPDATE_USAGE);
-        return Ok(());
-    }
-    given.check(
-        &["channel", "to", "check", "restart", "restart-when-idle"],
+    check_flags!(
+        given,
         UPDATE_USAGE,
-    )?;
+        &["channel", "to", "check", "restart", "restart-when-idle"]
+    );
     if !given.rest.is_empty() {
         return Err(Fail::new(format!(
             "unexpected argument {}\n{UPDATE_USAGE}",

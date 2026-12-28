@@ -628,11 +628,9 @@ async fn make(client: &Client, url: &str, how: &How<'_>) -> Res<Made> {
 /// `edit new …`.
 pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
-    if given.want_help() {
-        out(USAGE);
-        return Ok(());
-    }
-    given.check(
+    check_flags!(
+        given,
+        USAGE,
         &[
             "channel",
             "blank",
@@ -641,9 +639,8 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             "wait",
             "notify",
             "hold-narration",
-        ],
-        USAGE,
-    )?;
+        ]
+    );
     let urls: Vec<String> = given
         .rest
         .iter()

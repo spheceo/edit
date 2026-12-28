@@ -1,5 +1,17 @@
 //! Each command's own module, as cli.ts has a `cli_<name>.ts` for each (dispatch.rs routes to them).
 
+// Show help before checking flags or touching the server. Some subcommands
+// choose their own usage after the initial parse.
+macro_rules! check_flags {
+    ($given:expr, $usage:expr, $allowed:expr $(,)?) => {{
+        if $given.want_help() {
+            crate::out($usage);
+            return Ok(());
+        }
+        $given.check($allowed, $usage)?;
+    }};
+}
+
 pub mod act;
 pub mod agents;
 pub mod cache;

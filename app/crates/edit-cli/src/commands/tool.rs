@@ -482,11 +482,7 @@ pub fn format_brief(brief: &J) -> String {
 }
 
 async fn brief(client: &Client, given: &Flags) -> Res<()> {
-    if given.want_help() {
-        out(BRIEF_USAGE);
-        return Ok(());
-    }
-    given.check(&["skills"], BRIEF_USAGE)?;
+    check_flags!(given, BRIEF_USAGE, &["skills"]);
     let query = given.rest.first().ok_or(BRIEF_USAGE)?;
     let id = client.resolve_project(query).await?.id;
     let mut args = obj! { "project_id" => id.as_str() };
@@ -564,11 +560,7 @@ pub fn format_finish(project: &str, finish: &J) -> String {
 }
 
 async fn finish(client: &Client, given: &Flags) -> Res<()> {
-    if given.want_help() {
-        out(FINISH_USAGE);
-        return Ok(());
-    }
-    given.check(&[], FINISH_USAGE)?;
+    check_flags!(given, FINISH_USAGE, &[]);
     let query = given.rest.first().ok_or(FINISH_USAGE)?;
     let id = client.resolve_project(query).await?.id;
     let (data, extra) =
@@ -593,11 +585,7 @@ fn frame_number(text: &str) -> Option<f64> {
 }
 
 async fn frame(client: &Client, given: &Flags) -> Res<()> {
-    if given.want_help() {
-        out(FRAME_USAGE);
-        return Ok(());
-    }
-    given.check(&["o", "out", "watermark"], FRAME_USAGE)?;
+    check_flags!(given, FRAME_USAGE, &["o", "out", "watermark"]);
     let [query, at, ..] = given.rest.as_slice() else {
         return Err(Fail::new(FRAME_USAGE));
     };
@@ -614,11 +602,7 @@ async fn frame(client: &Client, given: &Flags) -> Res<()> {
 }
 
 async fn sheet(client: &Client, given: &Flags) -> Res<()> {
-    if given.want_help() {
-        out(SHEET_USAGE);
-        return Ok(());
-    }
-    given.check(&["n", "count", "o", "out"], SHEET_USAGE)?;
+    check_flags!(given, SHEET_USAGE, &["n", "count", "o", "out"]);
     let [query, from, to, ..] = given.rest.as_slice() else {
         return Err(Fail::new(SHEET_USAGE));
     };

@@ -303,18 +303,15 @@ fn kept_words(one: &J) -> String {
 /// `edit hold`, `edit release <id>`, `edit take <id>`.
 pub async fn hold(client: &Client, command: &str, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
-    if given.want_help() {
-        out(HOLD_USAGE);
-        return Ok(());
-    }
-    given.check(
+    check_flags!(
+        given,
+        HOLD_USAGE,
         if command == "take" {
             &["wait", "lock"]
         } else {
             &[]
-        },
-        HOLD_USAGE,
-    )?;
+        }
+    );
     if command == "take" {
         let [which] = given.rest.as_slice() else {
             return Err(Fail::new("usage: edit take <project> [--wait] [--lock]"));

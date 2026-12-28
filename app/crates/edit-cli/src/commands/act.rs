@@ -267,17 +267,12 @@ const RENDER_USAGE: &str = "usage: edit render <project|link> [--effect <name>] 
 /// Starts (or re-queues) unrendered timeline effects for a project (#53).
 pub async fn render(client: &Client, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
-    if given.want_help() {
-        out(RENDER_USAGE);
-        return Ok(());
-    }
-    given.check(
-        &["effect", "force", "wait", "timeout", "notify"],
+    check_flags!(
+        given,
         RENDER_USAGE,
-    )?;
-    let [query] = given.rest.as_slice() else {
-        return Err(Fail::new(RENDER_USAGE));
-    };
+        &["effect", "force", "wait", "timeout", "notify"]
+    );
+    let [query] = given.positionals(RENDER_USAGE)?;
     let effect = given.get("effect");
     let timeout = timeout_of(given.get("timeout").as_deref())?;
     let found = client.resolve_project(query).await?;

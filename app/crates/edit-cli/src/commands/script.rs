@@ -475,14 +475,8 @@ fn script_path(id: &str) -> String {
 pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
     if command == "scripts" {
-        if given.want_help() {
-            out(SCRIPTS_USAGE);
-            return Ok(());
-        }
-        given.check(&["all"], SCRIPTS_USAGE)?;
-        if !given.rest.is_empty() {
-            return Err(Fail::new(SCRIPTS_USAGE));
-        }
+        check_flags!(given, SCRIPTS_USAGE, &["all"]);
+        given.no_positionals(SCRIPTS_USAGE)?;
         let url = if given.has("all") {
             "/api/host/scripts?all=1"
         } else {

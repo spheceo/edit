@@ -230,20 +230,10 @@ fn test_video(path: &FsPath) {
     assert!(made.success());
 }
 
-fn executable(path: &FsPath) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-}
-
 /// The on-device recogniser, as edit-speech answers: two words for whatever it hears.
 fn hearing(dir: &FsPath) {
     let helper = dir.join("edit-speech");
-    std::fs::write(
-        &helper,
-        "#!/bin/sh\necho '{\"words\":[{\"text\":\"I\",\"start\":0.5,\"end\":0.8},{\"text\":\"confess.\",\"start\":1.0,\"end\":1.6}],\"language\":\"en-US\",\"ms\":12}'\n",
-    )
-    .unwrap();
-    executable(&helper);
+    common::program::test_program(&helper, "#!/bin/sh\necho '{\"words\":[{\"text\":\"I\",\"start\":0.5,\"end\":0.8},{\"text\":\"confess.\",\"start\":1.0,\"end\":1.6}],\"language\":\"en-US\",\"ms\":12}'\n");
     edit_server::script::speech::use_helper(Some(helper));
 }
 
@@ -384,13 +374,12 @@ impl Stand {
         let log = home.join("fake-claude.log");
         let script = home.join("fake-claude.json");
         let mock = home.join("fake-claude");
-        std::fs::write(
+        common::program::test_program(
             &mock,
-            MOCK.replace("__LOG__", &json!(log.to_string_lossy()).to_string())
+            &MOCK
+                .replace("__LOG__", &json!(log.to_string_lossy()).to_string())
                 .replace("__SCRIPT__", &json!(script.to_string_lossy()).to_string()),
-        )
-        .unwrap();
-        executable(&mock);
+        );
         app.agent.use_claude(Some(mock));
         Self { log, script }
     }

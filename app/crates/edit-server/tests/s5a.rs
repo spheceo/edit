@@ -3931,19 +3931,13 @@ async fn the_chat_and_research_follow_a_cloud_project_to_another_machine() {
 
 /// A stand-in yt-dlp at `<home>/bin/yt-dlp` that "downloads" any video by copying `source` to its `-o`.
 fn fake_ytdlp(app: &edit_server::App, source: &std::path::Path) {
-    use std::os::unix::fs::PermissionsExt;
     let bin = app.store.home().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let path = bin.join("yt-dlp");
-    std::fs::write(
-        &path,
-        format!(
+    common::program::test_program(&path, &format!(
             "#!/bin/sh\nout=\"\"\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"-o\" ]; then out=\"$arg\"; fi\n  prev=\"$arg\"\ndone\ncp \"{}\" \"$out\"\n",
             source.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ));
 }
 
 /// A compilation of a YouTube video and a Drive file, archived by the footage sweep: no copy of either on this Mac, no

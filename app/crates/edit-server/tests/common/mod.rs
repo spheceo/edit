@@ -7,6 +7,8 @@
     clippy::indexing_slicing
 )]
 
+pub mod program;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

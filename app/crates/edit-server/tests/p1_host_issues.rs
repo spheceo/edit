@@ -910,11 +910,7 @@ async fn agent_server(
     let server = edit_server::serve(home.config()).await.unwrap();
     let app = Arc::clone(&server.app);
     let mock = home.path().join("fake-claude");
-    std::fs::write(&mock, MOCK).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    common::program::test_program(&mock, MOCK);
     app.agent.use_claude(Some(mock));
     let mut given = Timing {
         settle: Duration::from_millis(100),

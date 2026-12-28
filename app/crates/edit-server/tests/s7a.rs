@@ -856,8 +856,7 @@ fn sign_in(client: &Client, base: &str, on: bool) {
 /// A stand-in `claude` that fails at once: a first build started here never reaches a real one.
 fn no_claude(home: &FsPath) -> PathBuf {
     let path = home.join("no-claude");
-    std::fs::write(&path, "#!/bin/sh\necho 'no Claude in tests' >&2\nexit 1\n").unwrap();
-    executable(&path);
+    common::program::test_program(&path, "#!/bin/sh\necho 'no Claude in tests' >&2\nexit 1\n");
     path
 }
 
@@ -1129,14 +1128,8 @@ echo "[download] 100.0% of 1.00MiB"
 "#,
         source.display()
     );
-    std::fs::write(&path, script).unwrap();
-    executable(&path);
+    common::program::test_program(&path, &script);
     path
-}
-
-fn executable(path: &FsPath) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// A project on `client` that only this machine has (made while the cloud was off).
@@ -2162,12 +2155,7 @@ async fn a_script_from_a_youtube_video_imports_its_footage_preview_and_words() {
     fake_ytdlp(&client, &video);
     // The on-device recogniser, as edit-speech answers.
     let helper = scratch.path().join("edit-speech");
-    std::fs::write(
-        &helper,
-        "#!/bin/sh\necho 'speech: 50%' >&2\necho '{\"words\":[{\"text\":\"hello\",\"start\":0.1,\"end\":0.4},{\"text\":\"there\",\"start\":0.5,\"end\":0.9}],\"language\":\"en-US\",\"ms\":12}'\n",
-    )
-    .unwrap();
-    executable(&helper);
+    common::program::test_program(&helper, "#!/bin/sh\necho 'speech: 50%' >&2\necho '{\"words\":[{\"text\":\"hello\",\"start\":0.1,\"end\":0.4},{\"text\":\"there\",\"start\":0.5,\"end\":0.9}],\"language\":\"en-US\",\"ms\":12}'\n");
     speech::use_helper(Some(helper));
 
     // Refused before anything is made.

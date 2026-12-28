@@ -347,14 +347,8 @@ fn read_json(path: &FsPath) -> Value {
 /// A stand-in `claude` that fails at once: nothing in these tests may reach a real one.
 fn no_claude(home: &FsPath) -> PathBuf {
     let path = home.join("no-claude");
-    std::fs::write(&path, "#!/bin/sh\necho 'no Claude in tests' >&2\nexit 1\n").unwrap();
-    executable(&path);
+    common::program::test_program(&path, "#!/bin/sh\necho 'no Claude in tests' >&2\nexit 1\n");
     path
-}
-
-fn executable(path: &FsPath) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 async fn until(what: &str, mut check: impl FnMut() -> bool) {
@@ -1108,13 +1102,12 @@ impl Edit {
         let log = home.path().join("fake-claude.log");
         let script = home.path().join("fake-claude.json");
         let mock = home.path().join("fake-claude");
-        std::fs::write(
+        common::program::test_program(
             &mock,
-            MOCK.replace("__LOG__", &json!(log.to_string_lossy()).to_string())
+            &MOCK
+                .replace("__LOG__", &json!(log.to_string_lossy()).to_string())
                 .replace("__SCRIPT__", &json!(script.to_string_lossy()).to_string()),
-        )
-        .unwrap();
-        executable(&mock);
+        );
         app.agent.use_claude(Some(mock));
         let token = app.api_token.clone().unwrap();
         let base = format!("http://{}", server.addr);

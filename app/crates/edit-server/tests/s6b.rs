@@ -231,15 +231,10 @@ impl Live {
         let app = Arc::clone(&server.app);
         let log = home.path().join("fake-claude.log");
         let mock = home.path().join("fake-claude");
-        std::fs::write(
+        common::program::test_program(
             &mock,
-            MOCK.replace("__LOG__", &json!(log.to_string_lossy()).to_string()),
-        )
-        .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+            &MOCK.replace("__LOG__", &json!(log.to_string_lossy()).to_string()),
+        );
         app.agent.use_claude(Some(mock));
         let mut given = Timing {
             settle: Duration::from_millis(100),
@@ -1213,15 +1208,8 @@ async fn claude_setup_stays_ready_while_a_saved_failure_is_rechecked() {
 }
 
 fn write_setup_probe(home: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-
     let fake = home.join("setup-probe");
-    std::fs::write(
-        &fake,
-        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 2.1.99; exit 0; fi\necho 'getaddrinfo ENOTFOUND'\nexit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+    common::program::test_program(&fake, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 2.1.99; exit 0; fi\necho 'getaddrinfo ENOTFOUND'\nexit 1\n");
     fake
 }
 

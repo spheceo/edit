@@ -1323,7 +1323,6 @@ async fn avatars_only_come_from_google() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_youtube_sign_in_is_off_until_turned_on_and_gives_only_youtubes_cookies() {
-    use std::os::unix::fs::PermissionsExt;
     let _turn = SERIAL.lock().await;
     let home = Home::new();
     let client = Client::open(&home);
@@ -1356,9 +1355,9 @@ async fn the_youtube_sign_in_is_off_until_turned_on_and_gives_only_youtubes_cook
     let given = home.join("given.sqlite");
     let binary = home.join("bin/yt-dlp");
     std::fs::create_dir_all(home.join("bin")).unwrap();
-    std::fs::write(
+    common::program::test_program(
         &binary,
-        format!(
+        &format!(
             r#"#!/bin/sh
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -1374,9 +1373,7 @@ printf '.youtube.com\tTRUE\t/\tTRUE\t0\tLOGIN_INFO\tabc\n' > "$jar"
             given = given.display(),
             home = home.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     edit_server::youtube_auth::use_chrome_root(Some(chrome.path().to_path_buf()));
 
     // Off: nothing of Chrome's is told, and nothing is given to yt-dlp.

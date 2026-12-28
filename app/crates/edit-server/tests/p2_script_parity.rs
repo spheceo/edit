@@ -366,13 +366,10 @@ fn no_youtube(home: &Home) {
     let bin = home.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let path = bin.join("yt-dlp");
-    std::fs::write(
+    common::program::test_program(
         &path,
         "#!/bin/sh\necho 'ERROR: [youtube] Video unavailable' >&2\nexit 1\n",
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 }
 
 /// An Edit on `home`, signed in and asking the mock.
@@ -870,10 +867,8 @@ async fn cancelling_or_stopping_a_script_stops_its_import_for_good() {
 
 /// A stand-in `claude` that fails at once: a first build started here never reaches a real one.
 fn no_claude(client: &Client, home: &Home) {
-    use std::os::unix::fs::PermissionsExt;
     let path = home.path().join("no-claude");
-    std::fs::write(&path, "#!/bin/sh\necho 'no Claude in tests' >&2\nexit 1\n").unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    common::program::test_program(&path, "#!/bin/sh\necho 'no Claude in tests' >&2\nexit 1\n");
     client.app.agent.use_claude(Some(path));
 }
 
@@ -881,7 +876,6 @@ fn no_claude(client: &Client, home: &Home) {
 async fn style_learning_resumes_after_youtube_temporarily_fails() {
     use edit_server::script::{scripting::Message, style_learn};
     use edit_server::transcribe::{Transcript, Word};
-    use std::os::unix::fs::PermissionsExt;
 
     let _serial = SERIAL.lock().await;
     let home = Home::new();
@@ -919,7 +913,7 @@ echo '{"title":"Recovered reference","duration":900}'
     };
     std::fs::write(cache.join("heard.json"), heard.serialize()).unwrap();
     let claude = home.path().join("fake-style-claude");
-    std::fs::write(
+    common::program::test_program(
         &claude,
         r#"#!/bin/sh
 if [ "$1" = "--version" ]; then
@@ -935,9 +929,7 @@ case "$message" in
 esac
 printf '{"type":"result","subtype":"success","is_error":false,"structured_output":%s}\n' "$answer"
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     client.app.agent.use_claude(Some(claude));
 
     let app = &client.app;
@@ -1340,11 +1332,7 @@ async fn footage_still_on_its_way_holds_the_build_until_it_comes_or_is_gone_with
         }
     }
     let helper = scratch.path().join("edit-speech");
-    std::fs::write(&helper, "#!/bin/sh\necho '{\"words\":[{\"text\":\"hello\",\"start\":0.1,\"end\":0.4}],\"language\":\"en-US\",\"ms\":12}'\n").unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    common::program::test_program(&helper, "#!/bin/sh\necho '{\"words\":[{\"text\":\"hello\",\"start\":0.1,\"end\":0.4}],\"language\":\"en-US\",\"ms\":12}'\n");
     edit_server::script::speech::use_helper(Some(helper));
     let mut made = Vec::new();
     for folder in ["1HoldFolderAbCdEf", "1SkipFolderAbCdEf"] {
@@ -1763,11 +1751,7 @@ async fn a_drive_import_runs_through_to_ready_with_its_recordings_joined() {
         world.bytes.insert("1JoinTwoBbbbbbbb2".to_owned(), two);
     }
     let helper = scratch.path().join("edit-speech");
-    std::fs::write(&helper, "#!/bin/sh\necho '{\"words\":[{\"text\":\"hello\",\"start\":0.1,\"end\":0.4}],\"language\":\"en-US\",\"ms\":12}'\n").unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    common::program::test_program(&helper, "#!/bin/sh\necho '{\"words\":[{\"text\":\"hello\",\"start\":0.1,\"end\":0.4}],\"language\":\"en-US\",\"ms\":12}'\n");
     edit_server::script::speech::use_helper(Some(helper));
     let made = client.post("/api/script/scripts/drive", json!({ "url": "https://drive.google.com/drive/folders/1JoinFolderAbCdEf?usp=sharing" })).await;
     assert_eq!(made.status, StatusCode::OK, "{}", made.text());

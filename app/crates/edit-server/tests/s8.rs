@@ -596,16 +596,12 @@ impl Edit {
         let log = home.path().join("fake-claude.log");
         let script = home.path().join("fake-claude.json");
         let mock = home.path().join("fake-claude");
-        std::fs::write(
+        common::program::test_program(
             &mock,
-            MOCK.replace("__LOG__", &json!(log.to_string_lossy()).to_string())
+            &MOCK
+                .replace("__LOG__", &json!(log.to_string_lossy()).to_string())
                 .replace("__SCRIPT__", &json!(script.to_string_lossy()).to_string()),
-        )
-        .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
         app.agent.use_claude(Some(mock));
         *edit_server::team_turn::AGAIN_MS.lock() = [10, 10];
         *app.thumbnails.openart.timing.lock() =

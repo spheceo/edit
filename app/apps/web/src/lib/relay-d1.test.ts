@@ -161,6 +161,20 @@ describe("the relay on D1", () => {
   const convexCall = (env: Env, kind: string, path: string, args: Record<string, unknown> = {}, token = PERSON) =>
     relay.fetch(new Request("https://relay.test/v1/cloud/convex", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify({ kind, path, args }) }), env);
 
+  it("rejects unexpected fields before reading or changing a person's seen marks", async () => {
+    const env = await withState("d1");
+    const call = async (kind: string, path: string, args: Record<string, unknown>) =>
+      (await convexCall(env, kind, path, args)).json();
+    const before = await call("query", "edit:listSeen", {});
+    expect(await call("mutation", "edit:markSeen", { key: "edit:bad", unknown: true })).toMatchObject({
+      status: "error", errorMessage: expect.stringMatching(/^ArgumentValidationError/),
+    });
+    expect(await call("query", "edit:listSeen", { extra: null })).toMatchObject({
+      status: "error", errorMessage: expect.stringMatching(/^ArgumentValidationError/),
+    });
+    expect(await call("query", "edit:listSeen", {})).toEqual(before);
+  });
+
   it("on d1, answers from the ports in Convex's shape, refusals and bad arguments included, and never calls Convex", async () => {
     const upstream = vi.fn();
     vi.stubGlobal("fetch", upstream);
@@ -320,6 +334,28 @@ describe("projects, locks and bodies on D1", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     forgetProjects();
+  });
+
+  it("refuses a body from another table and malformed project operations before taking a lease", async () => {
+    const ctx: PortCtx = { db: d1.db, now: Date.now, random: (n) => new Uint8Array(n), origin: "" };
+    const projectId = "validation";
+    const holder = "laptop";
+    const body = { projectId, holder, name: "Test", baseRev: 0, summary: {}, storageId: encode(STORAGE, bytesOf(8)) };
+    for (const [path, args] of [
+      ["edit:commitProject", { ...body, storageId: encode(PROJECTS, bytesOf(8)) }],
+      ["edit:commitProject", { ...body, actor: { sub: "one", name: "One", extra: true } }],
+      ["edit:commitProject", { ...body, summary: undefined }],
+      ["edit:acquireLock", { projectId, holder, force: "false" }],
+      ["edit:acquireLock", { projectId, holder, caller: { sub: "one", admin: false, perms: [3] } }],
+      ["edit:renewLock", { projectId }],
+      ["edit:releaseLock", { projectId, lockToken: null }],
+      ["edit:deleteProject", { projectId, extraneous: "field" }],
+    ] as const) {
+      expect(await answerOf(path, "mutation", ctx, args), path).toMatchObject({
+        status: "error", errorMessage: expect.stringMatching(/^ArgumentValidationError/),
+      });
+    }
+    expect(await d1.db.prepare('SELECT 1 FROM "editLocks" WHERE "projectId" = ?').bind(projectId).first()).toBeNull();
   });
 
   /** R2 as the relay's S3 calls reach it (a PUT kept, a presigned GET answered, a DELETE dropped); Convex is only counted. */

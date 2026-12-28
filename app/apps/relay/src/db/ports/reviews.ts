@@ -1,6 +1,6 @@
 import { needSource, theirSources } from "../access";
 import { byIndex, transact, type Doc, type Docs } from "../docs";
-import { type Port, type PortCaller } from "../port-kit";
+import { normalizeId, type Port, type PortCaller } from "../port-kit";
 import { callerArg, parse, v } from "../validate";
 import { claimable, cleanText, isSuggestionOutcome, jsonBytes, parseAnchor, parseDetails, REVIEW_APP_NAMES, REVIEW_FILE_CLEANUP, REVIEW_KIND, REVIEW_LIMITS, reviewKeyAllowed, reviewKeys, suggestionText, type ReviewApp, type ReviewKind } from "./review-rules";
 import {
@@ -13,7 +13,6 @@ import {
   keyValues,
   metaKeys,
   newLinkToken,
-  normalizeId,
   notesOf,
   noteView,
   reviewPort,
@@ -58,7 +57,7 @@ function label(value: string, what: string) {
 /** The review a call names by `sourceId` or `reviewId` (one of them), if it is this app's. */
 async function reviewNamed(docs: Docs, app: ReviewApp, named: { sourceId?: string; reviewId?: string }) {
   if ((named.sourceId === undefined) === (named.reviewId === undefined)) throw fail("invalid", "Name the review by sourceId or reviewId.");
-  const id = named.reviewId === undefined ? null : await normalizeId(docs, "reviews", named.reviewId);
+  const id = named.reviewId === undefined ? null : await normalizeId(docs.ctx, "reviews", named.reviewId);
   const review = named.sourceId !== undefined ? await reviewBySource(docs, app, named.sourceId) : id ? await docs.get("reviews", id) : null;
   if (!review || review.app !== app) throw fail("missing", "That review is not one of this app's.");
   return review;
@@ -66,7 +65,7 @@ async function reviewNamed(docs: Docs, app: ReviewApp, named: { sourceId?: strin
 
 /** The note, if it is this app's. */
 async function noteOf(docs: Docs, app: ReviewApp, noteId: string) {
-  const id = await normalizeId(docs, "reviewNotes", noteId);
+  const id = await normalizeId(docs.ctx, "reviewNotes", noteId);
   const note = id ? await docs.get("reviewNotes", id) : null;
   if (!note || note.app !== app) throw fail("missing", "That note is not one of this app's.");
   return note;

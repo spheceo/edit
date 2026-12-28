@@ -8,35 +8,30 @@ import { SCRIPT_APP, SCRIPT_LOCK_PREFIX, SCRIPTS_TABLE } from "../../script_name
 import type { D1 } from "../d1";
 import { guard } from "./rows";
 import { forbidden, mayLater } from "../access";
-import { arg, callerOf, fail, only, type Port } from "../port-kit";
+import { checkedPort, fail } from "../port-kit";
+import { callerArg, v } from "../validate";
 
-export const markActivity: Port = {
-  kind: "mutation",
-  async run(ctx, args) {
-    only(args, ["caller", "key", "event", "at"]);
-    const key = arg(args, "key", "string");
-    const event = arg(args, "event", "string");
-    const at = arg(args, "at", "number");
-    if (!/^(edit|script):[A-Za-z0-9_-]{1,120}$/.test(key) || (event !== "open" && event !== "work") || !Number.isSafeInteger(at) || at <= 0) {
-      throw fail("invalid", "Expected a project key, open or work, and a timestamp.");
-    }
-    const caller = callerOf(args);
-    if (!caller?.sub || !(await mayLater(ctx.db, caller, key))) throw forbidden("This project isn't available to your account.");
-    const field = event === "open" ? "openedAt" : "workedAt";
-    const exists = key.startsWith("edit:")
-      ? 'SELECT 1 FROM "editProjects" WHERE "projectId" = ?'
-      : `SELECT 1 FROM "${SCRIPTS_TABLE}" WHERE "scriptId" = ? AND "deletedAt" IS NULL`;
-    const when = Math.min(at, ctx.now());
-    const result = await ctx.db.prepare(`INSERT INTO "_activity" ("key", "${field}")
-      SELECT ?, ? WHERE EXISTS (${exists})
-      ON CONFLICT("key") DO UPDATE SET "${field}" = excluded."${field}" WHERE "${field}" < excluded."${field}"`)
-      .bind(key, when, key.slice(key.indexOf(":") + 1)).run();
-    if (result.meta.changes > 0) return { recorded: true };
-    // An older visit is settled. One to a project not saved to the cloud yet isn't: `missing` asks for it again.
-    const row = await ctx.db.prepare(exists).bind(key.slice(key.indexOf(":") + 1)).first();
-    return row === null ? { recorded: false, missing: true } : { recorded: false };
-  },
-};
+export const markActivity = checkedPort("mutation", {
+  key: v.string(), event: v.string(), at: v.number(), caller: callerArg,
+}, async (ctx, { key, event, at, caller }) => {
+  if (!/^(edit|script):[A-Za-z0-9_-]{1,120}$/.test(key) || (event !== "open" && event !== "work") || !Number.isSafeInteger(at) || at <= 0) {
+    throw fail("invalid", "Expected a project key, open or work, and a timestamp.");
+  }
+  if (!caller?.sub || !(await mayLater(ctx.db, caller, key))) throw forbidden("This project isn't available to your account.");
+  const field = event === "open" ? "openedAt" : "workedAt";
+  const exists = key.startsWith("edit:")
+    ? 'SELECT 1 FROM "editProjects" WHERE "projectId" = ?'
+    : `SELECT 1 FROM "${SCRIPTS_TABLE}" WHERE "scriptId" = ? AND "deletedAt" IS NULL`;
+  const when = Math.min(at, ctx.now());
+  const result = await ctx.db.prepare(`INSERT INTO "_activity" ("key", "${field}")
+    SELECT ?, ? WHERE EXISTS (${exists})
+    ON CONFLICT("key") DO UPDATE SET "${field}" = excluded."${field}" WHERE "${field}" < excluded."${field}"`)
+    .bind(key, when, key.slice(key.indexOf(":") + 1)).run();
+  if (result.meta.changes > 0) return { recorded: true };
+  // An older visit is settled. One to a project not saved to the cloud yet isn't: `missing` asks for it again.
+  const row = await ctx.db.prepare(exists).bind(key.slice(key.indexOf(":") + 1)).first();
+  return row === null ? { recorded: false, missing: true } : { recorded: false };
+});
 
 export interface Activity {
   /** Null on builds which hadn't started sending explicit activity yet. */

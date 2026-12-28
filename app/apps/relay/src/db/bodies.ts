@@ -1,6 +1,7 @@
 import { editsVideo, forbidden } from "./access";
 import type { D1, D1Statement } from "./d1";
-import { callerOf, fail, newRowId, only, type BodyStore, type Port, type PortCtx, type PortError } from "./port-kit";
+import { checkedPort, fail, newRowId, type BodyStore, type Port, type PortCtx, type PortError } from "./port-kit";
+import { callerArg } from "./validate";
 
 export type { BodyStore };
 
@@ -72,15 +73,10 @@ const uuid = (bytes: Uint8Array) => {
 /** `edit:uploadUrl`: where to POST a project's JSON before committing it. */
 export const uploadUrlPort: [string, Port] = [
   "edit:uploadUrl",
-  {
-    kind: "mutation",
-    async run(ctx, args) {
-      only(args, ["caller"]);
-      const caller = callerOf(args);
-      if (caller && !editsVideo(caller)) throw forbidden("Your account doesn't edit video: ask an admin for a channel at accounts.spheceo.com.");
-      return await uploadUrl(ctx, caller?.sub ?? "");
-    },
-  },
+  checkedPort("mutation", { caller: callerArg }, async (ctx, { caller }) => {
+    if (caller && !editsVideo(caller)) throw forbidden("Your account doesn't edit video: ask an admin for a channel at accounts.spheceo.com.");
+    return uploadUrl(ctx, caller?.sub ?? "");
+  }),
 ];
 
 export async function uploadUrl(ctx: PortCtx, by: string): Promise<string> {

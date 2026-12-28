@@ -1,6 +1,5 @@
 import { needProject } from "../access";
-import { decode } from "../ids";
-import { fail, newRowId, type Port, type PortCtx } from "../port-kit";
+import { fail, newRowId, normalizeId, type Port, type PortCtx } from "../port-kit";
 import { byOf, creatorFields, shownCreator, type Creator } from "../creator";
 import { callerArg, v } from "../validate";
 import { docOf, docsOf, guard, insertDoc, retried, setOf, rowPort, type Doc } from "./rows";
@@ -86,19 +85,11 @@ const shownNote = (row: NoteDoc) => ({
   by: shownCreator(row.by),
 });
 
-/** Whether `id` is a Convex id of `table` here (Convex's `normalizeId`). */
-export async function isIdOf(ctx: PortCtx, table: string, id: string): Promise<boolean> {
-  const decoded = decode(id);
-  if (decoded === null) return false;
-  const row = await ctx.db.prepare('SELECT "number" FROM "_tables" WHERE "name" = ?').bind(table).first<{ number: number }>();
-  return row !== null && row.number === decoded.table;
-}
-
 /** A note as read, with its version (its newest change-log entry): what a change to it is guarded on. */
 type Read = NoteDoc & { version: number | null };
 
 async function noteOn(ctx: PortCtx, projectId: string, given: string): Promise<Read> {
-  const row = (await isIdOf(ctx, "editNotes", given)) ? await ctx.db.prepare(`SELECT *, ${ROW_VERSION} AS "version" FROM "editNotes" WHERE "_id" = ?`).bind(given).first<Record<string, unknown> & { version: number | null }>() : null;
+  const row = (await normalizeId(ctx, "editNotes", given)) !== null ? await ctx.db.prepare(`SELECT *, ${ROW_VERSION} AS "version" FROM "editNotes" WHERE "_id" = ?`).bind(given).first<Record<string, unknown> & { version: number | null }>() : null;
   const note = row === null ? null : docOf<NoteDoc>("editNotes", row);
   if (row === null || !note || note.projectId !== projectId) throw fail("invalid", `No note ${given} on this project.`);
   return { ...note, version: row.version };

@@ -2,10 +2,11 @@ import { forbidden, mayWork, mayWriteScript, PROJECT_UNAVAILABLE, SCRIPT_UNAVAIL
 import { SCRIPTS_TABLE, SCRIPT_LOCK_PREFIX } from "../../script_names";
 import { attach, ORPHAN_MS, ownedElsewhere, sweepPage, SWEEP_PAGE, uploadRefusal, type StoredBody } from "../bodies";
 import { stringify } from "../cjson";
-import { creatorArg, keptCreator, shownCreator, type Creator } from "../creator";
+import { creatorFields, keptCreator, shownCreator, type Creator } from "../creator";
 import type { D1, D1Statement } from "../d1";
 import { optimistic, still, unless } from "../occ";
-import { anyArg, arg, ArgsError, callerOf, fail, idArg, newRowId, only, type Port, type PortCtx } from "../port-kit";
+import { ArgsError, checkedPort, fail, newRowId, normalizeId, type Port, type PortCtx } from "../port-kit";
+import { callerArg, v } from "../validate";
 
 /**
  * Edit's cloud projects, their leases and their bodies on D1 (accounts'
@@ -175,90 +176,61 @@ export async function projectCards(db: D1, caller?: PortCaller): Promise<Record<
 }
 const LOCK_COLUMNS: (keyof LockRow)[] = ["_id", "projectId", "holder", "token", "until"];
 
-const listProjects: Port = {
-  kind: "query",
-  async run(ctx, args) {
-    only(args, ["caller"]);
-    return projectCards(ctx.db, callerOf(args));
-  },
-};
+const projectArgs = { projectId: v.string(), caller: callerArg };
+const listProjects = checkedPort("query", { caller: callerArg }, (ctx, { caller }) => projectCards(ctx.db, caller));
 
-const getProject: Port = {
-  kind: "query",
-  async run(ctx, args) {
-    only(args, ["projectId", "caller"]);
-    const projectId = arg(args, "projectId", "string");
-    const caller = callerOf(args);
-    const { row, lock, also } = await read(ctx.db, projectId, caller, [ctx.db.prepare(`SELECT "key" FROM "_storage" WHERE "_id" = (${PROJECT.replace("*", '"body"')})`).bind(projectId)]);
-    if (!row) return null;
-    needRow(caller, row);
-    const body = (also[0]?.[0] as { key: string } | undefined) ?? null;
-    return { ...card(row, lock), bodyUrl: body === null || ctx.bodies === undefined ? null : await ctx.bodies.url(body.key) };
-  },
-};
+const getProject = checkedPort("query", projectArgs, async (ctx, { projectId, caller }) => {
+  const { row, lock, also } = await read(ctx.db, projectId, caller, [ctx.db.prepare(`SELECT "key" FROM "_storage" WHERE "_id" = (${PROJECT.replace("*", '"body"')})`).bind(projectId)]);
+  if (!row) return null;
+  needRow(caller, row);
+  const body = (also[0]?.[0] as { key: string } | undefined) ?? null;
+  return { ...card(row, lock), bodyUrl: body === null || ctx.bodies === undefined ? null : await ctx.bodies.url(body.key) };
+});
 
 // ---------------------------------------------------------------- leases
 
-const acquireLock: Port = {
-  kind: "mutation",
-  async run(ctx, args) {
-    only(args, ["projectId", "holder", "force", "caller"]);
-    const given = { projectId: arg(args, "projectId", "string"), holder: arg(args, "holder", "string"), force: arg(args, "force", "boolean", true) };
-    const caller = callerOf(args);
-    const projectId = label(given.projectId, "projectId");
-    const holder = label(given.holder, "holder");
-    return optimistic(async () => {
-      const now = ctx.now();
-      const { row, lock, guard } = await read(ctx.db, projectId, caller);
-      needRow(caller, row);
-      if (live(lock, now) && lock.holder !== holder && !given.force) {
-        return { acquired: false as const, heldBy: lock.holder, until: lock.until };
-      }
-      const token = newToken(ctx);
-      const until = now + LEASE_MS;
-      const take = lock
-        ? ctx.db.prepare('UPDATE "editLocks" SET "holder" = ?, "token" = ?, "until" = ? WHERE "_id" = ?').bind(holder, token, until, lock._id)
-        : ctx.db.prepare('INSERT INTO "editLocks" ("_id", "_creationTime", "projectId", "holder", "token", "until") VALUES (?, ?, ?, ?, ?, ?)').bind(await newRowId(ctx, "editLocks"), now, projectId, holder, token, until);
-      await ctx.db.batch([unless(ctx.db, guard), take]);
-      return { acquired: true as const, token, until };
-    });
-  },
-};
+const acquireLock = checkedPort("mutation", {
+  ...projectArgs, holder: v.string(), force: v.optional(v.boolean()),
+}, async (ctx, given) => {
+  const { caller } = given;
+  const projectId = label(given.projectId, "projectId");
+  const holder = label(given.holder, "holder");
+  return optimistic(async () => {
+    const now = ctx.now();
+    const { row, lock, guard } = await read(ctx.db, projectId, caller);
+    needRow(caller, row);
+    if (live(lock, now) && lock.holder !== holder && !given.force) {
+      return { acquired: false as const, heldBy: lock.holder, until: lock.until };
+    }
+    const token = newToken(ctx);
+    const until = now + LEASE_MS;
+    const take = lock
+      ? ctx.db.prepare('UPDATE "editLocks" SET "holder" = ?, "token" = ?, "until" = ? WHERE "_id" = ?').bind(holder, token, until, lock._id)
+      : ctx.db.prepare('INSERT INTO "editLocks" ("_id", "_creationTime", "projectId", "holder", "token", "until") VALUES (?, ?, ?, ?, ?, ?)').bind(await newRowId(ctx, "editLocks"), now, projectId, holder, token, until);
+    await ctx.db.batch([unless(ctx.db, guard), take]);
+    return { acquired: true as const, token, until };
+  });
+});
 
-const renewLock: Port = {
-  kind: "mutation",
-  async run(ctx, args) {
-    only(args, ["projectId", "lockToken", "caller"]);
-    const projectId = arg(args, "projectId", "string");
-    const lockToken = arg(args, "lockToken", "string");
-    const caller = callerOf(args);
-    return optimistic(async () => {
+// Always recheck the caller and token against the same snapshot before
+// renewing or releasing. A retry may find the lease has changed hands.
+const changeLock = (action: "renew" | "release") =>
+  checkedPort("mutation", { ...projectArgs, lockToken: v.string() }, (ctx, { projectId, caller, lockToken }) =>
+    optimistic(async () => {
       const { row, lock, guard } = await read(ctx.db, projectId, caller);
       needRow(caller, row);
-      if (!lock || lock.token !== lockToken) return { renewed: false as const, heldBy: lock?.holder ?? null, until: lock?.until ?? null };
+      if (!lock || lock.token !== lockToken) {
+        return action === "release" ? { released: false } : { renewed: false, heldBy: lock?.holder ?? null, until: lock?.until ?? null };
+      }
+      if (action === "release") {
+        await ctx.db.batch([unless(ctx.db, guard), ctx.db.prepare('DELETE FROM "editLocks" WHERE "_id" = ?').bind(lock._id)]);
+        return { released: true };
+      }
       const until = ctx.now() + LEASE_MS;
       await ctx.db.batch([unless(ctx.db, guard), ctx.db.prepare('UPDATE "editLocks" SET "until" = ? WHERE "_id" = ?').bind(until, lock._id)]);
-      return { renewed: true as const, until };
-    });
-  },
-};
-
-const releaseLock: Port = {
-  kind: "mutation",
-  async run(ctx, args) {
-    only(args, ["projectId", "lockToken", "caller"]);
-    const projectId = arg(args, "projectId", "string");
-    const lockToken = arg(args, "lockToken", "string");
-    const caller = callerOf(args);
-    return optimistic(async () => {
-      const { row, lock, guard } = await read(ctx.db, projectId, caller);
-      needRow(caller, row);
-      if (!lock || lock.token !== lockToken) return { released: false };
-      await ctx.db.batch([unless(ctx.db, guard), ctx.db.prepare('DELETE FROM "editLocks" WHERE "_id" = ?').bind(lock._id)]);
-      return { released: true };
-    });
-  },
-};
+      return { renewed: true, until };
+    }),
+  );
 
 // ---------------------------------------------------------------- saving
 
@@ -266,114 +238,92 @@ const releaseLock: Port = {
 const BODY_SEEN = `SELECT coalesce("projectId", '-') FROM "_storage" WHERE "_id" = ?`;
 const OWNER_SEEN = 'SELECT "projectId" FROM "editProjects" WHERE "body" = ? ORDER BY "_creationTime" LIMIT 1';
 
-const commitProject: Port = {
-  kind: "mutation",
-  async run(ctx, args) {
-    only(args, ["projectId", "baseRev", "storageId", "bodySize", "name", "summary", "holder", "lockToken", "actor", "caller"]);
-    const given = {
-      projectId: arg(args, "projectId", "string"),
-      baseRev: arg(args, "baseRev", "number"),
-      storageId: await idArg(ctx, args, "storageId", "_storage"),
-      bodySize: arg(args, "bodySize", "number", true),
-      name: arg(args, "name", "string"),
-      summary: anyArg(args, "summary"),
-      holder: arg(args, "holder", "string"),
-      lockToken: arg(args, "lockToken", "string", true),
-      actor: creatorArg(args, "actor"),
-    };
-    const caller = callerOf(args);
-    const projectId = label(given.projectId, "projectId");
-    const holder = label(given.holder, "holder");
-    return optimistic(async () => {
-      const now = ctx.now();
-      const { row, lock, guard, also } = await read(ctx.db, projectId, caller, [
-        ctx.db.prepare('SELECT "_id", "_creationTime", "sha256", "size", "contentType", "key", "uploadedBy", "projectId" FROM "_storage" WHERE "_id" = ?').bind(given.storageId),
-        ctx.db.prepare(`SELECT (${BODY_SEEN}) AS "body", (${OWNER_SEEN}) AS "owner"`).bind(given.storageId, given.storageId),
-      ]);
-      const body = (also[0]?.[0] as StoredBody | undefined) ?? null;
-      const { body: bodySeen, owner } = (also[1]?.[0] ?? { body: null, owner: null }) as { body: string | null; owner: string | null };
-      // Neither over another kind's project, nor as one of a kind not the caller's.
-      needRow(caller, row);
-      if (caller && !mayWork(caller, shapeOf(given.summary), row ? json(row.createdBy) : given.actor)) throw forbidden(PROJECT_UNAVAILABLE);
-      if (JSON.stringify(given.summary ?? null).length > SUMMARY_LIMIT) throw fail("invalid", "The summary is too large.");
-      const refused = uploadRefusal(body, { projectId, sub: caller?.sub ?? "", now });
-      if (refused !== null) throw refused;
-      const mine = live(lock, now) && lock.token === given.lockToken;
-      if (row ? !mine : live(lock, now) && !mine) {
-        throw fail("locked", live(lock, now) ? `${lock.holder} is editing this project.` : "Take the project's lock before saving.", { heldBy: live(lock, now) ? lock.holder : null, until: lock?.until ?? null });
-      }
-      if ((owner !== null && owner !== projectId) || ownedElsewhere(body!, projectId)) throw fail("invalid", "That upload already belongs to another project.");
-      const rev = row?.rev ?? 0;
-      if (given.baseRev !== rev) throw fail("conflict", `This project was saved elsewhere since rev ${given.baseRev}; it is now at rev ${rev}.`, { rev });
-      const fields = { name: given.name.slice(0, 500), rev: rev + 1, body: given.storageId, bodySize: body!.size, updatedAt: now, updatedBy: holder, summary: stringify(given.summary ?? null) };
-      const writes: D1Statement[] = [unless(ctx.db, [...guard, still(BODY_SEEN, [given.storageId], bodySeen), still(OWNER_SEEN, [given.storageId], owner)])];
-      if (row) {
-        writes.push(ctx.db.prepare('UPDATE "editProjects" SET "name" = ?, "rev" = ?, "body" = ?, "bodySize" = ?, "updatedAt" = ?, "updatedBy" = ?, "summary" = ? WHERE "_id" = ?').bind(fields.name, fields.rev, fields.body, fields.bodySize, fields.updatedAt, fields.updatedBy, fields.summary, row._id));
-      } else {
-        const createdBy = given.actor ? stringify(keptCreator(given.actor)) : null;
-        writes.push(
-          ctx.db
-            .prepare('INSERT INTO "editProjects" ("_id", "_creationTime", "projectId", "name", "rev", "body", "bodySize", "updatedAt", "updatedBy", "summary", "createdBy") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-            .bind(await newRowId(ctx, "editProjects"), now, projectId, fields.name, fields.rev, fields.body, fields.bodySize, fields.updatedAt, fields.updatedBy, fields.summary, createdBy),
-        );
-      }
-      writes.push(attach(ctx.db, given.storageId, projectId, now));
-      // The body it replaces goes, as Convex deleted the file (its bytes stay on R2 for the way back: bodies.ts).
-      if (row && row.body !== given.storageId) writes.push(ctx.db.prepare('DELETE FROM "_storage" WHERE "_id" = ?').bind(row.body));
-      await ctx.db.batch(writes);
-      return { rev: fields.rev };
-    });
-  },
-};
+const commitProject = checkedPort("mutation", {
+  ...projectArgs,
+  baseRev: v.number(), storageId: v.string(), bodySize: v.optional(v.number()),
+  name: v.string(), summary: v.any(), holder: v.string(), lockToken: v.optional(v.string()),
+  actor: v.optional(creatorFields),
+}, async (ctx, given) => {
+  const { caller } = given;
+  if ((await normalizeId(ctx, "_storage", given.storageId)) === null) throw new ArgsError('Value does not match validator. Path: .storageId. Validator: v.id("_storage")');
+  const projectId = label(given.projectId, "projectId");
+  const holder = label(given.holder, "holder");
+  return optimistic(async () => {
+    const now = ctx.now();
+    const { row, lock, guard, also } = await read(ctx.db, projectId, caller, [
+      ctx.db.prepare('SELECT "_id", "_creationTime", "sha256", "size", "contentType", "key", "uploadedBy", "projectId" FROM "_storage" WHERE "_id" = ?').bind(given.storageId),
+      ctx.db.prepare(`SELECT (${BODY_SEEN}) AS "body", (${OWNER_SEEN}) AS "owner"`).bind(given.storageId, given.storageId),
+    ]);
+    const body = (also[0]?.[0] as StoredBody | undefined) ?? null;
+    const { body: bodySeen, owner } = (also[1]?.[0] ?? { body: null, owner: null }) as { body: string | null; owner: string | null };
+    // Neither over another kind's project, nor as one of a kind not the caller's.
+    needRow(caller, row);
+    if (caller && !mayWork(caller, shapeOf(given.summary), row ? json(row.createdBy) : given.actor)) throw forbidden(PROJECT_UNAVAILABLE);
+    if (JSON.stringify(given.summary ?? null).length > SUMMARY_LIMIT) throw fail("invalid", "The summary is too large.");
+    const refused = uploadRefusal(body, { projectId, sub: caller?.sub ?? "", now });
+    if (refused !== null) throw refused;
+    const mine = live(lock, now) && lock.token === given.lockToken;
+    if (row ? !mine : live(lock, now) && !mine) {
+      throw fail("locked", live(lock, now) ? `${lock.holder} is editing this project.` : "Take the project's lock before saving.", { heldBy: live(lock, now) ? lock.holder : null, until: lock?.until ?? null });
+    }
+    if ((owner !== null && owner !== projectId) || ownedElsewhere(body!, projectId)) throw fail("invalid", "That upload already belongs to another project.");
+    const rev = row?.rev ?? 0;
+    if (given.baseRev !== rev) throw fail("conflict", `This project was saved elsewhere since rev ${given.baseRev}; it is now at rev ${rev}.`, { rev });
+    const fields = { name: given.name.slice(0, 500), rev: rev + 1, body: given.storageId, bodySize: body!.size, updatedAt: now, updatedBy: holder, summary: stringify(given.summary ?? null) };
+    const writes: D1Statement[] = [unless(ctx.db, [...guard, still(BODY_SEEN, [given.storageId], bodySeen), still(OWNER_SEEN, [given.storageId], owner)])];
+    if (row) {
+      writes.push(ctx.db.prepare('UPDATE "editProjects" SET "name" = ?, "rev" = ?, "body" = ?, "bodySize" = ?, "updatedAt" = ?, "updatedBy" = ?, "summary" = ? WHERE "_id" = ?').bind(fields.name, fields.rev, fields.body, fields.bodySize, fields.updatedAt, fields.updatedBy, fields.summary, row._id));
+    } else {
+      const createdBy = given.actor ? stringify(keptCreator(given.actor)) : null;
+      writes.push(
+        ctx.db
+          .prepare('INSERT INTO "editProjects" ("_id", "_creationTime", "projectId", "name", "rev", "body", "bodySize", "updatedAt", "updatedBy", "summary", "createdBy") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+          .bind(await newRowId(ctx, "editProjects"), now, projectId, fields.name, fields.rev, fields.body, fields.bodySize, fields.updatedAt, fields.updatedBy, fields.summary, createdBy),
+      );
+    }
+    writes.push(attach(ctx.db, given.storageId, projectId, now));
+    // The body it replaces goes, as Convex deleted the file (its bytes stay on R2 for the way back: bodies.ts).
+    if (row && row.body !== given.storageId) writes.push(ctx.db.prepare('DELETE FROM "_storage" WHERE "_id" = ?').bind(row.body));
+    await ctx.db.batch(writes);
+    return { rev: fields.rev };
+  });
+});
 
-const deleteProject: Port = {
-  kind: "mutation",
-  async run(ctx, args) {
-    only(args, ["projectId", "lockToken", "caller"]);
-    const projectId = arg(args, "projectId", "string");
-    const lockToken = arg(args, "lockToken", "string", true);
-    const caller = callerOf(args);
-    return optimistic(async () => {
-      const now = ctx.now();
-      const { row, lock, guard } = await read(ctx.db, projectId, caller);
-      // Only who started it, or an admin, deletes a project of the caller's kinds.
-      if (caller && row && !caller.admin) {
-        needRow(caller, row);
-        if (json<Creator>(row.createdBy)?.sub !== caller.sub) throw forbidden("Only who started this project, or an admin, can delete it.");
-      }
-      if (live(lock, now) && lock.token !== lockToken) throw fail("locked", `${lock.holder} is editing this project.`, { heldBy: lock.holder, until: lock.until });
-      const writes: D1Statement[] = [unless(ctx.db, guard)];
-      if (lock) writes.push(ctx.db.prepare('DELETE FROM "editLocks" WHERE "_id" = ?').bind(lock._id));
-      if (row) writes.push(ctx.db.prepare('DELETE FROM "editProjects" WHERE "_id" = ?').bind(row._id), ctx.db.prepare('DELETE FROM "_storage" WHERE "_id" = ?').bind(row.body));
-      if (writes.length > 1) await ctx.db.batch(writes);
-      return { deleted: !!row };
-    });
-  },
-};
+const deleteProject = checkedPort("mutation", { ...projectArgs, lockToken: v.optional(v.string()) }, async (ctx, { projectId, lockToken, caller }) => {
+  return optimistic(async () => {
+    const now = ctx.now();
+    const { row, lock, guard } = await read(ctx.db, projectId, caller);
+    // Only who started it, or an admin, deletes a project of the caller's kinds.
+    if (caller && row && !caller.admin) {
+      needRow(caller, row);
+      if (json<Creator>(row.createdBy)?.sub !== caller.sub) throw forbidden("Only who started this project, or an admin, can delete it.");
+    }
+    if (live(lock, now) && lock.token !== lockToken) throw fail("locked", `${lock.holder} is editing this project.`, { heldBy: lock.holder, until: lock.until });
+    const writes: D1Statement[] = [unless(ctx.db, guard)];
+    if (lock) writes.push(ctx.db.prepare('DELETE FROM "editLocks" WHERE "_id" = ?').bind(lock._id));
+    if (row) writes.push(ctx.db.prepare('DELETE FROM "editProjects" WHERE "_id" = ?').bind(row._id), ctx.db.prepare('DELETE FROM "_storage" WHERE "_id" = ?').bind(row.body));
+    if (writes.length > 1) await ctx.db.batch(writes);
+    return { deleted: !!row };
+  });
+});
 
 /** And whether the footage sweep has cleared it since (it doesn't move the rev). */
 const CLEARED_SEEN = `SELECT coalesce("footageCleared", '') FROM "editProjects" WHERE "projectId" = ? ORDER BY "_creationTime" LIMIT 1`;
 
-const clearRestore: Port = {
-  kind: "mutation",
-  async run(ctx, args) {
-    only(args, ["projectId", "caller"]);
-    const projectId = arg(args, "projectId", "string");
-    const caller = callerOf(args);
-    return optimistic(async () => {
-      const { row, guard } = await read(ctx.db, projectId, caller);
-      needRow(caller, row);
-      if (!row) return { cleared: false };
-      const cleared = json<{ targets: string[] }>(row.footageCleared);
-      const writes: D1Statement[] = [unless(ctx.db, [...guard, still(CLEARED_SEEN, [projectId], row.footageCleared ?? "")])];
-      // Its footage is back: the sweep's deletions still waiting are dropped (footage.ts `keepFootage`).
-      if (cleared) writes.push(ctx.db.prepare('DELETE FROM "cleanup" WHERE "kind" = ? AND "target" IN (SELECT "value" FROM json_each(?))').bind(FOOTAGE_CLEANUP, JSON.stringify(cleared.targets)));
-      writes.push(ctx.db.prepare('UPDATE "editProjects" SET "restore" = NULL, "archived" = NULL, "footageCleared" = NULL WHERE "_id" = ?').bind(row._id));
-      await ctx.db.batch(writes);
-      return { cleared: true };
-    });
-  },
-};
+const clearRestore = checkedPort("mutation", projectArgs, async (ctx, { projectId, caller }) => {
+  return optimistic(async () => {
+    const { row, guard } = await read(ctx.db, projectId, caller);
+    needRow(caller, row);
+    if (!row) return { cleared: false };
+    const cleared = json<{ targets: string[] }>(row.footageCleared);
+    const writes: D1Statement[] = [unless(ctx.db, [...guard, still(CLEARED_SEEN, [projectId], row.footageCleared ?? "")])];
+    // Its footage is back: the sweep's deletions still waiting are dropped (footage.ts `keepFootage`).
+    if (cleared) writes.push(ctx.db.prepare('DELETE FROM "cleanup" WHERE "kind" = ? AND "target" IN (SELECT "value" FROM json_each(?))').bind(FOOTAGE_CLEANUP, JSON.stringify(cleared.targets)));
+    writes.push(ctx.db.prepare('UPDATE "editProjects" SET "restore" = NULL, "archived" = NULL, "footageCleared" = NULL WHERE "_id" = ?').bind(row._id));
+    await ctx.db.batch(writes);
+    return { cleared: true };
+  });
+});
 
 // ---------------------------------------------------------------- the sweep
 
@@ -383,30 +333,30 @@ const clearRestore: Port = {
  * the next page set off as Convex schedules it.
  */
 const sweepUploads: Port = {
-  kind: "mutation",
   internal: true,
-  async run(ctx, args) {
-    only(args, ["cutoff", "paginationOpts"]);
-    const cutoff = arg(args, "cutoff", "number", true) ?? ctx.now() - ORPHAN_MS;
-    const opts = args.paginationOpts as { numItems?: unknown; cursor?: unknown } | undefined;
-    if (opts !== undefined && (typeof opts !== "object" || opts === null || typeof opts.numItems !== "number" || (opts.cursor !== null && typeof opts.cursor !== "string"))) throw new ArgsError("Value does not match validator. Path: .paginationOpts");
-    // Convex's `paginationOptsValidator` takes these and no other.
-    if (opts !== undefined) only(opts as Record<string, unknown>, ["numItems", "cursor", "endCursor", "id", "maximumRowsRead", "maximumBytesRead"]);
+  ...checkedPort("mutation", {
+    cutoff: v.optional(v.number()),
+    paginationOpts: v.optional(v.object({
+      numItems: v.number(), cursor: v.union(v.string(), v.null()),
+      endCursor: v.optional(v.any()), id: v.optional(v.any()),
+      maximumRowsRead: v.optional(v.any()), maximumBytesRead: v.optional(v.any()),
+    })),
+  }, async (ctx, { cutoff = ctx.now() - ORPHAN_MS, paginationOpts: opts }) => {
     // The bytes go through the bodies' store, or the stored files' (the relay's own jobs have only that).
     const store = ctx.bodies?.store ?? ctx.files;
     if (store === undefined) throw new Error("The sweep needs the bodies' store.");
-    const page = await sweepPage(ctx.db, store, { cutoff, numItems: (opts?.numItems as number | undefined) ?? SWEEP_PAGE, cursor: (opts?.cursor as string | null | undefined) ?? null });
+    const page = await sweepPage(ctx.db, store, { cutoff, numItems: opts?.numItems ?? SWEEP_PAGE, cursor: opts?.cursor ?? null });
     if (!page.isDone) ctx.effects?.push({ name: "edit:sweepUploads", args: { cutoff, paginationOpts: { numItems: SWEEP_PAGE, cursor: page.continueCursor } } });
     return { removed: page.removed };
-  },
+  }),
 };
 
 export const projectPorts: [string, Port][] = [
   ["edit:listProjects", listProjects],
   ["edit:getProject", getProject],
   ["edit:acquireLock", acquireLock],
-  ["edit:renewLock", renewLock],
-  ["edit:releaseLock", releaseLock],
+  ["edit:renewLock", changeLock("renew")],
+  ["edit:releaseLock", changeLock("release")],
   ["edit:commitProject", commitProject],
   ["edit:deleteProject", deleteProject],
   ["edit:clearRestore", clearRestore],

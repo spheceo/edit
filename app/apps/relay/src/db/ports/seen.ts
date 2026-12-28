@@ -1,5 +1,6 @@
 import { forbidden } from "../access";
-import { arg, callerOf, fail, newRowId, type Port, type PortCaller } from "../port-kit";
+import { checkedPort, fail, newRowId, type Port, type PortCaller } from "../port-kit";
+import { callerArg, v } from "../validate";
 
 /**
  * `edit:markSeen` and `edit:listSeen` on D1 (convex/edit.ts, "Seen"): when
@@ -23,35 +24,27 @@ function seenSub(caller: PortCaller | undefined): string {
   return caller.sub;
 }
 
-const markSeen: Port = {
-  kind: "mutation",
-  async run(ctx, args) {
-    const key = arg(args, "key", "string") as string;
-    const given = arg(args, "at", "number", true);
-    const sub = seenSub(callerOf(args));
-    if (!SEEN_KEY.test(key)) throw fail("invalid", "key must be edit:, script: or idea: and an id.");
-    const now = ctx.now();
-    // A time from a computer whose clock runs ahead is taken as now.
-    const at = given === undefined || !Number.isFinite(given) ? now : Math.min(given, now);
-    const id = await newRowId(ctx, "editSeen");
-    const [, , read] = await ctx.db.batch<{ at: number }>([
-      ctx.db.prepare('INSERT INTO "editSeen" ("_id", "_creationTime", "sub", "key", "at") SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM "editSeen" WHERE "sub" = ? AND "key" = ?)').bind(id, now, sub, key, at, sub, key),
-      // A mark only moves on: one sent late from another computer never takes it back.
-      ctx.db.prepare('UPDATE "editSeen" SET "at" = ? WHERE "sub" = ? AND "key" = ? AND "at" < ?').bind(at, sub, key, at),
-      ctx.db.prepare('SELECT "at" FROM "editSeen" WHERE "sub" = ? AND "key" = ?').bind(sub, key),
-    ]);
-    return { key, at: read!.results[0]!.at };
-  },
-};
+const markSeen = checkedPort("mutation", { key: v.string(), at: v.optional(v.number()), caller: callerArg }, async (ctx, { key, at: given, caller }) => {
+  const sub = seenSub(caller);
+  if (!SEEN_KEY.test(key)) throw fail("invalid", "key must be edit:, script: or idea: and an id.");
+  const now = ctx.now();
+  // A time from a computer whose clock runs ahead is taken as now.
+  const at = given === undefined || !Number.isFinite(given) ? now : Math.min(given, now);
+  const id = await newRowId(ctx, "editSeen");
+  const [, , read] = await ctx.db.batch<{ at: number }>([
+    ctx.db.prepare('INSERT INTO "editSeen" ("_id", "_creationTime", "sub", "key", "at") SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM "editSeen" WHERE "sub" = ? AND "key" = ?)').bind(id, now, sub, key, at, sub, key),
+    // A mark only moves on: one sent late from another computer never takes it back.
+    ctx.db.prepare('UPDATE "editSeen" SET "at" = ? WHERE "sub" = ? AND "key" = ? AND "at" < ?').bind(at, sub, key, at),
+    ctx.db.prepare('SELECT "at" FROM "editSeen" WHERE "sub" = ? AND "key" = ?').bind(sub, key),
+  ]);
+  return { key, at: read!.results[0]!.at };
+});
 
-const listSeen: Port = {
-  kind: "query",
-  async run(ctx, args) {
-    const sub = seenSub(callerOf(args));
-    const rows = await ctx.db.prepare('SELECT "key", "at" FROM "editSeen" WHERE "sub" = ? ORDER BY "at" DESC, "_creationTime" DESC LIMIT ?').bind(sub, SEEN_LIMIT).all<{ key: string; at: number }>();
-    return rows.results.map((row) => ({ key: row.key, at: row.at }));
-  },
-};
+const listSeen = checkedPort("query", { caller: callerArg }, async (ctx, { caller }) => {
+  const sub = seenSub(caller);
+  const rows = await ctx.db.prepare('SELECT "key", "at" FROM "editSeen" WHERE "sub" = ? ORDER BY "at" DESC, "_creationTime" DESC LIMIT ?').bind(sub, SEEN_LIMIT).all<{ key: string; at: number }>();
+  return rows.results.map((row) => ({ key: row.key, at: row.at }));
+});
 
 export const seenPorts: [string, Port][] = [
   ["edit:markSeen", markSeen],

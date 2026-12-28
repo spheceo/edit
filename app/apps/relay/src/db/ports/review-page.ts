@@ -1,5 +1,5 @@
 import { byIndex, type Doc } from "../docs";
-import type { Port } from "../port-kit";
+import { normalizeId, type Port } from "../port-kit";
 import { v } from "../validate";
 import { cleanText, guestLimit, parseAnchor, parseDetails, REVIEW_LIMITS, reviewBlocks, reviewDuration, suggestionText, type ReviewApp, type ReviewKind } from "./review-rules";
 import {
@@ -12,7 +12,6 @@ import {
   isKeyName,
   isLinkToken,
   metaKeys,
-  normalizeId,
   reviewPort,
   patchNote,
   reopenNote as reopen,
@@ -235,7 +234,7 @@ const note = reviewPort("mutation", {
   if (limited) throw fail("limited", limited);
   const common = { reviewId: review._id, app: review.app as string, sourceId: review.sourceId, text: text ?? "", ...writer, fromApp: false, status: "open" };
   if (args.parentId) {
-    const id = await normalizeId(docs, "reviewNotes", args.parentId);
+    const id = await normalizeId(docs.ctx, "reviewNotes", args.parentId);
     const parent = id ? await docs.get("reviewNotes", id) : null;
     if (!parent || parent.reviewId !== review._id || parent.deletedAt) throw fail("missing", "That note is not on this review.");
     const root = await rootOf(docs, parent);
@@ -293,7 +292,7 @@ const list = reviewPort("query", {}, async (docs) => {
 
 const deleteNote = reviewPort("mutation", { link: v.string(), noteId: v.string(), guest: v.optional(v.string()) }, async (docs, args) => {
   const review = await reviewByToken(docs, args.link);
-  const id = await normalizeId(docs, "reviewNotes", args.noteId);
+  const id = await normalizeId(docs.ctx, "reviewNotes", args.noteId);
   const note = id ? await docs.get("reviewNotes", id) : null;
   if (!review || !note || note.reviewId !== review._id || note.deletedAt) throw fail("missing", "That note is not on this review.");
   const me = signedIn(docs.ctx);
@@ -323,7 +322,7 @@ const check = reviewPort("mutation", {
   const review = await reviewByToken(docs, args.link);
   if (!review) throw fail("missing", "This link opens nothing.");
   if (review.access !== "open" || review.approved) throw fail("closed", "This review is closed; its notes stay as they are.");
-  const id = await normalizeId(docs, "reviewNotes", args.noteId);
+  const id = await normalizeId(docs.ctx, "reviewNotes", args.noteId);
   const note = id ? await docs.get("reviewNotes", id) : null;
   if (!note || note.reviewId !== review._id || note.deletedAt || note.parentId) throw fail("missing", "That note is not on this review.");
   if (note.status !== "done") throw fail("invalid", "Only a fixed note can be checked.");

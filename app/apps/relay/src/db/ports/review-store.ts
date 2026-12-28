@@ -1,6 +1,5 @@
 import { byIndex, snapshot, transact, type Doc, type Docs } from "../docs";
-import { decode } from "../ids";
-import { PortError, tableNumber, type Port, type PortCtx } from "../port-kit";
+import { PortError, type Port, type PortCtx } from "../port-kit";
 import { parse, type Parsed, type Shape } from "../validate";
 import { GUEST_NAME_MAX, guestName, isReviewApp, REVIEW_FILE_CLEANUP, reviewKeyAllowed, reviewPath, THUMBNAIL_APP, type ReviewApp, type SuggestionOutcome } from "./review-rules";
 import { SCRIPT_APP } from "../../script_names";
@@ -62,12 +61,6 @@ export function newLinkToken(ctx: PortCtx) {
 export const isLinkToken = (value: string) => /^[\w-]{16,64}$/.test(value);
 
 export const reviewUrl = (token: string) => `${REVIEW_SITE.replace(/\/$/, "")}${reviewPath(token)}`;
-
-/** `ctx.db.normalizeId(table, id)`: the id when it is one of that table's, else null. */
-export async function normalizeId(docs: Docs, table: string, id: string): Promise<string | null> {
-  const decoded = decode(id);
-  return decoded !== null && decoded.table === (await tableNumber(docs.ctx.db, table)) ? id : null;
-}
 
 /** A `.unique()` read: the one document, null for none, Convex's error for more. */
 function unique(table: string, found: Doc[]): Doc | null {

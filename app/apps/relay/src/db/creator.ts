@@ -1,4 +1,3 @@
-import { ArgsError, only } from "./port-kit";
 import { v, type Decoded } from "./validate";
 
 /**
@@ -11,20 +10,6 @@ import { v, type Decoded } from "./validate";
 
 export const creatorFields = v.object({ sub: v.string(), name: v.string(), email: v.optional(v.string()), picture: v.optional(v.string()) });
 export type Creator = Decoded<typeof creatorFields>;
-
-/** `v.optional(creatorFields)`: the argument as Convex's validator takes it (absent: none). */
-export function creatorArg(args: Record<string, unknown>, name: string): Creator | undefined {
-  const given = args[name];
-  if (given === undefined) return undefined;
-  const fields = given as Record<string, unknown>;
-  const bad = () => new ArgsError(`Value does not match validator. Path: .${name}`);
-  if (typeof given !== "object" || given === null || Array.isArray(given)) throw bad();
-  if (typeof fields.sub !== "string" || typeof fields.name !== "string") throw bad();
-  if (fields.email !== undefined && typeof fields.email !== "string") throw bad();
-  if (fields.picture !== undefined && typeof fields.picture !== "string") throw bad();
-  only(fields, ["sub", "name", "email", "picture"]);
-  return fields as Creator;
-}
 
 /** A creator as stored: each part within reason, absent (or empty) parts left out. */
 export const keptCreator = (actor: Creator): Creator => ({

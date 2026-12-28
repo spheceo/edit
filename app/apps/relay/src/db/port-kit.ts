@@ -128,50 +128,6 @@ export class PortError<D extends Refusal | string = Refusal> extends Error {
 /** Convex's `fail(code, message, extra)` in edit.ts. */
 export const fail = (code: string, message: string, extra: Record<string, string | number | null> = {}) => new PortError({ code, message, ...extra });
 
-/** Checks an argument's type as Convex's validator would (`optional`: may be absent). */
-export function arg(args: Record<string, unknown>, name: string, type: "string"): string;
-export function arg(args: Record<string, unknown>, name: string, type: "string", optional: true): string | undefined;
-export function arg(args: Record<string, unknown>, name: string, type: "number"): number;
-export function arg(args: Record<string, unknown>, name: string, type: "number", optional: true): number | undefined;
-export function arg(args: Record<string, unknown>, name: string, type: "boolean"): boolean;
-export function arg(args: Record<string, unknown>, name: string, type: "boolean", optional: true): boolean | undefined;
-export function arg(args: Record<string, unknown>, name: string, type: "string" | "number" | "boolean", optional = false): unknown {
-  const value = args[name];
-  if (value === undefined && optional) return undefined;
-  if (typeof value !== type) throw new ArgsError(`Value does not match validator. Path: .${name}`);
-  return value;
-}
-
-/** Refuses an argument the function doesn't take, as Convex's validator does (Edit sees only that the arguments were bad). */
-export function only(args: Record<string, unknown>, names: readonly string[]): void {
-  for (const name of Object.keys(args)) if (args[name] !== undefined && !names.includes(name)) throw new ArgsError(`Object contains extra field \`${name}\` that is not in the validator.`);
-}
-
-/** An argument that must be there, whatever it is (`v.any()`: null is a value, absent isn't). */
-export function anyArg(args: Record<string, unknown>, name: string): unknown {
-  if (args[name] === undefined) throw new ArgsError(`Object is missing the required field \`${name}\`.`);
-  return args[name];
-}
-
-/** An id of `table` (`v.id(table)`): one that decodes, under that table's number. */
-export async function idArg(ctx: PortCtx, args: Record<string, unknown>, name: string, table: string): Promise<string> {
-  const value = arg(args, name, "string");
-  const decoded = decode(value);
-  if (decoded === null || decoded.table !== (await tableNumber(ctx, table))) throw new ArgsError(`Value does not match validator. Path: .${name}. Validator: v.id("${table}")`);
-  return value;
-}
-
-/** The caller the relay sent, as Convex's `callerArg` reads it (absent: none). */
-export function callerOf(args: Record<string, unknown>): PortCaller | undefined {
-  const caller = args.caller;
-  if (caller === undefined) return undefined;
-  if (typeof caller !== "object" || caller === null) throw new ArgsError("Value does not match validator. Path: .caller");
-  const { sub, admin, perms } = caller as Record<string, unknown>;
-  if (typeof sub !== "string" || typeof admin !== "boolean" || !Array.isArray(perms) || perms.some((perm) => typeof perm !== "string")) throw new ArgsError("Value does not match validator. Path: .caller");
-  only(caller as Record<string, unknown>, ["sub", "admin", "perms"]);
-  return { sub, admin, perms: perms as string[] };
-}
-
 const tableNumbers = new WeakMap<D1, Map<string, number>>();
 
 /** A table's Convex number from `_tables` (the loader's copy of Convex's), read once per database; null when it has none. */

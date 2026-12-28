@@ -1,6 +1,5 @@
 import type { D1, D1Statement } from "../d1";
-import { newRowId, type Port, type PortCtx } from "../port-kit";
-import { isIdOf } from "./notes";
+import { newRowId, normalizeId, type Port, type PortCtx } from "../port-kit";
 import { v } from "../validate";
 import { docsOf, guard, insertDoc, retried, rowPort, type Doc } from "./rows";
 
@@ -52,7 +51,7 @@ const due = rowPort("query", { limit: v.number(), prefix: v.optional(v.string())
 
 const settle = rowPort("mutation", { id: v.string(), error: v.union(v.string(), v.null()) }, async (ctx, args) => {
   const { id, error } = args;
-  if (!(await isIdOf(ctx, "cleanup", id))) return null;
+  if ((await normalizeId(ctx, "cleanup", id)) === null) return null;
   return retried(async () => {
     const row = await ctx.db.prepare('SELECT "attempts" FROM "cleanup" WHERE "_id" = ?').bind(id).first<{ attempts: number }>();
     if (row === null) return null;

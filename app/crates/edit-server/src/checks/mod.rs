@@ -470,15 +470,15 @@ pub fn is_pending(audit: &Value) -> bool {
 }
 
 /// The audit of `project` as it is, an unsaved copy or not.
-pub async fn of_copy(app: &Arc<App>, project: Project) -> Result<Value, String> {
+pub async fn of_copy(app: &Arc<App>, project: &Arc<Project>) -> Result<Value, String> {
     let own = Arc::clone(app);
-    let (project, mut audit) = crate::mcp::tools::common::blocking(move || {
-        let words = heard(&own, &project);
-        let audit = run(&own, &project, &words, None);
-        Ok((project, audit))
+    let copy = Arc::clone(project);
+    let mut audit = crate::mcp::tools::common::blocking(move || {
+        let words = heard(&own, &copy);
+        Ok(run(&own, &copy, &words, None))
     })
     .await?;
-    intro_findings(app, &project, &mut audit).await;
+    intro_findings(app, project, &mut audit).await;
     Ok(audit)
 }
 

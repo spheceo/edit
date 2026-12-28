@@ -28,17 +28,17 @@ use edit_formats::JoinText as _;
 #[path = "looks.rs"]
 mod looks;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
-use edit_core::{Clip, ClipContent, Keyframe, Project, SoundChannel, TrackKind};
+use edit_core::{Clip, ClipContent, Keyframe, Project, SoundChannel};
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 
 use super::common::{clip_from, clip_json};
-use super::edit::with_sound;
+use super::edit::{insert_clip, with_sound, Inserted};
 use super::project::{
-    every_overlap, free_track, merge_clip, placed_key, play_key, runs_out, separate_overlaps,
-    tidy_tracks, touches_people, track_above,
+    checked_ids, every_overlap, patch_selected, runs_out, separate_overlaps, tidy_tracks,
+    touches_people, Patch,
 };
 use super::review::{scoped_audit, section_audit, with_review};
 use crate::checks::{framing, sounds, vignettes};
@@ -264,7 +264,7 @@ fn resolve(value: Value, refs: &HashMap<String, Value>) -> Result<Value, String>
 }
 
 /// The clips a selector picks, sorted (edit_plan.ts `selected`).
-pub fn selected(project: &Project, select: Option<&Value>) -> Result<Vec<String>, String> {
+pub fn selected(project: &Project, select: Option<&Value>) -> Result<BTreeSet<String>, String> {
     const FIELDS: [&str; 8] = [
         "ids",
         "track",
@@ -318,11 +318,7 @@ pub fn selected(project: &Project, select: Option<&Value>) -> Result<Vec<String>
     {
         return Err("select needs at least one filter".to_owned());
     }
-    if let Some(ids) = &ids {
-        if let Some(missing) = ids.iter().find(|id| project.clip(id).is_none()) {
-            return Err(format!("no clip {missing}"));
-        }
-    }
+    let ids = checked_ids(project, ids)?;
     let mut matched_media: Option<BTreeSet<String>> =
         media.as_ref().map(|one| BTreeSet::from([one.clone()]));
     if let (Some(matched), Some(source)) = (&mut matched_media, &media) {
@@ -340,18 +336,23 @@ pub fn selected(project: &Project, select: Option<&Value>) -> Result<Vec<String>
     for clip in &project.clips {
         if ids.as_ref().is_some_and(|ids| !ids.contains(&clip.id))
             || track.as_ref().is_some_and(|track| &clip.track != track)
-            || label.as_ref().is_some_and(|label| {
-                !matches!(&clip.content, ClipContent::Text { style, .. } if style.label.as_ref().is_some_and(|own| &own.text == label))
-            })
+            || label
+                .as_ref()
+                .is_some_and(|label| super::edit::label_text(clip) != Some(label.as_str()))
             || matched_media
                 .as_ref()
                 .is_some_and(|matched| clip.media_id().is_none_or(|media| !matched.contains(media)))
-            || prefix
-                .as_ref()
-                .is_some_and(|prefix| !clip.name.as_deref().is_some_and(|name| name.starts_with(prefix.as_str())))
+            || prefix.as_ref().is_some_and(|prefix| {
+                !clip
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| name.starts_with(prefix.as_str()))
+            })
             || start.is_some_and(|start| clip.start < start)
             || end.is_some_and(|end| clip.start >= end)
-            || kind.as_ref().is_some_and(|kind| super::common::clip_type(clip) != kind)
+            || kind
+                .as_ref()
+                .is_some_and(|kind| super::common::clip_type(clip) != kind)
         {
             continue;
         }
@@ -360,30 +361,7 @@ pub fn selected(project: &Project, select: Option<&Value>) -> Result<Vec<String>
     if out.is_empty() {
         return Err("no clips matched; check the selector in get_edit_context".to_owned());
     }
-    Ok(out.into_iter().collect())
-}
-
-/// The sound already linked to the picture an audio clip asks to be linked to (edit_plan.ts `soundOf`).
-pub(super) fn sound_of(project: &Project, fields: &Map<String, Value>) -> Option<String> {
-    let link = fields.string("link")?;
-    let picture = project
-        .clips
-        .iter()
-        .find(|clip| clip.is_video() && (clip.id == link || clip.link.as_deref() == Some(link)))?;
-    let picture_link = picture.link.as_deref()?;
-    let start = fields.signed("start").unwrap_or(picture.start);
-    let from = fields.number_or_zero("source_in");
-    let media = fields.string("media");
-    project
-        .clips
-        .iter()
-        .find(|clip| {
-            matches!(&clip.content, ClipContent::Audio { media: own, source_in, .. }
-                if Some(own.as_str()) == media && (source_in - from).abs() < 1e-6)
-                && clip.link.as_deref() == Some(picture_link)
-                && clip.start == start
-        })
-        .map(|clip| clip.id.clone())
+    Ok(out)
 }
 
 /// An operation's `clips`: the ids it's kept to, `None` for all of them.
@@ -502,45 +480,6 @@ fn both_ears(
     }
     Ok(Value::Object(out))
 }
-#[allow(clippy::cast_possible_truncation)]
-fn keep_left_edge(before: &Clip, after: &mut Clip, patch: &Value) {
-    let (
-        ClipContent::Text { text: old, .. },
-        ClipContent::Text {
-            text,
-            style,
-            transform,
-            ..
-        },
-    ) = (&before.content, &mut after.content)
-    else {
-        return;
-    };
-    if text == old
-        || style.align != edit_core::TextAlign::Left
-        || patch.get("transform").is_some()
-        || patch.pointer("/keyframes/x").is_some()
-    {
-        return;
-    }
-    let grow = ((crate::languages::width_of(text, style) - crate::languages::width_of(old, style))
-        / 2.) as f32;
-    if !grow.is_finite() || grow.abs() < 0.5 {
-        return;
-    }
-    transform.x += grow * transform.scale;
-    let scales = after.keyframes.get("scale").cloned().unwrap_or_default();
-    if let Some(xs) = after.keyframes.get_mut("x") {
-        for key in xs {
-            key.value += grow
-                * scales
-                    .iter()
-                    .find(|s| s.frame == key.frame)
-                    .map_or(transform.scale, |s| s.value);
-        }
-    }
-}
-
 fn operation_on(
     project: &mut Project,
     args: &Map<String, Value>,
@@ -556,110 +495,66 @@ fn operation_on(
         "transition" => super::transitions::place(project, args),
         "both_ears" => both_ears(project, args, sides),
         "add" => {
-            let given=args.object("clip").ok_or("clip must be an object")?;
-            let mut fields = given.clone();
-            let id = match fields.string("id") {
+            let given = args.object("clip").ok_or("clip must be an object")?;
+            let id = match given.string("id") {
                 Some(id) => id.to_owned(),
                 None => project.fresh_id("c"),
             };
             if project.clip(&id).is_some() {
                 return Err(format!("clip {id} already exists; use update"));
             }
-            if project.tracks.iter().any(|track| track.id == id)
-                || project.media.iter().any(|media| media.id == id)
-                || project.clips.iter().any(|clip| clip.link.as_deref() == Some(id.as_str()))
+            if project.track(&id).is_some()
+                || project.media(&id).is_some()
+                || project
+                    .clips
+                    .iter()
+                    .any(|clip| clip.link.as_deref() == Some(id.as_str()))
                 || project.people.iter().any(|person| person.id == id)
             {
                 return Err(format!(
                     "id {id} is already used by a track, media, link or person; pick another id"
                 ));
             }
-            fields.put("id", json!(id));
-            let kind = if fields.string("type") == Some("audio") {
-                TrackKind::Audio
-            } else {
-                TrackKind::Video
-            };
-            let start=fields.get("start").and_then(int_of).ok_or("clip.start is required (frames)")?;
-            let length=fields.get("duration").and_then(int_of).ok_or("clip.duration is required (frames)")?;
-            let end = start + length;
-            let parent = (kind == TrackKind::Video)
-                .then(|| fields.string("parent"))
-                .flatten()
-                .and_then(|parent| project.clip(parent))
-                .filter(|parent| parent.is_video())
-                .map(|parent| parent.track.clone());
-            match fields.string("track") {
-                Some("new") => {
-                    let track = project.add_track(kind);
-                    fields.put("track", json!(track));
+            let start = given
+                .get("start")
+                .and_then(int_of)
+                .ok_or("clip.start is required (frames)")?;
+            let length = given
+                .get("duration")
+                .and_then(int_of)
+                .ok_or("clip.duration is required (frames)")?;
+            let end = start
+                .checked_add(length)
+                .ok_or("clip end is outside the timeline")?;
+            let reuse = given.string("id").is_none();
+            match insert_clip(project, given.clone(), &id, start..end, reuse)? {
+                Inserted::Carried(existing) => return Ok(json!(existing)),
+                Inserted::Added { sound: true } => {
+                    with_sound(project, &id);
                 }
-                Some(_) => {}
-                None => {
-                    let track = match parent {
-                        Some(parent) => track_above(project, &parent, start, end),
-                        None => free_track(project, kind, start, end),
-                    };
-                    fields.put("track", json!(track));
-                }
-            }
-            let asked = fields.remove("sound") == Some(Value::Bool(true));
-            if kind == TrackKind::Audio && given.string("id").is_none() {
-                if let Some(carried) = sound_of(project, &fields) {
-                    return Ok(json!(carried));
-                }
-            }
-            let adding = clip_from(Value::Object(fields), "clip: ")?;
-            if let Some(compounded) = crate::slowed::compounded_slowdown(project, &adding, None) {
-                return Err(compounded);
-            }
-            project.clips.push(adding);
-            if asked {
-                with_sound(project, &id);
+                Inserted::Added { sound: false } => {}
             }
             Ok(json!(id))
         }
         "update" => {
             let ids = selected(project, args.get("select"))?;
-            let given=args.object("patch").ok_or("patch must be an object")?;
-            let mut patch = given.clone();
-            if patch.string("track") == Some("new") {
-                let audio = project
-                    .clips
-                    .iter()
-                    .find(|clip| ids.contains(&clip.id))
-                    .is_some_and(|clip| clip.is_audio());
-                let track = project.add_track(if audio { TrackKind::Audio } else { TrackKind::Video });
-                patch.put("track", json!(track));
-            }
-            let patch = Value::Object(patch);
-            let mut moved: Vec<(String, i64, i64, i64)> = Vec::new();
-            let order: Vec<String> = project.clips.iter().map(|clip| clip.id.clone()).collect();
-            for id in order {
-                if !ids.contains(&id) {
-                    continue;
-                }
-                let Some(clip) = project.clip(&id).cloned() else {
-                    continue;
-                };
-                let (start, duration) = (clip.start, clip.duration);
-                let mut value = clip_json(&clip);
-                merge_clip(&mut value, &patch);
-                value.put_if_object("id", json!(clip.id));
-                let mut next = clip_from(value, "clip: ")?;
-                keep_left_edge(&clip, &mut next, &patch);
-                if let Some(compounded) = crate::slowed::compounded_slowdown(project, &next, Some(&clip)) {
-                    return Err(compounded);
-                }
+            let patch = args
+                .get("patch")
+                .filter(|v| v.is_object())
+                .ok_or("patch must be an object")?;
+            let mut moved = Vec::new();
+            patch_selected(project, &ids, patch, Patch::Plan, |clip, next| {
                 if let Some(link) = &next.link {
-                    if next.start != start || next.duration != duration {
-                        moved.push((link.clone(), next.start - start, duration, next.duration));
+                    if next.start != clip.start || next.duration != clip.duration {
+                        moved.push((
+                            link.clone(),
+                            next.start - clip.start,
+                            clip.duration,
+                            next.duration,
+                        ));
                     }
                 }
-                if let Some(slot) = project.clip_mut(&id) {
-                    *slot = next;
-                }
-            }
+            })?;
             let mut partners = Vec::new();
             if args.get("unlinked") != Some(&Value::Bool(true)) {
                 let mut shifted = BTreeSet::new();
@@ -682,7 +577,7 @@ fn operation_on(
             Ok(json!({ "clips": ids, "linked_moved": partners }))
         }
         "delete" => {
-            let mut ids: BTreeSet<String> = selected(project, args.get("select"))?.into_iter().collect();
+            let mut ids=selected(project,args.get("select"))?;
             if args.get("unlinked") != Some(&Value::Bool(true)) {
                 let links: BTreeSet<String> = project
                     .clips
@@ -760,13 +655,15 @@ fn says_who(operation: &Value) -> bool {
 /// Applies `operations` to `project` (edit_plan.ts `applyWith`): every one or none.
 #[cfg(test)]
 pub fn apply_with(project: &mut Project, operations: &[Value]) -> Result<Applied, String> {
-    apply_measured(
+    let (planned, applied) = apply_measured(
         project,
         operations,
         &Sides::new(),
         None,
         &sounds::Waves::new(),
-    )
+    )?;
+    *project = planned;
+    Ok(applied)
 }
 /// The operations one after another on `project`, those in `skip` (and any that lean on them) left out; the first that
 /// can't be done, by its place, with why.
@@ -814,36 +711,29 @@ fn run_operations(
 }
 
 fn apply_measured(
-    project: &mut Project,
+    original: &Project,
     operations: &[Value],
     sides: &Sides,
     shutter: Option<&(String, f64)>,
     waves: &sounds::Waves,
-) -> Result<Applied, String> {
+) -> Result<(Project, Applied), String> {
     if operations.is_empty() || operations.len() > 2000 {
         return Err("give 1 to 2000 operations".to_owned());
     }
+    let mut planned = original.clone();
+    let project = &mut planned;
     let mut smooth = Vec::new();
-    let placed: HashMap<String, String> = project
-        .clips
-        .iter()
-        .map(|clip| (clip.id.clone(), placed_key(clip)))
-        .collect();
-    let played: HashMap<String, Option<String>> = project
-        .clips
-        .iter()
-        .map(|clip| (clip.id.clone(), play_key(clip)))
-        .collect();
-    let looks: HashMap<String, Clip> = project
-        .clips
-        .iter()
-        .filter(|clip| matches!(clip.content, ClipContent::Adjustment { .. }))
-        .map(|clip| (clip.id.clone(), clip.clone()))
-        .collect();
+    // Read placement, playback and looks from the same immutable revision.
+    let old = clips_by_id(original);
+    let before = |clip: &Clip| old.get(clip.id.as_str()).copied();
+    let moved = |clip: &Clip| {
+        before(clip).is_none_or(|was| {
+            (was.start, was.duration, &was.track) != (clip.start, clip.duration, &clip.track)
+        })
+    };
     // Clips already over their source's resolution come back inside it before the plan's own fitting: a fill placed
     // from here works with the scale that will really play, not one undone after its x/y were clamped.
     let mut zoom_capped = crate::sharpness::cap_zooms(project);
-    let fresh = project.clone();
     let mut wrong = BTreeSet::new();
     let ran = run_operations(project, operations, &wrong, sides, shutter, &mut smooth);
     let results = match ran {
@@ -853,7 +743,9 @@ fn apply_measured(
             let mut said = vec![format!("operation {}: {error}", index + 1)];
             wrong.insert(index);
             while said.len() < SAID {
-                let mut trial = fresh.clone();
+                // A successful plan needs one editable copy. Only a failed plan needs a replay.
+                let mut trial = original.clone();
+                crate::sharpness::cap_zooms(&mut trial);
                 let Err((index, error)) = run_operations(
                     &mut trial,
                     operations,
@@ -876,24 +768,22 @@ fn apply_measured(
     if operations.iter().any(says_who) {
         crate::people::one_colour_per_person(project);
     }
-    let separated = separate_overlaps(project, &placed);
+    let separated = separate_overlaps(project, moved);
     // A box blur the plan placed over a card sliding in moves with the card.
     let blurs: Vec<String> = project
         .clips
         .iter()
         .filter(|clip| {
-            matches!(clip.content, ClipContent::Adjustment { .. })
-                && looks.get(&clip.id) != Some(clip)
+            matches!(clip.content, ClipContent::Adjustment { .. }) && before(clip) != Some(clip)
         })
         .map(|clip| clip.id.clone())
         .collect();
     let bound = crate::checks::blurs::bind(project, &blurs);
-    vignettes::ease_changed(project, |clip| looks.get(&clip.id) != Some(clip));
+    vignettes::ease_changed(project, |clip| before(clip) != Some(clip));
     crate::house_rules::lift_text_over_blurs(project);
     sounds::fit_typing(project, waves);
     // No zoom the plan set resolves a source pixel over more frame pixels than it holds (#161).
     zoom_capped.extend(crate::sharpness::cap_zooms(project));
-    let moved = |clip: &Clip| placed.get(&clip.id) != Some(&placed_key(clip));
     tidy_tracks(project, Some(&moved), None);
     if let Err(invalid) = project.validate() {
         let more = if invalid.contains(" overlap on track ") {
@@ -905,16 +795,23 @@ fn apply_measured(
             "final plan is invalid: {invalid}{more}; nothing saved"
         ));
     }
-    if let Some(short) = runs_out(project, &played) {
+    if let Some(short) = project
+        .clips
+        .iter()
+        .find_map(|clip| runs_out(project, clip, before(clip)))
+    {
         return Err(format!("final plan is invalid: {short}; nothing saved"));
     }
-    Ok(Applied {
-        smooth,
-        results,
-        separated,
-        zoom_capped,
-        bound,
-    })
+    Ok((
+        planned,
+        Applied {
+            smooth,
+            results,
+            separated,
+            zoom_capped,
+            bound,
+        },
+    ))
 }
 
 /// A move touches both its old and new frames. A removal or addition only has one side.
@@ -1050,33 +947,32 @@ async fn apply(
         )
         .into());
     }
-    let before = current.project.clone();
-    let mut project = (*current.project).clone();
+    let before = current.project;
     crate::reject_if(operations.len() > 2000, "give 1 to 2000 operations")?;
     for args in operations.iter_mut().filter_map(Value::as_object_mut) {
         if args.string("op") == Some("cover_cut_in") {
-            super::cutin::trim_openings(&project, args).await?;
+            super::cutin::trim_openings(&before, args).await?;
         }
     }
-    let sides = measure(call, &project, &operations).await;
+    let sides = measure(call, &before, &operations).await;
     let with_shutter = operations.iter().any(|op| {
         op.string("op") == Some("evidence_board") && op.get("shutters") != Some(&Value::Bool(false))
     });
     let app = call.app.clone();
-    let (mut project, shutter, waves) = super::common::blocking(move || {
+    let with_leaks = operations
+        .iter()
+        .any(|op| op.string("kind") == Some("light_leak"));
+    let mut seed = Arc::clone(&before);
+    let (mut project, applied) = super::common::blocking(move || {
         let shutter = with_shutter
-            .then(|| looks::shutter(&app, &mut project))
+            .then(|| looks::shutter(&app, Arc::make_mut(&mut seed)))
             .transpose()?;
-        let waves = sounds::typing_waves(&app, &project);
-        Ok((project, shutter, waves))
+        let waves = sounds::typing_waves(&app, &seed);
+        apply_measured(&seed, &operations, &sides, shutter.as_ref(), &waves)
     })
     .await?;
-    let applied = apply_measured(&mut project, &operations, &sides, shutter.as_ref(), &waves)?;
     let mut sound_warning = None;
-    if operations
-        .iter()
-        .any(|op| op.string("kind") == Some("light_leak"))
-    {
+    if with_leaks {
         let times = crate::checks::leaks::new_cuts(&project, &before);
         if !times.is_empty() {
             sound_warning = super::media::leak_sounds(&call.app, &mut project, &times)
@@ -1086,7 +982,7 @@ async fn apply(
     }
     // The files whose real resolution isn't measured yet are, in the background, for the next plan and the audit.
     {
-        let (app, measured) = (std::sync::Arc::clone(&call.app), (*current.project).clone());
+        let (app, measured) = (Arc::clone(&call.app), Arc::clone(&before));
         tokio::spawn(async move { crate::sharpness::ensure(&app, &measured).await });
     }
     if let Some(was) = &was {
@@ -1107,6 +1003,7 @@ async fn apply(
         return Err(format!("{reserved} Nothing saved.").into());
     }
     let fps = project.fps();
+    let project = Arc::new(project);
     let changes = clip_changes(&before, &project);
     if let Some(section) = section {
         let outside = section.outside(&changes, fps);
@@ -1121,7 +1018,7 @@ async fn apply(
             .into());
         }
     }
-    let audit = crate::checks::of_copy(&call.app, project.clone()).await?;
+    let audit = crate::checks::of_copy(&call.app, &project).await?;
     let scoped = match section {
         Some(section) => section_audit(&audit, section, fps),
         None => scoped_audit(&audit, changed_span(&changes), fps),
@@ -1130,11 +1027,17 @@ async fn apply(
     let saved = if dry_run {
         crate::store::Live {
             rev: current.rev,
-            json: std::sync::Arc::from(serde_json::to_string(&project).unwrap_or_default()),
-            project: std::sync::Arc::new(project),
+            json: Arc::from(serde_json::to_string(&*project).unwrap_or_default()),
+            project,
         }
     } else {
-        let saved = save_plan(call, current.rev, (*before).clone(), project, base)?;
+        let saved = save_plan(
+            call,
+            current.rev,
+            before,
+            Arc::unwrap_or_clone(project),
+            base,
+        )?;
         *landed = true;
         call.app.mcp.show_agent(&saved, false);
         saved
@@ -1189,7 +1092,7 @@ async fn apply(
 fn save_plan(
     call: &ToolCall,
     read_rev: u64,
-    read: Project,
+    read: Arc<Project>,
     planned: Project,
     base: u64,
 ) -> Result<crate::store::Live, String> {
@@ -1229,7 +1132,7 @@ fn save_plan(
                     .map_err(|error| format!("the plan doesn't fit the newer edit: {error}"))?;
                 next.next_id = now.project.next_id.max(project.next_id);
                 on_rev = now.rev;
-                on = (*now.project).clone();
+                on = now.project;
                 project = next;
             }
             Err(other) => return Err(other.to_string()),
@@ -1299,9 +1202,29 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_can_fix_a_short_source_later_but_never_publish_it_half_done() {
+        let mut p = Project::new("p".into(), "test".into(), Default::default());
+        p.media.push(serde_json::from_value(json!({"kind":"video","id":"film","name":"clip","path":"test","duration":1.0,"has_audio":true})).unwrap());
+        let add = json!({"op":"add","clip":{"id":"picture","type":"video","media":"film","track":"v1","start":0,"source_in":0.0,"duration":180,"sound":true}});
+        let before = p.clone();
+        let error = apply_with(&mut p, std::slice::from_ref(&add))
+            .err()
+            .unwrap();
+        assert!(error.contains("film runs out"), "{error}");
+        assert_eq!(p, before);
+        let fix = json!({"op":"update","select":{"ids":["picture"]},"patch":{"id":"ignored","duration":12}});
+        apply_with(&mut p, &[add, fix]).unwrap();
+        assert_eq!(p.clips.len(), 2);
+        assert!(p.clips.iter().all(|c| c.duration == 12));
+        assert!(p.clip("picture").is_some());
+        assert!(p.clips.iter().any(Clip::is_audio));
+    }
+
+    #[test]
     fn a_refusal_says_everything_wrong_once() {
         let clip = |start: i64| json!({"type":"solid","track":"v1","start":start,"duration":10});
         let mut p = Project::new("p".into(), "one".into(), Default::default());
+        let original = p.clone();
         let refused = apply_with(
             &mut p,
             &[
@@ -1327,6 +1250,7 @@ mod tests {
             "{refused}"
         );
         assert!(refused.ends_with("; nothing saved"));
+        assert_eq!(p, original);
     }
 
     /// The guide offers nothing the tool always refuses.

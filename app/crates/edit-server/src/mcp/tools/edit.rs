@@ -8,7 +8,7 @@
 
 use crate::fields::{Fields as _, ObjectField as _, WriteFields as _};
 use edit_formats::JoinText as _;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 use edit_core::{
@@ -18,8 +18,8 @@ use serde_json::{json, Map, Value};
 
 use super::common::{self, blocking, clip_from, clip_json, fixed, object_of, round, save, strings};
 use super::project::{
-    close_gaps, free_track, gap_on_track, gaps_of, linked_with, merge_clip, play_key, runs_out,
-    tidy_tracks, touches_people, track_above,
+    checked_ids, close_gaps, free_track, gap_on_track, gaps_of, linked_with, patch_selected,
+    tidy_tracks, touches_people, track_above, Patch,
 };
 use crate::mcp::path_guard::{self, Want};
 use crate::mcp::registry::{text, Answer, ToolCall};
@@ -135,6 +135,79 @@ fn kind_of_fields(fields: &Map<String, Value>) -> TrackKind {
     }
 }
 
+/// The sound already linked to the picture an audio clip asks to be linked to (edit_plan.ts `soundOf`).
+fn sound_of(project: &Project, fields: &Map<String, Value>) -> Option<String> {
+    let link = fields.string("link")?;
+    let picture = project
+        .clips
+        .iter()
+        .find(|clip| clip.is_video() && (clip.id == link || clip.link.as_deref() == Some(link)))?;
+    let picture_link = picture.link.as_deref()?;
+    let start = fields.signed("start").unwrap_or(picture.start);
+    let from = fields.number_or_zero("source_in");
+    let media = fields.string("media");
+    project
+        .clips
+        .iter()
+        .find(|clip| {
+            matches!(&clip.content, ClipContent::Audio { media: own, source_in, .. }
+                if Some(own.as_str()) == media && (source_in - from).abs() < 1e-6)
+                && clip.link.as_deref() == Some(picture_link)
+                && clip.start == start
+        })
+        .map(|clip| clip.id.clone())
+}
+
+pub(super) enum Inserted {
+    Carried(String),
+    Added { sound: bool },
+}
+
+/// Both single clips and planned operations pick tracks and validate footage here.
+/// A sound with an explicit id in a plan cannot reuse a clip with another id.
+pub(super) fn insert_clip(
+    project: &mut Project,
+    mut fields: Map<String, Value>,
+    id: &str,
+    at: std::ops::Range<i64>,
+    reuse_sound: bool,
+) -> Result<Inserted, String> {
+    fields.put("id", id);
+    let kind = kind_of_fields(&fields);
+    match fields.string("track") {
+        Some("new") => {
+            let track = project.add_track(kind);
+            fields.put("track", track);
+        }
+        Some(_) => {}
+        None => {
+            let parent = (kind == TrackKind::Video)
+                .then(|| fields.string("parent"))
+                .flatten()
+                .and_then(|parent| project.clip(parent))
+                .filter(|parent| parent.is_video())
+                .map(|parent| parent.track.clone());
+            let track = match parent {
+                Some(parent) => track_above(project, &parent, at.start, at.end),
+                None => free_track(project, kind, at.start, at.end),
+            };
+            fields.put("track", track);
+        }
+    }
+    let sound = fields.remove("sound") == Some(Value::Bool(true));
+    if reuse_sound && kind == TrackKind::Audio {
+        if let Some(id) = sound_of(project, &fields) {
+            return Ok(Inserted::Carried(id));
+        }
+    }
+    let adding = clip_from(Value::Object(fields), "clip: ")?;
+    if let Some(why) = crate::slowed::compounded_slowdown(project, &adding, None) {
+        return Err(why);
+    }
+    project.clips.push(adding);
+    Ok(Inserted::Added { sound })
+}
+
 /// A clip added (addClip): its track picked when not given, its length its media's when left out.
 pub async fn add_clip(call: ToolCall) -> Answer {
     let Some(given) = call.args.object("clip").cloned() else {
@@ -143,8 +216,6 @@ pub async fn add_clip(call: ToolCall) -> Answer {
     let (after, (id, sound, bound, capped)) = save(&call, |project| {
         let mut fields = given;
         let id = project.fresh_id("c");
-        fields.put("id", id.clone());
-        let kind = kind_of_fields(&fields);
         let number = |fields: &Map<String, Value>, key: &str, fallback: i64| {
             fields
                 .get(key)
@@ -168,40 +239,14 @@ pub async fn add_clip(call: ToolCall) -> Answer {
             }
             fields.put("duration", json!(frames));
         }
-        match fields.string("track") {
-            Some("new") => {
-                let track = project.add_track(kind);
-                fields.put("track", track);
-            }
-            Some(_) => {}
-            None => {
-                let start = number(&fields, "start", 0);
-                let end = start + number(&fields, "duration", 1);
-                let parent = (kind == TrackKind::Video)
-                    .then(|| fields.string("parent"))
-                    .flatten()
-                    .and_then(|parent| project.clip(parent))
-                    .filter(|parent| parent.is_video())
-                    .map(|parent| parent.track.clone());
-                let track = match parent {
-                    Some(parent) => track_above(project, &parent, start, end),
-                    None => free_track(project, kind, start, end),
-                };
-                fields.put("track", track);
-            }
-        }
-        let asked = fields.remove("sound") == Some(Value::Bool(true));
-        // The sound a picture already carries is that one, not a second copy.
-        if kind == TrackKind::Audio {
-            if let Some(carried) = super::plan::sound_of(project, &fields) {
-                return Ok((carried, None, None, None));
-            }
-        }
-        let adding = clip_from(Value::Object(fields), "clip: ")?;
-        if let Some(compounded) = crate::slowed::compounded_slowdown(project, &adding, None) {
-            return Err(compounded);
-        }
-        project.clips.push(adding);
+        let start = number(&fields, "start", 0);
+        let end = start
+            .checked_add(number(&fields, "duration", 1))
+            .ok_or("clip end is outside the timeline")?;
+        let asked = match insert_clip(project, fields, &id, start..end, true)? {
+            Inserted::Carried(existing) => return Ok((existing, None, None, None)),
+            Inserted::Added { sound } => sound,
+        };
         let capped = crate::sharpness::cap_zoom(project, &id);
         let sound = if asked {
             with_sound(project, &id)
@@ -297,35 +342,17 @@ pub async fn update_clip(call: ToolCall) -> Answer {
     let patch = call.args.value_or_null("patch");
     let id = clip_id.clone();
     let (after, capped) = save(&call, |project| {
-        let current = project
-            .clip(&id)
-            .cloned()
-            .ok_or_else(|| format!("no clip {id}"))?;
-        let before: HashMap<String, Option<String>> =
-            HashMap::from([(id.clone(), play_key(&current))]);
-        let mut asked = patch.clone();
-        if asked.string("track") == Some("new") {
-            let kind = super::project::kind_of(&current);
-            let track = project.add_track(kind);
-            asked.put_if_object("track", Value::String(track));
+        if project.clip(&id).is_none() {
+            return Err(format!("no clip {id}"));
         }
-        let mut value = clip_json(&current);
-        merge_clip(&mut value, &asked);
-        value.put_if_object("id", Value::String(id.clone()));
-        let next = clip_from(value, "patched clip is invalid: ")?;
-        if let Some(compounded) = crate::slowed::compounded_slowdown(project, &next, Some(&current))
-        {
-            return Err(compounded);
-        }
-        if let Some(slot) = project.clip_mut(&id) {
-            *slot = next.clone();
-        }
+        patch_selected(
+            project,
+            &BTreeSet::from([id.clone()]),
+            &patch,
+            Patch::One,
+            |_, _| {},
+        )?;
         let capped = crate::sharpness::cap_zoom(project, &id);
-        let mut alone = project.clone();
-        alone.clips = vec![next];
-        if let Some(short) = runs_out(&alone, &before) {
-            return Err(short);
-        }
         if touches_people(&patch) {
             people::one_colour_per_person(project);
         }
@@ -371,7 +398,7 @@ const PERSON_ROLES: [&str; 8] = [
     "other",
 ];
 
-fn label_text(clip: &Clip) -> Option<&str> {
+pub(super) fn label_text(clip: &Clip) -> Option<&str> {
     match &clip.content {
         ClipContent::Text { style, .. } => style.label.as_ref().map(|label| label.text.as_str()),
         _ => None,
@@ -396,7 +423,7 @@ fn relabel_key(label: Option<&str>, name: Option<&str>) -> Option<String> {
 }
 
 /// A relabel that would put one person's `picked` lines under another of the cast, refused in words.
-fn merges(project: &Project, picked: &HashSet<String>, patch: &Value) -> Option<String> {
+fn merges(project: &Project, picked: &BTreeSet<String>, patch: &Value) -> Option<String> {
     let field = |path: &str| patch.pointer(path).and_then(Value::as_str);
     let key = relabel_key(field("/style/label/text"), field("/name"))?;
     let answers_to = |person: &edit_core::Person, key: &str| {
@@ -481,11 +508,6 @@ pub async fn update_clips(call: ToolCall) -> Answer {
     let (from_given, to_given) = (call.number("start"), call.number("end"));
     let merge = call.flag("merge") == Some(true);
     let (after, (changed, cast, capped)) = save(&call, |project| {
-        let before: HashMap<String, Option<String>> = project
-            .clips
-            .iter()
-            .map(|clip| (clip.id.clone(), play_key(clip)))
-            .collect();
         let mut person_id = None;
         if let Some(who) = &who {
             let wanted = who.to_lowercase();
@@ -526,12 +548,8 @@ pub async fn update_clips(call: ToolCall) -> Answer {
         let fps = project.fps();
         let from = from_given.map(|seconds| round(seconds * fps));
         let to = to_given.map(|seconds| round(seconds * fps));
-        if let Some(ids) = &ids {
-            if let Some(missing) = ids.iter().find(|id| project.clip(id).is_none()) {
-                return Err(format!("no clip {missing}"));
-            }
-        }
-        let picked: HashSet<String> = project
+        let ids = checked_ids(project, ids)?;
+        let picked: BTreeSet<String> = project
             .clips
             .iter()
             .filter(|clip| {
@@ -554,33 +572,10 @@ pub async fn update_clips(call: ToolCall) -> Answer {
             }
         }
         let mut changed = Vec::new();
-        let mut capped = Vec::new();
-        let order: Vec<String> = project.clips.iter().map(|clip| clip.id.clone()).collect();
-        for id in order {
-            if !picked.contains(&id) {
-                continue;
-            }
-            let Some(current) = project.clip(&id).cloned() else {
-                continue;
-            };
-            let mut value = clip_json(&current);
-            merge_clip(&mut value, &patch);
-            value.put_if_object("id", Value::String(id.clone()));
-            let next = clip_from(value, &format!("patched {id} is invalid: "))?;
-            if let Some(compounded) =
-                crate::slowed::compounded_slowdown(project, &next, Some(&current))
-            {
-                return Err(compounded);
-            }
-            if let Some(slot) = project.clip_mut(&id) {
-                *slot = next;
-            }
-            capped.extend(crate::sharpness::cap_zoom(project, &id));
-            changed.push(id);
-        }
-        if let Some(short) = runs_out(project, &before) {
-            return Err(short);
-        }
+        patch_selected(project, &picked, &patch, Patch::Batch, |clip, _| {
+            changed.push(clip.id.clone())
+        })?;
+        let capped = crate::sharpness::cap_selected(project, |clip| picked.contains(&clip.id));
         // A relabel, recolour or role: one colour per person, everywhere.
         let cast = ((touches_people(&patch) || role.is_some() || color.is_some())
             && !changed.is_empty())
@@ -670,7 +665,9 @@ pub async fn set_in_out(call: ToolCall) -> Answer {
 }
 
 pub async fn delete_clips(call: ToolCall) -> Answer {
-    let ids = strings(call.args.get("clip_ids"), "")?;
+    let ids: HashSet<_> = strings(call.args.get("clip_ids"), "")?
+        .into_iter()
+        .collect();
     let close_gap = call.flag("close_gap").unwrap_or(false);
     let drop_from_script = call.flag("drop_from_script").unwrap_or(false);
     let (_, (removed, closed)) = save(&call, |project| {

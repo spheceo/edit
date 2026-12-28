@@ -2,10 +2,11 @@
 //! above a shot, packing tracks down, clips a plan left overlapping moved onto their own track, JSON merge patches of
 //! clips, gaps and closing them, and what a clip plays.
 
-use crate::fields::Fields as _;
-use std::collections::{HashMap, HashSet};
+use super::common::{clip_from, clip_json};
+use crate::fields::{Fields as _, ObjectField as _};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use edit_core::{Clip, MediaKind, Project, Track, TrackKind};
+use edit_core::{Clip, ClipContent, MediaKind, Project, Track, TrackKind};
 use serde_json::{Map, Value};
 
 /// How the intro's speaker captions are named ("Caption · <who>").
@@ -181,11 +182,6 @@ pub fn tidy_tracks(
     (moved, before - project.tracks.len())
 }
 
-/// Where a clip was placed: its track, start and length.
-pub fn placed_key(clip: &Clip) -> String {
-    format!("{}/{}/{}", clip.track, clip.start, clip.duration)
-}
-
 type Indexed<'a> = (usize, &'a Clip);
 
 /// An overlap first appears between neighbors. If an earlier clip still
@@ -210,10 +206,8 @@ fn overlaps<'a>(
 }
 
 /// Two clips a plan left overlapping on one track: the one the plan placed goes onto a new track just above its own.
-pub fn separate_overlaps(project: &mut Project, placed: &HashMap<String, String>) -> Vec<String> {
+pub fn separate_overlaps(project: &mut Project, touched: impl Fn(&Clip) -> bool) -> Vec<String> {
     let mut moved = Vec::new();
-    let touched =
-        |clip: &Clip| placed.get(&clip.id).map(String::as_str) != Some(placed_key(clip).as_str());
     for _ in 0..200 {
         let conflict = project
             .tracks
@@ -240,6 +234,124 @@ pub fn separate_overlaps(project: &mut Project, placed: &HashMap<String, String>
         }
     }
     moved
+}
+
+/// Report missing clips in the order given and do membership checks once per selection.
+pub(super) fn checked_ids(
+    project: &Project,
+    ids: Option<Vec<String>>,
+) -> Result<Option<HashSet<String>>, String> {
+    let Some(ids) = ids else {
+        return Ok(None);
+    };
+    let known: HashSet<_> = project.clips.iter().map(|c| &c.id).collect();
+    if let Some(missing) = ids.iter().find(|id| !known.contains(*id)) {
+        return Err(format!("no clip {missing}"));
+    }
+    Ok(Some(ids.into_iter().collect()))
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn keep_left_edge(before: &Clip, after: &mut Clip, patch: &Value) {
+    let (
+        ClipContent::Text { text: old, .. },
+        ClipContent::Text {
+            text,
+            style,
+            transform,
+            ..
+        },
+    ) = (&before.content, &mut after.content)
+    else {
+        return;
+    };
+    if text == old
+        || style.align != edit_core::TextAlign::Left
+        || patch.get("transform").is_some()
+        || patch.pointer("/keyframes/x").is_some()
+    {
+        return;
+    }
+    let grow = ((crate::languages::width_of(text, style) - crate::languages::width_of(old, style))
+        / 2.) as f32;
+    if !grow.is_finite() || grow.abs() < 0.5 {
+        return;
+    }
+    transform.x += grow * transform.scale;
+    let scales = after.keyframes.get("scale").cloned().unwrap_or_default();
+    if let Some(xs) = after.keyframes.get_mut("x") {
+        for key in xs {
+            key.value += grow
+                * scales
+                    .iter()
+                    .find(|s| s.frame == key.frame)
+                    .map_or(transform.scale, |s| s.value);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Patch {
+    One,
+    Batch,
+    Plan,
+}
+
+/// Apply in timeline storage order. A plan can fix a short source in a later
+/// operation, so only direct changes enforce the source length here.
+pub(super) fn patch_selected(
+    project: &mut Project,
+    ids: &BTreeSet<String>,
+    patch: &Value,
+    mode: Patch,
+    mut changed: impl FnMut(&Clip, &Clip),
+) -> Result<(), String> {
+    let mut assigned;
+    let patch = if mode != Patch::Batch && patch.string("track") == Some("new") {
+        let kind = project
+            .clips
+            .iter()
+            .find(|c| ids.contains(&c.id))
+            .map_or(TrackKind::Video, kind_of);
+        assigned = patch.clone();
+        assigned.put_if_object("track", Value::String(project.add_track(kind)));
+        &assigned
+    } else {
+        patch
+    };
+    let mut shortage = None;
+    for i in 0..project.clips.len() {
+        let Some(current) = project.clips.get(i).filter(|c| ids.contains(&c.id)) else {
+            continue;
+        };
+        let mut value = clip_json(current);
+        merge_clip(&mut value, patch);
+        value.put_if_object("id", Value::String(current.id.clone()));
+        let batch_error;
+        let prefix = match mode {
+            Patch::One => "patched clip is invalid: ",
+            Patch::Batch => {
+                batch_error = format!("patched {} is invalid: ", current.id);
+                &batch_error
+            }
+            Patch::Plan => "clip: ",
+        };
+        let mut next = clip_from(value, prefix)?;
+        if mode == Patch::Plan {
+            keep_left_edge(current, &mut next, patch);
+        }
+        if let Some(why) = crate::slowed::compounded_slowdown(project, &next, Some(current)) {
+            return Err(why);
+        }
+        if mode != Patch::Plan && shortage.is_none() {
+            shortage = runs_out(project, &next, Some(current));
+        }
+        changed(current, &next);
+        if let Some(slot) = project.clips.get_mut(i) {
+            *slot = next;
+        }
+    }
+    shortage.map_or(Ok(()), Err)
 }
 
 /// RFC 7386 JSON merge patch (project.ts `merge`).
@@ -289,17 +401,6 @@ pub fn touches_people(patch: &Value) -> bool {
     })
 }
 
-/// What a clip plays of its media (which, from where, how fast, how long).
-pub fn play_key(clip: &Clip) -> Option<String> {
-    let (media, source_in, speed) = clip.playback()?;
-    Some(format!(
-        "{media}/{}/{}/{}",
-        js_number(source_in),
-        js_number(speed),
-        clip.duration
-    ))
-}
-
 /// A number as JavaScript prints it in a template.
 pub fn js_number(value: f64) -> String {
     if value.fract() == 0.0 && value.abs() < 1e21 {
@@ -309,41 +410,43 @@ pub fn js_number(value: f64) -> String {
     }
 }
 
-/// A clip the plan added or changed that plays past the end of its media, said; else None (edit_plan.ts `runsOut`).
-pub fn runs_out(project: &Project, before: &HashMap<String, Option<String>>) -> Option<String> {
+/// A clip that now plays past its source. Changing only its position or look
+/// must not make an existing short source block an unrelated edit.
+pub fn runs_out(project: &Project, clip: &Clip, before: Option<&Clip>) -> Option<String> {
+    let (media_id, source_in, speed) = clip.playback()?;
+    if before.is_some_and(|was| {
+        was.duration == clip.duration
+            && was.playback().is_some_and(|(id, from, rate)| {
+                id == media_id
+                    && from.to_bits() == source_in.to_bits()
+                    && rate.to_bits() == speed.to_bits()
+            })
+    }) {
+        return None;
+    }
+    let media = project.media(media_id)?;
+    if media.kind == MediaKind::Image || media.duration.is_nan() || media.duration <= 0.0 {
+        return None;
+    }
     let fps = project.fps();
-    for clip in &project.clips {
-        let Some((media_id, source_in, speed)) = clip.playback() else {
-            continue;
-        };
-        if before.get(&clip.id) == Some(&play_key(clip)) {
-            continue;
-        }
-        let Some(media) = project.media(media_id) else {
-            continue;
-        };
-        if media.kind == MediaKind::Image || media.duration.is_nan() || media.duration <= 0.0 {
-            continue;
-        }
-        #[allow(clippy::cast_precision_loss)]
-        let needs = (clip.duration as f64 / fps) * speed;
-        if source_in + needs > media.duration + 0.1 {
-            let effect = media.effect.as_ref().map_or_else(String::new, |effect| {
+    #[allow(clippy::cast_precision_loss)]
+    let needs = (clip.duration as f64 / fps) * speed;
+    if source_in + needs > media.duration + 0.1 {
+        let effect = media.effect.as_ref().map_or_else(String::new, |effect| {
                 format!(
                     " ({media_id} is effect {effect}'s render, as long as its window.duration: lengthen that in its code, or keep the clip to {:.2} s)",
                     media.duration
                 )
             });
-            let tail = if source_in >= media.duration {
-                " (source_in is in seconds of this media, from its start)".to_owned()
-            } else {
-                effect
-            };
-            return Some(format!(
+        let tail = if source_in >= media.duration {
+            " (source_in is in seconds of this media, from its start)".to_owned()
+        } else {
+            effect
+        };
+        return Some(format!(
                 "{}: {media_id} runs out at {:.2} s; from {source_in:.2} s it needs {needs:.2} s of it{tail}",
                 clip.id, media.duration
             ));
-        }
     }
     None
 }
@@ -480,18 +583,14 @@ mod tests {
         let mut project = Project::new("p".into(), "test".into(), Default::default());
         project.tracks[0].hidden = true;
         project.clips = vec![clip("a", 0, 10), clip("b", 10, 10), clip("c", 20, 5)];
-        let before = project
-            .clips
-            .iter()
-            .map(|c| (c.id.clone(), placed_key(c)))
-            .collect();
+        let added = |c: &Clip| matches!(c.id.as_str(), "new" | "other");
         project.clips.insert(1, clip("new", 10, 80));
         project.clips.push(clip("other", 22, 1));
         assert!(every_overlap(&project).contains("2 overlaps in all"));
-        assert_eq!(separate_overlaps(&mut project, &before), ["new", "other"]);
+        assert_eq!(separate_overlaps(&mut project, added), ["new", "other"]);
         assert_eq!(project.clips.iter().filter(|c| c.track == "v1").count(), 3);
         assert!(project.tracks.iter().take(3).all(|t| t.hidden));
-        assert!(separate_overlaps(&mut project, &before).is_empty());
+        assert!(separate_overlaps(&mut project, added).is_empty());
     }
 
     #[test]

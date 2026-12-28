@@ -21,12 +21,12 @@
 
 use crate::fft::{IMAGE, IMAGE_SIZE as SPAN};
 use crate::fields::ObjectField as _;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use edit_core::{Clip, ClipContent, Media, MediaKind, Project};
+use edit_core::{Clip, ClipContent, Media, MediaKind, Project, Settings};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
@@ -348,21 +348,12 @@ pub fn measure(media: &Media) -> Option<f64> {
 /// asked; a file not on this computer stays unknown.
 pub async fn ensure(app: &Arc<App>, project: &Project) {
     let cache = app.store.cache_dir();
-    let mut wanted: Vec<Media> = Vec::new();
-    for clip in &project.clips {
-        let ClipContent::Video { media, .. } = &clip.content else {
-            continue;
-        };
-        let Some(media) = project.media(media) else {
-            continue;
-        };
-        if media.kind == MediaKind::Video
-            && designed(media, clip).is_none()
-            && !wanted.iter().any(|one| one.path == media.path)
-        {
-            wanted.push(media.clone());
-        }
-    }
+    let mut paths = HashSet::new();
+    let wanted: Vec<_> = footage(project)
+        .map(|(_, media)| media)
+        .filter(|media| paths.insert(&media.path))
+        .cloned()
+        .collect();
     let _ = crate::spawn_blocking(move || {
         load(&cache);
         let began = Instant::now();
@@ -428,11 +419,20 @@ fn designed(media: &Media, clip: &Clip) -> Option<&'static str> {
     None
 }
 
+/// The same source footage is eligible for measurement and for the zoom audit.
+fn footage(project: &Project) -> impl Iterator<Item = (&Clip, &Media)> {
+    let files = crate::media::by_id(&project.media);
+    project.clips.iter().filter_map(move |clip| {
+        let media = *files.get(clip.video_id()?)?;
+        (media.kind == MediaKind::Video && designed(media, clip).is_none()).then_some((clip, media))
+    })
+}
+
 /// A crop's share on one side, its keys' largest too.
 fn crop_share(clip: &Clip, side: &str, given: f32) -> f64 {
     let keyed = clip
         .keyframes
-        .get(&format!("crop.{side}"))
+        .get(side)
         .map(|keys| {
             keys.iter()
                 .map(|key| f64::from(key.value))
@@ -442,48 +442,42 @@ fn crop_share(clip: &Clip, side: &str, given: f32) -> f64 {
     f64::from(given).max(keyed).max(0.0)
 }
 
-/// The closest scale `clip`'s source holds in `project`'s frame, its crop taken into account; `share` is the source's
-/// real size as a share of its declared one (1: sharp; under `SOFT_SHARE`, soft: it rests at fill).
-pub fn holds_clip(project: &Project, media: &Media, clip: &Clip, share: f64) -> f64 {
+/// The frame-filling scale and the scale that fits the whole source.
+fn scales(settings: &Settings, media: &Media, visible: (f64, f64)) -> (f64, f64) {
     let (frame_w, frame_h) = (
-        f64::from(project.settings.width.max(1)),
-        f64::from(project.settings.height.max(1)),
+        f64::from(settings.width.max(1)),
+        f64::from(settings.height.max(1)),
     );
     let (w, h) = (
         f64::from(media.width.max(1)),
         f64::from(media.height.max(1)),
     );
     let fit = (frame_w / w).min(frame_h / h);
+    let fill = (frame_w / (w * visible.0 * fit)).max(frame_h / (h * visible.1 * fit)) * 1.004;
+    (fill, fit)
+}
+
+/// The closest scale `clip`'s source holds in the frame, its crop taken into account; `share` is the source's
+/// real size as a share of its declared one (1: sharp; under `SOFT_SHARE`, soft: it rests at fill).
+fn holds_clip(settings: &Settings, media: &Media, clip: &Clip, share: f64) -> f64 {
     let crop = match &clip.content {
         ClipContent::Video { crop, .. } => *crop,
         _ => edit_core::Crop::default(),
     };
-    let visible_w = w
-        * (1.0 - crop_share(clip, "left", crop.left) - crop_share(clip, "right", crop.right))
-            .max(0.05);
-    let visible_h = h
-        * (1.0 - crop_share(clip, "top", crop.top) - crop_share(clip, "bottom", crop.bottom))
-            .max(0.05);
-    let needed = (frame_w / (visible_w * fit)).max(frame_h / (visible_h * fit)) * 1.004;
+    let width = (1.0
+        - crop_share(clip, "crop.left", crop.left)
+        - crop_share(clip, "crop.right", crop.right))
+    .max(0.05);
+    let height = (1.0
+        - crop_share(clip, "crop.top", crop.top)
+        - crop_share(clip, "crop.bottom", crop.bottom))
+    .max(0.05);
+    let (needed, fit) = scales(settings, media, (width, height));
     if share < SOFT_SHARE {
         // A soft re-upload has no crisp pixels to spread: it rests at fill, a hair closer at most (#161).
         return round(needed * SOFT_SUBTLE, 3);
     }
     round((needed * SUBTLE).max(MOST_UPSCALE / fit), 3)
-}
-
-/// The scale that fills the frame with the whole picture.
-fn filled(project: &Project, media: &Media) -> f64 {
-    let (frame_w, frame_h) = (
-        f64::from(project.settings.width.max(1)),
-        f64::from(project.settings.height.max(1)),
-    );
-    let (w, h) = (
-        f64::from(media.width.max(1)),
-        f64::from(media.height.max(1)),
-    );
-    let fit = (frame_w / w).min(frame_h / h);
-    (frame_w / (w * fit)).max(frame_h / (h * fit)) * 1.004
 }
 
 /// A clip's largest scale: its keys', else its own.
@@ -539,47 +533,46 @@ fn soft_share(media: &Media) -> Option<f64> {
 /// when it's known to be soft): the whole move scaled down, so a punch-in keeps its shape with only its closest point
 /// at the cap. What changed, or `None`.
 pub fn cap_zoom(project: &mut Project, clip_id: &str) -> Option<ZoomCap> {
-    let clip = project.clip(clip_id)?;
-    let ClipContent::Video { media, .. } = &clip.content else {
-        return None;
-    };
-    let media = project.media(media)?.clone();
+    let clip = project.clips.iter_mut().find(|c| c.id == clip_id)?;
+    let id = clip.video_id()?;
+    let media = project.media.iter().find(|m| m.id == id)?;
+    cap(&project.settings, media, clip)
+}
+
+fn cap(settings: &Settings, media: &Media, clip: &mut Clip) -> Option<ZoomCap> {
     if !matches!(media.kind, MediaKind::Video | MediaKind::Image)
         || media.width == 0
         || media.height == 0
     {
         return None;
     }
-    if designed(&media, clip).is_some() {
+    if designed(media, clip).is_some() {
         return None;
     }
     let soft = if media.kind == MediaKind::Video {
-        soft_share(&media)
+        soft_share(media)
     } else {
         None
     };
-    let most = holds_clip(project, &media, clip, soft.unwrap_or(1.0));
+    let most = holds_clip(settings, media, clip, soft.unwrap_or(1.0));
     let largest = largest_scale(clip);
     if largest <= most + 1e-6 {
         return None;
     }
     let factor = most / largest;
-    let clip = project.clip_mut(clip_id)?;
+    #[allow(clippy::cast_possible_truncation)]
+    let scaled = |value: f32| round(f64::from(value) * factor, 4) as f32;
     if let ClipContent::Video { transform, .. } = &mut clip.content {
-        #[allow(clippy::cast_possible_truncation)]
-        let scaled = round(f64::from(transform.scale) * factor, 4) as f32;
-        transform.scale = scaled;
+        transform.scale = scaled(transform.scale);
     }
     if let Some(keys) = clip.keyframes.get_mut("scale") {
         for key in keys {
-            #[allow(clippy::cast_possible_truncation)]
-            let scaled = round(f64::from(key.value) * factor, 4) as f32;
-            key.value = scaled;
+            key.value = scaled(key.value);
         }
     }
     Some(ZoomCap {
-        clip: clip_id.to_owned(),
-        media: media.id,
+        clip: clip.id.clone(),
+        media: media.id.clone(),
         from: round(largest, 3),
         to: round(most, 3),
         soft,
@@ -588,71 +581,69 @@ pub fn cap_zoom(project: &mut Project, clip_id: &str) -> Option<ZoomCap> {
 
 /// Every footage or picture clip in `project` capped by what its source holds (`cap_zoom`).
 pub fn cap_zooms(project: &mut Project) -> Vec<ZoomCap> {
-    let ids: Vec<String> = project.clips.iter().map(|clip| clip.id.clone()).collect();
-    ids.iter().filter_map(|id| cap_zoom(project, id)).collect()
+    cap_selected(project, |_| true)
+}
+
+pub(crate) fn cap_selected(project: &mut Project, picked: impl Fn(&Clip) -> bool) -> Vec<ZoomCap> {
+    let files = crate::media::by_id(&project.media);
+    project
+        .clips
+        .iter_mut()
+        .filter(|c| picked(c))
+        .filter_map(|clip| {
+            let id = clip.video_id()?;
+            cap(&project.settings, files.get(id)?, clip)
+        })
+        .collect()
 }
 
 /// The audit's `zoom_past_source`: footage on screen scaled closer than its resolution holds, resting or punched in,
 /// by its declared size or (a soft source) its real one; one issue per file.
 pub fn zoom_past_source_issues(project: &Project) -> Vec<Value> {
-    struct Over {
-        media: Media,
-        clips: Vec<(String, i64)>,
+    struct Over<'a> {
+        media: &'a Media,
+        clips: Vec<&'a Clip>,
         largest: f64,
         most: f64,
+        first: usize,
     }
-    let mut by_media: Vec<(String, Over)> = Vec::new();
-    for clip in &project.clips {
-        let ClipContent::Video { media, .. } = &clip.content else {
-            continue;
-        };
+    let mut by_media = HashMap::new();
+    for (first, (clip, media)) in footage(project).enumerate() {
         if project.track(&clip.track).is_none_or(|track| track.hidden) {
             continue;
         }
-        let Some(media) = project.media(media) else {
-            continue;
-        };
-        if media.kind != MediaKind::Video || designed(media, clip).is_some() {
-            continue;
-        }
         let share = soft_share(media).unwrap_or(1.0);
-        let most = holds_clip(project, media, clip, share);
+        let most = holds_clip(&project.settings, media, clip, share);
         let largest = largest_scale(clip);
         if largest <= most * 1.005 {
             continue;
         }
-        let key = format!("{}/{}", media.id, (most * 1000.0).round());
-        match by_media.iter_mut().find(|(one, _)| *one == key) {
-            Some((_, over)) => {
-                over.clips.push((clip.id.clone(), clip.start));
-                over.largest = over.largest.max(largest);
-                over.most = over.most.max(most);
-            }
-            None => by_media.push((
-                key,
-                Over {
-                    media: media.clone(),
-                    clips: vec![(clip.id.clone(), clip.start)],
-                    largest,
-                    most,
-                },
-            )),
-        }
+        let key = (media.id.as_str(), (most * 1000.0).round().to_bits());
+        let over = by_media.entry(key).or_insert_with(|| Over {
+            media,
+            clips: Vec::new(),
+            largest,
+            most,
+            first,
+        });
+        over.clips.push(clip);
+        over.largest = over.largest.max(largest);
+        over.most = over.most.max(most);
     }
-    by_media
-        .into_iter()
-        .map(|(_, mut over)| {
-            over.clips.sort_by_key(|(_, start)| *start);
-            let fill = filled(project, &over.media);
-            let holds = round(over.most / fill, 2);
-            let media = &over.media;
+    let mut groups: Vec<_> = by_media.into_values().collect();
+    groups.sort_by_key(|over| over.first);
+    groups.into_iter().map(|mut over|{
+        over.clips.sort_by_key(|clip|clip.start);
+        let media=over.media;
+        let (fill,_)=scales(&project.settings,media,(1.0,1.0));
+        let holds=round(over.most/fill,2);
             let mut issue = json!({
                 "kind": "zoom_past_source",
                 "media": media.id,
                 "name": media.name,
                 "clips": over.clips.len(),
-                "first": over.clips.iter().take(8).map(|(clip, _)| clip.clone()).collect::<Vec<_>>(),
-                "start": over.clips.first().map_or(0, |(_, start)| *start),
+                "first": over.clips.iter().take(8).map(|clip| &clip.id).collect::<Vec<_>>(),
+                "start": over.clips.first().map_or(0, |clip| clip.start),
                 "largest": round(over.largest / fill, 2),
                 "holds": holds,
                 "max_scale": over.most,
@@ -789,14 +780,14 @@ mod tests {
     fn a_sharp_1080p_source_holds_2x_and_a_soft_one_near_fill() {
         let project = project_with(1920, 1080, 1.0);
         let (media, clip) = (&project.media[0], &project.clips[0]);
-        assert_eq!(holds_clip(&project, media, clip, 1.0), 2.0);
+        assert_eq!(holds_clip(&project.settings, media, clip, 1.0), 2.0);
         // A 1080p file whose picture is really 720p's or 480p's: it rests at fill, a hair closer at most.
-        assert_eq!(holds_clip(&project, media, clip, 2.0 / 3.0), 1.054);
-        assert_eq!(holds_clip(&project, media, clip, 4.0 / 9.0), 1.054);
+        assert_eq!(holds_clip(&project.settings, media, clip, 2.0 / 3.0), 1.054);
+        assert_eq!(holds_clip(&project.settings, media, clip, 4.0 / 9.0), 1.054);
         // A real 720p file holds 1.33× at 1080p, as its own pixels allow.
         let small = project_with(1280, 720, 1.0);
         assert_eq!(
-            holds_clip(&small, &small.media[0], &small.clips[0], 1.0),
+            holds_clip(&small.settings, &small.media[0], &small.clips[0], 1.0),
             1.333
         );
     }

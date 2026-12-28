@@ -398,7 +398,7 @@ async fn check(
     }
     let scope = scoped_audit(&audit, span, live.project.fps());
     let prior = if issues(&audit).any(whole) {
-        checks::of_copy(app, (*before.project).clone()).await?
+        checks::of_copy(app, &before.project).await?
     } else {
         Value::Null
     };

@@ -99,7 +99,8 @@ struct World {
     support: Value,
     support_asked: Vec<Value>,
     // When each part of an upload came, and the line's speed in bytes a second (0: as fast as it goes).
-    part_times: Vec<(String, u64, std::time::Instant)>,
+    part_times: HashMap<(String, u64), std::time::Instant>,
+    completed: HashMap<String, String>,
     line: u64,
     // Parts taken out of files already here, and what came over the line for the others.
     parts_copied: usize,
@@ -234,6 +235,7 @@ async fn r2(
             numbers.sort_unstable();
             let joined: Vec<u8> = numbers.iter().flat_map(|n| parts[n].clone()).collect();
             let size = joined.len();
+            world.completed.insert(id.to_owned(), key.clone());
             world.sent.push(key.clone());
             world.objects.insert(key, joined);
             json!({ "size": size })
@@ -345,7 +347,8 @@ async fn part_put(
             return StatusCode::NOT_FOUND.into_response();
         };
         upload.insert(n, bytes.to_vec());
-        world.part_times.push((id, n, std::time::Instant::now()));
+        // A replaced part counts at its last PUT, when the bytes we kept arrived.
+        world.part_times.insert((id, n), std::time::Instant::now());
         world.part_bytes += bytes.len();
     }
     slowly(&mock, bytes.len()).await;
@@ -1507,17 +1510,14 @@ async fn a_share_goes_up_while_its_export_renders() {
     let _turn = SERIAL.lock().await;
     let (base, mock) = mock().await;
     let home = Home::new();
-    let Some((client, id)) = an_edit(&home, &base, 12, (640, 360)).await else {
+    // At least four chunks, even at the 30s maximum. On a fast encoder a two-chunk
+    // export can cross the upload threshold and finish between consecutive polls.
+    // Keep the mock's 1 MiB parts so the finished upload can actually reuse them.
+    const CUTS: i64 = 20;
+    let Some((client, id)) = an_edit(&home, &base, CUTS, (640, 360)).await else {
         eprintln!("no FFmpeg here: nothing is shared");
         return;
     };
-    // The first chunk of this small fixture can be under 3 MiB. Leave room
-    // for a complete part between the changing MP4 header and the 1 MiB
-    // unsettled tail, even if the last two chunks finish together.
-    client
-        .app
-        .cloud
-        .set_timing(|timing| timing.file_part = 256 << 10);
     let shared = share_it(client, id, &mock).await;
     let state = reviews_json(&home);
     let version = &state["shared"][&shared.id]["versions"][0];
@@ -1537,20 +1537,20 @@ async fn a_share_goes_up_while_its_export_renders() {
     std::fs::write(&copy, &world.objects[&format!("{prefix}/video.mp4")]).unwrap();
     assert_eq!(
         edit_engine::chunks::frames_indexed(&copy).unwrap(),
-        12 * 150
+        CUTS * 150
     );
     let info = edit_engine::probe::info(&copy).unwrap();
     let picture = info.selected("v:0").unwrap();
     assert_eq!((picture.width, picture.height), (Some(1280), Some(720)));
     assert!(info.selected("a:0").is_some());
-    let early = world
-        .part_times
-        .iter()
-        .filter(|(_, _, at)| *at < shared.ended)
-        .count();
     assert!(
-        early > 0,
-        "none of {} parts went up before the export ended",
+        world.part_times.iter().any(|((upload, _), at)| {
+            *at < shared.ended
+                && world.completed.get(upload).is_some_and(|key| {
+                    key == &format!("{prefix}/full.mp4") || key == &format!("{prefix}/video.mp4")
+                })
+        }),
+        "none of {} final parts went up before the export ended",
         world.part_times.len()
     );
     // Nothing sent early is left open in the cloud, nor any of its working files here.

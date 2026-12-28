@@ -5,7 +5,7 @@ import { create } from "zustand";
 import { useAccount, type Account } from "./account";
 import { machinePath, selected } from "./devices";
 import { applyAgentEvent, openAgent } from "./agent";
-import { api, ApiError, request, useConnection } from "./api";
+import { api, ApiError, type Live, request, useConnection } from "./api";
 import { holdingFiles } from "./chatFiles";
 import { readOnly, type CloudStatus } from "./cloud";
 import { note } from "./diagnostics";
@@ -136,7 +136,7 @@ let editorSession = 0;
  * changes come as patches against it and saves send patches from it
  * (patch.ts). Never what's on screen, which may have unsaved edits.
  */
-let server: { rev: number; project: Project } | null = null;
+let server: Live | null = null;
 
 function remember(rev: number, project: Project) {
   if (server === null || server.project.id !== project.id || rev >= server.rev) server = { rev, project };
@@ -562,46 +562,37 @@ async function saveProject(state: EditorState) {
     if (session !== editorSession) return;
     unsavedFor.since ??= Date.now();
     unsavedFor.count += 1;
-    if (error instanceof ApiError && error.status === 409) {
-      // Changed elsewhere meanwhile: the edits on screen go on top of the latest version.
-      const body = error.body as { rev: number; project: Project };
-      remember(body.rev, body.project);
-      takeFromServer(body.rev, body.project);
-      useEditor.getState().toast("The project changed elsewhere; your edits are kept on the latest version.", "info");
-    } else if (error instanceof ApiError && error.status === 423) {
-      // A cloud project someone else is editing now (they took over): show
-      // theirs. The edits refused are kept on this browser (they come back
-      // when it opens for editing here) and one undo away.
-      useEditor.getState().toast(error.message, "error");
-      void keepLocally();
-      try {
-        const live = await api.project(project.id);
-        if (session === editorSession) {
-          remember(live.rev, live.project);
-          synced = live.project;
-          const current = useEditor.getState();
-          const past = current.project ? [...current.past.slice(-HISTORY_LIMIT), current.project] : current.past;
-          useEditor.setState({ project: live.project, rev: live.rev, dirty: false, gestureBase: null, past, future: [] });
-        }
-      } catch {
-        // Offline: keep what's on screen.
+    if (error instanceof ApiError && [400, 409, 423].includes(error.status)) {
+      const refused = useEditor.getState();
+      const locked = error.status === 423;
+      if (locked) {
+        refused.toast(error.message, "error");
+        void keepLocally();
       }
-    } else if (error instanceof ApiError && error.status === 400) {
-      // The server refused the change: show what it has, never a version that
-      // can't be saved; what was on screen stays one undo away.
-      useEditor.getState().toastError(error, "save that change (the last saved version is back; Undo brings yours back)");
-      try {
-        const live = await api.project(project.id);
-        if (session === editorSession) {
-          remember(live.rev, live.project);
-          synced = live.project;
-          const current = useEditor.getState();
-          const past = current.project ? [...current.past.slice(-HISTORY_LIMIT), current.project] : current.past;
-          useEditor.setState({ project: live.project, rev: live.rev, dirty: false, gestureBase: null, past, future: [] });
-        }
-      } catch {
-        // Offline: keep what's on screen; the next save retries.
+      // A conflict carries its own copy. For a lock or invalid edit, ask for
+      // the saved one. A newer import or live edit can beat either answer.
+      const live = error.status === 409
+        ? error.body as Live | null
+        : await api.project(project.id).catch(() => null);
+      if (session !== editorSession) return;
+      const current = useEditor.getState();
+      if (locked && current.project !== refused.project) void keepLocally();
+      if (!live || live.project?.id !== project.id || live.rev < current.rev) {
+        if (!live && error.status === 400) current.toastError(error, "save that change");
+        return; // Keep the current edits and retry if still dirty.
       }
+      remember(live.rev, live.project);
+      if (error.status === 409) {
+        takeFromServer(live.rev, live.project);
+        current.toast("The project changed elsewhere; your edits are kept on the latest version.", "info");
+        return;
+      }
+      // A refused version stays one Undo away. On a lock refusal it also
+      // stays on this browser for when editing here is possible again.
+      synced = live.project;
+      const past = current.project ? [...current.past.slice(-HISTORY_LIMIT), current.project] : current.past;
+      useEditor.setState({ project: live.project, rev: live.rev, dirty: false, gestureBase: null, past, future: [] });
+      if (!locked) current.toastError(error, "save that change (the last saved version is back; Undo brings yours back)");
     } else {
       // Offline or the server down: kept on this browser until a save lands, said once (not each try).
       void keepLocally();

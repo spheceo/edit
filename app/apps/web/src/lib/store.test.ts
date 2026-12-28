@@ -237,6 +237,83 @@ describe("save isolation", () => {
     expect(useEditor.getState().toasts.at(-1)?.text).toBe("Your last changes couldn't be saved.");
   });
 
+
+  it.each([400, 409, 423])("a delayed %i save reply cannot roll back a newer import", async (status) => {
+    const { useEditor, flushSave } = await import("./store");
+    const { ApiError } = await import("./api");
+    const older = { rev: 2, project: project("p1") };
+    const error = Object.assign(new ApiError("refused", status, older), { status, body: older });
+    let refuse!: (error: Error) => void;
+    let reload!: () => void;
+    api.saveProject.mockReturnValueOnce(new Promise((_, reject) => { refuse = reject; }));
+    if (status !== 409) {
+      api.project.mockReturnValueOnce(new Promise((resolve) => { reload = () => resolve(older); }));
+    }
+    useEditor.getState().load(1, project("p1"));
+    useEditor.getState().edit(draft => { draft.name = "mine"; });
+    const saving = flushSave();
+    if (status !== 409) {
+      refuse(error);
+      await Promise.resolve();
+    }
+    const latest = { ...project("p1"), tracks: [{ id: "v3", kind: "video" }] } as Project;
+    useEditor.getState().adopt(3, latest);
+    if (status === 409) refuse(error);
+    else reload();
+    await saving;
+    expect(useEditor.getState().rev).toBe(3);
+    expect(useEditor.getState().project?.tracks).toEqual(latest.tracks);
+    expect(useEditor.getState().project?.name).toBe("mine");
+    expect(useEditor.getState().dirty).toBe(true);
+  });
+
+  it("keeps the last local edit made while reloading after a lock refusal", async () => {
+    const { useEditor, flushSave } = await import("./store");
+    const { ApiError } = await import("./api");
+    let reload!: () => void;
+    api.saveProject.mockRejectedValueOnce(Object.assign(new ApiError("locked", 423, null), { status: 423 }));
+    api.project.mockReturnValueOnce(new Promise((resolve) => { reload = () => resolve({ rev: 2, project: project("p1") }); }));
+    useEditor.getState().load(1, project("p1"));
+    useEditor.getState().edit(draft => { draft.name = "first"; });
+    const saving = flushSave();
+    await Promise.resolve();
+    useEditor.getState().edit(draft => { draft.name = "last"; });
+    reload();
+    await saving;
+    expect(unsaved.kept.get("p1")).toMatchObject({ base_rev: 1, patch: { set: { name: "last" } } });
+    useEditor.getState().undo();
+    expect(useEditor.getState().project?.name).toBe("last");
+  });
+
+
+  it.each([400, 423])("keeps edits on screen when the %i reload fails and saves after recovery", async (status) => {
+    const { useEditor, flushSave } = await import("./store");
+    const { ApiError } = await import("./api");
+    api.saveProject.mockRejectedValueOnce(Object.assign(new ApiError("refused", status, null), { status }));
+    api.project.mockRejectedValueOnce(new Error("offline"));
+    useEditor.getState().load(1, project("p1"));
+    useEditor.getState().edit(draft => { draft.name = "mine"; });
+    await flushSave();
+    expect(useEditor.getState().dirty).toBe(true);
+    expect(useEditor.getState().project?.name).toBe("mine");
+    api.saveProject.mockResolvedValueOnce({ rev: 2 });
+    await flushSave();
+    expect(useEditor.getState()).toMatchObject({ dirty: false, rev: 2, project: { name: "mine" } });
+  });
+
+  it("keeps an invalid edit one Undo away from the reloaded version", async () => {
+    const { useEditor, flushSave } = await import("./store");
+    const { ApiError } = await import("./api");
+    api.saveProject.mockRejectedValueOnce(Object.assign(new ApiError("invalid", 400, null), { status: 400 }));
+    api.project.mockResolvedValueOnce({ rev: 3, project: project("p1") });
+    useEditor.getState().load(2, project("p1"));
+    useEditor.getState().edit(draft => { draft.name = "mine"; });
+    await flushSave();
+    expect(useEditor.getState()).toMatchObject({ dirty: false, rev: 3, project: { name: "p1" } });
+    useEditor.getState().undo();
+    expect(useEditor.getState().project?.name).toBe("mine");
+  });
+
   it("an edit refused because another Mac holds the lock is kept and one undo away", async () => {
     const { useEditor, flushSave } = await import("./store");
     const { ApiError } = await import("./api");

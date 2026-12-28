@@ -26,6 +26,7 @@ mod streamed;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,7 @@ use futures_util::{stream, StreamExt};
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 
+use crate::cloud_media::local_first;
 use crate::failure::Failure;
 use crate::files::now_ms;
 use crate::import::Preparation;
@@ -74,7 +76,23 @@ pub fn register(app: &Arc<App>) {
         .set_runner(|app, id, recut| Box::pin(async move { run(app, id, recut).await }));
     // A waiting job need not be due when Edit starts. Keep its question and
     // each file's retry time visible until the producer or timer resumes it.
-    for listed in app.jobs.list_kind(KIND) {
+    for mut listed in app.jobs.list_kind(KIND) {
+        // Saved as failed by a restart before that was left to carry on (nightly-160 and earlier): it does now.
+        if listed.state == State::Failed
+            && listed
+                .error
+                .as_deref()
+                .is_some_and(|error| error.ends_with(local_first::STOPPING))
+        {
+            let wait = Settled {
+                retry_at: Some(now_ms()),
+                ..Settled::default()
+            };
+            app.jobs.settle_with(&listed.key, State::Waiting, wait);
+            if let Some(waiting) = app.jobs.get(&listed.key) {
+                listed = waiting;
+            }
+        }
         if !matches!(
             listed.state,
             State::Waiting | State::Failed | State::GivenUp
@@ -334,6 +352,15 @@ async fn run(app: Arc<App>, id: String, recut: bool) {
         }
         result => result,
     };
+    // Cut off by Edit stopping: neither failed nor waiting, its job stays as it was and the next start carries it on
+    // (Dec 27: "Moments Before Mom Of 4's Tinder Date" was saved as failed by a restart, with nothing to press).
+    if !matches!(result, Ok(None)) && app.cloud_media.stopping.load(Ordering::Acquire) {
+        diag::info(
+            "script",
+            &format!("{id}: Edit is stopping; the import carries on after it"),
+        );
+        return;
+    }
     match result {
         Ok(None) => {
             finish(&app, &id);
@@ -2536,6 +2563,67 @@ fn a_sibling_retry_cannot_spend_another_attempt_or_bypass_quota() {
     );
     assert!(deferred(&person, 95).is_none());
     assert!(deferred(&quota, 100).is_none());
+}
+
+/// A script waiting for one recording that never comes in.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+fn waiting_project(app: &App, id: &str) {
+    let mut project = Project::new(id.into(), "case".into(), edit_core::Settings::default());
+    project.script = Some(
+        serde_json::from_value(json!({"blocks":[
+            {"kind":"footage","file":"local-a","url":"","start":0,"end":1,"label":"first"}
+        ]}))
+        .unwrap(),
+    );
+    app.store.put(project, "test").unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+async fn an_import_cut_off_by_edit_stopping_is_left_to_carry_on() {
+    let home = tempfile::tempdir().unwrap();
+    let app = App::open(&crate::Config::new(home.path())).unwrap();
+    register(&app);
+    waiting_project(&app, "p1");
+    app.cloud_media.stopping.store(true, Ordering::Release);
+    crate::project_script::start_with(&app, "p1", false, None);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while app.project_scripts.working("p1") {
+            tokio::task::yield_now().await
+        }
+    })
+    .await
+    .unwrap();
+    let left = app.jobs.get(&crate::jobs::key_of(KIND, "p1", "")).unwrap();
+    assert_eq!(left.state, State::Running);
+    assert_eq!(left.error, None);
+
+    // One an earlier Edit saved as failed for that is taken up again; any other failure stays one.
+    let failed = |id: &str, error: &str| {
+        waiting_project(&app, id);
+        let key = app.jobs.begin(
+            KIND,
+            id,
+            Map::from_iter([("import".to_owned(), json!({"state":"failed","files":[]}))]),
+            "",
+            None,
+        );
+        app.jobs.settle(&key, State::Failed, Some(error), None);
+        key
+    };
+    let stopped = failed(
+        "p2",
+        "a.mp4 couldn't be imported: Edit is stopping the import",
+    );
+    let broken = failed("p3", "a.mp4 couldn't be imported: it holds no picture");
+    register(&app);
+    let stopped = app.jobs.get(&stopped).unwrap();
+    assert_eq!(stopped.state, State::Waiting);
+    assert!(stopped.retry_at.is_some_and(|at| at <= now_ms()));
+    assert_eq!(app.project_scripts.get("p2").unwrap()["state"], "waiting");
+    assert_eq!(app.jobs.get(&broken).unwrap().state, State::Failed);
+    assert_eq!(app.project_scripts.get("p3").unwrap()["state"], "failed");
 }
 
 #[tokio::test]

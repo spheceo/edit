@@ -127,10 +127,13 @@ fn parent(path: &Path) -> Result<&Path, String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     Ok(dir)
 }
+/// What an import cut off by Edit's own stopping is told: never how the import ended (script_import.rs).
+pub(crate) const STOPPING: &str = "Edit is stopping the import";
+
 pub(super) fn room(app: &App, needed: u64) -> Result<(), String> {
     use std::sync::atomic::Ordering;
     if app.cloud_media.stopping.load(Ordering::Acquire) {
-        return Err("Edit is stopping the import".to_owned());
+        return Err(STOPPING.to_owned());
     }
     let floor = app.cloud_media.keep_free.load(Ordering::Relaxed);
     let wanted = needed

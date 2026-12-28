@@ -26,6 +26,7 @@
 // `parent` when it has one, else the footage under it, as a band along the foot
 // of that footage's block.
 
+import { partitionPoint } from "./sorted";
 import type { Clip, Media, Project, TextClip } from "./types";
 
 export type RowKind = "subtitles" | "graphics" | "captions" | "cutins" | "footage" | "looks" | "footsound" | "voiceover" | "music" | "sfx";
@@ -219,14 +220,7 @@ function coversOf(project: Project, covering: Clip[], rows: Row[]): Cover[] {
 /** The index of the first block of `row` that may reach past `frame` (its blocks start in order; none is longer than `longest`). */
 export function firstFrom(row: Row, frame: number): number {
   const from = frame - row.longest;
-  let low = 0;
-  let high = row.blocks.length;
-  while (low < high) {
-    const mid = (low + high) >> 1;
-    if (row.blocks[mid]!.start < from) low = mid + 1;
-    else high = mid;
-  }
-  return low;
+  return partitionPoint(row.blocks.length, (i) => row.blocks[i]!.start < from);
 }
 
 /** The block of `row` under `frame` in `lane`, if any. */

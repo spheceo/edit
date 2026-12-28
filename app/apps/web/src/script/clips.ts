@@ -1,3 +1,4 @@
+import { partitionPoint } from "../lib/sorted";
 import type { MissingItem } from "../components/MissingCloud";
 import type { Clip, Part, Script, Word } from "./types";
 
@@ -239,13 +240,7 @@ export const TAIL_MS = 400;
 
 /** A word-anchored range with breathing room, as Repack's breathe gives it. */
 export function breathe(words: Word[], startMs: number, endMs: number, durationMs: number) {
-  let lo = 0;
-  let hi = words.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (words[mid].startMs < endMs) lo = mid + 1;
-    else hi = mid;
-  }
+  const lo = partitionPoint(words.length, (i) => words[i].startMs < endMs);
   const next = words[lo];
   let prev: Word | undefined;
   for (let i = lo - 1; i >= 0; i--)

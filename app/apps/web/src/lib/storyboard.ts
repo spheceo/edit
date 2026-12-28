@@ -1,3 +1,4 @@
+import { partitionPoint } from "./sorted";
 import { Listeners } from "./listeners";
 import { machinePath } from "./devices";
 // The frames the progress bar shows as the pointer moves over it (Sphe, Nov
@@ -218,13 +219,7 @@ export function cellAt(project: string, stamp: string, seconds: number): Cell | 
   const board = mine.board;
   if (board === null || board.times.length === 0) return null;
   // The keyframe nearest the pointer (times are sorted).
-  let low = 0;
-  let high = board.times.length - 1;
-  while (low < high) {
-    const middle = (low + high) >> 1;
-    if (board.times[middle]! < seconds) low = middle + 1;
-    else high = middle;
-  }
+  const low = partitionPoint(board.times.length - 1, (i) => board.times[i]! < seconds);
   const index = low > 0 && Math.abs(board.times[low - 1]! - seconds) <= Math.abs(board.times[low]! - seconds) ? low - 1 : low;
   const per = board.columns * board.rows;
   const sheet = mine.sheets.get(Math.floor(index / per));

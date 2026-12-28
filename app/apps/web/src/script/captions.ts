@@ -1,3 +1,4 @@
+import { partitionPoint } from "../lib/sorted";
 import type { Clip, Word } from "./types";
 
 const MAX_CHARS = 42,
@@ -44,13 +45,7 @@ export function captionAt(
   clip: Clip,
   corrections: Record<string, string>,
 ) {
-  let lo = 0,
-    hi = cues.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (cues[mid][0].startMs <= sourceMs) lo = mid + 1;
-    else hi = mid;
-  }
+  const lo = partitionPoint(cues.length, (i) => cues[i][0].startMs <= sourceMs);
   const cue = cues[lo - 1];
   if (!cue || sourceMs > (cue.at(-1)?.endMs ?? 0) + HOLD_MS) return null;
   const heard = cue.filter(

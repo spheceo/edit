@@ -1,5 +1,6 @@
 // Workers decode source frames and PCM. Web Audio owns the timeline clock;
 // the shared WASM compositor still evaluates and renders each complete scene.
+import { partitionPoint } from "./sorted";
 import { Listeners } from "./listeners";
 import init, { createEngine, Rules, type Engine } from "../engine/pkg/edit_wasm";
 import { api, fetchRetrying, mediaUrl } from "./api";
@@ -2426,11 +2427,7 @@ class Preview {
   private soundsAround(frame: number, until: number): Sound[] {
     const found: Sound[] = [];
     for (const sounds of this.soundsByTrack.values()) {
-      let lo = 0, hi = sounds.length;
-      while (lo < hi) {
-        const mid = (lo + hi) >>> 1;
-        if (sounds[mid].start <= frame) lo = mid + 1; else hi = mid;
-      }
+      const lo = partitionPoint(sounds.length, (index) => sounds[index].start <= frame);
       for (let i = lo - 1; i >= 0 && i >= lo - 2; i--) if (frame < clipEnd(sounds[i])) found.push(sounds[i]);
       for (let i = lo; i < sounds.length && sounds[i].start <= until; i++) found.push(sounds[i]);
     }
@@ -2505,11 +2502,7 @@ class Preview {
       return;
     }
     // Cue upcoming cuts, including a different moment of the same source.
-    let lo = 0, hi = this.clips.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      if (this.clips[mid].start <= frame) lo = mid + 1; else hi = mid;
-    }
+    const lo = partitionPoint(this.clips.length, (index) => this.clips[index].start <= frame);
     const upcoming: Clip[] = [];
     for (let i = lo; i < this.clips.length && this.clips[i].start <= frame + fps * this.speed * LOOK_AHEAD; i++) upcoming.push(this.clips[i]);
     for (const clip of upcoming) if (clip.type === "video" && !this.tracks.get(clip.track)?.hidden) {

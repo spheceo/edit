@@ -544,18 +544,26 @@ fn differs(file: &[f32], mix: &[f32], gain: f64, start: f64) -> Vec<(f64, f64)> 
 }
 
 /// A stretch of a file's sound, as the mix is (48 kHz stereo).
+/// Seek to a packet before the requested time, then cut against the original timestamps.
+/// Seeking straight to a video frame can drop the start of an AAC packet and shift the whole comparison.
 fn read_file(path: &Path, start: f64, seconds: f64) -> Result<Vec<f32>, String> {
     let read = edit_engine::util::ffmpeg_command()
-        .args(["-hide_banner", "-nostdin", "-loglevel", "error"])
         .args([
-            "-ss",
-            &format!("{start:.6}"),
-            "-t",
-            &format!("{seconds:.6}"),
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-copyts",
+            "-start_at_zero",
         ])
+        .args(["-ss", &format!("{:.6}", (start - 0.25).max(0.))])
         .arg("-i")
         .arg(path)
         .args(["-map", "0:a:0", "-vn", "-ac", "2", "-ar", &RATE.to_string()])
+        .args([
+            "-af",
+            &format!("atrim=start={start:.8}:duration={seconds:.8}"),
+        ])
         .args(["-f", "f32le", "-"])
         .stdin(std::process::Stdio::null())
         .output()
@@ -569,6 +577,160 @@ fn read_file(path: &Path, start: f64, seconds: f64) -> Result<Vec<f32>, String> 
         ));
     }
     Ok(edit_engine::pcm::samples(&read.stdout).into_owned())
+}
+
+/// Mix the same samples for a tool check and for the share check. The segment times remain on the edit's clock.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn mixed(
+    project: &Project,
+    segments: &[edit_core::AudioSegment],
+    start: f64,
+    seconds: f64,
+    stop: &AtomicBool,
+) -> Result<Vec<f32>, String> {
+    let total = (seconds * RATE as f64).round() as usize;
+    let path = |id: &str| project.media(id).map(|m| PathBuf::from(&m.path));
+    let mut out = Vec::with_capacity(total * 2);
+    mix::mix(
+        &mix::parts(segments, path, start, seconds),
+        total,
+        stop,
+        |_| {},
+        |window| {
+            out.extend_from_slice(window);
+            Ok(())
+        },
+    )?;
+    out.resize(total * 2, 0.);
+    Ok(out)
+}
+
+struct Recording {
+    samples: Vec<f32>,
+    gain: f64,
+    alike: f64,
+    offset: i64,
+}
+
+impl Recording {
+    fn compare(path: &Path, from: f64, seconds: f64, mix: &[f32]) -> Result<Self, String> {
+        let read = read_file(path, from, seconds)?;
+        if read.is_empty() {
+            return Err(format!(
+                "{} ends before {} s",
+                path.display(),
+                fixed(from, 1)
+            ));
+        }
+        let offset = lag(&read, mix);
+        let samples = moved(&read, offset, mix.len());
+        let whole = dot(mix, mix);
+        let source = dot(&samples, &samples);
+        let overlap = dot(&samples, mix);
+        // One gain brings the mix to the file's level: the export's loudness.
+        let gain = if whole > 0. { overlap / whole } else { 0. };
+        let alike = if source > 0. {
+            gain * overlap / source
+        } else {
+            0.
+        };
+        Ok(Self {
+            samples,
+            gain,
+            alike,
+            offset,
+        })
+    }
+    fn share(&self, range: std::ops::Range<usize>, solo: &[f32], mix: &[f32]) -> Option<f64> {
+        let file = self.samples.get(range.clone())?;
+        let mix = mix.get(range)?;
+        if silent_there(file, solo) {
+            Some(0.)
+        } else if self.alike > 0.2 {
+            in_file(file, solo, mix, self.gain)
+        } else {
+            None
+        }
+    }
+}
+
+/// Before publishing, compare every stretch of typing against the actual review audio. Use
+/// the same source levels, fades and mutes as the export. A voice or music can keep a file
+/// loud when just the keys have disappeared. Unrelated sections need no decoding.
+pub(crate) fn review_typing(
+    project: &Project,
+    path: &Path,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    use crate::checks::{sounds, view::View};
+    let view = View::new(project);
+    let spans = sounds::typing_spans(&view);
+    if spans.is_empty() {
+        return Ok(());
+    }
+    let ids: std::collections::HashSet<_> = view
+        .clips()
+        .filter(|c| sounds::typing_sound(&view, c))
+        .map(|c| c.id.as_str())
+        .collect();
+    let segments = edit_engine::render::heard_segments(project, 0, project.duration());
+    let keys: Vec<_> = segments
+        .iter()
+        .filter(|s| ids.contains(s.clip.as_str()))
+        .cloned()
+        .collect();
+    // The project audit already reports unplaced or muted sounds and allows a deliberate exception.
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    for (mut from, end) in crate::spans::frames(spans, view.frames(0.5)) {
+        // Cap memory, including for a page with minutes of continuous typing.
+        while from < end {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
+            let to = (from + view.frames(10.).max(1)).min(end);
+            let start = view.seconds(from);
+            let seconds = view.seconds(to - from);
+            let solo = mixed(project, &keys, start, seconds, stop)?;
+            if solo
+                .chunks(MOMENT)
+                .any(|piece| db(power(piece)) >= SILENT_DB)
+            {
+                let mix = mixed(project, &segments, start, seconds, stop)?;
+                let recording = Recording::compare(path, start, seconds, &mix)?;
+                let late = recording.alike > 0.2
+                    && recording.offset.unsigned_abs() > u64::try_from(RATE / 20).unwrap_or(0);
+                // A match at the beginning cannot vouch for the last word.
+                let lost = solo.chunks(5 * MOMENT).enumerate().any(|(n, sound)| {
+                    let a = n * 5 * MOMENT;
+                    let slice = a..a + sound.len();
+                    sound
+                        .chunks(MOMENT)
+                        .any(|part| db(power(part)) >= SILENT_DB)
+                        && recording
+                            .share(slice, sound, &mix)
+                            .is_some_and(|level| level < 0.25)
+                });
+                if late || lost {
+                    missing.push(edit_formats::time::clock(start));
+                }
+            }
+            from = to;
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        let n = missing.len();
+        missing.truncate(6);
+        Err(format!("The review file is missing typing audio or plays it out of time in {n} section(s), starting at {}. Check the typing sounds and export again before sharing.",missing.join(", ")))
+    }
 }
 
 /// One clip heard in the stretch.
@@ -591,46 +753,25 @@ fn listen(
 ) -> Result<Listened, String> {
     let fps = project.fps();
     let seconds = end - start;
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss
-    )]
-    let total = (seconds * RATE as f64).round() as usize;
     #[allow(clippy::cast_possible_truncation)]
     let segments = edit_engine::render::heard_segments(
         project,
         (start * fps).floor() as i64,
         (end * fps).ceil() as i64,
     );
-    let path = |media: &str| {
-        project
-            .media(media)
-            .map(|media| PathBuf::from(media.path.clone()))
+    let mix_stretch = |segments: &[edit_core::AudioSegment]| {
+        mixed(project, segments, start, seconds, &AtomicBool::new(false))
     };
-    let mixed = |some: &[edit_core::AudioSegment]| -> Result<Vec<f32>, String> {
-        let mut out = Vec::with_capacity(total * 2);
-        mix::mix(
-            &mix::parts(some, path, start, seconds),
-            total,
-            &AtomicBool::new(false),
-            |_| {},
-            |window| {
-                out.extend_from_slice(window);
-                Ok(())
-            },
-        )?;
-        out.resize(total * 2, 0.0);
-        Ok(out)
-    };
-    let mix = mixed(&segments)?;
+    let mix = mix_stretch(&segments)?;
+    let mut by_clip = std::collections::HashMap::<String, Vec<_>>::new();
+    for part in segments {
+        by_clip.entry(part.clip.clone()).or_default().push(part);
+    }
     let mut sounds: Vec<Sound> = Vec::new();
     for clip in &project.clips {
-        let own: Vec<_> = segments
-            .iter()
-            .filter(|one| one.clip == clip.id)
-            .cloned()
-            .collect();
+        let Some(own) = by_clip.remove(&clip.id) else {
+            continue;
+        };
         let Some(first) = own.first() else {
             continue;
         };
@@ -656,36 +797,15 @@ fn listen(
     let mut out = String::new();
     let mut from_file = None;
     if let Some((path, from)) = file {
-        let read = read_file(path, from, seconds)?;
-        if read.is_empty() {
-            return Err(format!(
-                "{} ends before {} s",
-                path.display(),
-                fixed(from, 1)
-            ));
-        }
-        let late = lag(&read, &mix);
-        let read = moved(&read, late, mix.len());
-        let whole = dot(&mix, &mix);
-        // One gain brings the mix to the file's level: the export's loudness.
-        let gain = if whole > 0.0 {
-            dot(&read, &mix) / whole
-        } else {
-            0.0
-        };
-        let alike = if whole > 0.0 && dot(&read, &read) > 0.0 {
-            gain * dot(&read, &mix) / dot(&read, &read)
-        } else {
-            0.0
-        };
+        let recording = Recording::compare(path, from, seconds, &mix)?;
         let _ = writeln!(
             out,
             "{} from {} s, set against the edit as it is now: {}% of its sound is this mix's.",
             path.display(),
             fixed(from, 2),
-            fixed(alike.max(0.0) * 100.0, 0)
+            fixed(recording.alike.max(0.0) * 100., 0)
         );
-        let off = differs(&read, &mix, gain, start);
+        let off = differs(&recording.samples, &mix, recording.gain, start);
         if !off.is_empty() {
             let off: Vec<String> = off
                 .iter()
@@ -697,9 +817,9 @@ fn listen(
                 off.join(", ")
             );
         }
-        from_file = Some((read, gain, alike > 0.2));
+        from_file = Some(recording);
     }
-    let listened = from_file.as_ref().map_or(&mix, |one| &one.0);
+    let listened = from_file.as_ref().map_or(&mix, |one| &one.samples);
     out.push_str(&levels(listened, start));
     if sounds.is_empty() {
         out.push_str("\nNo sound clip plays in this stretch of the timeline.");
@@ -707,7 +827,7 @@ fn listen(
         out.push_str("\nEach sound here, against everything else playing with it:");
     }
     for sound in &sounds {
-        let solo = mixed(&sound.segments)?;
+        let solo = mix_stretch(&sound.segments)?;
         let verdict = match heard(&solo, &mix) {
             Heard::Silent => "SILENT: nothing of it is heard (its volume, mutes, fades, or that stretch of its source)".to_owned(),
             Heard::Over(loudest, over) => {
@@ -719,14 +839,8 @@ fn listen(
                 } else {
                     format!("heard: {level}, {} dB over the rest at best", fixed(over, 0))
                 };
-                if let Some((read, gain, trusted)) = &from_file {
-                    let share = if silent_there(read, &solo) {
-                        Some(0.0)
-                    } else {
-                        trusted
-                            .then(|| in_file(read, &solo, &mix, *gain))
-                            .flatten()
-                    };
+                if let Some(recording)=&from_file{
+                    let share=recording.share(0..solo.len(),&solo,&mix);
                     said.push_str(&match share {
                         None => "; whether it's in the file can't be told".to_owned(),
                         Some(share) if share < 0.25 => "; NOT IN THE FILE".to_owned(),
@@ -741,11 +855,7 @@ fn listen(
     }
     Ok(Listened {
         said: out,
-        samples: if file.is_some() {
-            from_file.map(|one| one.0).unwrap_or_default()
-        } else {
-            mix
-        },
+        samples: from_file.map_or(mix, |recording| recording.samples),
     })
 }
 
@@ -984,6 +1094,75 @@ mod tests {
 
     fn sum(a: &[f32], b: &[f32]) -> Vec<f32> {
         a.iter().zip(b).map(|(a, b)| a + b).collect()
+    }
+
+    // Seeking to a frame in the middle of an AAC packet used to lose up to 1,023 samples.
+    // Starting the comparison on the wrong sample can hide quiet keys under louder speech.
+    #[test]
+    fn hearing_an_export_starts_at_the_requested_sample_inside_an_aac_packet() {
+        let folder = tempfile::tempdir().unwrap();
+        let source = folder.path().join("sound.wav");
+        let encoded = folder.path().join("sound.m4a");
+        let reference = tone(120., 0.16, 12., 0., 12.);
+        std::fs::write(
+            &source,
+            crate::effect_sound::wav(&[reference.iter().step_by(2).copied().collect()]),
+        )
+        .unwrap();
+        let made = edit_engine::util::quiet_ffmpeg()
+            .arg("-i")
+            .arg(&source)
+            .args(["-c:a", "aac", "-b:a", "128k"])
+            .arg(&encoded)
+            .output()
+            .unwrap();
+        assert!(
+            made.status.success(),
+            "{}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+        let read = read_file(&encoded, 10.5, 1.).unwrap();
+        let wanted = &reference[21 * RATE..23 * RATE];
+        assert_eq!(read.len(), wanted.len());
+        assert!(dot(&read, wanted) > dot(wanted, wanted) * 0.9);
+    }
+    #[test]
+    fn review_checks_the_end_of_typing_even_under_other_audio() {
+        let folder = tempfile::tempdir().unwrap();
+        let save = |name: &str, signal: &[f32]| {
+            let path = folder.path().join(name);
+            let mono = signal.iter().step_by(2).copied().collect();
+            std::fs::write(&path, crate::effect_sound::wav(&[mono])).unwrap();
+            path
+        };
+        let keys = tone(1670., 0.12, 2., 0., 2.);
+        let bed = tone(230., 0.32, 2., 0., 2.);
+        let keys_path = save("keys.wav", &keys);
+        let bed_path = save("speech.wav", &bed);
+        let p:Project=serde_json::from_value(serde_json::json!({
+            "version":1,"id":"p","name":"Title","next_id":100,
+            "settings":{"width":1920,"height":1080,"fps":30},
+            "tracks":[{"id":"v","kind":"video"},{"id":"t","kind":"audio"},{"id":"b","kind":"audio"}],
+            "media":[
+                {"id":"keys","kind":"audio","name":"Typewriter","path":keys_path,"duration":2.,"has_audio":true},
+                {"id":"b","kind":"audio","name":"Speech","path":bed_path,"duration":2.,"has_audio":true}
+            ],
+            "clips":[
+                {"id":"title","track":"v","type":"text","start":0,"duration":60,"text":"Title","animation":{"preset":"typewriter","stagger":14,"duration":1}},
+                {"id":"sound","track":"t","type":"audio","start":0,"duration":57,"media":"keys"},
+                {"id":"voice","track":"b","type":"audio","start":0,"duration":60,"media":"b"}
+            ]
+        })).unwrap();
+        let stop = AtomicBool::new(false);
+        let correct = save("good.wav", &sum(&bed, &tone(1670., 0.12, 2., 0., 1.9)));
+        let partly = save("partial.wav", &sum(&bed, &tone(1670., 0.12, 2., 0., 1.)));
+        review_typing(&p, &correct, &stop).unwrap();
+        for path in [bed_path, partly] {
+            let why = review_typing(&p, &path, &stop).unwrap_err();
+            assert!(why.contains("0:00"), "{why}");
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(review_typing(&p, &correct, &stop).unwrap_err(), "cancelled");
     }
 
     #[test]

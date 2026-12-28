@@ -484,7 +484,7 @@ pub fn typing_waves(app: &App, project: &edit_core::Project) -> Waves {
     let mut waves = Waves::new();
     let used = view
         .clips()
-        .filter(|clip| clip.is_audio() && TYPING.is(&named(&view, clip)))
+        .filter(|clip| typing_sound(&view, clip))
         .filter_map(|clip| view.media(clip));
     // One just imported has no clip yet.
     for media in used.chain(project.media.iter().filter(|media| TYPING.is(&media.name))) {
@@ -509,8 +509,12 @@ struct Line<'a> {
 /// effect's lines are the ones its page says it types (`window.typing`), where its clip shows them: a letter landing
 /// between two frames is first seen on the later one.
 fn typed_lines<'a>(view: &'a View) -> Vec<Line<'a>> {
-    let mut lines: Vec<Line> = view
-        .clips()
+    let visible = || {
+        view.shown().filter(|clip| {
+            super::view::opacity_of(clip) > 0.0 || clip.keyframes.contains_key("opacity")
+        })
+    };
+    let mut lines: Vec<Line> = visible()
         .filter_map(|clip| {
             let ClipContent::Text {
                 text, animation, ..
@@ -522,18 +526,18 @@ fn typed_lines<'a>(view: &'a View) -> Vec<Line<'a>> {
                 return None;
             }
             let glyphs = text.chars().filter(|c| !c.is_whitespace()).count();
-            let gaps = float(i64::try_from(glyphs.saturating_sub(1)).unwrap_or(0));
+            let gaps = float(i64::try_from(glyphs.checked_sub(1)?).unwrap_or(0));
             let typing = f64::from(animation.stagger.max(0.0)) * gaps;
             #[allow(clippy::cast_possible_truncation)]
             let length = (typing.ceil() as i64 + 1).max(1);
             Some(Line {
                 from: clip.start,
-                to: clip.start + length,
+                to: clip.start + length.min(clip.duration),
                 clip: &clip.id,
             })
         })
         .collect();
-    for clip in view.clips().filter(|clip| clip.is_video()) {
+    for clip in visible().filter(|clip| clip.is_video()) {
         let (Some(media), Some((source_in, speed))) = (view.media(clip), clip.source_timing())
         else {
             continue;
@@ -549,15 +553,51 @@ fn typed_lines<'a>(view: &'a View) -> Vec<Line<'a>> {
                 .typing
                 .iter()
                 .map(|[from, to]| Line {
-                    from: seen(*from),
+                    from: seen(*from).max(clip.start),
                     to: (seen(*to) + 1).min(clip.end()),
                     clip: &clip.id,
                 })
-                .filter(|line| line.from >= clip.start && line.from < line.to),
+                .filter(|line| line.from < line.to),
         );
     }
     lines.sort_unstable();
     lines
+}
+
+/// Some title pages mark every word separately. A run of very short cues is one phrase,
+/// not a sequence of two-frame clips each fading back out (#298). A normal line or a
+/// half-second pause still ends a phrase. Keep the raw cues for detecting uncovered words.
+fn phrases<'a>(view: &View, lines: &[Line<'a>]) -> Vec<Line<'a>> {
+    let mut out: Vec<Line> = Vec::new();
+    let mut short = false;
+    for &line in lines {
+        let word = line.to - line.from <= view.frames(0.25);
+        if let Some(last) = out.last_mut().filter(|last| {
+            short && word && last.clip == line.clip && line.from - last.to < view.frames(0.5)
+        }) {
+            last.to = last.to.max(line.to);
+        } else {
+            out.push(line);
+        }
+        short = word;
+    }
+    out
+}
+
+pub(crate) fn typing_sound(view: &View, clip: &Clip) -> bool {
+    clip.is_audio()
+        && (is_typing(name(clip)) || view.media(clip).is_some_and(|media| is_typing(&media.name)))
+}
+
+/// Windows of typing, in timeline frames. A pause between bursts stays a pause.
+pub(crate) fn typing_spans(view: &View) -> Vec<(i64, i64)> {
+    joined(
+        phrases(view, &typed_lines(view))
+            .into_iter()
+            .map(|line| (line.from, line.to))
+            .collect(),
+        0,
+    )
 }
 
 /// The line a typing sound belongs to: the one starting nearest it, within half a second.
@@ -610,14 +650,23 @@ pub fn fit_typing(project: &mut edit_core::Project, waves: &Waves) -> usize {
         source_in: f64,
     }
     let view = View::new(project);
-    let lines = typed_lines(&view);
+    let lines = phrases(&view, &typed_lines(&view));
     let sounds: Vec<(&Clip, &Media, Line)> = view
         .clips()
-        .filter(|clip| clip.is_audio() && TYPING.is(&named(&view, clip)))
+        .filter(|clip| typing_sound(&view, clip))
         .filter_map(|clip| Some((clip, view.media(clip)?, line_for(&view, &lines, clip)?)))
         .collect();
     let mut fits: Vec<Fit> = Vec::new();
     for (clip, media, line) in &sounds {
+        // Don't stretch a saved fragment over another sound, or duplicate it on the next pass.
+        if view.clips().any(|other| {
+            other.track == clip.track
+                && other.id != clip.id
+                && other.start < line.to
+                && other.end() > line.from
+        }) {
+            continue;
+        }
         let (own, speed) = clip.source_timing().unwrap_or((0.0, 1.0));
         let speed = if speed > 0.0 { speed } else { 1.0 };
         let cut = |from: i64, to: i64, own: f64| {
@@ -706,14 +755,33 @@ pub fn fit_typing(project: &mut edit_core::Project, waves: &Waves) -> usize {
 const HEARD_FIX: &str =
     "some files open silent, so never 0 unchecked (the next plan's pass moves it onto a keystroke)";
 
-/// Typing sounds that start off their line or play on once it's typed.
+/// Check both directions. A sound can outlast its text, and a line with no sound has no audio clip to inspect.
 pub fn typing_off(view: &View) -> Vec<Value> {
-    let lines = typed_lines(view);
+    let cues = typed_lines(view);
+    let lines = phrases(view, &cues);
     let mut issues = Vec::new();
-    for clip in view
-        .clips()
-        .filter(|clip| clip.is_audio() && TYPING.is(&named(view, clip)))
-    {
+    let mut coverage = Vec::new();
+    for (clip, media) in placed(view).filter(|(clip, _)| typing_sound(view, clip)) {
+        let (from, to, speed) = view.played(clip);
+        if speed <= 0. || from >= media.duration {
+            continue;
+        }
+        let end = clip
+            .end()
+            .min(clip.start + view.frames((media.duration - from) / speed));
+        if let ClipContent::Audio { mutes, .. } = &clip.content {
+            let muted = mutes
+                .iter()
+                .filter(|m| m.from < to && m.to > from)
+                .map(|m| {
+                    (
+                        clip.start + view.frames((m.from - from) / speed),
+                        clip.start + view.frames((m.to - from) / speed),
+                    )
+                })
+                .collect();
+            coverage.extend(uncovered(clip.start, end, muted));
+        }
         let Some(line) = line_for(view, &lines, clip) else {
             let under = lines
                 .iter()
@@ -748,6 +816,15 @@ pub fn typing_off(view: &View) -> Vec<Value> {
         };
         if (clip.start - line.from).abs() > 1 || clip.end() > line.to + 2 {
             issues.push(json!({ "kind": "typing_sound_off", "clip": clip.id, "start": clip.start, "line": [line.from, line.to], "fix": format!("start {}, duration {} (from the line's first letter to its last; add_from_library on the line's \"desktop line\" marker does this itself), source_in where its file is heard: {HEARD_FIX}", line.from, line.to - line.from) }));
+        }
+    }
+    let spans = joined(coverage, 1);
+    for line in cues {
+        let at = spans.partition_point(|(_, end)| *end <= line.from);
+        let sound = spans.get(at).filter(|(start, _)| *start < line.to);
+        if sound.is_none_or(|&(from, to)| from > line.from + 1 || to + 1 < line.to) {
+            issues.push(json!({"kind":"typing_sound_missing","clip":line.clip,"start":line.from,
+            "line":[line.from,line.to],"fix":format!("Cover the typing with audible keystrokes from frame {} for {} frames. Check the source, volume and mutes.",line.from,line.to-line.from)}));
         }
     }
     issues

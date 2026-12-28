@@ -1415,3 +1415,97 @@ fn the_whole_edit_is_checked_for_the_slowed_swoosh_and_missing_light_leak_sounds
     assert_eq!(clips("light_leak_sound"), ["light", "last"]);
     assert!(leaks::warning(&project).unwrap().contains("0:22"));
 }
+
+#[test]
+fn typing_checks_start_with_the_text_including_hidden_muted_short_and_missing_clips() {
+    use super::sounds;
+    let mut edit = typing();
+    edit.remove("snd");
+    let missing = edit.kinds("typing_sound_missing");
+    assert_eq!(of(&missing, "line"), [json!([100, 121])]);
+    edit.value["tracks"][1]["hidden"] = json!(true);
+    assert!(edit.kinds("typing_sound_missing").is_empty());
+
+    let mut edit = typing();
+    edit.set("snd", json!({"start":100,"duration":15}));
+    assert_eq!(edit.kinds("typing_sound_missing").len(), 1);
+    edit.set("snd", json!({"duration":21}));
+    assert!(edit.kinds("typing_sound_missing").is_empty());
+    edit.value["tracks"][3]["muted"] = json!(true);
+    assert_eq!(edit.kinds("typing_sound_missing").len(), 1);
+    edit.value["tracks"][3]["muted"] = json!(false);
+    edit.set("snd", json!({"mutes":[{"from":0.6,"to":0.85}]}));
+    assert_eq!(edit.kinds("typing_sound_missing").len(), 1);
+    edit.set("snd", json!({"mutes":[],"source_in":3.5}));
+    assert_eq!(edit.kinds("typing_sound_missing").len(), 1);
+    edit.set("snd", json!({"source_in":0.3,"duration":21}));
+    edit.set("line", json!({"duration":8}));
+    let mut project = edit.project();
+    assert_eq!(sounds::fit_typing(&mut project, &sounds::Waves::new()), 1);
+    assert_eq!(project.clip("snd").unwrap().duration, 8);
+}
+
+#[test]
+fn title_word_cues_keep_the_whole_sound_through_the_last_word_across_repeated_passes() {
+    use super::sounds::{fit_typing, typing_off, Waves};
+    // Nine short bursts in a rendered title. The longer pause separates two sounds.
+    let words = [
+        [0, 3],
+        [16, 3],
+        [28, 5],
+        [46, 2],
+        [50, 4],
+        [58, 6],
+        [75, 3],
+        [99, 3],
+        [109, 5],
+    ];
+    let timing =
+        words.map(|[start, len]| [f64::from(start) / 30., f64::from(start + len - 1) / 30.]);
+    let mut edit = Edit::new("courtroom");
+    edit.media(
+        "page",
+        "video",
+        "title",
+        6.,
+        json!({"effect":"title","has_audio":false,"typing":timing}),
+    )
+    .media("keys", "audio", "typewriter.wav", 4., json!({}))
+    .clip("video", "card", "v2", (1303, 151), json!({"media":"page"}))
+    .clip(
+        "audio",
+        "first",
+        "a1",
+        (1303, 78),
+        json!({"media":"keys","source_in":0.3,"volume_db":-13,"fade_out":2}),
+    )
+    .clip(
+        "audio",
+        "last",
+        "a1",
+        (1402, 18),
+        json!({"media":"keys","source_in":1.67,"volume_db":-13,"fade_out":2}),
+    );
+    let waves = Waves::from([("keys".into(), vec![80; 400])]);
+    let mut project = edit.project();
+    assert_eq!(fit_typing(&mut project, &waves), 1);
+    assert_eq!(project.clips.len(), 3);
+    let first = project.clip("first").unwrap();
+    assert_eq!(
+        (first.start, first.duration, first.volume_db()),
+        (1303, 78, -13.)
+    );
+    let last = project.clip("last").unwrap();
+    assert_eq!((last.start, last.duration), (1402, 15));
+    assert_eq!(last.source_timing(), Some((1.67, 1.)));
+    assert!(typing_off(&super::view::View::new(&project)).is_empty());
+    assert_eq!(fit_typing(&mut project, &waves), 0);
+    project.validate().unwrap();
+    // A previous pass left fragments. Don't extend one over another. Report each uncovered word.
+    edit.remove("last");
+    edit.set("first", json!({"duration":3}));
+    edit.clip("audio", "piece", "a1", (1319, 3), json!({"media":"keys"}));
+    let mut fragments = edit.project();
+    assert_eq!(fit_typing(&mut fragments, &waves), 0);
+    assert_eq!(edit.kinds("typing_sound_missing").len(), 7);
+}

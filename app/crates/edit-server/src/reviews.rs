@@ -798,6 +798,8 @@ async fn inspection(
                 "light_leak_sound" => "Light leak needs Swoosh Transition 28 at normal speed and -35 LUFS",
                 "slowed_swoosh" => "Replace the slowed short swoosh with Swoosh Transition 28 at normal speed and -35 LUFS",
                 "sound_silent" => "Silent sound effect",
+                "typing_sound_missing" => "Typing sound missing or cut short",
+                "typing_sound_off" => "Typing sound out of time with the text",
                 "sfx_late_hit" | "sfx_several_hits" => {
                     "Check the timing and number of sound effects"
                 }
@@ -2089,7 +2091,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
             app.reviews.say(project, "making the review copy");
         }
         let copying = std::time::Instant::now();
-        good_copy(app, project, None, &exported, &copy, fps, &stop).await?;
+        good_copy(app, &primary, None, &exported, &copy, &stop).await?;
         poster_of(&primary, seconds, &exported, &poster, &stop).await?;
         app.reviews.halted(project)?;
         crate::export_speeds::note_copy(&home, seconds, copying.elapsed().as_secs_f64());
@@ -2622,6 +2624,40 @@ async fn fetch_back(app: &App, project: &str, record: &ExportRecord) -> Result<(
 /// and decodes: one that doesn't is made whole again, and if that's wrong too the share stops and says why.
 async fn good_copy(
     app: &Arc<App>,
+    edit: &Project,
+    language: Option<&str>,
+    exported: &Path,
+    copy: &Path,
+    stop: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let project = &edit.id;
+    make_copy(app, project, language, exported, copy, edit.fps(), stop).await?;
+    // A copy made ahead still needs this check, including when it passed the length check on another run.
+    if !crate::checks::sounds::typing_spans(&checks::view::View::new(edit)).is_empty() {
+        app.reviews.say(project, "checking typing sounds");
+        let worker = app.clone();
+        let edit = edit.clone();
+        let path = copy.to_path_buf();
+        let cancel = stop.clone();
+        let checked = until_cancelled(
+            app,
+            project,
+            crate::blocking(move || {
+                let _pin = crate::file_pins::pin([&path]);
+                let prepared = crate::cloud_media::for_export_checked(&worker, &edit)?;
+                edit_engine::util::killed_on_cancel(&cancel, || {
+                    crate::mcp::tools::results::review_typing(&prepared, &path, &cancel)
+                })
+            }),
+        )
+        .await??;
+        checked?;
+    }
+    app.reviews.halted(project)
+}
+
+async fn make_copy(
+    app: &Arc<App>,
     project: &str,
     language: Option<&str>,
     exported: &Path,
@@ -2764,7 +2800,7 @@ async fn language_up(
     app.reviews
         .say(project, &format!("making the {name} review copy"));
     let sent = ready_ahead(app, project, code).await?;
-    good_copy(app, project, Some(code), &exported, &copy, fps, stop).await?;
+    good_copy(app, &edit, Some(code), &exported, &copy, stop).await?;
     let seconds = until_cancelled(app, project, lengths_of(&exported))
         .await?
         .video

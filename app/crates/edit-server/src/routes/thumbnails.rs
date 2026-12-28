@@ -42,7 +42,7 @@ use crate::http::body::{bounded, read_json};
 use crate::http::error::{bad, not_found, ApiError, ApiResult};
 use crate::http::host::query_param;
 use crate::ideas::types::short_id;
-use crate::ideas::{by, may_idea, may_ideas, workspaces_of};
+use crate::ideas::{by, may_ideas, workspaces_of};
 use crate::team_docs::{now, Failure};
 use crate::thumbnails::design::{
     add_comment, edit_comment, same_design, switch_version, take_final,
@@ -91,6 +91,11 @@ pub(super) fn guard(app: &App) -> ApiResult<()> {
     } else {
         Err(ApiError::new(StatusCode::FORBIDDEN, NO_THUMBNAILS))
     }
+}
+
+pub(super) async fn guard_id(app: &Arc<App>, id: &str) -> ApiResult<()> {
+    guard(app)?;
+    app.thumbnails.docs.check_access(id).await.map_err(failed)
 }
 
 fn failed(error: Failure) -> ApiError {
@@ -147,20 +152,7 @@ const KEPT: &str = "private, max-age=86400";
 
 async fn list(State(app): State<Arc<App>>) -> Reply {
     guard(&app)?;
-    let rows = app.thumbnails.docs.list().await.map_err(failed)?;
-    let given = app.store.signed.granted();
-    // Only the workspaces this person works on (the cloud refuses the rest too); a channel's by the channel alone.
-    let thumbnails: Vec<Value> = rows
-        .into_iter()
-        .filter(|row| {
-            let channel = row
-                .get("summary")
-                .and_then(|summary| summary.get("channel"))
-                .and_then(Value::as_str);
-            let workspace = row.string("workspace").unwrap_or("interrogation");
-            may_idea(workspace, channel, given.as_deref())
-        })
-        .collect();
+    let thumbnails = app.thumbnails.docs.list().await.map_err(failed)?;
     Ok(Json(json!({ "thumbnails": thumbnails })).into_response())
 }
 
@@ -389,7 +381,7 @@ async fn patch(Target(app, id): Target, request: Request) -> Reply {
 }
 
 async fn remove(Target(app, id): Target) -> Reply {
-    guard(&app)?;
+    guard_id(&app, &id).await?;
     app.thumbnails.runs.stop(&id);
     app.thumbnails
         .docs
@@ -400,7 +392,7 @@ async fn remove(Target(app, id): Target) -> Reply {
 }
 
 async fn chat(Target(app, id): Target, request: Request) -> Reply {
-    guard(&app)?;
+    guard_id(&app, &id).await?;
     let body = read_json(request).await?;
     send_chat(
         &app,
@@ -534,13 +526,13 @@ async fn show_version(Target(app, id): Target, request: Request) -> Reply {
 
 /// The thumbnail's versions as they stand put on its review link, in place of what it showed.
 async fn share(Target(app, id): Target) -> Reply {
-    guard(&app)?;
+    guard_id(&app, &id).await?;
     let url = review::share(&app, &id).await.map_err(failed)?;
     Ok(Json(json!({ "url": url })).into_response())
 }
 
 async fn stop(Target(app, id): Target) -> Reply {
-    guard(&app)?;
+    guard_id(&app, &id).await?;
     Ok(Json(json!({ "stopped": app.thumbnails.runs.stop(&id) })).into_response())
 }
 
@@ -579,7 +571,7 @@ async fn picture_body(request: Request) -> ApiResult<(Vec<u8>, String, &'static 
 }
 
 async fn add_image(Target(app, id): Target, RawQuery(query): RawQuery, request: Request) -> Reply {
-    guard(&app)?;
+    guard_id(&app, &id).await?;
     let (bytes, kind, extension) = picture_body(request).await?;
     let Some((width, height)) = size::size_of(&bytes) else {
         return Err(bad("That picture can't be read."));
@@ -636,6 +628,7 @@ async fn file(Target(app, (id, file)): Target<(String, String)>) -> Reply {
     {
         return Err(not_found("No such picture."));
     }
+    guard_id(&app, &id).await?;
     let key = format!("edit/thumbnails/{id}/{file}");
     let bytes = assets::cached(&app, &key).await.map_err(failed)?;
     Ok(picture(bytes, assets::type_of(&key), KEPT))

@@ -35,6 +35,7 @@ use serde_json::{Map, Value};
 use tokio::sync::oneshot;
 
 use crate::files::{now_ms, write_atomic};
+use crate::kinds::SignedIn;
 use crate::service::ServiceError;
 use crate::{diag, App};
 
@@ -169,10 +170,10 @@ struct Change<T> {
     done: Option<oneshot::Sender<Result<(), Failure>>>,
 }
 
-/// What's kept on disk for a document.
+/// The current document and the fields that survive a restart.
 #[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Kept<T> {
+#[serde(rename_all = "camelCase", bound(deserialize = "T: DeserializeOwned"))]
+struct Held<T> {
     body: T,
     creator_sub: Option<String>,
     /// The cloud's rev this copy began from (0: made here, not yet up).
@@ -184,27 +185,49 @@ struct Kept<T> {
     /// Who made the last of them.
     by: String,
     synced_at: i64,
-}
-
-struct Held<T> {
-    body: T,
-    creator_sub: Option<String>,
-    rev: i64,
-    base: Option<T>,
-    waiting: bool,
-    by: String,
-    synced_at: i64,
+    // The queue of functions doesn't cross a restart. A pending document
+    // merges against its saved base until the first successful push.
+    #[serde(skip)]
     changes: Vec<Change<T>>,
     /// Every waiting change's function is here (not after a restart: then a merge).
+    #[serde(skip)]
     replayable: bool,
+    #[serde(skip)]
     pushing: bool,
+    #[serde(skip)]
     attempt: usize,
+    #[serde(skip)]
     conflicts: u32,
+    #[serde(skip)]
     timer: Option<u64>,
     /// This copy's own number: another one under the same id (dropped and fetched again) is another.
+    #[serde(skip)]
     generation: u64,
     /// Counts the body's changes, so a push knows whether what it sent is still all there is.
+    #[serde(skip)]
     edits: u64,
+}
+
+impl<T> Held<T> {
+    fn current(body: T, creator_sub: Option<String>, rev: i64, by: &str, generation: u64) -> Self {
+        Self {
+            body,
+            creator_sub,
+            rev,
+            by: by.to_owned(),
+            generation,
+            synced_at: now(),
+            base: None,
+            waiting: false,
+            changes: Vec::new(),
+            replayable: true,
+            pushing: false,
+            attempt: 0,
+            conflicts: 0,
+            timer: None,
+            edits: 0,
+        }
+    }
 }
 
 type Asked = Shared<BoxFuture<'static, Result<(), Failure>>>;
@@ -259,6 +282,32 @@ impl<S: Doc> Default for TeamDocs<S> {
     }
 }
 impl<S: Doc> TeamDocs<S> {
+    fn allowed(
+        who: &SignedIn,
+        workspace: Option<&str>,
+        channel: Option<&str>,
+        creator: Option<&str>,
+    ) -> bool {
+        if crate::kinds::on_channel(channel) {
+            who.channel_allows(channel, S::PROJECT_TYPE, creator)
+        } else {
+            crate::ideas::may_workspace(workspace.unwrap_or_default(), who.granted.as_deref())
+        }
+    }
+
+    fn visible(who: &SignedIn, doc: &S, creator: Option<&str>) -> bool {
+        Self::allowed(who, doc.workspace(), doc.channel(), creator)
+    }
+
+    /// Actions that use only an id (queued work, a cached picture, stopping a
+    /// turn) need the same check as opening the document.
+    pub(crate) async fn check_access(self: &Arc<Self>, id: &str) -> Result<(), Failure> {
+        if self.app()?.store.signed.granted().is_some() && self.get(id).await?.is_none() {
+            return Err(S::missing());
+        }
+        Ok(())
+    }
+
     /// Tests: shorter waits.
     pub fn set_timing(&self, timing: Timing) {
         *self.timing.lock() = timing;
@@ -419,9 +468,10 @@ impl<S: Doc> TeamDocs<S> {
                 .pointer("/createdBy/sub")
                 .and_then(Value::as_str)
                 .or_else(|| state.docs.get(row_id(row)?)?.creator_sub.as_deref());
-            who.channel_allows(
+            Self::allowed(
+                &who,
+                row.string("workspace"),
                 row.pointer("/summary/channel").and_then(Value::as_str),
-                S::PROJECT_TYPE,
                 sub,
             )
         });
@@ -493,35 +543,71 @@ impl<S: Doc> TeamDocs<S> {
                 return Err(S::missing());
             }
         }
+        self.apply(id, by, change, settle_ms, None).await
+    }
+
+    /// A new document follows the same push and acknowledgement path as a change.
+    pub async fn create(
+        self: &Arc<Self>,
+        mut body: S,
+        by: &str,
+        settle_ms: Option<u64>,
+    ) -> Result<(S, i64), Failure> {
+        body.set_updated_at(now());
+        let id = body.id().to_owned();
+        let whole = body.clone();
+        let again = Arc::new(move |fresh: &mut S| {
+            fresh.clone_from(&whole);
+            Ok(true)
+        });
+        self.apply(
+            &id,
+            by,
+            again,
+            settle_ms.unwrap_or_else(|| self.timing().settle_ms),
+            Some(body),
+        )
+        .await
+    }
+
+    async fn apply(
+        self: &Arc<Self>,
+        id: &str,
+        by: &str,
+        change: ChangeFn<S>,
+        settle_ms: u64,
+        created: Option<S>,
+    ) -> Result<(S, i64), Failure> {
         let who = self.app()?.store.signed.snapshot();
-        let (seq, settled) = {
+        let (sender, settled) = (settle_ms > 0).then(oneshot::channel).unzip();
+        let seq = {
             let mut state = self.state.lock();
-            let Some(held) = state.docs.get(id) else {
-                return Err(S::missing());
-            };
-            if !who.channel_allows(
-                held.body.channel(),
-                S::PROJECT_TYPE,
-                held.creator_sub.as_deref(),
-            ) {
-                return Err(S::missing());
-            }
-            let mut next = held.body.clone();
-            if !change(&mut next)? {
-                return Ok((held.body.clone(), held.rev));
-            }
-            if !who.channel_allows(next.channel(), S::PROJECT_TYPE, held.creator_sub.as_deref()) {
-                return Err(S::missing());
-            }
-            next.set_updated_at(now());
-            let (sender, receiver) = if settle_ms > 0 {
-                let (sender, receiver) = oneshot::channel();
-                (Some(sender), Some(receiver))
+            let next = if let Some(body) = created {
+                let creator = who.creator.as_ref().map(|by| by.sub.clone());
+                if !Self::visible(&who, &body, creator.as_deref()) {
+                    return Err(S::missing());
+                }
+                state.generation += 1;
+                let new = Held::current(body.clone(), creator, 0, by, state.generation);
+                state.docs.insert(id.to_owned(), new);
+                body
             } else {
-                (None, None)
+                let held = state
+                    .docs
+                    .get(id)
+                    .filter(|doc| Self::visible(&who, &doc.body, doc.creator_sub.as_deref()))
+                    .ok_or_else(S::missing)?;
+                let mut next = held.body.clone();
+                if !change(&mut next)? {
+                    return Ok((held.body.clone(), held.rev));
+                }
+                if !Self::visible(&who, &next, held.creator_sub.as_deref()) {
+                    return Err(S::missing());
+                }
+                next.set_updated_at(now());
+                next
             };
-            let seq = take(&mut state, id, next, by, change, sender);
-            (seq, receiver)
+            take(&mut state, id, next, by, change, sender)
         };
         self.push(id);
         if let Some(settled) = settled {
@@ -531,85 +617,15 @@ impl<S: Doc> TeamDocs<S> {
                 return Err(error);
             }
             let mut state = self.state.lock();
-            if let Some(held) = state.docs.get_mut(id) {
-                for one in &mut held.changes {
-                    if one.seq == seq {
-                        one.done = None;
-                    }
-                }
+            if let Some(change) = state
+                .docs
+                .get_mut(id)
+                .and_then(|doc| doc.changes.iter_mut().find(|item| item.seq == seq))
+            {
+                change.done = None;
             }
         }
         self.out(id)?.ok_or_else(S::missing)
-    }
-
-    /// A new document, made here and pushed behind (waiting `settle_ms`, as a change does).
-    pub async fn create(
-        self: &Arc<Self>,
-        body: S,
-        by: &str,
-        settle_ms: Option<u64>,
-    ) -> Result<(S, i64), Failure> {
-        let creator_sub = self.app()?.store.signed.creator().map(|by| by.sub);
-        let mut made = body;
-        made.set_updated_at(now());
-        let id = made.id().to_owned();
-        let settle_ms = settle_ms.unwrap_or_else(|| self.timing().settle_ms);
-        let (seq, settled) = {
-            let mut state = self.state.lock();
-            state.generation += 1;
-            let generation = state.generation;
-            state.docs.insert(
-                id.clone(),
-                Held {
-                    body: made.clone(),
-                    creator_sub,
-                    rev: 0,
-                    base: None,
-                    waiting: false,
-                    by: by.to_owned(),
-                    synced_at: now(),
-                    changes: Vec::new(),
-                    replayable: true,
-                    pushing: false,
-                    attempt: 0,
-                    conflicts: 0,
-                    timer: None,
-                    generation,
-                    edits: 0,
-                },
-            );
-            // Made again whole on a copy the cloud already has under its id (never, with ids as made).
-            let whole = made.clone();
-            let again: ChangeFn<S> = Arc::new(move |fresh: &mut S| {
-                *fresh = whole.clone();
-                Ok(true)
-            });
-            let (sender, receiver) = if settle_ms > 0 {
-                let (sender, receiver) = oneshot::channel();
-                (Some(sender), Some(receiver))
-            } else {
-                (None, None)
-            };
-            let seq = take(&mut state, &id, made, by, again, sender);
-            (seq, receiver)
-        };
-        self.push(&id);
-        if let Some(settled) = settled {
-            if let Ok(Ok(Err(error))) =
-                tokio::time::timeout(Duration::from_millis(settle_ms), settled).await
-            {
-                return Err(error);
-            }
-            let mut state = self.state.lock();
-            if let Some(held) = state.docs.get_mut(&id) {
-                for one in &mut held.changes {
-                    if one.seq == seq {
-                        one.done = None;
-                    }
-                }
-            }
-        }
-        self.out(&id)?.ok_or_else(S::missing)
     }
 
     /// Commits exactly `body` at `base_rev` in the cloud (no copy here first), and keeps it here: the new rev.
@@ -646,23 +662,7 @@ impl<S: Doc> TeamDocs<S> {
                 .get(&id)
                 .and_then(|held| held.creator_sub.clone())
         };
-        let held = Held {
-            body: kept,
-            creator_sub,
-            rev,
-            base: None,
-            waiting: false,
-            by: by.to_owned(),
-            synced_at: now(),
-            changes: Vec::new(),
-            replayable: true,
-            pushing: false,
-            attempt: 0,
-            conflicts: 0,
-            timer: None,
-            generation: state.generation,
-            edits: 0,
-        };
+        let held = Held::current(kept, creator_sub, rev, by, state.generation);
         save(state.dir.as_deref(), &held);
         state.docs.insert(id, held);
         Ok(rev)
@@ -687,13 +687,7 @@ impl<S: Doc> TeamDocs<S> {
         Ok(state
             .docs
             .get(id)
-            .filter(|held| {
-                who.channel_allows(
-                    held.body.channel(),
-                    S::PROJECT_TYPE,
-                    held.creator_sub.as_deref(),
-                )
-            })
+            .filter(|held| Self::visible(&who, &held.body, held.creator_sub.as_deref()))
             .map(|held| (held.body.clone(), held.rev)))
     }
 
@@ -792,23 +786,7 @@ impl<S: Doc> TeamDocs<S> {
                     None,
                 ) => {
                     state.generation += 1;
-                    let held = Held {
-                        body,
-                        creator_sub,
-                        rev,
-                        base: None,
-                        waiting: false,
-                        by: String::new(),
-                        synced_at: now(),
-                        changes: Vec::new(),
-                        replayable: true,
-                        pushing: false,
-                        attempt: 0,
-                        conflicts: 0,
-                        timer: None,
-                        generation: state.generation,
-                        edits: 0,
-                    };
+                    let held = Held::current(body, creator_sub, rev, "", state.generation);
                     save(dir.as_deref(), &held);
                     state.docs.insert(id.to_owned(), held);
                 }
@@ -1306,19 +1284,10 @@ fn take<T: Doc>(
 
 fn save<T: Doc>(dir: Option<&Path>, held: &Held<T>) {
     let Some(dir) = dir else { return };
-    let kept = serde_json::json!({
-        "body": held.body,
-        "creatorSub": held.creator_sub,
-        "rev": held.rev,
-        "base": held.base,
-        "waiting": held.waiting,
-        "by": held.by,
-        "syncedAt": held.synced_at,
-    });
-    if let Err(error) = write_atomic(
-        &dir.join(file_name(held.body.id())),
-        kept.to_string().as_bytes(),
-    ) {
+    let saved = serde_json::to_vec(held)
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| write_atomic(&dir.join(file_name(held.body.id())), &bytes));
+    if let Err(error) = saved {
         diag::warn!(
             "team-docs",
             "{}: couldn't keep the copy here: {error}",
@@ -1328,26 +1297,11 @@ fn save<T: Doc>(dir: Option<&Path>, held: &Held<T>) {
 }
 
 fn load_file<T: Doc>(state: &mut State<T>, path: &Path) -> Option<Held<T>> {
-    let bytes = std::fs::read(path).ok()?;
-    let kept: Kept<T> = serde_json::from_slice(&bytes).ok()?;
+    let mut held: Held<T> = crate::files::optional_json(path)?;
     state.generation += 1;
-    Some(Held {
-        body: kept.body,
-        creator_sub: kept.creator_sub,
-        rev: kept.rev,
-        base: kept.base,
-        waiting: kept.waiting,
-        by: kept.by,
-        synced_at: kept.synced_at,
-        changes: Vec::new(),
-        replayable: !kept.waiting,
-        pushing: false,
-        attempt: 0,
-        conflicts: 0,
-        timer: None,
-        generation: state.generation,
-        edits: 0,
-    })
+    held.generation = state.generation;
+    held.replayable = !held.waiting;
+    Some(held)
 }
 
 fn files(dir: &Path) -> Vec<String> {
@@ -1452,6 +1406,44 @@ fn merge_lists(base: &[Value], mine: &[Value], theirs: &[Value]) -> Vec<Value> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_cached_change_keeps_its_merge_base_and_owner_across_restarts() {
+        use crate::thumbnails::types::{fresh, Thumbnail};
+        let home = tempfile::tempdir().unwrap();
+        let base = fresh("saved", "Alice", "Original", "Brief");
+        let mut draft = base.clone();
+        draft.title = "My changes".to_owned();
+        let path = home.path().join(file_name("saved"));
+        let docs = TeamDocs::<Thumbnail>::default();
+        let mut state = docs.state.lock();
+        for waiting in [true, false] {
+            let kept = json!({
+                "body":draft, "creatorSub":"a", "rev":4,
+                "base": waiting.then_some(&base), "waiting":waiting,
+                "by":"Alice","syncedAt":752
+            });
+            std::fs::write(&path, kept.to_string()).unwrap();
+            let mut held = load_file(&mut state, &path).unwrap();
+            assert_eq!(held.replayable, !waiting);
+            assert_eq!(held.creator_sub.as_deref(), Some("a"));
+            assert_eq!(
+                held.base.as_ref().map(|v| v.title.as_str()),
+                waiting.then_some("Original")
+            );
+            assert_eq!(held.body.title, "My changes");
+            held.pushing = true;
+            held.timer = Some(8);
+            held.conflicts = 2;
+            save(Some(home.path()), &held);
+            let saved: Value = crate::files::optional_json(&path).unwrap();
+            assert_eq!(saved, kept);
+            let again = load_file(&mut state, &path).unwrap();
+            assert!(again.generation > held.generation);
+            assert!(!again.pushing && again.timer.is_none());
+            assert_eq!(again.conflicts, 0);
+        }
+    }
 
     #[test]
     fn merges_fields_and_lists() {

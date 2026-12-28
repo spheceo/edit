@@ -105,7 +105,14 @@ pub fn may_ideas(given: Option<&HashSet<String>>) -> bool {
 
 /// Whether they work on one workspace's ideas (`ideas.<workspace>`).
 pub fn may_workspace(workspace: &str, given: Option<&HashSet<String>>) -> bool {
-    given.is_none_or(|given| given.contains(&format!("ideas.{workspace}")))
+    let name = if workspace.is_empty() {
+        "interrogation"
+    } else {
+        workspace
+    };
+    given.is_none_or(|given| {
+        types::WORKSPACES.contains(&name) && given.contains(&format!("ideas.{name}"))
+    })
 }
 
 /// Whether they may work on this idea (or thumbnail): a channel's by the channel alone, any other by its workspace.

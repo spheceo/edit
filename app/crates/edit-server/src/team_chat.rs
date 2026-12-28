@@ -137,7 +137,9 @@ pub trait Conversation: Doc {
     type Picture: Default;
     fn name_for_notice(&self) -> Self::Name;
     fn image_id(&self, source: &str) -> Option<&str>;
-    fn permitted(&self, grants: Option<&HashSet<String>>) -> bool;
+    fn permitted(&self, grants: Option<&HashSet<String>>) -> bool {
+        crate::ideas::may_idea(self.workspace().unwrap_or_default(), self.channel(), grants)
+    }
     fn run(&mut self) -> &mut Option<Run>;
     const KEPT_TURNS: usize;
     fn chat(&mut self) -> &mut Vec<Turn<Self::Picture>>;

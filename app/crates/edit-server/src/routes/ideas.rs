@@ -46,11 +46,11 @@ use crate::ideas::types::{
     Image, Source, Title, WORKSPACES,
 };
 use crate::ideas::{
-    board, by, cloud, frames, may_idea, may_ideas, may_workspace, sources, workspaces_of, youtube,
+    board, by, cloud, frames, may_ideas, may_workspace, sources, workspaces_of, youtube,
 };
 use crate::lanes::{self, Teaching};
 use crate::team_docs::{now, Failure};
-use crate::{channels, diag, kinds, App};
+use crate::{channels, diag, App};
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
@@ -94,28 +94,9 @@ fn guard_workspace(app: &App, workspace: &str) -> ApiResult<()> {
     Err(ApiError::new(StatusCode::FORBIDDEN, NOT_THEIR_IDEA))
 }
 
-/// Refuses an idea that isn't theirs: of a channel not given to them, or of a workspace they don't work on.
-fn guard_idea(app: &App, idea: &Idea) -> ApiResult<()> {
-    if kinds::on_channel(idea.channel.as_deref()) {
-        if !may_idea(
-            &idea.workspace,
-            idea.channel.as_deref(),
-            app.store.signed.granted().as_deref(),
-        ) {
-            return Err(ApiError::new(StatusCode::FORBIDDEN, NOT_THEIR_IDEA));
-        }
-        return Ok(());
-    }
-    guard_workspace(app, &idea.workspace)
-}
-
-/// Refuses an idea that isn't theirs (an idea that's gone is the route's to say).
 pub(super) async fn guard_id(app: &Arc<App>, id: &str) -> ApiResult<()> {
     guard(app)?;
-    if let Ok(Some((idea, _))) = app.ideas.docs.get(id).await {
-        guard_idea(app, &idea)?;
-    }
-    Ok(())
+    app.ideas.docs.check_access(id).await.map_err(failed)
 }
 
 fn failed(error: Failure) -> ApiError {
@@ -219,24 +200,7 @@ async fn home(State(app): State<Arc<App>>) -> Reply {
     guard(&app)?;
     let given = app.store.signed.granted();
     let mine = workspaces_of(given.as_deref());
-    // A channel's ideas to who was given the channel, whatever workspaces they hold; the rest by workspace.
-    let rows: Vec<Value> = app
-        .ideas
-        .docs
-        .list()
-        .await
-        .map_err(failed)?
-        .into_iter()
-        .filter(|row| {
-            let channel = row.pointer("/summary/channel").and_then(Value::as_str);
-            if kinds::on_channel(channel) {
-                kinds::may_channel(channel, given.as_deref())
-            } else {
-                row.string("workspace")
-                    .is_some_and(|workspace| mine.iter().any(|one| one == workspace))
-            }
-        })
-        .collect();
+    let rows = app.ideas.docs.list().await.map_err(failed)?;
     let linked: HashSet<String> = rows
         .iter()
         .filter_map(|row| {
@@ -640,7 +604,6 @@ async fn page_of(app: &Arc<App>, id: &str) -> ApiResult<(Idea, Value)> {
     let Some((idea, rev)) = app.ideas.docs.get(id).await.map_err(failed)? else {
         return Err(not_found("This idea was deleted."));
     };
-    guard_idea(app, &idea)?;
     // Live here: its turn as it goes. Going on a Mac that stopped renewing its lease: stopped, not "running" for good.
     let mut shown =
         serde_json::to_value(&idea).map_err(|error| failed(Failure::Said(error.to_string())))?;
@@ -722,7 +685,7 @@ async fn page_of(app: &Arc<App>, id: &str) -> ApiResult<(Idea, Value)> {
 }
 
 async fn page(Target(app, id): Target) -> Reply {
-    guard_id(&app, &id).await?;
+    guard(&app)?;
     let (idea, mut shown) = page_of(&app, &id).await?;
     // Footage nobody has checked, named as it's opened.
     name_footage(&app, &idea.id, &by(&app), Some(&idea));
@@ -1564,7 +1527,7 @@ async fn picture(app: &App, key: Option<&str>, url: Option<&str>) -> Reply {
 }
 
 async fn image_of(app: &Arc<App>, id: &str) -> ApiResult<Idea> {
-    guard_id(app, id).await?;
+    guard(app)?;
     match app.ideas.docs.get(id).await.map_err(failed)? {
         Some((idea, _)) => Ok(idea),
         None => Err(not_found("This idea was deleted.")),

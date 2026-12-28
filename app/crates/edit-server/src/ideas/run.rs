@@ -1411,9 +1411,6 @@ impl crate::team_chat::Conversation for Idea {
             .find(|one| one.id == source)
             .map(|one| one.id.as_str())
     }
-    fn permitted(&self, grants: Option<&HashSet<String>>) -> bool {
-        crate::ideas::may_idea(&self.workspace, self.channel.as_deref(), grants)
-    }
     fn run(&mut self) -> &mut Option<Run> {
         &mut self.run
     }

@@ -1070,6 +1070,109 @@ async fn cached_ideas_and_thumbnails_use_the_account_not_the_name_in_the_body() 
 }
 
 #[tokio::test]
+async fn workspace_permissions_follow_cached_documents_when_the_account_changes() {
+    use edit_server::{ideas::types as ideas, thumbnails::types as thumbs};
+    let home = Home::new();
+    let (relay, world) = mock().await;
+    let edit = Edit::start(&home, &relay).await;
+    let app = &edit.app;
+    let id = "cached";
+    let idea = ideas::fresh(
+        id.into(),
+        "Test Person",
+        ideas::Fresh {
+            workspace: "bodycam".into(),
+            channel: None,
+            sources: vec![],
+            steer: String::new(),
+            wants_summary: false,
+            images: vec![],
+            footage: vec![],
+        },
+    );
+    let mut thumb = thumbs::fresh(id, "Test Person", "Title", "Brief");
+    thumb.workspace = Some("bodycam".into());
+    for (kind, body) in [("ideas", json!(idea)), ("thumbnails", json!(thumb))] {
+        world.lock().unwrap().docs.insert(
+            (kind.into(), id.into()),
+            Row {
+                rev: 1,
+                body,
+                summary: json!({}),
+                workspace: Some("bodycam".into()),
+                by: "Test Person".into(),
+                created_by: json!({"sub":"person-test"}),
+            },
+        );
+    }
+    for (permission, visible) in [
+        ("ideas.bodycam", true),
+        ("ideas.interrogation", false),
+        ("channel.ted.label", false),
+        ("ideas.bodycam", true),
+    ] {
+        app.accounts
+            .signed_in_for_tests(&["use", permission], false);
+        assert_eq!(app.ideas.docs.get(id).await.unwrap().is_some(), visible);
+        assert_eq!(
+            app.thumbnails.docs.get(id).await.unwrap().is_some(),
+            visible
+        );
+        assert_eq!(
+            app.ideas.docs.list().await.unwrap().len(),
+            usize::from(visible)
+        );
+        assert_eq!(
+            app.thumbnails.docs.list().await.unwrap().len(),
+            usize::from(visible)
+        );
+        if !visible {
+            assert!(app
+                .ideas
+                .docs
+                .change(id, "Test Person", Arc::new(|_| Ok(true)), None)
+                .await
+                .is_err());
+            assert!(app
+                .thumbnails
+                .docs
+                .change(id, "Test Person", Arc::new(|_| Ok(true)), None)
+                .await
+                .is_err());
+            for kind in ["ideas", "thumbnails"] {
+                assert_eq!(edit.bytes(&format!("/api/{kind}/{id}"), true).await.0, 404);
+            }
+        }
+    }
+    let refused = app
+        .thumbnails
+        .docs
+        .change(
+            id,
+            "Test Person",
+            Arc::new(|doc| {
+                doc.workspace = Some("interrogation".into());
+                Ok(true)
+            }),
+            None,
+        )
+        .await;
+    assert!(refused.is_err());
+    assert_eq!(
+        app.thumbnails
+            .docs
+            .get(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .workspace
+            .as_deref(),
+        Some("bodycam")
+    );
+}
+
+#[tokio::test]
 async fn only_a_complete_list_can_forget_a_saved_document() {
     use edit_server::{team_docs::Timing, thumbnails::types as thumbs};
     let home = Home::new();

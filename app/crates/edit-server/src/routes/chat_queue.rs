@@ -159,7 +159,7 @@ impl Chat {
     async fn check(&self, app: &Arc<App>) -> ApiResult<()> {
         match self.lane {
             Lane::Idea => super::ideas::guard_id(app, &self.id).await?,
-            Lane::Thumbnail => super::thumbnails::guard(app)?,
+            Lane::Thumbnail => super::thumbnails::guard_id(app, &self.id).await?,
             Lane::Script => app.script.check_for(app, &script::data_of(app), &self.id)?,
         }
         if !self.here(app) {
@@ -345,6 +345,7 @@ mod tests {
         let app = App::open(&crate::Config::new(home.path())).unwrap();
         app.accounts
             .configure(|s| s.relay_token = Some("trial".into()));
+        crate::thumbnails::start(&app);
         let held = app.thumbnails.runs.reserve("doc", 1).unwrap();
         let key = || (Lane::Thumbnail, "doc".to_owned());
         let add = serde_json::from_value(json!({"action":"add","message":{

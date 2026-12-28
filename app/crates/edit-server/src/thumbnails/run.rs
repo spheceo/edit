@@ -2226,13 +2226,6 @@ impl crate::team_chat::Conversation for Thumbnail {
             .find(|one| one.id == source || (source.starts_with('/') && one.id == named))
             .map(|one| one.id.as_str())
     }
-    fn permitted(&self, grants: Option<&HashSet<String>>) -> bool {
-        crate::ideas::may_idea(
-            self.workspace.as_deref().unwrap_or("interrogation"),
-            self.channel.as_deref(),
-            grants,
-        )
-    }
     fn run(&mut self) -> &mut Option<ThumbRun> {
         &mut self.run
     }

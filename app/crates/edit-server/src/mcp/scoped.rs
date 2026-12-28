@@ -7,7 +7,7 @@
 //! Every session also has the web's tools (web_tools.rs) and Kanban's (kanban.rs), added here so no chat can be without
 //! them.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, ObjectField as _};
 use crate::http::Target;
 use std::collections::HashMap;
 use std::future::Future;
@@ -26,6 +26,22 @@ use crate::{kanban, web_tools, App};
 
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 pub const PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", DEFAULT_PROTOCOL_VERSION];
+
+/// Ideas and Thumbnails accept only declared fields. With no required
+/// arguments the schema omits that key, as in their published tool lists.
+pub(crate) fn tool(
+    name: &str,
+    description: impl AsRef<str>,
+    properties: Value,
+    required: &[&str],
+) -> Value {
+    let mut input =
+        json!({ "type": "object", "additionalProperties": false, "properties": properties });
+    if !required.is_empty() {
+        input.put_if_object("required", json!(required));
+    }
+    json!({ "name": name, "description": description.as_ref(), "inputSchema": input })
+}
 
 /// The workspaces with scoped servers, as their routes name them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -299,6 +315,47 @@ pub fn routes() -> Router<Arc<App>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_tools_declare_every_required_input_and_share_frame_limits() {
+        let ideas = crate::ideas::run::tools();
+        let mut thumbnails = crate::thumbnails::run::tools();
+        let graphics = crate::thumbnails::graphics::tools();
+        let names: Vec<_> = graphics.iter().map(|tool| tool.text("name")).collect();
+        assert_eq!(names, crate::thumbnails::graphics::NAMES);
+        thumbnails.extend(graphics);
+        for list in [&ideas, &thumbnails] {
+            let mut names = std::collections::HashSet::new();
+            for item in list {
+                let name = item.text("name");
+                assert!(!name.is_empty() && names.insert(name), "{name}");
+                assert!(!item.text("description").is_empty(), "{name}");
+                let input = &item["inputSchema"];
+                assert_eq!(input["type"], "object", "{name}");
+                assert_eq!(input["additionalProperties"], false, "{name}");
+                let properties = input["properties"].as_object().unwrap();
+                if let Some(required) = input.get("required") {
+                    let keys = required.as_array().unwrap();
+                    assert!(!keys.is_empty());
+                    for key in keys {
+                        assert!(
+                            properties.contains_key(key.as_str().unwrap()),
+                            "{name}: {key}"
+                        );
+                    }
+                }
+            }
+            let grab = list
+                .iter()
+                .find(|t| t.text("name") == "grab_frames")
+                .unwrap();
+            assert_eq!(
+                grab["inputSchema"]["properties"]["times"]["maxItems"],
+                crate::ideas::frames::MAX_FRAMES
+            );
+        }
+    }
+
     struct Tools;
     impl Session for Tools {
         fn tools(&self) -> Vec<Value> {

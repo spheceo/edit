@@ -325,6 +325,11 @@ async fn fetch(
 
 /// Frames at most in one grab.
 pub const MAX_FRAMES: usize = 6;
+
+pub(crate) fn times_schema() -> Value {
+    serde_json::json!({ "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": MAX_FRAMES })
+}
+
 /// The stretch around each time looked through for its sharpest frame, and how many frames a second.
 const WINDOW: f64 = 1.5;
 const RATE: f64 = 6.0;

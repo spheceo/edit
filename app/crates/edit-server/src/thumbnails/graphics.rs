@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::mcp::scoped::tool;
 use serde_json::{json, Value};
 
 use super::types::{ThumbImage, Thumbnail};
@@ -74,53 +75,51 @@ fn valid_name(name: &str) -> bool {
 /// The graphics tools, as Claude's list says them.
 pub fn tools() -> Vec<Value> {
     let (most_w, most_h) = render::GRAPHIC_MOST;
+    let string = json!({ "type": "string" });
     vec![
-        json!({
-            "name": "make_graphic",
-            "description": "Draw a graphic from code: HTML and CSS (script too) at its own size in px, on nothing (what you leave empty stays see-through), added to the thumbnail's images. Place it with an image layer (its id as source, fit \"stretch\" or \"contain\") like any picture: a stamp, an arrow or a circle on the evidence, a frame, a REC overlay, a split, a badge. The house's fonts are there by name (\"Montserrat\", \"Arabic-font-2013\", \"ITC Avant Garde Gothic\"). It's drawn once it has loaded and its fonts are in; code that draws later says when with parent.postMessage(\"ready\", \"*\"). It can't reach the network's pages or Edit. replaces: a graphic's image id, changed: every layer on it takes the new one. Read the file it names.",
-            "inputSchema": {
-                "type": "object", "additionalProperties": false,
-                "properties": {
-                    "name": { "type": "string", "description": "What it is, in a few words." },
-                    "code": { "type": "string", "description": "The graphic: an HTML fragment or page." },
-                    "width": { "type": "number", "description": format!("px, up to {most_w}") },
-                    "height": { "type": "number", "description": format!("px, up to {most_h}") },
-                    "replaces": { "type": "string", "description": "A graphic's image id: this is its new version." },
-                },
-                "required": ["name", "code", "width", "height"],
-            },
-        }),
-        json!({
-            "name": "graphic_code",
-            "description": "A graphic's code, to change it (make_graphic with replaces).",
-            "inputSchema": { "type": "object", "additionalProperties": false, "properties": { "image": { "type": "string" } }, "required": ["image"] },
-        }),
-        json!({
-            "name": "graphics",
-            "description": "The graphics this channel's thumbnails have been taught (the house's, for a thumbnail of no channel): each with its note on what it is and where it goes. query narrows them.",
-            "inputSchema": { "type": "object", "additionalProperties": false, "properties": { "query": { "type": "string" } } },
-        }),
-        json!({
-            "name": "use_graphic",
-            "description": "One of the taught graphics (graphics lists them) drawn into this thumbnail's images, to place with an image layer. Its code comes with it to change here (graphic_code, make_graphic with replaces); changing it here doesn't change what's taught.",
-            "inputSchema": { "type": "object", "additionalProperties": false, "properties": { "name": { "type": "string" } }, "required": ["name"] },
-        }),
-        json!({
-            "name": "save_graphic",
-            "description": "Teach a graphic, when the person asks to keep it (\"keep this\", \"save it as an overlay\", \"use this from now on\"): kept for this channel's thumbnails (the house's, for a thumbnail of no channel), with a note you will read later on what it is and where it goes (\"a red stamp: across the suspect's chest, tilted\"). The same name is its next version. A teacher's to do. When the person sends a picture to keep as an overlay, recreate it in code with make_graphic first (compare them close until they match), then teach that.",
-            "inputSchema": {
-                "type": "object", "additionalProperties": false,
-                "properties": {
-                    "image": { "type": "string", "description": "The graphic's image id." },
-                    "name": { "type": "string", "description": "Lower-case words joined by hyphens (red-stamp, rec-overlay)." },
-                    "note": { "type": "string", "description": "What it is and where it goes, a line." },
-                    "category": { "type": "string" },
-                    "reason": { "type": "string", "description": "What the person said, quoted." },
-                    "for": { "type": "string", "enum": ["group", "channel"], "description": "A grouped channel's: \"group\" (the default) keeps it for every channel in the group, \"channel\" for this one alone." },
-                },
-                "required": ["image", "name", "note"],
-            },
-        }),
+        tool(
+            "make_graphic",
+            "Draw a graphic from code: HTML and CSS (script too) at its own size in px, on nothing (what you leave empty stays see-through), added to the thumbnail's images. Place it with an image layer (its id as source, fit \"stretch\" or \"contain\") like any picture: a stamp, an arrow or a circle on the evidence, a frame, a REC overlay, a split, a badge. The house's fonts are there by name (\"Montserrat\", \"Arabic-font-2013\", \"ITC Avant Garde Gothic\"). It's drawn once it has loaded and its fonts are in; code that draws later says when with parent.postMessage(\"ready\", \"*\"). It can't reach the network's pages or Edit. replaces: a graphic's image id, changed: every layer on it takes the new one. Read the file it names.",
+            json!({
+                "name": { "type": "string", "description": "What it is, in a few words." },
+                "code": { "type": "string", "description": "The graphic: an HTML fragment or page." },
+                "width": { "type": "number", "description": format!("px, up to {most_w}") },
+                "height": { "type": "number", "description": format!("px, up to {most_h}") },
+                "replaces": { "type": "string", "description": "A graphic's image id: this is its new version." },
+            }),
+            &["name", "code", "width", "height"],
+        ),
+        tool(
+            "graphic_code",
+            "A graphic's code, to change it (make_graphic with replaces).",
+            json!({ "image": string }),
+            &["image"],
+        ),
+        tool(
+            "graphics",
+            "The graphics this channel's thumbnails have been taught (the house's, for a thumbnail of no channel): each with its note on what it is and where it goes. query narrows them.",
+            json!({ "query": string }),
+            &[],
+        ),
+        tool(
+            "use_graphic",
+            "One of the taught graphics (graphics lists them) drawn into this thumbnail's images, to place with an image layer. Its code comes with it to change here (graphic_code, make_graphic with replaces); changing it here doesn't change what's taught.",
+            json!({ "name": string }),
+            &["name"],
+        ),
+        tool(
+            "save_graphic",
+            "Teach a graphic, when the person asks to keep it (\"keep this\", \"save it as an overlay\", \"use this from now on\"): kept for this channel's thumbnails (the house's, for a thumbnail of no channel), with a note you will read later on what it is and where it goes (\"a red stamp: across the suspect's chest, tilted\"). The same name is its next version. A teacher's to do. When the person sends a picture to keep as an overlay, recreate it in code with make_graphic first (compare them close until they match), then teach that.",
+            json!({
+                "image": { "type": "string", "description": "The graphic's image id." },
+                "name": { "type": "string", "description": "Lower-case words joined by hyphens (red-stamp, rec-overlay)." },
+                "note": { "type": "string", "description": "What it is and where it goes, a line." },
+                "category": string,
+                "reason": { "type": "string", "description": "What the person said, quoted." },
+                "for": { "type": "string", "enum": ["group", "channel"], "description": "A grouped channel's: \"group\" (the default) keeps it for every channel in the group, \"channel\" for this one alone." },
+            }),
+            &["image", "name", "note"],
+        ),
     ]
 }
 

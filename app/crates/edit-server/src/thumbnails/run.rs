@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 use super::design::{
     changed, comment_mut, comment_of, describe, describe_comments, design_of, make_version,
     open_comments, record, remove_version, reply, same_design, step, switch_version, take_final,
+    MAX_LAYERS,
 };
 use super::render::{self, Area, Options as DrawOptions};
 use super::types::{
@@ -33,7 +34,7 @@ use crate::ideas::frames;
 use crate::ideas::sources::clock;
 use crate::ideas::types::{hex_token, short_id};
 use crate::lanes;
-use crate::mcp::scoped::{self, Server, ToolFuture, ToolResult};
+use crate::mcp::scoped::{self, tool, Server, ToolFuture, ToolResult};
 use crate::run_lease::Ending;
 pub use crate::team_chat::stale;
 use crate::team_docs::{now, Failure};
@@ -178,508 +179,201 @@ pub fn pick_model(list: &[openart::Model], edits: bool) -> Result<Option<String>
     Ok(usable.first().map(|one| one.id.clone()))
 }
 
-/// The tools of a thumbnail's turn, as Claude's list says them (graphics.rs adds its own): run.ts's list as it is,
-/// `@@MACHINE@@` the machine it runs on.
+/// Graphics tools join this list when the turn starts.
 pub fn tools() -> Vec<Value> {
     static TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
-    TOOLS
-        .get_or_init(|| {
-            serde_json::from_str(&TOOLS_JSON.replace("@@MACHINE@@", THIS_MACHINE))
-                .unwrap_or_default()
-        })
-        .clone()
+    TOOLS.get_or_init(thumbnail_tools).clone()
 }
 
-const TOOLS_JSON: &str = r##"[
-  {
-    "name": "make_picture",
-    "description": "Make a picture on OpenArt (the team's account in use; it costs credits, so make what you mean to use). From the prompt alone, or from pictures you give (references: the thumbnail's image ids or asset:<id>): an edit of one (\"remove every overlay, caption, logo and bodycam text; keep everything else exactly as it is\"), or a new picture using them. A small detail added to the scene already on the canvas (\"add children in the background\") takes that base image's id as the only reference and a prompt that adds the detail and keeps everything else exactly as it is. Left unnamed, the model is the house's: Nano Banana Pro for a new or complex picture, Nano Banana 2 for a touch-up of a picture given; name Seedream Pro (from openart_models) when Pro's look isn't wanted. It's added to the thumbnail's images; Read the file it names before you use it. A main subject in it looks at us (into the eyes of the POV, about 15 cm above the lens) unless the person asked otherwise: say so in the prompt.",
-    "inputSchema": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "prompt": {
-          "type": "string"
-        },
-        "references": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "maxItems": 6
-        },
-        "model": {
-          "type": "string",
-          "description": "An OpenArt model id from openart_models; left out, the house's default (Nano Banana Pro, or Nano Banana 2 for a touch-up of a picture given)."
-        },
-        "aspect_ratio": {
-          "type": "string",
-          "description": "Default \"16:9\"."
-        },
-        "name": {
-          "type": "string",
-          "description": "What it is, for the images list (\"base, overlays removed\")."
-        },
-        "options": {
-          "type": "object",
-          "description": "The model's own options (model_options names them)."
-        }
-      },
-      "required": [
-        "prompt"
-      ]
-    }
-  },
-  {
-    "name": "picture_prompt",
-    "description": "A made picture's stored prompts, pulled again at any time (long after the chat has moved on): the person's own request that turn, and the exact OpenArt prompt and model that made it. For a different moment, framing or scene, start from that exact prompt and change the one thing asked, not a new prompt from memory. A small detail added to the scene that's already there is not this: make_picture with that picture as the only reference.",
-    "inputSchema": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "image": {
-          "type": "string",
-          "description": "The picture's image id."
-        }
-      },
-      "required": [
-        "image"
-      ]
-    }
-  },
-  {
-    "name": "new_version",
-    "description": "Start another version of this thumbnail (V2, then V3…): the layout as it stands is kept as V1 if it isn't a version yet, and a copy of it becomes the new version, showing. Each version keeps its own layers from there. Only when the person asks for another version.",
-    "inputSchema": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {}
-    }
-  },
-  {
-    "name": "switch_version",
-    "description": "Work on another version of this thumbnail (its name, V1 / V2…): your tools change and draw that one from here. The person's own view doesn't move, so look at or compare other versions freely. The one left keeps its layers. Draws it: Read it.",
-    "inputSchema": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "version": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "version"
-      ]
-    }
-  },
-  {
-    "name": "remove_version",
-    "description": "Remove a version when the person asks (its name, V1 / V2…). The ones after it move down a number (remove V1 and V2 becomes V1), so use the new names from then on. If it was showing, the one beside it shows; if it was final, the one showing becomes final. Draws what's showing: Read it.",
-    "inputSchema": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "version": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "version"
-      ]
-    }
-  },
-  {
-    "name": "take_final",
-    "description": "Take a version as the final one (what the team ships), whichever is showing: its name, V1 / V2…. Only when the person picks it.",
-    "inputSchema": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "version": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "version"
-      ]
-    }
-  },
-  {
-    "name": "openart_models",
-    "description": "OpenArt's image models on the team's account: id, name, credits a picture, whether it edits pictures you give it. Only when the default won't do.",
-    "inputSchema": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {}
-    }
-  },
-  {
-    "name": "model_options",
-    "description": "One OpenArt model's options (its aspect ratios, quality, resolution…) for make_picture's options.",
-    "inputSchema": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "model": {
-          "type": "string"
-        },
-        "edits": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "model"
-      ]
-    }
-  },
-  {
-    "name": "set_layers",
-    "description": "Lay the thumbnail out: its whole list of layers, bottom first (the picture, then overlays, then text). One editable layer per thing: the picture's adjustments live on its layer, a caption is its own text layer. Layers you name by id keep what you leave out. Draws it and names the file: Read it.",
-    "inputSchema": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "layers": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "description": "A layer. Picture: {kind:\"image\", source (an image id, or asset:<id> for a library overlay), x, y, width, height (canvas px; the canvas is 1280×720), fit (\"cover\" | \"contain\" | \"stretch\"), zoom (cover: 1+), focusX/focusY (cover: 0…1, the point kept in the middle), flip, rotation, opacity (0…100), mask {x, y, width, height, feather} (only an oval of it shows, in canvas px, its edge fading over feather px; null takes it off), adjust {exposure in stops (-5…+5, as +0.60), contrast, saturation, vibrance, warmth, shadows, highlights: -100…100; vignette, sharpen: 0…100}, quality (0…10, as Photoshop's JPEG quality: 10 is the picture as it is, about 4 looks like real bodycam or CCTV footage, 0 is badly pixelated. Set it on the picture the person names; said of the footage as a whole, on it and on people cut out over it, together; never on an overlay or a graphic with words), shadow}. Text: {kind:\"text\", text (shown in lower case unless casing is \"keep\" or \"upper\"), x, y (its centre), width (wraps there), font, weight (100…900), size (px), color, align, lineHeight, casing (\"keep\" | \"upper\"; left out is lower case), italic, rotation, box {color, opacity, padX, padY, radius} (a solid box behind it), stroke {color, width}, shadow {color, opacity, angle, distance, spread (0…100), size}}. White and red (no box) is Arabic-font-2013 with no stroke and the house shadow (opacity 100, spread 36, size 32, angle 90): do not send stroke (one sent, or already on the layer, is dropped). Leave shadow out. A black box is ITC Avant Garde Gothic. Give id and name to keep track; anything left out keeps its value (a change) or the default.",
-            "additionalProperties": true
-          },
-          "maxItems": 40
-        }
-      },
-      "required": [
-        "layers"
-      ]
-    }
-  },
-  {
-    "name": "change_layers",
-    "description": "Change some layers in place (each by id, only what you give), add some on top (add), remove some (remove: ids), or reorder them all (order: every id, bottom first). To change a picture's grade or a caption's words or style, change its layer by id — never add a copy on top of it. Draws it and names the file: Read it.",
-    "inputSchema": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "changes": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "description": "A layer. Picture: {kind:\"image\", source (an image id, or asset:<id> for a library overlay), x, y, width, height (canvas px; the canvas is 1280×720), fit (\"cover\" | \"contain\" | \"stretch\"), zoom (cover: 1+), focusX/focusY (cover: 0…1, the point kept in the middle), flip, rotation, opacity (0…100), mask {x, y, width, height, feather} (only an oval of it shows, in canvas px, its edge fading over feather px; null takes it off), adjust {exposure in stops (-5…+5, as +0.60), contrast, saturation, vibrance, warmth, shadows, highlights: -100…100; vignette, sharpen: 0…100}, quality (0…10, as Photoshop's JPEG quality: 10 is the picture as it is, about 4 looks like real bodycam or CCTV footage, 0 is badly pixelated. Set it on the picture the person names; said of the footage as a whole, on it and on people cut out over it, together; never on an overlay or a graphic with words), shadow}. Text: {kind:\"text\", text (shown in lower case unless casing is \"keep\" or \"upper\"), x, y (its centre), width (wraps there), font, weight (100…900), size (px), color, align, lineHeight, casing (\"keep\" | \"upper\"; left out is lower case), italic, rotation, box {color, opacity, padX, padY, radius} (a solid box behind it), stroke {color, width}, shadow {color, opacity, angle, distance, spread (0…100), size}}. White and red (no box) is Arabic-font-2013 with no stroke and the house shadow (opacity 100, spread 36, size 32, angle 90): do not send stroke (one sent, or already on the layer, is dropped). Leave shadow out. A black box is ITC Avant Garde Gothic. Give id and name to keep track; anything left out keeps its value (a change) or the default.",
-            "additionalProperties": true
-          }
-        },
-        "add": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "description": "A layer. Picture: {kind:\"image\", source (an image id, or asset:<id> for a library overlay), x, y, width, height (canvas px; the canvas is 1280×720), fit (\"cover\" | \"contain\" | \"stretch\"), zoom (cover: 1+), focusX/focusY (cover: 0…1, the point kept in the middle), flip, rotation, opacity (0…100), mask {x, y, width, height, feather} (only an oval of it shows, in canvas px, its edge fading over feather px; null takes it off), adjust {exposure in stops (-5…+5, as +0.60), contrast, saturation, vibrance, warmth, shadows, highlights: -100…100; vignette, sharpen: 0…100}, quality (0…10, as Photoshop's JPEG quality: 10 is the picture as it is, about 4 looks like real bodycam or CCTV footage, 0 is badly pixelated. Set it on the picture the person names; said of the footage as a whole, on it and on people cut out over it, together; never on an overlay or a graphic with words), shadow}. Text: {kind:\"text\", text (shown in lower case unless casing is \"keep\" or \"upper\"), x, y (its centre), width (wraps there), font, weight (100…900), size (px), color, align, lineHeight, casing (\"keep\" | \"upper\"; left out is lower case), italic, rotation, box {color, opacity, padX, padY, radius} (a solid box behind it), stroke {color, width}, shadow {color, opacity, angle, distance, spread (0…100), size}}. White and red (no box) is Arabic-font-2013 with no stroke and the house shadow (opacity 100, spread 36, size 32, angle 90): do not send stroke (one sent, or already on the layer, is dropped). Leave shadow out. A black box is ITC Avant Garde Gothic. Give id and name to keep track; anything left out keeps its value (a change) or the default.",
-            "additionalProperties": true
-          }
-        },
-        "remove": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "order": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        }
-      }
-    }
-  },
-  {
-    "name": "undo",
-    "description": "Step the layout back (steps: how many, default 1): the person's changes and yours are one timeline, newest first, as “Recent changes” lists them. Draws it: Read it.",
-    "inputSchema": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "steps": {
-          "type": "number"
-        }
-      }
-    }
-  },
-  {
-    "name": "redo",
-    "description": "Take back an undo (steps: how many, default 1). Draws it: Read it.",
-    "inputSchema": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "steps": {
-          "type": "number"
-        }
-      }
-    }
-  },
-  {
-    "name": "look",
-    "description": "The thumbnail drawn as it is now: the version you're working on, or another (version: V1…) without switching to it. grid: true adds a grid every 160 px across and 120 down, labelled, for placing things exactly; comments: true marks the open comments' pins on it, numbered. Read the file it names.",
-    "inputSchema": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "version": {
-          "type": "string"
-        },
-        "grid": {
-          "type": "boolean"
-        },
-        "comments": {
-          "type": "boolean"
-        }
-      }
-    }
-  },
-  {
-    "name": "compare",
-    "description": "Two to four pictures side by side, the same area of each blown up and labelled: to check an edit against what it had to keep. Each is an image id, a version's name (V1…) as it's drawn, or \"showing\". area: {x, y, width, height} in canvas px (1280×720) — the part to judge (his eyes, a face, a caption) — or comment: \"#5\" for the area round its pin; left out, the whole frame. Read the file it names, and judge each point plainly (\"gaze: up-left in the first, straight ahead in the second\").",
-    "inputSchema": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "pictures": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "minItems": 2,
-          "maxItems": 4
-        },
-        "area": {
-          "type": "object",
-          "properties": {
-            "x": {
-              "type": "number"
-            },
-            "y": {
-              "type": "number"
-            },
-            "width": {
-              "type": "number"
-            },
-            "height": {
-              "type": "number"
-            }
-          },
-          "required": [
-            "x",
-            "y",
-            "width",
-            "height"
-          ]
-        },
-        "comment": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "pictures"
-      ]
-    }
-  },
-  {
-    "name": "comments",
-    "description": "The open comments on the thumbnail as they are now (the team may pin one while you work): each with its number, version, pin and replies, and the version showing drawn with its pins. Run it before you finish any turn that changed the thumbnail: do what's new on the version showing; ask about those on other versions.",
-    "inputSchema": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {}
-    }
-  },
-  {
-    "name": "remove_comment",
-    "description": "Take a comment off the thumbnail for good (#3), only when the person asks to remove or delete it. One that's done is settled, not removed.",
-    "inputSchema": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "comment": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "comment"
-      ]
-    }
-  },
-  {
-    "name": "look_at_comment",
-    "description": "A close look at the area a comment is pinned to (#3): that part of its version blown up to the whole size, the pin marked. Read the file it names.",
-    "inputSchema": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "comment": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "comment"
-      ]
-    }
-  },
-  {
-    "name": "reply_to_comment",
-    "description": "Answer a comment on the thumbnail (#3), shown under it for the person: when you can't quite do what it asks, or need to say what you did differently and why. The comment stays open. Say it in your message too.",
-    "inputSchema": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "comment": {
-          "type": "string"
-        },
-        "text": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "comment",
-        "text"
-      ]
-    }
-  },
-  {
-    "name": "settle_comment",
-    "description": "Settle a comment (#3) once what it asks is done and you've looked at it done: it's kept, and leaves the page. note: what you did, in a line.",
-    "inputSchema": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "comment": {
-          "type": "string"
-        },
-        "note": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "comment"
-      ]
-    }
-  },
-  {
-    "name": "cut_out",
-    "description": "Lift a picture's subject out exactly, its own pixels (Photos' \"Copy Subject\", on @@MACHINE@@, no credits): the rest of the picture transparent, at the picture's own size, added to the thumbnail's images. point: [x, y] from 0 to 1 across and down the picture, on the subject you want (his face), else every subject in it. For \"bring him over from V2\", \"he's perfect there\": never ask OpenArt to redraw a subject the person likes — cut him out and lay him over the other base as an image layer. The same box as the layer of the picture he came from puts him where he was; move or size him to sit right. Grade him to the scene's light on his own layer, then compare close: his edges, and none of the old subject showing behind (size him a touch bigger to cover, or make the base clean of the old subject first with make_picture). Read the file it names.",
-    "inputSchema": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "image": {
-          "type": "string",
-          "description": "The picture's image id (a version's base: its layers name it)."
-        },
-        "point": {
-          "type": "array",
-          "items": {
-            "type": "number"
-          },
-          "minItems": 2,
-          "maxItems": 2
-        },
-        "name": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "image"
-      ]
-    }
-  },
-  {
-    "name": "flatten",
-    "description": "The layout's pictures drawn into one picture (1280×720), added to the thumbnail's images: the composite to hand OpenArt for a pass over the whole (light that makes a pasted-in subject belong). Its overlays and captions are left out unless include_all; layers: the ids to draw (bottom first), else every picture layer. Read the file it names.",
-    "inputSchema": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "layers": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "include_all": {
-          "type": "boolean"
-        },
-        "name": {
-          "type": "string"
-        }
-      }
-    }
-  },
-  {
-    "name": "scan_video",
-    "description": "Look through a YouTube video as its storyboard: sheets of small pictures, one every few seconds, nine to a sheet, to find the moment a frame for the thumbnail should come from (the house, the subject's face). video: its link. Without from and to, the whole video (spread over 16 sheets when it's longer than about thirteen minutes); with them (\"m:ss\"), that stretch. Read the sheets it names, then grab_frames at the moments you want.",
-    "inputSchema": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "video": {
-          "type": "string"
-        },
-        "from": {
-          "type": "string"
-        },
-        "to": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "video"
-      ]
-    }
-  },
-  {
-    "name": "grab_frames",
-    "description": "Full-size frames of a YouTube video (up to 1080p) at these times (\"m:ss\", 1–6), each the sharpest within a second of the time asked, added to the thumbnail's images (a base, a subject to cut out, a reference for make_picture). thumbnail: true adds the video's own thumbnail, with or without times. video: its link. Read the files it names.",
-    "inputSchema": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "video": {
-          "type": "string"
-        },
-        "times": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "minItems": 1,
-          "maxItems": 6
-        },
-        "thumbnail": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "video"
-      ]
-    }
-  },
-  {
-    "name": "rename",
-    "description": "Name the thumbnail (the video or idea it's for), as the list shows it.",
-    "inputSchema": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "title": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "title"
-      ]
-    }
-  }
-]"##;
+fn thumbnail_tools() -> Vec<Value> {
+    let string = json!({ "type": "string" });
+    let strings = json!({ "type": "array", "items": string });
+    let number = json!({ "type": "number" });
+    let boolean = json!({ "type": "boolean" });
+    let layer = json!({
+        "type": "object",
+        "description": r#"A layer. Picture: {kind:"image", source (an image id, or asset:<id> for a library overlay), x, y, width, height (canvas px; the canvas is 1280×720), fit ("cover" | "contain" | "stretch"), zoom (cover: 1+), focusX/focusY (cover: 0…1, the point kept in the middle), flip, rotation, opacity (0…100), mask {x, y, width, height, feather} (only an oval of it shows, in canvas px, its edge fading over feather px; null takes it off), adjust {exposure in stops (-5…+5, as +0.60), contrast, saturation, vibrance, warmth, shadows, highlights: -100…100; vignette, sharpen: 0…100}, quality (0…10, as Photoshop's JPEG quality: 10 is the picture as it is, about 4 looks like real bodycam or CCTV footage, 0 is badly pixelated. Set it on the picture the person names; said of the footage as a whole, on it and on people cut out over it, together; never on an overlay or a graphic with words), shadow}. Text: {kind:"text", text (shown in lower case unless casing is "keep" or "upper"), x, y (its centre), width (wraps there), font, weight (100…900), size (px), color, align, lineHeight, casing ("keep" | "upper"; left out is lower case), italic, rotation, box {color, opacity, padX, padY, radius} (a solid box behind it), stroke {color, width}, shadow {color, opacity, angle, distance, spread (0…100), size}}. White and red (no box) is Arabic-font-2013 with no stroke and the house shadow (opacity 100, spread 36, size 32, angle 90): do not send stroke (one sent, or already on the layer, is dropped). Leave shadow out. A black box is ITC Avant Garde Gothic. Give id and name to keep track; anything left out keeps its value (a change) or the default."#,
+        "additionalProperties": true,
+    });
+    let layers = json!({ "type": "array", "items": layer });
+    vec![
+        tool(
+            "make_picture",
+            r#"Make a picture on OpenArt (the team's account in use; it costs credits, so make what you mean to use). From the prompt alone, or from pictures you give (references: the thumbnail's image ids or asset:<id>): an edit of one ("remove every overlay, caption, logo and bodycam text; keep everything else exactly as it is"), or a new picture using them. A small detail added to the scene already on the canvas ("add children in the background") takes that base image's id as the only reference and a prompt that adds the detail and keeps everything else exactly as it is. Left unnamed, the model is the house's: Nano Banana Pro for a new or complex picture, Nano Banana 2 for a touch-up of a picture given; name Seedream Pro (from openart_models) when Pro's look isn't wanted. It's added to the thumbnail's images; Read the file it names before you use it. A main subject in it looks at us (into the eyes of the POV, about 15 cm above the lens) unless the person asked otherwise: say so in the prompt."#,
+            json!({
+                "prompt": string,
+                "references": { "type": "array", "items": string, "maxItems": 6 },
+                "model": {
+                    "type": "string",
+                    "description": "An OpenArt model id from openart_models; left out, the house's default (Nano Banana Pro, or Nano Banana 2 for a touch-up of a picture given).",
+                },
+                "aspect_ratio": { "type": "string", "description": r#"Default "16:9"."# },
+                "name": {
+                    "type": "string",
+                    "description": r#"What it is, for the images list ("base, overlays removed")."#,
+                },
+                "options": {
+                    "type": "object",
+                    "description": "The model's own options (model_options names them).",
+                },
+            }),
+            &["prompt"],
+        ),
+        tool(
+            "picture_prompt",
+            "A made picture's stored prompts, pulled again at any time (long after the chat has moved on): the person's own request that turn, and the exact OpenArt prompt and model that made it. For a different moment, framing or scene, start from that exact prompt and change the one thing asked, not a new prompt from memory. A small detail added to the scene that's already there is not this: make_picture with that picture as the only reference.",
+            json!({ "image": { "type": "string", "description": "The picture's image id." } }),
+            &["image"],
+        ),
+        tool(
+            "new_version",
+            "Start another version of this thumbnail (V2, then V3…): the layout as it stands is kept as V1 if it isn't a version yet, and a copy of it becomes the new version, showing. Each version keeps its own layers from there. Only when the person asks for another version.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "switch_version",
+            "Work on another version of this thumbnail (its name, V1 / V2…): your tools change and draw that one from here. The person's own view doesn't move, so look at or compare other versions freely. The one left keeps its layers. Draws it: Read it.",
+            json!({ "version": string }),
+            &["version"],
+        ),
+        tool(
+            "remove_version",
+            "Remove a version when the person asks (its name, V1 / V2…). The ones after it move down a number (remove V1 and V2 becomes V1), so use the new names from then on. If it was showing, the one beside it shows; if it was final, the one showing becomes final. Draws what's showing: Read it.",
+            json!({ "version": string }),
+            &["version"],
+        ),
+        tool(
+            "take_final",
+            "Take a version as the final one (what the team ships), whichever is showing: its name, V1 / V2…. Only when the person picks it.",
+            json!({ "version": string }),
+            &["version"],
+        ),
+        tool(
+            "openart_models",
+            "OpenArt's image models on the team's account: id, name, credits a picture, whether it edits pictures you give it. Only when the default won't do.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "model_options",
+            "One OpenArt model's options (its aspect ratios, quality, resolution…) for make_picture's options.",
+            json!({ "model": string, "edits": boolean }),
+            &["model"],
+        ),
+        tool(
+            "set_layers",
+            "Lay the thumbnail out: its whole list of layers, bottom first (the picture, then overlays, then text). One editable layer per thing: the picture's adjustments live on its layer, a caption is its own text layer. Layers you name by id keep what you leave out. Draws it and names the file: Read it.",
+            json!({ "layers": { "type": "array", "items": layer, "maxItems": MAX_LAYERS } }),
+            &["layers"],
+        ),
+        tool(
+            "change_layers",
+            "Change some layers in place (each by id, only what you give), add some on top (add), remove some (remove: ids), or reorder them all (order: every id, bottom first). To change a picture's grade or a caption's words or style, change its layer by id — never add a copy on top of it. Draws it and names the file: Read it.",
+            json!({ "changes": layers, "add": layers, "remove": strings, "order": strings }),
+            &[],
+        ),
+        tool(
+            "undo",
+            "Step the layout back (steps: how many, default 1): the person's changes and yours are one timeline, newest first, as “Recent changes” lists them. Draws it: Read it.",
+            json!({ "steps": number }),
+            &[],
+        ),
+        tool(
+            "redo",
+            "Take back an undo (steps: how many, default 1). Draws it: Read it.",
+            json!({ "steps": number }),
+            &[],
+        ),
+        tool(
+            "look",
+            "The thumbnail drawn as it is now: the version you're working on, or another (version: V1…) without switching to it. grid: true adds a grid every 160 px across and 120 down, labelled, for placing things exactly; comments: true marks the open comments' pins on it, numbered. Read the file it names.",
+            json!({ "version": string, "grid": boolean, "comments": boolean }),
+            &[],
+        ),
+        tool(
+            "compare",
+            r##"Two to four pictures side by side, the same area of each blown up and labelled: to check an edit against what it had to keep. Each is an image id, a version's name (V1…) as it's drawn, or "showing". area: {x, y, width, height} in canvas px (1280×720) — the part to judge (his eyes, a face, a caption) — or comment: "#5" for the area round its pin; left out, the whole frame. Read the file it names, and judge each point plainly ("gaze: up-left in the first, straight ahead in the second")."##,
+            json!({
+                "pictures": { "type": "array", "items": string, "minItems": 2, "maxItems": 4 },
+                "area": {
+                    "type": "object",
+                    "properties": { "x": number, "y": number, "width": number, "height": number },
+                    "required": ["x", "y", "width", "height"],
+                },
+                "comment": string,
+            }),
+            &["pictures"],
+        ),
+        tool(
+            "comments",
+            "The open comments on the thumbnail as they are now (the team may pin one while you work): each with its number, version, pin and replies, and the version showing drawn with its pins. Run it before you finish any turn that changed the thumbnail: do what's new on the version showing; ask about those on other versions.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "remove_comment",
+            "Take a comment off the thumbnail for good (#3), only when the person asks to remove or delete it. One that's done is settled, not removed.",
+            json!({ "comment": string }),
+            &["comment"],
+        ),
+        tool(
+            "look_at_comment",
+            "A close look at the area a comment is pinned to (#3): that part of its version blown up to the whole size, the pin marked. Read the file it names.",
+            json!({ "comment": string }),
+            &["comment"],
+        ),
+        tool(
+            "reply_to_comment",
+            "Answer a comment on the thumbnail (#3), shown under it for the person: when you can't quite do what it asks, or need to say what you did differently and why. The comment stays open. Say it in your message too.",
+            json!({ "comment": string, "text": string }),
+            &["comment", "text"],
+        ),
+        tool(
+            "settle_comment",
+            "Settle a comment (#3) once what it asks is done and you've looked at it done: it's kept, and leaves the page. note: what you did, in a line.",
+            json!({ "comment": string, "note": string }),
+            &["comment"],
+        ),
+        tool(
+            "cut_out",
+            format!(r#"Lift a picture's subject out exactly, its own pixels (Photos' "Copy Subject", on {THIS_MACHINE}, no credits): the rest of the picture transparent, at the picture's own size, added to the thumbnail's images. point: [x, y] from 0 to 1 across and down the picture, on the subject you want (his face), else every subject in it. For "bring him over from V2", "he's perfect there": never ask OpenArt to redraw a subject the person likes — cut him out and lay him over the other base as an image layer. The same box as the layer of the picture he came from puts him where he was; move or size him to sit right. Grade him to the scene's light on his own layer, then compare close: his edges, and none of the old subject showing behind (size him a touch bigger to cover, or make the base clean of the old subject first with make_picture). Read the file it names."#),
+            json!({
+                "image": {
+                    "type": "string",
+                    "description": "The picture's image id (a version's base: its layers name it).",
+                },
+                "point": { "type": "array", "items": number, "minItems": 2, "maxItems": 2 },
+                "name": string,
+            }),
+            &["image"],
+        ),
+        tool(
+            "flatten",
+            "The layout's pictures drawn into one picture (1280×720), added to the thumbnail's images: the composite to hand OpenArt for a pass over the whole (light that makes a pasted-in subject belong). Its overlays and captions are left out unless include_all; layers: the ids to draw (bottom first), else every picture layer. Read the file it names.",
+            json!({ "layers": strings, "include_all": boolean, "name": string }),
+            &[],
+        ),
+        tool(
+            "scan_video",
+            r#"Look through a YouTube video as its storyboard: sheets of small pictures, one every few seconds, nine to a sheet, to find the moment a frame for the thumbnail should come from (the house, the subject's face). video: its link. Without from and to, the whole video (spread over 16 sheets when it's longer than about thirteen minutes); with them ("m:ss"), that stretch. Read the sheets it names, then grab_frames at the moments you want."#,
+            json!({ "video": string, "from": string, "to": string }),
+            &["video"],
+        ),
+        tool(
+            "grab_frames",
+            r#"Full-size frames of a YouTube video (up to 1080p) at these times ("m:ss", 1–6), each the sharpest within a second of the time asked, added to the thumbnail's images (a base, a subject to cut out, a reference for make_picture). thumbnail: true adds the video's own thumbnail, with or without times. video: its link. Read the files it names."#,
+            json!({ "video": string, "times": frames::times_schema(), "thumbnail": boolean }),
+            &["video"],
+        ),
+        tool(
+            "rename",
+            "Name the thumbnail (the video or idea it's for), as the list shows it.",
+            json!({ "title": string }),
+            &["title"],
+        ),
+    ]
+}
 
 /// A thumbnail as it is now (refused when it was deleted).
 async fn get(app: &Arc<App>, id: &str) -> Result<Thumbnail, String> {
@@ -2398,6 +2092,21 @@ mod tests {
             .collect();
         assert_eq!(names.len(), 24);
         assert!(names.contains(&"set_layers".to_owned()));
+        let list = tools();
+        let props = |name: &str| {
+            &list.iter().find(|t| t["name"] == name).unwrap()["inputSchema"]["properties"]
+        };
+        let full = &props("set_layers")["layers"];
+        assert_eq!(full["maxItems"], MAX_LAYERS);
+        for key in ["changes", "add"] {
+            let patch = &props("change_layers")[key];
+            assert_eq!(patch["items"], full["items"]);
+            assert_eq!(patch["items"]["additionalProperties"], true);
+            assert!(patch.get("maxItems").is_none());
+        }
+        let cut_out = list.iter().find(|t| t["name"] == "cut_out").unwrap();
+        assert!(cut_out.text("description").contains(THIS_MACHINE));
+
         assert!(SYSTEM.starts_with("You make YouTube thumbnails"));
         let mut thumb = super::super::types::fresh("t", "me", "x", "");
         assert_eq!(base_brief(&thumb), "");

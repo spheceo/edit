@@ -29,7 +29,7 @@ use super::types::{
 };
 use super::{board, cloud, frames, sources};
 use crate::lanes::{self, Teaching};
-use crate::mcp::scoped::{self, Server, ToolFuture, ToolResult};
+use crate::mcp::scoped::{self, tool, Server, ToolFuture, ToolResult};
 use crate::run_lease::Ending;
 pub use crate::team_chat::stale;
 use crate::team_docs::{now, Failure};
@@ -158,76 +158,81 @@ fn titles_schema() -> Value {
 pub fn tools() -> Vec<Value> {
     let max_sheets = frames::MAX_SHEETS;
     let max_frames = frames::MAX_FRAMES;
+    let string = json!({ "type": "string" });
     vec![
-        json!({
-            "name": "save_titles",
-            "description": r#"Save titles, strongest first (the first names the card). mode "replace" (a repackaging's default) replaces the titles you wrote before; titles the person wrote stay. mode "add" adds to them. Each title is checked: the banned word, a dash, a quoted line, the team's length; refused ones are named with why."#,
-            "inputSchema": { "type": "object", "additionalProperties": false, "properties": {
+        tool(
+            "save_titles",
+            r#"Save titles, strongest first (the first names the card). mode "replace" (a repackaging's default) replaces the titles you wrote before; titles the person wrote stay. mode "add" adds to them. Each title is checked: the banned word, a dash, a quoted line, the team's length; refused ones are named with why."#,
+            json!({
                 "titles": titles_schema(),
                 "niche": { "type": "string", "enum": NICHES },
                 "mode": { "type": "string", "enum": ["replace", "add"] },
-            }, "required": ["titles"] },
-        }),
-        json!({
-            "name": "remove_titles",
-            "description": "Remove titles, by their words.",
-            "inputSchema": { "type": "object", "additionalProperties": false, "properties": { "titles": titles_schema() }, "required": ["titles"] },
-        }),
-        json!({
-            "name": "rename_title",
-            "description": "Reword one saved title in place, by its words: it keeps its place, and stays the main title if it was. The new words are checked as save_titles checks them.",
-            "inputSchema": { "type": "object", "additionalProperties": false, "properties": { "title": { "type": "string" }, "to": { "type": "string" } }, "required": ["title", "to"] },
-        }),
-        json!({
-            "name": "set_main_title",
-            "description": "Make one of the saved titles the main one: it names the card.",
-            "inputSchema": { "type": "object", "additionalProperties": false, "properties": { "title": { "type": "string" } }, "required": ["title"] },
-        }),
-        json!({
-            "name": "scan_video",
-            "description": format!("Look through the case's YouTube video as its storyboard: sheets of small pictures, one every few seconds, nine to a sheet. Without from and to, the whole video (spread over {max_sheets} sheets when it's longer than about thirteen minutes); with them (\"m:ss\"), that stretch. Read the sheets it names, then grab_frames at the moments you want."),
-            "inputSchema": { "type": "object", "additionalProperties": false, "properties": { "from": { "type": "string" }, "to": { "type": "string" } } },
-        }),
-        json!({
-            "name": "grab_frames",
-            "description": format!("Full-size frames of the case's YouTube video (up to 1080p) at these times (\"m:ss\", 1–{max_frames}): each the sharpest within a second of the time asked. Read the files it names. save_thumbnail_guide's frames name them by the time it gives back."),
-            "inputSchema": { "type": "object", "additionalProperties": false, "properties": { "times": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": max_frames } }, "required": ["times"] },
-        }),
-        json!({
-            "name": "save_thumbnail_guide",
-            "description": GUIDE_TOOL,
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "guide": { "type": "string" },
-                    "subject_from": { "type": "string", "enum": ["case_thumbnail", "video", "picture", "find"] },
-                    "frames": {
-                        "type": "array",
-                        "maxItems": 4,
-                        "items": { "type": "object", "additionalProperties": false, "properties": {
-                            "at": { "type": "string" },
-                            "picture": { "type": "integer", "minimum": 1 },
-                            "use": { "type": "string", "enum": ["base", "subject", "base_and_subject"] },
-                            "who": { "type": "string" },
-                        }, "required": ["use"] },
-                    },
-                    "base_card": { "type": "string" },
-                    "new_from_original": { "type": "string" },
+            }),
+            &["titles"],
+        ),
+        tool(
+            "remove_titles",
+            "Remove titles, by their words.",
+            json!({ "titles": titles_schema() }),
+            &["titles"],
+        ),
+        tool(
+            "rename_title",
+            "Reword one saved title in place, by its words: it keeps its place, and stays the main title if it was. The new words are checked as save_titles checks them.",
+            json!({ "title": string, "to": string }),
+            &["title", "to"],
+        ),
+        tool(
+            "set_main_title",
+            "Make one of the saved titles the main one: it names the card.",
+            json!({ "title": string }),
+            &["title"],
+        ),
+        tool(
+            "scan_video",
+            format!("Look through the case's YouTube video as its storyboard: sheets of small pictures, one every few seconds, nine to a sheet. Without from and to, the whole video (spread over {max_sheets} sheets when it's longer than about thirteen minutes); with them (\"m:ss\"), that stretch. Read the sheets it names, then grab_frames at the moments you want."),
+            json!({ "from": string, "to": string }),
+            &[],
+        ),
+        tool(
+            "grab_frames",
+            format!("Full-size frames of the case's YouTube video (up to 1080p) at these times (\"m:ss\", 1–{max_frames}): each the sharpest within a second of the time asked. Read the files it names. save_thumbnail_guide's frames name them by the time it gives back."),
+            json!({ "times": frames::times_schema() }),
+            &["times"],
+        ),
+        tool(
+            "save_thumbnail_guide",
+            GUIDE_TOOL,
+            json!({
+                "guide": string,
+                "subject_from": { "type": "string", "enum": ["case_thumbnail", "video", "picture", "find"] },
+                "frames": {
+                    "type": "array",
+                    "maxItems": 4,
+                    "items": { "type": "object", "additionalProperties": false, "properties": {
+                        "at": string,
+                        "picture": { "type": "integer", "minimum": 1 },
+                        "use": { "type": "string", "enum": ["base", "subject", "base_and_subject"] },
+                        "who": string,
+                    }, "required": ["use"] },
                 },
-                "required": ["guide", "subject_from"],
-            },
-        }),
-        json!({
-            "name": "save_summary",
-            "description": "Save the summary: one compact paragraph of 35–55 words, at most three sentences. Only when the message asks for one.",
-            "inputSchema": { "type": "object", "additionalProperties": false, "properties": { "summary": { "type": "string" } }, "required": ["summary"] },
-        }),
-        json!({
-            "name": "skip_case",
-            "description": "Skip the case when there is no usable transcript or article to write from: say why. Nothing else is saved.",
-            "inputSchema": { "type": "object", "additionalProperties": false, "properties": { "reason": { "type": "string" } }, "required": ["reason"] },
-        }),
+                "base_card": string,
+                "new_from_original": string,
+            }),
+            &["guide", "subject_from"],
+        ),
+        tool(
+            "save_summary",
+            "Save the summary: one compact paragraph of 35–55 words, at most three sentences. Only when the message asks for one.",
+            json!({ "summary": string }),
+            &["summary"],
+        ),
+        tool(
+            "skip_case",
+            "Skip the case when there is no usable transcript or article to write from: say why. Nothing else is saved.",
+            json!({ "reason": string }),
+            &["reason"],
+        ),
     ]
 }
 

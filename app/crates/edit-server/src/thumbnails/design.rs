@@ -490,6 +490,15 @@ pub fn check_stacked(layers: &[Value]) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) const MAX_LAYERS: usize = 40;
+
+fn check_count(layers: &[Value]) -> Result<(), String> {
+    if layers.len() > MAX_LAYERS {
+        return Err(format!("At most {MAX_LAYERS} layers."));
+    }
+    Ok(())
+}
+
 /// A whole design as given: its layers, bottom first, each checked; ids kept apart.
 pub fn design_of(
     given: &Value,
@@ -501,7 +510,7 @@ pub fn design_of(
         other => other,
     };
     let layers = layers.as_array().ok_or("layers is a list, bottom first.")?;
-    crate::reject_if(layers.len() > 40, "At most 40 layers.")?;
+    check_count(layers)?;
     let by_id: HashMap<&str, &Value> = before
         .layers
         .iter()
@@ -605,7 +614,7 @@ pub fn changed(design: &Design, args: &Value, sources: &HashSet<String>) -> Resu
         }
         layers = sorted;
     }
-    crate::reject_if(layers.len() > 40, "At most 40 layers.")?;
+    check_count(&layers)?;
     check_stacked(&layers)?;
     Ok(Design { layers })
 }

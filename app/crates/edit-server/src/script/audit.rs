@@ -11,7 +11,7 @@
 //! line each, said as the team's notes say it.
 
 use crate::fields::Fields as _;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use serde_json::{json, Value};
@@ -91,7 +91,7 @@ const TELLING: [&str; 7] = [
     "let's rewind",
     "rewind to",
 ];
-const NOT_PEOPLE: [&str; 21] = [
+const NOT_PEOPLE: [&str; 22] = [
     "county",
     "city",
     "jail",
@@ -113,8 +113,8 @@ const NOT_PEOPLE: [&str; 21] = [
     "centre",
     "unit",
     "division",
+    "attorney",
 ];
-const NOT_PEOPLE_MORE: [&str; 1] = ["attorney"];
 const ROLES: [&str; 11] = [
     "deputy",
     "officer",
@@ -151,22 +151,15 @@ const BLOCK_MOST_MS: f64 = 200_000.0;
 const BLOCK_LEAST_MS: f64 = 45_000.0;
 
 fn not_people(word: &str) -> bool {
-    NOT_PEOPLE.contains(&word) || NOT_PEOPLE_MORE.contains(&word)
+    NOT_PEOPLE.contains(&word)
 }
 
 /// The words of a text, bare of punctuation at their ends (apostrophes kept).
-fn words_of(text: &str) -> Vec<String> {
+fn words_of(text: &str) -> Vec<&str> {
     text.split_whitespace()
-        .map(|word| {
-            word.trim_matches(|char: char| !(char.is_alphanumeric() || char == '\''))
-                .to_owned()
-        })
+        .map(|word| word.trim_matches(|ch: char| !(ch.is_alphanumeric() || ch == '\'')))
         .filter(|word| !word.is_empty())
         .collect()
-}
-
-fn lower(words: &[String]) -> Vec<String> {
-    words.iter().map(|word| word.to_lowercase()).collect()
 }
 
 fn capital(word: &str) -> bool {
@@ -196,9 +189,7 @@ fn get<T: Clone>(list: &[T], at: usize) -> Option<T> {
 }
 
 /// An address, a room or a named school, hotel or business in a cut-in.
-fn places(text: &str) -> Vec<String> {
-    let said = words_of(text);
-    let low = lower(&said);
+fn places(said: &[&str], low: &[String]) -> Vec<String> {
     let mut found = Vec::new();
     for index in 1..said.len() {
         let (Some(word_low), Some(word), Some(before)) =
@@ -247,52 +238,38 @@ fn places(text: &str) -> Vec<String> {
     found
 }
 
-/// A care word within two words of a child.
-fn child_pairs(text: &str) -> Vec<String> {
-    let low = lower(&words_of(text));
-    let mut found = Vec::new();
+/// Keep care and harm examples in narration order. All three rules use
+/// the same words, including the original three-word lookback for a child.
+fn wording(low: &[String], pairs: &mut Vec<String>, struck: &mut Vec<String>) -> usize {
+    let mut care = 0;
     for (index, word) in low.iter().enumerate() {
-        if !YOUNG.contains(&word.as_str()) {
-            continue;
+        let word = word.as_str();
+        if CARE.contains(&word) {
+            care += 1;
         }
-        let near = low
-            .get(index.saturating_sub(3)..(index + 3).min(low.len()))
-            .unwrap_or_default();
-        if near.iter().any(|one| CARE.contains(&one.as_str())) {
-            found.push(near.join(" "));
+        if YOUNG.contains(&word) {
+            let near = low
+                .get(index.saturating_sub(3)..(index + 3).min(low.len()))
+                .unwrap_or_default();
+            if near.iter().any(|one| CARE.contains(&one.as_str())) {
+                pairs.push(format!("\"{}\"", near.join(" ")));
+            }
         }
-    }
-    found
-}
-
-fn care_words(text: &str) -> usize {
-    lower(&words_of(text))
-        .iter()
-        .filter(|word| CARE.contains(&word.as_str()))
-        .count()
-}
-
-/// Harm told by the blow: "hit in the head", "punched her".
-fn blows(text: &str) -> Vec<String> {
-    let low = lower(&words_of(text));
-    let mut found = Vec::new();
-    for (index, word) in low.iter().enumerate() {
         let next = low.get(index + 1).map_or("", String::as_str);
-        let hit = ["hit", "hitting", "struck", "beating", "beat"].contains(&word.as_str())
+        let hit = ["hit", "hitting", "struck", "beating", "beat"].contains(&word)
             && ["in", "her", "him", "them", "the", "his", "their"].contains(&next);
-        if hit || BLOWS.contains(&word.as_str()) {
-            found.push(
-                low.get(index..(index + 3).min(low.len()))
-                    .unwrap_or_default()
-                    .join(" "),
-            );
+        if hit || BLOWS.contains(&word) {
+            let span = low
+                .get(index..(index + 3).min(low.len()))
+                .unwrap_or_default();
+            struck.push(format!("\"{}\"", span.join(" ")));
         }
     }
-    found
+    care
 }
 
-fn has_date(text: &str) -> bool {
-    lower(&words_of(text)).iter().any(|word| {
+fn has_date(low: &[String]) -> bool {
+    low.iter().any(|word| {
         MONTHS.contains(&word.as_str())
             || (word.len() == 4
                 && (word.starts_with("19") || word.starts_with("20"))
@@ -313,8 +290,8 @@ fn people(script: &Value) -> Vec<Vec<String>> {
     given.extend(script.strings("suspects"));
     let mut out: Vec<Vec<String>> = Vec::new();
     for one in given {
-        let name = one.split('(').next().unwrap_or("").trim().to_owned();
-        let parts: Vec<String> = name.split_whitespace().map(str::to_owned).collect();
+        let name = one.split('(').next().unwrap_or_default();
+        let parts: Vec<_> = name.split_whitespace().map(str::to_owned).collect();
         let (Some(first), Some(last)) = (parts.first(), parts.last()) else {
             continue;
         };
@@ -327,7 +304,7 @@ fn people(script: &Value) -> Vec<Vec<String>> {
         if ROLES.contains(&first.to_lowercase().as_str()) {
             continue;
         }
-        if !out.iter().any(|kept| kept.join(" ") == parts.join(" ")) {
+        if !out.contains(&parts) {
             out.push(parts);
         }
     }
@@ -497,6 +474,99 @@ pub(crate) fn replayed_ms(clip: &Value, later: &[&Value]) -> f64 {
     total
 }
 
+struct CutIn<'a> {
+    text: &'a str,
+    role: &'a str,
+    words: Vec<&'a str>,
+}
+impl CutIn<'_> {
+    fn outro(&self) -> bool {
+        matches!(self.role, "outro" | "conclusion")
+    }
+}
+
+// Keep the order and wording of the review notes independent of discovery order.
+macro_rules! flag {
+    ($flags:ident, $examples:ident, $sep:literal, $message:literal $(,)?) => {
+        if !$examples.is_empty() {
+            $flags.push(format!($message, $examples.join($sep)));
+        }
+    };
+}
+
+fn name_flags(script: &Value, cut_ins: &[CutIn<'_>], flags: &mut Vec<String>) {
+    let known = people(script);
+    let mut short_names = Vec::new();
+    let mut late_names = Vec::new();
+    for case in cut_ins.chunk_by(|_, next| next.role != "transition") {
+        for person in &known {
+            let (Some(first), Some(last)) = (person.first(), person.last()) else {
+                continue;
+            };
+            let Some(line) = case.iter().find(|line| {
+                line.words
+                    .iter()
+                    .any(|word| *word == first || word.strip_suffix("'s") == Some(first.as_str()))
+            }) else {
+                continue;
+            };
+            let full = person.join(" ");
+            if line.outro() {
+                late_names.push(full);
+                continue;
+            }
+            let stem: String = last.chars().take(4).collect();
+            let introduced = line.text.contains(&full)
+                || line.words.windows(2).any(|pair| {
+                    let [word, next] = pair else {
+                        return false;
+                    };
+                    capital(word)
+                        && capital(next)
+                        && (word.starts_with(first.as_str())
+                            || (stem.chars().count() == 4 && next.starts_with(&stem)))
+                });
+            if !introduced {
+                short_names.push(full);
+            }
+        }
+        let earlier: HashSet<_> = case
+            .iter()
+            .filter(|line| !line.outro())
+            .flat_map(|line| line.words.iter().copied())
+            .collect();
+        for line in case.iter().filter(|line| line.outro()) {
+            for run in line
+                .words
+                .split(|word| !capital(word) || not_people(&word.to_lowercase()))
+            {
+                let mut name = run;
+                while let Some((first, rest)) = name.split_first() {
+                    if !MONTHS.contains(&first.to_lowercase().as_str())
+                        && !NAME_OPENERS.contains(first)
+                    {
+                        break;
+                    }
+                    name = rest;
+                }
+                if name.len() < 2
+                    || name
+                        .iter()
+                        .any(|word| word.chars().count() > 2 && earlier.contains(word))
+                {
+                    continue;
+                }
+                let full = name.join(" ");
+                if !late_names.contains(&full) {
+                    late_names.push(full);
+                }
+            }
+        }
+    }
+    flag!(flags, short_names, ", ", "People first named without their full name: {}. Introduce each person by full name, and age when the evidence gives it, the first time they matter.");
+    flag!(flags, late_names, ", ", "People first named in an outro: {}. Introduce them where they first matter in the case; an outro only uses names the viewer knows.");
+}
+
 /// script mode's house rules on the narration.
 pub(crate) fn text_flags(
     script: &Value,
@@ -504,51 +574,31 @@ pub(crate) fn text_flags(
     roles: &[&str],
     compilation: bool,
 ) -> Vec<String> {
-    let cut_ins: Vec<(String, &str)> = clips
+    let cut_ins: Vec<_> = clips
         .iter()
         .filter(|clip| store::is_cut_in(clip))
-        .take(roles.len())
-        .enumerate()
-        .map(|(at, clip)| {
-            (
-                clip.text("narration").trim().to_owned(),
-                roles.get(at).copied().unwrap_or(""),
-            )
+        .zip(roles)
+        .map(|(clip, &role)| {
+            let text = clip.text("narration").trim();
+            CutIn {
+                text,
+                role,
+                words: words_of(text),
+            }
         })
         .collect();
-    let outro = |purpose: &str| purpose == "outro" || purpose == "conclusion";
-    let mut flags = Vec::new();
-    let long_outros: Vec<String> = cut_ins
-        .iter()
-        .filter(|(text, purpose)| outro(purpose) && words_of(text).len() > OUTRO_WORDS)
-        .map(|(text, _)| format!("{} words, {}", words_of(text).len(), quote(text)))
-        .collect();
-    if !long_outros.is_empty() {
-        let n = long_outros.len();
-        flags.push(format!("{n} outro{} run{} over {OUTRO_WORDS} words ({}). An outro is the outcome in one or two sentences: who was arrested, charged, convicted or sentenced, without every date, count and the judge, and nothing that came after.", plural(n, "", "s"), plural(n, "s", ""), long_outros.join("; ")));
-    }
-    if compilation {
-        let bare: Vec<String> = cut_ins
-            .iter()
-            .filter(|(text, purpose)| {
-                outro(purpose) && !text.is_empty() && !text.to_lowercase().contains("in the end")
-            })
-            .map(|(text, _)| quote(text))
-            .collect();
-        if !bare.is_empty() {
-            flags.push(format!("Outros that don't open \"In the end, …\": {}. Each case's outro gives its outcome, opening \"In the end, …\".", bare.join("; ")));
-        }
-    }
-    let judged: Vec<String> = cut_ins
-        .iter()
-        .filter(|(text, purpose)| {
-            outro(purpose) && (text.contains("concluded that") || text.contains("determined that"))
-        })
-        .map(|(text, _)| quote(text))
-        .collect();
-    if !judged.is_empty() {
-        flags.push(format!("An outro states a conclusion of guilt ({}). Keep allegations, charges and outcomes distinct: \"he was charged with…\", \"a jury found him guilty of…\".", judged.join("; ")));
-    }
+    let mut long_outros = Vec::new();
+    let mut bare = Vec::new();
+    let mut judged = Vec::new();
+    let mut long = Vec::new();
+    let mut named = Vec::new();
+    let mut pairs = Vec::new();
+    let mut heavy = Vec::new();
+    let mut struck = Vec::new();
+    let mut telling = Vec::new();
+    let mut twice = Vec::new();
+    let mut openings = HashSet::new();
+    let mut undated = Vec::new();
     let exempt = [
         "intro",
         "hook",
@@ -557,183 +607,72 @@ pub(crate) fn text_flags(
         "reuse-link",
         "intro-and-case-opening",
     ];
-    let long: Vec<String> = cut_ins
-        .iter()
-        .enumerate()
-        .filter(|(index, (text, purpose))| {
-            !(outro(purpose) || exempt.contains(purpose) || (!compilation && *index == 0))
-                && words_of(text).len() > CUT_IN_WORDS
-        })
-        .map(|(_, (text, purpose))| {
-            format!(
-                "a {} of {} words, {}",
-                purpose.replace('-', " "),
-                words_of(text).len(),
+
+    for (index, line) in cut_ins.iter().enumerate() {
+        let text = line.text;
+        let lower = text.to_lowercase();
+        let low: Vec<_> = line.words.iter().map(|word| word.to_lowercase()).collect();
+        let count = line.words.len();
+        if line.outro() {
+            if count > OUTRO_WORDS {
+                long_outros.push(format!("{count} words, {}", quote(text)));
+            }
+            if compilation && !text.is_empty() && !lower.contains("in the end") {
+                bare.push(quote(text));
+            }
+            if text.contains("concluded that") || text.contains("determined that") {
+                judged.push(quote(text));
+            }
+        } else if count > CUT_IN_WORDS && !exempt.contains(&line.role) && (compilation || index > 0)
+        {
+            long.push(format!(
+                "a {} of {count} words, {}",
+                line.role.replace('-', " "),
                 quote(text)
-            )
-        })
-        .collect();
-    if !long.is_empty() {
-        flags.push(format!("Cut-ins over {CUT_IN_WORDS} words ({}). A cut-in runs 50 to 65 words: what the viewer needs and the footage can't say, never a retelling of what it just showed.", long.join("; ")));
-    }
-    let named: Vec<String> = cut_ins.iter().flat_map(|(text, _)| places(text)).collect();
-    if !named.is_empty() {
-        flags.push(format!("Addresses or named places the story doesn't turn on: {}. Give the city, state and agency; leave out streets, room numbers, schools and businesses unless the story turns on them.", named.join(", ")));
-    }
-    let pairs: Vec<String> = cut_ins
-        .iter()
-        .flat_map(|(text, _)| child_pairs(text))
-        .collect();
-    if !pairs.is_empty() {
-        flags.push(format!("A care word beside \"child\" ({}). Never pair them: write \"images of a child\" or name the charge once in plain terms.", pairs.iter().map(|pair| format!("\"{pair}\"")).collect::<Vec<_>>().join(", ")));
-    }
-    let heavy: Vec<String> = cut_ins
-        .iter()
-        .filter(|(text, _)| care_words(text) >= 3)
-        .map(|(text, _)| format!("{} in {}", care_words(text), quote(text)))
-        .collect();
-    if !heavy.is_empty() {
-        flags.push(format!("Care words beyond what the story needs ({}). Use sexual, rape, abuse and the like once to make the charge clear, never in a list of every count.", heavy.join("; ")));
-    }
-    let struck: Vec<String> = cut_ins.iter().flat_map(|(text, _)| blows(text)).collect();
-    if !struck.is_empty() {
-        flags.push(format!("Harm told by the blow ({}). Say what it meant (\"the baby had been hurt\"), never the blow itself.", struck.iter().map(|blow| format!("\"{blow}\"")).collect::<Vec<_>>().join(", ")));
-    }
-    let telling: Vec<String> = cut_ins
-        .iter()
-        .filter(|(text, _)| {
-            TELLING
-                .iter()
-                .any(|phrase| text.to_lowercase().contains(phrase))
-        })
-        .map(|(text, _)| quote(text))
-        .collect();
-    if !telling.is_empty() {
-        flags.push(format!("Narration about the telling ({}). Tell the story forward; when the footage jumps back, give the time and move on (\"Earlier that afternoon, …\").", telling.join("; ")));
-    }
-    if compilation {
-        let mut seen: Vec<String> = Vec::new();
-        let mut twice: Vec<String> = Vec::new();
-        for (text, purpose) in &cut_ins {
-            if *purpose != "transition" || text.is_empty() {
-                continue;
-            }
-            let opening = lower(&words_of(text))
-                .iter()
-                .take(4)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(" ");
-            if seen.contains(&opening) && !twice.contains(&opening) {
-                twice.push(opening.clone());
-            }
-            seen.push(opening);
-        }
-        if !twice.is_empty() {
-            flags.push(format!(
-                "Transitions open the same way: {}. Vary how each transition opens.",
-                twice
-                    .iter()
-                    .map(|one| format!("\"{one}…\""))
-                    .collect::<Vec<_>>()
-                    .join(", ")
             ));
         }
-        let undated: Vec<String> = cut_ins
-            .iter()
-            .filter(|(text, purpose)| *purpose == "case-opening" && !has_date(text))
-            .map(|(text, _)| quote(text))
-            .collect();
-        if !undated.is_empty() {
-            flags.push(format!("Case openings without a date ({}). Open on the verified date (\"On May 29, 2024, …\"); when no source gives one, say so in the report.", undated.join("; ")));
+        named.extend(places(&line.words, &low));
+        let care = wording(&low, &mut pairs, &mut struck);
+        if care >= 3 {
+            heavy.push(format!("{care} in {}", quote(text)));
         }
-    }
-    let mut cases: Vec<Vec<&(String, &str)>> = vec![Vec::new()];
-    for one in &cut_ins {
-        if one.1 == "transition" {
-            cases.push(Vec::new());
+        if TELLING.iter().any(|phrase| lower.contains(phrase)) {
+            telling.push(quote(text));
         }
-        if let Some(last) = cases.last_mut() {
-            last.push(one);
-        }
-    }
-    let known = people(script);
-    let mut short_names: Vec<String> = Vec::new();
-    let mut late_names: Vec<String> = Vec::new();
-    for own in &cases {
-        for person in &known {
-            let full = person.join(" ");
-            let (Some(first_name), Some(surname)) = (person.first(), person.last()) else {
-                continue;
-            };
-            let first = own.iter().find(|(text, _)| {
-                words_of(text).iter().any(|word| {
-                    word == first_name || word.strip_suffix("'s") == Some(first_name.as_str())
-                })
-            });
-            let Some((text, purpose)) = first else {
-                continue;
-            };
-            let said = words_of(text);
-            let stem: String = surname.chars().take(4).collect();
-            let introduced = text.contains(&full)
-                || said.iter().enumerate().any(|(at, word)| {
-                    said.get(at + 1).is_some_and(|next| {
-                        capital(next)
-                            && (word.starts_with(first_name.as_str())
-                                || (surname.chars().count() >= 4 && next.starts_with(&stem)))
-                            && capital(word)
-                    })
-                });
-            if outro(purpose) {
-                late_names.push(full);
-            } else if !introduced {
-                short_names.push(full);
+        if compilation && line.role == "transition" && !text.is_empty() {
+            let opening = low.get(..4).unwrap_or(&low).join(" ");
+            if !openings.insert(opening.clone()) {
+                let repeated = format!("\"{opening}…\"");
+                if !twice.contains(&repeated) {
+                    twice.push(repeated);
+                }
             }
         }
-        for (text, _) in own.iter().filter(|(_, purpose)| outro(purpose)) {
-            let said = words_of(text);
-            let mut at = 0;
-            while at < said.len() {
-                let mut run = 0;
-                while said
-                    .get(at + run)
-                    .is_some_and(|word| capital(word) && !not_people(&word.to_lowercase()))
-                {
-                    run += 1;
-                }
-                if run >= 2 {
-                    let mut name: Vec<String> = said.get(at..at + run).unwrap_or_default().to_vec();
-                    while name.first().is_some_and(|word| {
-                        MONTHS.contains(&word.to_lowercase().as_str())
-                            || NAME_OPENERS.contains(&word.as_str())
-                    }) {
-                        name.remove(0);
-                    }
-                    let earlier =
-                        own.iter()
-                            .filter(|(_, purpose)| !outro(purpose))
-                            .any(|(other, _)| {
-                                words_of(other).iter().any(|word| {
-                                    name.iter()
-                                        .any(|part| part.chars().count() > 2 && part == word)
-                                })
-                            });
-                    let full = name.join(" ");
-                    if name.len() >= 2 && !earlier && !late_names.contains(&full) {
-                        late_names.push(full);
-                    }
-                }
-                at += run.max(1);
-            }
+        if compilation && line.role == "case-opening" && !has_date(&low) {
+            undated.push(quote(text));
         }
     }
-    if !short_names.is_empty() {
-        flags.push(format!("People first named without their full name: {}. Introduce each person by full name, and age when the evidence gives it, the first time they matter.", short_names.join(", ")));
+    let mut flags = Vec::new();
+    if !long_outros.is_empty() {
+        let n = long_outros.len();
+        flags.push(format!("{n} outro{} run{} over {OUTRO_WORDS} words ({}). An outro is the outcome in one or two sentences: who was arrested, charged, convicted or sentenced, without every date, count and the judge, and nothing that came after.", plural(n, "", "s"), plural(n, "s", ""), long_outros.join("; ")));
     }
-    if !late_names.is_empty() {
-        flags.push(format!("People first named in an outro: {}. Introduce them where they first matter in the case; an outro only uses names the viewer knows.", late_names.join(", ")));
-    }
+    flag!(flags, bare, "; ", "Outros that don't open \"In the end, …\": {}. Each case's outro gives its outcome, opening \"In the end, …\".");
+    flag!(flags, judged, "; ", "An outro states a conclusion of guilt ({}). Keep allegations, charges and outcomes distinct: \"he was charged with…\", \"a jury found him guilty of…\".");
+    flag!(flags, long, "; ", "Cut-ins over {CUT_IN_WORDS} words ({}). A cut-in runs 50 to 65 words: what the viewer needs and the footage can't say, never a retelling of what it just showed.");
+    flag!(flags, named, ", ", "Addresses or named places the story doesn't turn on: {}. Give the city, state and agency; leave out streets, room numbers, schools and businesses unless the story turns on them.");
+    flag!(flags, pairs, ", ", "A care word beside \"child\" ({}). Never pair them: write \"images of a child\" or name the charge once in plain terms.");
+    flag!(flags, heavy, "; ", "Care words beyond what the story needs ({}). Use sexual, rape, abuse and the like once to make the charge clear, never in a list of every count.");
+    flag!(flags, struck, ", ", "Harm told by the blow ({}). Say what it meant (\"the baby had been hurt\"), never the blow itself.");
+    flag!(flags, telling, "; ", "Narration about the telling ({}). Tell the story forward; when the footage jumps back, give the time and move on (\"Earlier that afternoon, …\").");
+    flag!(
+        flags,
+        twice,
+        ", ",
+        "Transitions open the same way: {}. Vary how each transition opens."
+    );
+    flag!(flags, undated, "; ", "Case openings without a date ({}). Open on the verified date (\"On May 29, 2024, …\"); when no source gives one, say so in the report.");
+    name_flags(script, &cut_ins, &mut flags);
     flags
 }
 
@@ -802,9 +741,7 @@ pub(crate) fn pace_flags(script: &Value, clips: &[Value], single: bool) -> Vec<S
             .filter(|(ms, _)| *ms > 0.0 && *ms < BLOCK_LEAST_MS)
             .map(|(ms, from)| format!("{} s from {}", (ms / 1000.0).round(), clock(*from)))
             .collect();
-        if !short.is_empty() {
-            flags.push(format!("Cut-ins after too little footage ({}). A cut-in needs a block worth breaking, about a minute or more: join it to the next, or move the cut-in.", short.join("; ")));
-        }
+        flag!(flags, short, "; ", "Cut-ins after too little footage ({}). A cut-in needs a block worth breaking, about a minute or more: join it to the next, or move the cut-in.");
     }
     let crumbs: Vec<String> = footage
         .iter()
@@ -827,9 +764,12 @@ pub(crate) fn pace_flags(script: &Value, clips: &[Value], single: bool) -> Vec<S
         .take(6)
         .map(|clip| quote(&said_in(script, clip).join(" ")))
         .collect();
-    if !crumbs.is_empty() {
-        flags.push(format!("Crumbs: clips of only {}. Take them out, or play the stretch around them as one range.", crumbs.join(", ")));
-    }
+    flag!(
+        flags,
+        crumbs,
+        ", ",
+        "Crumbs: clips of only {}. Take them out, or play the stretch around them as one range."
+    );
     crate::re!(CHILD, r"(?i)\bchild(?:ren)?\b");
     let child = clips
         .iter()
@@ -940,9 +880,7 @@ pub(crate) fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Ve
             first = None;
         }
     }
-    if !long_intros.is_empty() {
-        flags.push(format!("A case's intro clips run long ({}): two to five clips of 1-8 seconds each, the moments the transition promises.", long_intros.join("; ")));
-    }
+    flag!(flags, long_intros, "; ", "A case's intro clips run long ({}): two to five clips of 1-8 seconds each, the moments the transition promises.");
     let mut back: Vec<String> = Vec::new();
     let mut last: Option<&Value> = None;
     for (at, clip) in clips.iter().enumerate() {
@@ -1018,12 +956,12 @@ pub(crate) fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Ve
         .filter(|clip| length(clip) > INTRO_CLIP_MS)
         .map(|clip| range(clip))
         .collect();
-    if !long.is_empty() {
-        flags.push(format!(
-            "Intro clips over 8 s: {}. Each intro clip is one strong moment of 1 to 8 seconds.",
-            long.join(", ")
-        ));
-    }
+    flag!(
+        flags,
+        long,
+        ", ",
+        "Intro clips over 8 s: {}. Each intro clip is one strong moment of 1 to 8 seconds."
+    );
     let filler: Vec<String> = intros
         .iter()
         .filter(|clip| {
@@ -1042,9 +980,7 @@ pub(crate) fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Ve
         })
         .map(|clip| range(clip))
         .collect();
-    if !filler.is_empty() {
-        flags.push(format!("Intro clips with no line in them: {}. An intro clip says something that lands, never a stammer or a stretch with no words.", filler.join(", ")));
-    }
+    flag!(flags, filler, ", ", "Intro clips with no line in them: {}. An intro clip says something that lands, never a stammer or a stretch with no words.");
     let body: Vec<&Value> = clips
         .iter()
         .enumerate()
@@ -1056,9 +992,7 @@ pub(crate) fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Ve
         .filter(|clip| !reused(clip) && replayed_ms(clip, &body) * 2.0 < length(clip))
         .map(|clip| range(clip))
         .collect();
-    if !unplayed.is_empty() {
-        flags.push(format!("Intro clips that never play in the body: {}. Every intro clip is a promise: its moment plays again in that case's body, where it happens.", unplayed.join(", ")));
-    }
+    flag!(flags, unplayed, ", ", "Intro clips that never play in the body: {}. Every intro clip is a promise: its moment plays again in that case's body, where it happens.");
     let mut first_blocks: Vec<String> = Vec::new();
     let (mut after_opening, mut block, mut from, mut cue) = (false, 0.0, None::<&Value>, 0);
     for clip in clips {
@@ -1079,20 +1013,18 @@ pub(crate) fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Ve
             block += length(clip);
         }
     }
-    if !first_blocks.is_empty() {
-        flags.push(format!("A case's first block runs long ({}). After the case opening, the first block runs one to two minutes, then a cut-in.", first_blocks.join("; ")));
-    }
+    flag!(flags, first_blocks, "; ", "A case's first block runs long ({}). After the case opening, the first block runs one to two minutes, then a cut-in.");
     let empty: Vec<String> = clips
         .iter()
         .filter(|clip| !store::is_cut_in(clip) && length(clip) < 500.0)
         .map(range)
         .collect();
-    if !empty.is_empty() {
-        flags.push(format!(
-            "Clips under half a second: {}. Take them out.",
-            empty.join(", ")
-        ));
-    }
+    flag!(
+        flags,
+        empty,
+        ", ",
+        "Clips under half a second: {}. Take them out."
+    );
     flags.extend(text_flags(script, clips, &roles, true));
     flags
 }
@@ -1457,6 +1389,42 @@ mod tests {
         let script = json!({"title": "Case", "channel": "v2", "clips": [{"id": "a", "kind": "cut-in", "narration": "To understand how this happened, let's go back."}]});
         assert!(audit(&script).is_empty());
         assert_eq!(page_count(&script), 1);
+    }
+
+    #[test]
+    fn transitions_start_a_new_case_and_notes_stay_in_review_order() {
+        let script = json!({"suspects":["Maria Santos"]});
+        let line = |text: &str| json!({"kind":"cut-in","narration":text});
+        let clips = [
+            line("Maria Santos called."),
+            json!({"kind":"footage"}),
+            line("Then, another case."),
+            line("To understand why, watch the door."),
+            line("Maria left."),
+            line("Then, another case."),
+            line("In the end, Maria returned."),
+        ];
+        let roles = [
+            "intro",
+            "transition",
+            "case-opening",
+            "cut-in",
+            "transition",
+            "outro",
+        ];
+        let notes = text_flags(&script, &clips, &roles, true);
+        let expected = [
+            "Narration about the telling",
+            "Transitions open the same way",
+            "Case openings without a date",
+            "People first named without their full name: Maria Santos",
+            "People first named in an outro: Maria Santos",
+        ];
+        assert_eq!(notes.len(), expected.len(), "{notes:?}");
+        for (note, start) in notes.iter().zip(expected) {
+            assert!(note.starts_with(start), "{note}");
+        }
+        assert!(text_flags(&script, &clips, &roles[..2], true).is_empty());
     }
 
     #[test]

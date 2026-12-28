@@ -23,7 +23,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use edit_core::{audio_segments, evaluate_seen, AudioSegment, Layer, Media, Project, Scene};
-use edit_render::{frame::Framing, text::BUNDLED_FONTS, wgpu, wgpu::WriteOnly, Renderer};
+use edit_render::{frame::Framing, wgpu, wgpu::WriteOnly, Renderer};
 
 use crate::export::{EncoderProfile, ExportOptions, Format, Plan};
 use crate::lanes::Ranges;
@@ -211,11 +211,7 @@ static WSL_CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 pub fn new_renderer(width: u32, height: u32) -> Result<Renderer, String> {
     let (device, queue) = gpu()?;
     let mut renderer = Renderer::new(device, queue, width, height);
-    for (family, weight, file) in BUNDLED_FONTS {
-        if let Some(bytes) = edit_render::text::bundled_font_bytes(file) {
-            renderer.fonts_mut().add(family, *weight, bytes)?;
-        }
-    }
+    renderer.fonts_mut().reset_to_bundled()?;
     Ok(renderer)
 }
 

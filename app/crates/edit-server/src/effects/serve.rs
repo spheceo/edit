@@ -395,8 +395,7 @@ pub async fn file(
         if first == "edit-fonts" && !own {
             if let Some(face) = FONTS.iter().find(|font| font.file == handle.as_str()) {
                 if let Some(bytes) = edit_render::text::bundled_font_bytes(face.file) {
-                    let response =
-                        ([(header::CONTENT_TYPE, "font/ttf")], bytes.to_vec()).into_response();
+                    let response = ([(header::CONTENT_TYPE, "font/ttf")], bytes).into_response();
                     let mut response = with_headers(response, &csp, false);
                     response.headers_mut().insert(
                         header::CACHE_CONTROL,

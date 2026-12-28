@@ -92,93 +92,35 @@ pub struct BuiltInFont {
     pub later: bool,
 }
 
-/// Edit's own faces (the renderer's, crates/edit-render/fonts), as effects.ts lists them: their order is the key's.
-pub const FONTS: &[BuiltInFont] = &[
+const fn keyed((family, weight, file): (&'static str, u16, &'static str)) -> BuiltInFont {
     BuiltInFont {
-        family: "Geist",
-        weight: 400,
-        file: "Geist-Regular.ttf",
+        family,
+        weight: weight as u32,
+        file,
         later: false,
-    },
-    BuiltInFont {
-        family: "Geist",
-        weight: 500,
-        file: "Geist-Medium.ttf",
-        later: false,
-    },
-    BuiltInFont {
-        family: "Geist",
-        weight: 600,
-        file: "Geist-SemiBold.ttf",
-        later: false,
-    },
-    BuiltInFont {
-        family: "Geist",
-        weight: 700,
-        file: "Geist-Bold.ttf",
-        later: false,
-    },
-    BuiltInFont {
-        family: "Geist",
-        weight: 900,
-        file: "Geist-Black.ttf",
-        later: false,
-    },
-    BuiltInFont {
-        family: "Geist Mono",
-        weight: 500,
-        file: "GeistMono-Medium.ttf",
-        later: false,
-    },
-    BuiltInFont {
-        family: "Geist Mono",
-        weight: 600,
-        file: "GeistMono-SemiBold.ttf",
-        later: false,
-    },
-    BuiltInFont {
-        family: "Montserrat",
-        weight: 600,
-        file: "Montserrat-SemiBold.ttf",
-        later: false,
-    },
-    BuiltInFont {
-        family: "Reenie Beanie",
-        weight: 400,
-        file: "ReenieBeanie.ttf",
-        later: false,
-    },
-    BuiltInFont {
-        family: "VT323",
-        weight: 400,
-        file: "VT323-Regular.ttf",
-        later: false,
-    },
-    BuiltInFont {
-        family: "Tinos",
-        weight: 400,
-        file: "Tinos-Regular.ttf",
-        later: false,
-    },
-    BuiltInFont {
-        family: "Tinos",
-        weight: 700,
-        file: "Tinos-Bold.ttf",
-        later: false,
-    },
-    BuiltInFont {
-        family: "Arimo",
-        weight: 400,
-        file: "Arimo-Regular.ttf",
-        later: false,
-    },
-    BuiltInFont {
-        family: "Arimo",
-        weight: 700,
-        file: "Arimo-Bold.ttf",
-        later: false,
-    },
-];
+    }
+}
+
+/// The render key uses the original effect order, independent of native fallback.
+pub const FONTS: &[BuiltInFont] = {
+    use edit_render::text::faces::*;
+    &[
+        keyed(GEIST_400),
+        keyed(GEIST_500),
+        keyed(GEIST_600),
+        keyed(GEIST_700),
+        keyed(GEIST_900),
+        keyed(GEIST_MONO_500),
+        keyed(GEIST_MONO_600),
+        keyed(MONTSERRAT_600),
+        keyed(REENIE_BEANIE_400),
+        keyed(VT323_400),
+        keyed(TINOS_400),
+        keyed(TINOS_700),
+        keyed(ARIMO_400),
+        keyed(ARIMO_700),
+    ]
+};
 
 fn faces(only_keyed: bool) -> String {
     FONTS

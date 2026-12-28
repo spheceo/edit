@@ -2,10 +2,12 @@
 //! identical pixels in both.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use edit_core::{glyph_reveal, Rgba, TextAnimation};
 use fontdue::{Font, FontSettings, Metrics};
 
+#[derive(Clone)]
 struct Face {
     family: String,
     weight: u16,
@@ -14,20 +16,46 @@ struct Face {
 
 #[derive(Default)]
 pub struct FontBook {
-    faces: Vec<Face>,
+    faces: Arc<Vec<Face>>,
 }
 
 impl FontBook {
     pub fn add(&mut self, family: &str, weight: u16, bytes: &[u8]) -> Result<(), String> {
         let font = Font::from_bytes(bytes, FontSettings::default()).map_err(str::to_owned)?;
-        self.faces
-            .retain(|face| !(face.family == family && face.weight == weight));
-        self.faces.push(Face {
+        let faces = Arc::make_mut(&mut self.faces);
+        faces.retain(|face| !(face.family == family && face.weight == weight));
+        faces.push(Face {
             family: family.to_owned(),
             weight,
             font,
         });
         Ok(())
+    }
+
+    /// Native preview, exports and layout checks share the parsed faces while
+    /// in use. There is no strong reference in the cache after the last book
+    /// drops. Adding a custom face only changes the book it was added to.
+    #[cfg(feature = "bundled-fonts")]
+    pub fn reset_to_bundled(&mut self) -> Result<(), String> {
+        use std::sync::{Mutex, Weak};
+        static CACHE: Mutex<Weak<Vec<Face>>> = Mutex::new(Weak::new());
+        let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(faces) = cache.upgrade() {
+            self.faces = faces;
+            return Ok(());
+        }
+        *self = Self::default();
+        // Keep usable faces for best-effort layout checks even if one failed.
+        let mut result = Ok(());
+        for &(family, weight, file) in BUNDLED_FONTS {
+            if let Some(bytes) = bundled_font_bytes(file) {
+                result = result.and(self.add(family, weight, bytes));
+            }
+        }
+        if result.is_ok() {
+            *cache = Arc::downgrade(&self.faces);
+        }
+        result
     }
 
     pub fn is_empty(&self) -> bool {
@@ -114,46 +142,42 @@ impl FontBook {
 /// 1.1), Bold, kept to kana, full-width forms and the JIS X 0208 kanji.
 pub const FALLBACK_FAMILY: &str = "Noto Sans JP";
 
-pub const BUNDLED_FONTS: &[(&str, u16, &str)] = &[
-    ("Montserrat", 600, "Montserrat-SemiBold.ttf"),
-    ("Geist", 400, "Geist-Regular.ttf"),
-    ("Geist", 500, "Geist-Medium.ttf"),
-    ("Geist", 600, "Geist-SemiBold.ttf"),
-    ("Geist", 700, "Geist-Bold.ttf"),
-    ("Geist", 900, "Geist-Black.ttf"),
-    ("Reenie Beanie", 400, "ReenieBeanie.ttf"),
-    ("Geist Mono", 500, "GeistMono-Medium.ttf"),
-    ("Geist Mono", 600, "GeistMono-SemiBold.ttf"),
-    ("VT323", 400, "VT323-Regular.ttf"),
-    ("Tinos", 400, "Tinos-Regular.ttf"),
-    ("Tinos", 700, "Tinos-Bold.ttf"),
-    ("Arimo", 400, "Arimo-Regular.ttf"),
-    ("Arimo", 700, "Arimo-Bold.ttf"),
-    ("Gabarito", 700, "Gabarito-Bold.ttf"),
-    ("Noto Sans JP", 700, "NotoSansJP-Bold.ttf"),
-];
+/// One catalogue for the native font bytes, the renderer's fallback order
+/// and effect pages' named subset. The browser downloads its faces separately.
+macro_rules! fonts {
+    ($( $name:ident => ($family:literal, $weight:literal, $file:literal) ),+ $(,)?) => {
+        pub mod faces {
+            $(pub const $name: (&str, u16, &str) = ($family, $weight, $file);)+
+        }
+        pub const BUNDLED_FONTS: &[(&str, u16, &str)] = &[$(faces::$name),+];
 
-#[cfg(feature = "bundled-fonts")]
-pub fn bundled_font_bytes(file: &str) -> Option<&'static [u8]> {
-    Some(match file {
-        "Geist-Regular.ttf" => include_bytes!("../fonts/Geist-Regular.ttf"),
-        "Geist-Medium.ttf" => include_bytes!("../fonts/Geist-Medium.ttf"),
-        "Geist-SemiBold.ttf" => include_bytes!("../fonts/Geist-SemiBold.ttf"),
-        "Geist-Bold.ttf" => include_bytes!("../fonts/Geist-Bold.ttf"),
-        "Geist-Black.ttf" => include_bytes!("../fonts/Geist-Black.ttf"),
-        "Montserrat-SemiBold.ttf" => include_bytes!("../fonts/Montserrat-SemiBold.ttf"),
-        "ReenieBeanie.ttf" => include_bytes!("../fonts/ReenieBeanie.ttf"),
-        "GeistMono-Medium.ttf" => include_bytes!("../fonts/GeistMono-Medium.ttf"),
-        "GeistMono-SemiBold.ttf" => include_bytes!("../fonts/GeistMono-SemiBold.ttf"),
-        "VT323-Regular.ttf" => include_bytes!("../fonts/VT323-Regular.ttf"),
-        "Tinos-Regular.ttf" => include_bytes!("../fonts/Tinos-Regular.ttf"),
-        "Tinos-Bold.ttf" => include_bytes!("../fonts/Tinos-Bold.ttf"),
-        "Arimo-Regular.ttf" => include_bytes!("../fonts/Arimo-Regular.ttf"),
-        "Arimo-Bold.ttf" => include_bytes!("../fonts/Arimo-Bold.ttf"),
-        "Gabarito-Bold.ttf" => include_bytes!("../fonts/Gabarito-Bold.ttf"),
-        "NotoSansJP-Bold.ttf" => include_bytes!("../fonts/NotoSansJP-Bold.ttf"),
-        _ => return None,
-    })
+        #[cfg(feature = "bundled-fonts")]
+        pub fn bundled_font_bytes(file: &str) -> Option<&'static [u8]> {
+            match file {
+                $($file => Some(include_bytes!(concat!("../fonts/", $file))),)+
+                _ => None,
+            }
+        }
+    };
+}
+
+fonts! {
+    MONTSERRAT_600 => ("Montserrat", 600, "Montserrat-SemiBold.ttf"),
+    GEIST_400 => ("Geist", 400, "Geist-Regular.ttf"),
+    GEIST_500 => ("Geist", 500, "Geist-Medium.ttf"),
+    GEIST_600 => ("Geist", 600, "Geist-SemiBold.ttf"),
+    GEIST_700 => ("Geist", 700, "Geist-Bold.ttf"),
+    GEIST_900 => ("Geist", 900, "Geist-Black.ttf"),
+    REENIE_BEANIE_400 => ("Reenie Beanie", 400, "ReenieBeanie.ttf"),
+    GEIST_MONO_500 => ("Geist Mono", 500, "GeistMono-Medium.ttf"),
+    GEIST_MONO_600 => ("Geist Mono", 600, "GeistMono-SemiBold.ttf"),
+    VT323_400 => ("VT323", 400, "VT323-Regular.ttf"),
+    TINOS_400 => ("Tinos", 400, "Tinos-Regular.ttf"),
+    TINOS_700 => ("Tinos", 700, "Tinos-Bold.ttf"),
+    ARIMO_400 => ("Arimo", 400, "Arimo-Regular.ttf"),
+    ARIMO_700 => ("Arimo", 700, "Arimo-Bold.ttf"),
+    GABARITO_700 => ("Gabarito", 700, "Gabarito-Bold.ttf"),
+    NOTO_SANS_JP_700 => ("Noto Sans JP", 700, "NotoSansJP-Bold.ttf"),
 }
 
 /// What to draw: style values already scaled to output pixels.
@@ -635,6 +659,31 @@ fn line_offset(align: edit_core::TextAlign, block: f32, line: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "bundled-fonts")]
+    #[test]
+    fn native_books_share_the_catalogue_and_keep_custom_faces_local() {
+        let mut a = FontBook::default();
+        let mut b = FontBook::default();
+        a.reset_to_bundled().unwrap();
+        b.reset_to_bundled().unwrap();
+        assert!(Arc::ptr_eq(&a.faces, &b.faces));
+        assert_eq!(a.faces.len(), BUNDLED_FONTS.len());
+        for &(family, weight, file) in BUNDLED_FONTS {
+            assert!(bundled_font_bytes(file).is_some());
+            assert!(a
+                .faces
+                .iter()
+                .any(|face| face.family == family && face.weight == weight));
+        }
+        assert!(bundled_font_bytes("../Geist-Bold.ttf").is_none());
+        b.add("Extra", 700, include_bytes!("../fonts/Geist-Bold.ttf"))
+            .unwrap();
+        assert_eq!(b.faces.len(), a.faces.len() + 1);
+        assert!(!a.faces.iter().any(|face| face.family == "Extra"));
+        b.reset_to_bundled().unwrap();
+        assert!(Arc::ptr_eq(&a.faces, &b.faces));
+    }
 
     fn geist() -> FontBook {
         let mut book = FontBook::default();

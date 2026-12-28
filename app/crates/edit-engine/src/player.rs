@@ -61,7 +61,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use edit_core::{evaluate_seen, ClipContent, Layer, Project, Scene};
-use edit_render::{text::BUNDLED_FONTS, wgpu, Renderer};
+use edit_render::{wgpu, Renderer};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::Value;
@@ -581,11 +581,7 @@ impl Player {
         };
         surface.configure(&device, &config);
         let mut renderer = Renderer::new(device, queue, 1, 1);
-        for (family, weight, file) in BUNDLED_FONTS {
-            if let Some(bytes) = edit_render::text::bundled_font_bytes(file) {
-                renderer.fonts_mut().add(family, *weight, bytes)?;
-            }
-        }
+        renderer.fonts_mut().reset_to_bundled()?;
         Self::warm_compositor(&mut renderer, format);
         let (pictures, work) = mpsc::channel();
         std::thread::Builder::new()
@@ -1155,18 +1151,7 @@ impl Player {
                 return Err(format!("the preview's surface: {other:?}"));
             }
         };
-        let view = texture
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let (width, height) = self.renderer.size();
-        let (cw, ch) = (self.config.width as f32, self.config.height as f32);
-        let fit = (cw / width as f32).min(ch / height as f32);
-        let w = (width as f32 * fit).round().min(cw);
-        let h = (height as f32 * fit).round().min(ch);
-        let viewport = [((cw - w) / 2.0).floor(), ((ch - h) / 2.0).floor(), w, h];
-        self.renderer
-            .present(&view, self.config.format, viewport, wgpu::Color::BLACK);
-        self.renderer.queue().present(texture);
+        self.renderer.present_surface(texture, &self.config);
         Ok(true)
     }
 

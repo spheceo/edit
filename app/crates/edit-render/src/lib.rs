@@ -1736,6 +1736,29 @@ impl Renderer {
         self.video_planes.retain(|key, _| videos.contains_key(key));
     }
 
+    /// Letterbox the rendered picture into an acquired drawable. The caller
+    /// handles acquisition failures, including native window occlusion.
+    pub fn present_surface(
+        &mut self,
+        texture: wgpu::SurfaceTexture,
+        config: &wgpu::SurfaceConfiguration,
+    ) {
+        let view = texture
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let (width, height) = self.size();
+        let (cw, ch) = (config.width as f32, config.height as f32);
+        let fit = (cw / width as f32).min(ch / height as f32);
+        // Round and clamp before centring: a hair over the canvas would floor
+        // the offset to -1, and WebKit rejects a viewport that leaves the
+        // target, dropping the whole frame (Chrome allows it).
+        let w = (width as f32 * fit).round().min(cw);
+        let h = (height as f32 * fit).round().min(ch);
+        let viewport = [((cw - w) / 2.0).floor(), ((ch - h) / 2.0).floor(), w, h];
+        self.present(&view, config.format, viewport, wgpu::Color::BLACK);
+        self.queue().present(texture);
+    }
+
     /// Draws the last rendered frame into `view` (e.g. a canvas surface),
     /// letterboxed to `viewport` (x, y, width, height in target pixels).
     pub fn present(

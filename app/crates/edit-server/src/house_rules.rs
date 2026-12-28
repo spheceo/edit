@@ -24,8 +24,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use edit_core::{
-    BlurShape, CleanKind, Clip, ClipContent, Crop, Ease, Keyframe, Media, MediaKind, Project,
-    SoundRoom, Track, TrackKind, Transform,
+    capitals, BlurShape, CleanKind, Clip, ClipContent, Crop, Ease, Keyframe, Media, MediaKind,
+    Project, SoundRoom, Track, TrackKind, Transform,
 };
 use edit_render::text::FontBook;
 use parking_lot::Mutex;
@@ -115,26 +115,9 @@ pub fn font_book() -> &'static FontBook {
     static BOOK: OnceLock<FontBook> = OnceLock::new();
     BOOK.get_or_init(|| {
         let mut book = FontBook::default();
-        for (family, weight, file) in edit_render::text::BUNDLED_FONTS {
-            if let Some(bytes) = edit_render::text::bundled_font_bytes(file) {
-                let _ = book.add(family, *weight, bytes);
-            }
-        }
+        let _ = book.reset_to_bundled();
         book
     })
-}
-
-/// In capitals, letter for letter (edit-core eval.rs `capitals`).
-fn capitals(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            let mut upper = c.to_uppercase();
-            match (upper.next(), upper.next()) {
-                (Some(one), None) => one,
-                _ => c,
-            }
-        })
-        .collect()
 }
 
 /// What makes a subtitle's look on screen: a change to any is a change to check.

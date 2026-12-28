@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { readCutOffsWith, useKeys } from "../../../relay/src/auth";
+import { postObject } from "../../../relay/src/http";
 import { atMost, emptyCleanups, forgetProjects, sweepFootage, validKey, validPrefix, scriptFileReadable } from "../../../relay/src/cloud";
 import { bodyKey } from "../../../relay/src/db/bodies";
 import { stringify } from "../../../relay/src/db/cjson";
@@ -188,6 +189,43 @@ describe("relay atomic spend reservations", () => {
   });
 });
 
+describe("relay request bodies", () => {
+  const send = (body: ReadableStream<Uint8Array>, limit: number) =>
+    postObject(new Request("https://relay.test/", { method: "POST", body, duplex: "half" } as RequestInit), limit);
+
+  it("decodes split Unicode at the exact limit and refuses another byte", async () => {
+    const original = { word: "café 🌎" };
+    const bytes = new TextEncoder().encode(JSON.stringify(original));
+    const split = () => new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+        controller.close();
+      },
+    });
+    expect(await send(split(), bytes.length)).toEqual(original);
+    expect(await send(split(), bytes.length - 1)).toMatchObject({ status: 413 });
+  });
+
+  it("cancels an oversized input without waiting for another chunk", async () => {
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new Uint8Array(12)); },
+      cancel,
+    });
+    expect(await send(body, 10)).toMatchObject({ status: 413 });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(body.locked).toBe(false);
+  });
+
+  it("releases an interrupted input and reports malformed JSON", async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) { controller.error(new Error("disconnected")); },
+    });
+    expect(await send(body, 100)).toMatchObject({ status: 400 });
+    expect(body.locked).toBe(false);
+  });
+});
+
 describe("relay cloud endpoints", () => {
   const envOf = (extra: Partial<Env> = {}) => ({
     R2_ACCOUNT_ID: "account",
@@ -205,6 +243,24 @@ describe("relay cloud endpoints", () => {
     return relay.fetch(new Request(`https://relay.test/v1/cloud/${route}`, { method, headers, body: method === "GET" ? undefined : JSON.stringify(body) }), options.env ?? envOf());
   };
   afterEach(() => { vi.unstubAllGlobals(); forgetProjects(); forgetScripts(); });
+
+  it.each([
+    ["cloud/r2/head", 8],
+    ["cloud/scripts/r2/head", 8],
+    ["ideas/convex", 1],
+    ["machines/call", 1],
+  ] as const)("counts actual bytes before handling %s", async (path, mib) => {
+    const upstream = vi.fn(async () => new Response("unexpected upstream", { status: 500 }));
+    vi.stubGlobal("fetch", upstream);
+    const send = (body: string) => relay.fetch(new Request("https://relay.test/v1/" + path, {
+      method: "POST", headers: { authorization: `Bearer ${ADMIN}` }, body,
+    }), envOf());
+    expect((await send("[]")).status).toBe(400);
+    const large = await send(JSON.stringify({ note: "🌎".repeat(mib * 256 * 1024) }));
+    expect(large.status).toBe(413);
+    expect(await large.json()).toEqual({ error: "Request too large." });
+    expect(upstream).not.toHaveBeenCalled();
+  });
 
   it.each([["r2", "edit/test.bin"], ["scripts/r2", `${SCRIPT_KEYS}test.bin`]])(
     "completes %s multipart uploads and reports R2 failures",

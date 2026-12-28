@@ -26,7 +26,7 @@ import { forbiddenOf, lastCutOff, withCaller, type Caller } from "./auth";
 import { holdsAnyChannel } from "./authz";
 import { mayClearRestore, mayDoScriptWork, mayReadScript, mayWriteScript, restricted, scriptSummary, SCRIPT_UNAVAILABLE } from "./db/access";
 import { type CloudEnv } from "./cloud";
-import { BadRequest, isObject, Upstream, json } from "./http";
+import { BadRequest, Upstream, isObject, json, postObject } from "./http";
 import { fileRoutes, listObjects, objectUrl, r2Config, r2Fetch, wellFormedKey, type R2 } from "./r2";
 import { livePortCtx, portResponse, portValue } from "./db/ports";
 import { tellChanged } from "./changes";
@@ -156,15 +156,8 @@ function needSharedKey(key: unknown): string {
 /** Script mode's routes, `route` the part after `/v1/cloud/scripts/` (or an older build's `OLD_SCRIPT_ROUTE`). */
 export async function scriptCloud(request: Request, url: URL, route: string, env: CloudEnv, found: Caller): Promise<Response> {
   if (request.method !== "POST") return json(405, { error: `POST JSON to ${url.pathname}` });
-  if (Number(request.headers.get("content-length") ?? 0) > MAX_BODY) return json(413, { error: "Request too large." });
-  let body: Record<string, unknown>;
-  try {
-    const parsed: unknown = await request.json();
-    if (!isObject(parsed)) throw new Error("not an object");
-    body = parsed;
-  } catch {
-    return json(400, { error: "Send a JSON object." });
-  }
+  const body = await postObject(request, MAX_BODY);
+  if (body instanceof Response) return body;
   const grants = grantsOf(found);
   if (route === "convex") return convex(body, env, found, grants, url.origin);
   const handler = route.startsWith("r2/") && Object.hasOwn(R2_ROUTES, route.slice(3)) ? R2_ROUTES[route.slice(3)] : undefined;

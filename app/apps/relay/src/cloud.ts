@@ -58,7 +58,7 @@ import { guard, isStale } from "./db/ports/rows";
 import { idleOwners, referenceStamp, sameReferences } from "./db/ports/activity";
 import { deletes, freshMs, gather, GRACE, isSweepKind, kindOf, LISTED, plan, planLines, REVIEWS_DONE_DAYS, SHARED_ORIGINAL_MS, type Obj, type SweepPlan } from "./r2_sweep";
 import { tellChanged } from "./changes";
-import { BadRequest, Forbidden, isObject, json, Upstream } from "./http";
+import { BadRequest, Forbidden, Upstream, isObject, json, postObject } from "./http";
 import { encodePath, fileRoutes, importMaster, listObjects, needPartNumber, needUploadId, objectUrl, r2Config, r2Fetch, unescapeXml, wellFormedKey, xmlValue, type R2 } from "./r2";
 
 export interface CloudEnv extends JobsEnv, MediaEnv, LiveChannelsEnv, LiveFootageEnv {
@@ -149,15 +149,8 @@ export async function cloud(request: Request, url: URL, env: CloudEnv & AuthEnv,
   const found = await allow(request, env, permission, url.pathname.slice("/v1/".length));
   if (found instanceof Response) return found;
   if (request.method !== "POST") return json(405, { error: `POST JSON to ${url.pathname}` });
-  if (Number(request.headers.get("content-length") ?? 0) > MAX_BODY) return json(413, { error: "Request too large." });
-  let body: Record<string, unknown>;
-  try {
-    const parsed: unknown = await request.json();
-    if (!isObject(parsed)) throw new Error("not an object");
-    body = parsed;
-  } catch {
-    return json(400, { error: "Send a JSON object." });
-  }
+  const body = await postObject(request, MAX_BODY);
+  if (body instanceof Response) return body;
   const route = url.pathname.slice("/v1/cloud/".length);
   // The dev relay: channels and groups, and a channel's files, are the live relay's (one list for dev and prod, live_channels.ts).
   if (channelsLive(env) && channelCall(route, body)) return liveChannels(request, route, body, env, found);

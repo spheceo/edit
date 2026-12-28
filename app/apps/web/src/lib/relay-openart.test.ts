@@ -20,6 +20,16 @@ function budget(env: () => OpenArtEnv) {
 
 afterEach(() => vi.unstubAllGlobals());
 
+it("counts the UTF-8 bytes of an OpenArt request before asking for a token", async () => {
+  const upstream = vi.fn(async () => new Response("unexpected upstream", { status: 500 }));
+  vi.stubGlobal("fetch", upstream);
+  const env = { OPENART_CLIENT_ID: "one", OPENART_REFRESH_TOKEN: "r1" } as OpenArtEnv;
+  const url = new URL("https://relay/v1/openart/mcp");
+  const request = new Request(url, { method: "POST", body: JSON.stringify({ note: "🌎".repeat(512 * 1024) }) });
+  expect((await openartRoute(request, url, env)).status).toBe(413);
+  expect(upstream).not.toHaveBeenCalled();
+});
+
 it("serves each of the team's OpenArt accounts with its own sign-in, renewed apart", async () => {
   const renewedWith: string[] = [];
   const bearers: string[] = [];

@@ -41,6 +41,7 @@
 // What the Edit side does with it (missed answers, a dropped socket, a wake, a token change) is in the server's
 // machines_line.ts.
 
+import { json, postObject } from "./http";
 import { allow, burstKey, caller, KeysUnread, type AuthEnv, type Caller } from "./auth";
 import { mayWork, shapeOf } from "./db/access";
 import { type Area, type BackendEnv, type Kind, type Session, type SessionAuth } from "./backend";
@@ -108,15 +109,8 @@ export async function machinesRoute(request: Request, url: URL, env: MachinesEnv
     return machines.fetch(new Request("https://machines/socket", { headers: { upgrade: "websocket", "x-edit-sub": found.sub, "x-edit-token": token } }));
   }
   if (request.method !== "POST") return json(405, { error: `POST JSON to ${url.pathname}` });
-  if (Number(request.headers.get("content-length") ?? 0) > MAX_BODY) return json(413, { error: "Request too large." });
-  let body: Record<string, unknown>;
-  try {
-    const parsed: unknown = await request.json();
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error("not an object");
-    body = parsed as Record<string, unknown>;
-  } catch {
-    return json(400, { error: "Send a JSON object." });
-  }
+  const body = await postObject(request, MAX_BODY);
+  if (body instanceof Response) return body;
   if (backfill) {
     const asked = backfillOf(body);
     if (asked === null) return json(400, { error: "Send a project and the machine identifiers from its missing media." });
@@ -626,8 +620,4 @@ export class Machines {
     if (kind === "mutation") await this.arm();
     return json(200, answer);
   }
-}
-
-function json(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }

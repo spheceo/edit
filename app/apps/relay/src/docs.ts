@@ -4,6 +4,7 @@
 // scripts were first exported, so the Docs made before still list. The
 // account's token never leaves the relay.
 
+import { json } from "./http";
 import { googleSignIn, type JobsEnv } from "./jobs";
 import { DOC_KIND_PROPERTY, DOC_SCRIPT_PROPERTY, DOCS_FOLDER } from "./script_names";
 
@@ -20,10 +21,6 @@ class Problem extends Error {
   ) {
     super(message);
   }
-}
-
-function json(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }
 
 let cached: { token: string; until: number } | null = null;

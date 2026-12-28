@@ -19,6 +19,7 @@
  *
  * Spend is reserved as `/v1/transcribe` reserves it, by the audio's bytes.
  */
+import { json } from "./http";
 import { allow, budgetKey, burstKey, type AuthEnv } from "./auth";
 import { type CloudEnv } from "./cloud";
 import { objectUrl, r2Config, r2Fetch } from "./r2";
@@ -183,8 +184,4 @@ export async function signed(raw: string, header: string | null, secret: string,
   let difference = 0;
   for (let i = 0; i < hex.length; i++) difference |= hex.charCodeAt(i) ^ given.charCodeAt(i);
   return difference === 0;
-}
-
-function json(status: number, body: unknown) {
-  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }

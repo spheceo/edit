@@ -4,6 +4,8 @@
 // relay. The only write is moving a card, asked by Edit when a video is done
 // or by `edit card --move`.
 
+import { json } from "./http";
+
 export interface TrelloEnv {
   TRELLO_API_KEY?: string;
   TRELLO_TOKEN?: string;
@@ -16,10 +18,6 @@ const TRELLO_LISTS: Record<string, { id: string; name: string }> = {
   // Interrogation board: a compilation a card, its cases' links in the description.
   comp: { id: "6abfd240d4c0d819f06458e9", name: "Interrogation · Ready for script (comp)" },
 };
-
-function json(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
-}
 
 /** Keep the attachment's label: it can carry its case number or reuse marker. */
 export function attachmentLabels(items: { name?: string; url?: string }[]): string[] {

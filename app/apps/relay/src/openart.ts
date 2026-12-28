@@ -33,6 +33,8 @@
 // live relay takes in place of a person's sign-in on this route alone; the
 // dev relay has already checked the person.
 
+import { json, postText } from "./http";
+
 export interface OpenArtEnv {
   /** The dev relay: the live relay's address, which holds the team's one sign-in. */
   OPENART_UPSTREAM?: string;
@@ -49,10 +51,6 @@ export interface OpenArtEnv {
 const MCP_URL = "https://mcp.openart.ai/mcp";
 const METADATA = "https://openart.ai/.well-known/oauth-authorization-server";
 const MAX_BODY = 2 * 1024 * 1024;
-
-function json(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
-}
 
 export const openartReady = (env: OpenArtEnv): boolean => Boolean((env.OPENART_UPSTREAM && env.OPENART_RELAY_TOKEN) || signIn(env, 1) !== null);
 
@@ -126,9 +124,8 @@ export async function openartRoute(request: Request, url: URL, env: OpenArtEnv):
   if (route === "account" && request.method === "GET") return json(200, { account: own.label });
   if (route !== "mcp") return json(404, { error: "not found" });
   if (request.method !== "POST" && request.method !== "DELETE") return json(405, { error: "POST /v1/openart/mcp" });
-  if (Number(request.headers.get("content-length") ?? 0) > MAX_BODY) return json(413, { error: "Request too large." });
-  const body = request.method === "POST" ? await request.text() : null;
-  if (body !== null && body.length > MAX_BODY) return json(413, { error: "Request too large." });
+  const body = await postText(request, MAX_BODY);
+  if (body instanceof Response) return body;
   const forward = async (bearer: string) => {
     const headers: Record<string, string> = { authorization: `Bearer ${bearer}`, accept: request.headers.get("accept") ?? "application/json, text/event-stream" };
     if (body !== null) headers["content-type"] = "application/json";

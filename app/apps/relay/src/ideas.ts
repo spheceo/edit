@@ -30,7 +30,7 @@
 import { placeOf, type Place } from "@edit/types/cards";
 import { forbiddenOf, withCaller, type Caller } from "./auth";
 import { actorOf, portCtx, type CloudEnv } from "./cloud";
-import { isObject, Upstream } from "./http";
+import { Upstream, isObject, json, postObject } from "./http";
 import { r2Config, r2Fetch } from "./r2";
 import { holdsAnyChannel } from "./authz";
 import { channelsLive } from "./live_channels";
@@ -184,10 +184,6 @@ const MAX_BODY = 1024 * 1024;
 const MAX_IMAGES = 8;
 const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
 
-function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
-  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
-}
-
 class Refused extends Error {
   constructor(
     readonly status: number,
@@ -213,15 +209,8 @@ export async function ideasRoute(request: Request, url: URL, env: IdeasEnv, foun
       return json(404, { error: "not found" });
     }
     if (request.method !== "POST") return json(405, { error: `GET or POST ${url.pathname}` });
-    if (Number(request.headers.get("content-length") ?? 0) > MAX_BODY) return json(413, { error: "Request too large." });
-    let body: Record<string, unknown>;
-    try {
-      const parsed: unknown = await request.json();
-      if (!isObject(parsed)) throw new Error("not an object");
-      body = parsed;
-    } catch {
-      return json(400, { error: "Send a JSON object." });
-    }
+    const body = await postObject(request, MAX_BODY);
+    if (body instanceof Response) return body;
     if (route === "convex") return await convex(body, env, found, url.origin);
     const board = await boardOf(body.workspace, body.channel, env, found, request);
     if (route === "trello/duplicates") return json(200, await duplicates(body.ids, env, board));

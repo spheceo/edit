@@ -28,6 +28,7 @@
 // `RECONCILE_MS` for a notice lost on the way. On Convex it holds Convex's own subscription. An object follows a flip
 // on its next socket, message, notice or alarm, moving every followed value to the new store.
 
+import { isObject, json } from "./http";
 import { decodeJwt } from "jose";
 
 import { caller, cutOff, issuer, KeysUnread, uncheckable, type AuthEnv } from "./auth";
@@ -70,11 +71,6 @@ const LIVE = new Set(["page", "version"]);
 /** A review link, as the site's are (`reviewStore.ts` tokens): anything longer isn't one. */
 const MAX_LINK = 200;
 
-function json(status: number, body: unknown) {
-  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
-}
-
-const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** Two secrets compared in time that doesn't depend on where they differ. */
 function same(a: string, b: string): boolean {

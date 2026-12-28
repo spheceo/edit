@@ -21,6 +21,7 @@
  * and Edit asks it before each hearing, so turning it off is a relay deploy,
  * not an Edit release.
  */
+import { json } from "./http";
 import { allow, burstKey, type AuthEnv } from "./auth";
 import { validKey, type CloudEnv } from "./cloud";
 import { objectUrl, r2Config, r2Fetch } from "./r2";
@@ -118,8 +119,4 @@ export async function diarizeJobs(request: Request, url: URL, env: DiarizeEnv): 
     return json(200, { model: `pyannote-${DIARIZE_MODEL}`, segments });
   }
   return json(404, { error: "not found" });
-}
-
-function json(status: number, body: unknown) {
-  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }

@@ -1,3 +1,4 @@
+import { json } from "./http";
 import { allow, budgetKey, burstKey, caller, KeysUnread, mayVoice, uncheckable, type AuthEnv, type Caller } from "./auth";
 import { exportDoc, listDocs } from "./docs";
 import { kanbanRoute } from "./kanban";
@@ -670,10 +671,6 @@ function multipart(audio: ReadableStream<Uint8Array>, audioSize: number, audioTy
  */
 export function importsWork(found: Caller): boolean {
   return found.kind !== "person" || found.admin || found.perms.some((perm) => perm.startsWith("edit.") || perm.startsWith("scripts.")) || holdsAnyChannel(found.perms);
-}
-
-function json(status: number, body: unknown) {
-  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }
 
 /** The namespace has one object per UTC day. Reserve before calling Scribe:

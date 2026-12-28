@@ -29,13 +29,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
+use axum::http::{header, Method, StatusCode};
 use axum::response::{IntoResponse, Redirect};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Map, Value};
 
-use crate::http::body::{bounded, read_json};
+use crate::http::body::read_json;
 use crate::http::error::{bad, bad_if, not_found, ApiError, ApiResult};
 use crate::ideas::policy::{
     clean_guide, clean_title, guide_problem, js_len, length_style, title_problem,
@@ -50,6 +50,7 @@ use crate::ideas::{
 };
 use crate::lanes::{self, Teaching};
 use crate::team_docs::{now, Failure};
+use crate::team_pictures::{clean_name, Upload};
 use crate::{channels, diag, App};
 
 pub fn routes() -> Router<Arc<App>> {
@@ -77,7 +78,6 @@ const NO_IDEAS: &str =
 /// An idea that isn't theirs, never naming its workspace or its channel.
 const NOT_THEIR_IDEA: &str =
     "This idea isn't available to your account: ask an admin at accounts.spheceo.com.";
-const PICTURE_LIMIT: usize = 16 * 1024 * 1024;
 
 fn guard(app: &App) -> ApiResult<()> {
     if may_ideas(app.store.signed.granted().as_deref()) {
@@ -1255,69 +1255,32 @@ async fn update_card(Target(app, id): Target) -> Reply {
     Ok(Json(json!({ "idea": idea, "labelled": done.value_or_null("labelled") })).into_response())
 }
 
-/// A picture's type, as its extension.
-fn extension_of(kind: &str) -> Option<&'static str> {
-    match kind {
-        "image/jpeg" => Some("jpg"),
-        "image/png" => Some("png"),
-        "image/webp" => Some("webp"),
-        "image/gif" => Some("gif"),
-        _ => None,
-    }
-}
-
-/// A picture uploaded to the idea's folder on R2.
-async fn upload(
-    app: &App,
-    id: &str,
-    headers: &HeaderMap,
-    bytes: Vec<u8>,
-    name: &str,
-) -> ApiResult<Image> {
-    let kind = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_owned();
-    let extension =
-        extension_of(&kind).ok_or_else(|| bad("Add a JPEG, PNG, WebP or GIF picture."))?;
-    if bytes.is_empty() || bytes.len() > 15 * 1024 * 1024 {
-        return Err(bad("A picture is at most 15 MB."));
-    }
-    let key = cloud::put_picture(app, &format!("edit/ideas/{id}"), bytes, &kind, extension)
-        .await
-        .map_err(ApiError::gateway)?;
-    let named = crate::patterns::replaced(crate::re!(r"(?i)\.[a-z0-9]{2,5}$"), name, "");
-    let named = crate::patterns::replaced(crate::re!(r"[^\p{L}\p{N} _-]+"), &named, " ");
-    let named: String = named.trim().chars().take(80).collect();
+/// The idea and its chat store the same picture. Only the idea adds it
+/// to the list of eight persistent attachments.
+async fn upload(app: &Arc<App>, id: &str, request: Request) -> ApiResult<Image> {
+    guard_id(app, id).await?;
+    let name = request.uri().param("name").unwrap_or_default();
+    let picture = Upload::idea(request).await?;
+    let key = cloud::put_picture(
+        app,
+        &format!("edit/ideas/{id}"),
+        picture.bytes,
+        &picture.kind,
+        picture.extension,
+    )
+    .await
+    .map_err(ApiError::gateway)?;
     Ok(Image {
         id: short_id(),
-        name: if named.is_empty() {
-            "picture".to_owned()
-        } else {
-            named
-        },
+        name: clean_name(&name, "picture"),
         key: Some(key),
         from: "upload".to_owned(),
         ..Image::default()
     })
 }
 
-async fn picture_bytes(request: Request) -> ApiResult<(HeaderMap, Vec<u8>)> {
-    let headers = request.headers().clone();
-    let bytes = bounded(request, PICTURE_LIMIT).await?;
-    Ok((headers, bytes.to_vec()))
-}
-
-async fn add_image(Target(app, id): Target, uri: Uri, request: Request) -> Reply {
-    guard_id(&app, &id).await?;
-    let (headers, bytes) = picture_bytes(request).await?;
-    let name = uri.param("name").unwrap_or_else(|| "picture".to_owned());
-    let image = upload(&app, &id, &headers, bytes, &name).await?;
+async fn add_image(Target(app, id): Target, request: Request) -> Reply {
+    let image = upload(&app, &id, request).await?;
     let (idea, _) = change_checked(&app, &id, &by(&app), move |idea| {
         crate::reject_if(idea.images.len() >= 8, "Eight pictures at most.")?;
         idea.images.push(image.clone());
@@ -1328,11 +1291,8 @@ async fn add_image(Target(app, id): Target, uri: Uri, request: Request) -> Reply
 }
 
 /// A picture attached to a chat message: stored as the idea's are, but not one of its eight.
-async fn add_chat_image(Target(app, id): Target, uri: Uri, request: Request) -> Reply {
-    guard_id(&app, &id).await?;
-    let (headers, bytes) = picture_bytes(request).await?;
-    let name = uri.param("name").unwrap_or_else(|| "picture".to_owned());
-    let image = upload(&app, &id, &headers, bytes, &name).await?;
+async fn add_chat_image(Target(app, id): Target, request: Request) -> Reply {
+    let image = upload(&app, &id, request).await?;
     Ok(Json(json!({ "image": image })).into_response())
 }
 

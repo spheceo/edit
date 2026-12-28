@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 
 use super::cloud;
 use crate::team_docs::Failure;
+use crate::team_pictures::Upload;
 use crate::{App, ResultMessage};
 
 /// The house's fonts, by the name the page asks for.
@@ -72,19 +73,8 @@ pub struct NewAsset<'a> {
 
 /// Adds one of the team's overlays or pictures, or changes one (`id` the same: its picture and words replaced): the
 /// picture to R2 under edit/thumbnails/assets/ (named by its hash), then its row. The asset as the list shows it.
-pub async fn add(
-    app: &App,
-    new: &NewAsset<'_>,
-    bytes: Vec<u8>,
-    content_type: &str,
-    extension: &str,
-) -> Result<Value, Failure> {
-    let Some((width, height)) = super::size::size_of(&bytes) else {
-        return Err(Failure::Said("That picture can't be read.".to_owned()));
-    };
-    let key = upload(app, "assets", bytes, content_type, extension)
-        .await
-        .map_err(Failure::Said)?;
+pub(crate) async fn add(app: &App, new: &NewAsset<'_>, picture: Upload) -> Result<Value, Failure> {
+    let (key, width, height) = upload(app, "assets", picture).await?;
     let note: String = new.note.trim().chars().take(NOTE_MOST).collect();
     let body = json!({ "key": key, "name": new.name, "note": note, "kind": new.kind, "width": width, "height": height });
     cloud::put_asset(app, new.id, &body, &crate::ideas::by(app)).await?;
@@ -105,14 +95,20 @@ pub fn cache_path(cache_dir: &Path, key: &str) -> PathBuf {
 pub(crate) async fn upload(
     app: &App,
     folder: &str,
-    bytes: Vec<u8>,
-    kind: &str,
-    extension: &str,
-) -> Result<String, String> {
-    let data = axum::body::Bytes::from(bytes);
-    let key = cloud::put(app, folder, data.clone(), kind, extension).await?;
-    keep(app, &key, data).await?;
-    Ok(key)
+    picture: Upload,
+) -> Result<(String, u32, u32), Failure> {
+    let Upload {
+        bytes,
+        kind,
+        extension,
+    } = picture;
+    let (width, height) = super::size::size_of(&bytes)
+        .ok_or_else(|| Failure::Invalid("That picture can't be read.".to_owned()))?;
+    let key = cloud::put(app, folder, bytes.clone(), &kind, extension)
+        .await
+        .map_err(Failure::Said)?;
+    keep(app, &key, bytes).await.map_err(Failure::Said)?;
+    Ok((key, width, height))
 }
 
 /// A disk error shouldn't make a team picture unreadable. Pass its buffer

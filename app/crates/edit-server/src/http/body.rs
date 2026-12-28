@@ -84,12 +84,18 @@ pub(crate) async fn bounded(request: Request, limit: usize) -> ApiResult<Bytes> 
         .map_err(|_| too_big())
 }
 
-pub(crate) fn require_json(headers: &HeaderMap) -> ApiResult<()> {
-    let kind = headers
+pub(crate) fn media_type(headers: &HeaderMap) -> &str {
+    headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-    let mime = kind.split(';').next().unwrap_or("").trim().to_lowercase();
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+}
+pub(crate) fn require_json(headers: &HeaderMap) -> ApiResult<()> {
+    let mime = media_type(headers).to_lowercase();
     if mime == "application/json" || (mime.starts_with("application/") && mime.ends_with("+json")) {
         return Ok(());
     }

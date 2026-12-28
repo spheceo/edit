@@ -1,5 +1,16 @@
 //! Read PNG, JPEG, WebP and GIF headers once for thumbnails, research and chat without decoding pixels.
 
+/// A picture's type, as its extension.
+pub(crate) fn extension_of(kind: &str) -> Option<&'static str> {
+    match kind {
+        "image/jpeg" => Some("jpg"),
+        "image/png" => Some("png"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        _ => None,
+    }
+}
+
 /// The image's type from its first bytes; None when it isn't one shown.
 pub fn type_of(bytes: &[u8]) -> Option<&'static str> {
     let starts = |prefix: &[u8]| bytes.starts_with(prefix);

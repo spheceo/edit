@@ -33,21 +33,22 @@ use crate::http::{Reply, Target};
 use std::sync::Arc;
 
 use axum::extract::{Path, RawQuery, Request, State};
-use axum::http::{header, StatusCode, Uri};
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 
-use crate::http::body::{bounded, read_json};
+use crate::http::body::read_json;
 use crate::http::error::{bad, bad_if, not_found, ApiError, ApiResult};
 use crate::ideas::{by, may_ideas, workspaces_of};
 use crate::team_docs::{now, Failure};
+use crate::team_pictures::{clean_name, Upload};
 use crate::thumbnails::design::{
     add_comment, edit_comment, same_design, switch_version, take_final,
 };
 use crate::thumbnails::types::{fresh, new_id, Render, ThumbImage, Thumbnail};
-use crate::thumbnails::{assets, cloud, openart, render, review, run, size};
+use crate::thumbnails::{assets, cloud, openart, render, review, run};
 use crate::{channels, diag, App};
 
 pub fn routes() -> Router<Arc<App>> {
@@ -79,7 +80,6 @@ const NO_THUMBNAILS: &str =
     "Your account can't make thumbnails yet: ask an admin for a channel at accounts.spheceo.com.";
 /// A thumbnail's brief: what it's for, or its whole thumbnail guide (an idea's is a paragraph).
 const GUIDE_MOST: usize = 2000;
-const PICTURE_LIMIT: usize = 20 * 1024 * 1024;
 /// How long the page's answer waits for its reviewers' comments, and Claude's turn does.
 const REVIEW_PEEK: std::time::Duration = std::time::Duration::from_millis(1_500);
 const REVIEW_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -293,19 +293,14 @@ async fn add_asset(State(app): State<Arc<App>>, request: Request) -> Reply {
         return Err(bad("An asset is an overlay or a sticker."));
     }
     let note = request.uri().param("note").unwrap_or_default();
-    let (bytes, content_type, extension) = picture_body(request).await?;
-    if size::size_of(&bytes).is_none() {
-        return Err(bad("That picture can't be read."));
-    }
+    let picture = Upload::thumbnail(request).await?;
     let new = assets::NewAsset {
         id: &id,
         name: &name,
         note: &note,
         kind: &kind,
     };
-    let asset = assets::add(&app, &new, bytes, &content_type, extension)
-        .await
-        .map_err(failed)?;
+    let asset = assets::add(&app, &new, picture).await.map_err(failed)?;
     Ok(Json(json!({ "asset": asset })).into_response())
 }
 
@@ -522,50 +517,12 @@ async fn stop(Target(app, id): Target) -> Reply {
     Ok(Json(json!({ "stopped": app.thumbnails.runs.stop(&id) })).into_response())
 }
 
-/// A picture's name as the images list shows it: without its extension or odd marks.
-fn clean_name(name: &str, fallback: &str) -> String {
-    let stem = crate::patterns::replaced(crate::re!(r"(?i)\.[a-z0-9]{2,5}$"), name, "");
-    let words = crate::patterns::replaced(crate::re!(r"[^\p{L}\p{N} _-]+"), &stem, " ");
-    let out: String = words.trim().chars().take(80).collect();
-    if out.is_empty() {
-        fallback.to_owned()
-    } else {
-        out
-    }
-}
-
-/// A picture sent as the request's body: its bytes, type and extension.
-async fn picture_body(request: Request) -> ApiResult<(Vec<u8>, String, &'static str)> {
-    let kind = request
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_owned();
-    let extension = match kind.as_str() {
-        "image/jpeg" => "jpg",
-        "image/png" => "png",
-        "image/webp" => "webp",
-        _ => return Err(bad("Add a JPEG, PNG or WebP picture.")),
-    };
-    let bytes = bounded(request, PICTURE_LIMIT).await?.to_vec();
-    Ok((bytes, kind, extension))
-}
-
-async fn add_image(Target(app, id): Target, uri: Uri, request: Request) -> Reply {
+async fn add_image(Target(app, id): Target, request: Request) -> Reply {
     guard_id(&app, &id).await?;
-    let (bytes, kind, extension) = picture_body(request).await?;
-    let (width, height) =
-        size::size_of(&bytes).ok_or_else(|| bad("That picture can't be read."))?;
+    let name = request.uri().param("name").unwrap_or_default();
+    let picture = Upload::thumbnail(request).await?;
     let who = by(&app);
-    let key = assets::upload(&app, &id, bytes, &kind, extension)
-        .await
-        .map_err(ApiError::gateway)?;
-    let name = uri.param("name").unwrap_or_default();
+    let (key, width, height) = assets::upload(&app, &id, picture).await.map_err(failed)?;
     let image = ThumbImage::new(
         "upload",
         clean_name(&name, "picture"),

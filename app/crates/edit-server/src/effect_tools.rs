@@ -593,14 +593,11 @@ async fn fetch_font(call: Call) -> Answer {
         .ok_or("family is required: its name on Google Fonts (\"Reenie Beanie\", \"Caveat\")")?;
     let weights: Vec<u32> = call
         .args
-        .array("weights")
-        .map(|all| {
-            all.iter()
-                .filter_map(Value::as_u64)
-                .filter_map(|weight| u32::try_from(weight).ok())
-                .collect()
-        })
-        .unwrap_or_default();
+        .items("weights")
+        .iter()
+        .filter_map(Value::as_u64)
+        .filter_map(|weight| u32::try_from(weight).ok())
+        .collect();
     let font =
         effects::fonts::fetch_google(&call.app.store, &call.project, family, &weights).await?;
     if let Err(why) = effects::fonts::project::send(&call.app, &call.project, &font).await {

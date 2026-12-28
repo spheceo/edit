@@ -409,20 +409,9 @@ pub fn said(page: &Page) -> Result<Said, String> {
         "({ problems: [...window.__edit.problems], errors: [...window.__edit.errors] })",
         Duration::from_secs(60),
     )?;
-    let list = |key: &str| -> Vec<String> {
-        value
-            .array(key)
-            .map(|all| {
-                all.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
     Ok(Said {
-        problems: list("problems"),
-        errors: list("errors"),
+        problems: value.strings("problems"),
+        errors: value.strings("errors"),
     })
 }
 
@@ -563,15 +552,7 @@ pub fn settle(page: &Page, poll: &str, waits: Waits, said: &Settling<'_>) -> Res
         let now = Instant::now();
         if let Some(state) = state.filter(|state| !state.is_null()) {
             seen = true;
-            errors = state
-                .array("errors")
-                .map(|all| {
-                    all.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
+            errors = state.strings("errors");
             // A video WebKit has no decoder for (its shim says so): drawn in Chrome, not waited on.
             if let Some(media) = state.string("unplayable") {
                 return Err(format!("{} can't play {media} here", page.engine()));

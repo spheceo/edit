@@ -256,9 +256,10 @@ pub fn result_error(result: &Value) -> Option<String> {
         return None;
     }
     let errors: Vec<&str> = result
-        .array("errors")
-        .map(|errors| errors.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
+        .items("errors")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
     if !errors.is_empty() {
         return Some(errors.join("; "));
     }
@@ -337,16 +338,7 @@ pub fn efforts_of(model: &Value) -> Vec<String> {
     if model.boolean("supportsEffort") != Some(true) {
         return Vec::new();
     }
-    model
-        .array("supportedEffortLevels")
-        .map(|levels| {
-            levels
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+    model.strings("supportedEffortLevels")
 }
 
 // --------------------------------------------------------------------------------------------- how it's started

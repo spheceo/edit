@@ -127,13 +127,10 @@ pub fn in_language(project: &Project, code: &str) -> Project {
         return project.clone();
     };
     let media: Map<String, Value> = value
-        .array("media")
-        .map(|list| {
-            list.iter()
-                .filter_map(|one| one.string("id").map(|id| (id.to_owned(), one.clone())))
-                .collect()
-        })
-        .unwrap_or_default();
+        .items("media")
+        .iter()
+        .filter_map(|one| one.string("id").map(|id| (id.to_owned(), one.clone())))
+        .collect();
     let entries = value
         .get("languages")
         .and_then(|languages| languages.get(code))

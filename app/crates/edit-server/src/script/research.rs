@@ -248,14 +248,11 @@ async fn find(app: &App, script: &Value) -> Result<Value, String> {
         .collect();
     if script.get("compilation") != Some(&json!(true)) || cases.len() < 2 {
         let named = script
-            .array("suspects")
-            .map(|all| {
-                all.iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default();
+            .items("suspects")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
         let (articles, queries) = find_case(
             app,
             title,

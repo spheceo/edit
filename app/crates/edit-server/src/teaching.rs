@@ -810,21 +810,15 @@ pub fn read_draft(home: &Path, project: &str) -> Draft {
         .map(|value| Draft {
             saved_at: value.unsigned("savedAt").unwrap_or(0),
             lessons: value
-                .array("lessons")
-                .map(|all| {
-                    all.iter()
-                        .filter_map(|one| serde_json::from_value(one.clone()).ok())
-                        .collect()
-                })
-                .unwrap_or_default(),
+                .items("lessons")
+                .iter()
+                .filter_map(|one| serde_json::from_value(one.clone()).ok())
+                .collect(),
             effects: value
-                .array("effects")
-                .map(|all| {
-                    all.iter()
-                        .filter_map(|one| serde_json::from_value(one.clone()).ok())
-                        .collect()
-                })
-                .unwrap_or_default(),
+                .items("effects")
+                .iter()
+                .filter_map(|one| serde_json::from_value(one.clone()).ok())
+                .collect(),
         })
         .unwrap_or_default()
 }

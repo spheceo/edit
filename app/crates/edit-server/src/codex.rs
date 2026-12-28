@@ -1184,14 +1184,10 @@ fn tool_spec(item: &Value) -> Option<(String, Value)> {
         }
         "fileChange" => {
             let paths: Vec<String> = item
-                .array("changes")
-                .map(|changes| {
-                    changes
-                        .iter()
-                        .filter_map(|change| change.owned_string("path"))
-                        .collect()
-                })
-                .unwrap_or_default();
+                .items("changes")
+                .iter()
+                .filter_map(|change| change.owned_string("path"))
+                .collect();
             let args = if let [path] = paths.as_slice() {
                 json!({ "file_path": path })
             } else {
@@ -1283,15 +1279,11 @@ fn tool_result(item: &Value) -> (bool, String) {
         "dynamicToolCall" => {
             let failed = status == "failed" || item.boolean("success") == Some(false);
             let said = item
-                .array("contentItems")
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|one| one.string("text"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .unwrap_or_default();
+                .items("contentItems")
+                .iter()
+                .filter_map(|one| one.string("text"))
+                .collect::<Vec<_>>()
+                .join("\n");
             (failed, said)
         }
         _ => (false, String::new()),

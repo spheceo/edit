@@ -1067,15 +1067,7 @@ impl Accounts {
             state.kept = true;
             state.access = Some(access.to_owned());
             state.expires = now + lasts;
-            state.perms = found
-                .array("perms")
-                .map(|perms| {
-                    perms
-                        .iter()
-                        .filter_map(|perm| perm.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
+            state.perms = found.strings("perms");
             state.admin = found.get("admin") == Some(&Value::Bool(true));
             state.person = Some(Person {
                 sub: text("sub").unwrap_or_default(),

@@ -304,15 +304,7 @@ fn read_saved(value: &Value) -> Option<Saved> {
     let attempt = fields.get("attempt").and_then(|attempt| {
         let base = attempt.unsigned("base")?;
         let hash = attempt.owned_string("hash")?;
-        let earlier = attempt
-            .array("earlier")
-            .map(|earlier| {
-                earlier
-                    .iter()
-                    .filter_map(|one| one.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let earlier = attempt.strings("earlier");
         Some(Attempt {
             base,
             hash,

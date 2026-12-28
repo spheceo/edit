@@ -1232,15 +1232,7 @@ async fn call(
         }
         "compare" => {
             let thumb = get(app, &working.id).await?;
-            let asked: Vec<String> = args
-                .array("pictures")
-                .map(|list| {
-                    list.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let asked: Vec<String> = args.strings("pictures");
             if asked.len() < 2 || asked.len() > 4 {
                 return Err(
                     "pictures is two to four: image ids, version names (V1…) or \"showing\"."
@@ -1579,15 +1571,7 @@ async fn make_picture(app: &Arc<App>, working: &Working, args: &Value) -> Result
         return Err("prompt is the picture's description, up to 3,000 characters.".to_owned());
     }
     let thumb = get(app, &working.id).await?;
-    let asked: Vec<String> = args
-        .array("references")
-        .map(|list| {
-            list.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
+    let asked: Vec<String> = args.strings("references");
     let mut references = Vec::new();
     for one in &asked {
         if let Some(asset) = asset_of(one) {
@@ -1736,10 +1720,7 @@ async fn grab_frames(app: &Arc<App>, working: &Working, args: &Value) -> Result<
             frames::MAX_FRAMES
         )
     };
-    let asked: Vec<Option<f64>> = args
-        .array("times")
-        .map(|list| list.iter().map(frames::seconds_of).collect())
-        .unwrap_or_default();
+    let asked: Vec<Option<f64>> = args.items("times").iter().map(frames::seconds_of).collect();
     let wants_thumbnail = args.get("thumbnail") == Some(&json!(true));
     if (asked.is_empty() && !wants_thumbnail) || asked.len() > frames::MAX_FRAMES {
         return Err(refused());

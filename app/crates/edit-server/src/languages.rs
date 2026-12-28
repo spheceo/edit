@@ -1383,20 +1383,16 @@ async fn narrate(
     )
     .await?;
     Ok(answer
-        .array("lines")
-        .map(|lines| {
-            lines
-                .iter()
-                .filter_map(|line| {
-                    let cut_in = usize::try_from(line.unsigned("cut_in")?).ok()?;
-                    let words = nonblank(line.get("text"))?;
-                    asked
-                        .contains(&cut_in)
-                        .then(|| (cut_in, words.trim().to_owned()))
-                })
-                .collect()
+        .items("lines")
+        .iter()
+        .filter_map(|line| {
+            let cut_in = usize::try_from(line.unsigned("cut_in")?).ok()?;
+            let words = nonblank(line.get("text"))?;
+            asked
+                .contains(&cut_in)
+                .then(|| (cut_in, words.trim().to_owned()))
         })
-        .unwrap_or_default())
+        .collect())
 }
 
 /// The project's voice-over in `code`: a voice-over project of its own, in the project's narrator.

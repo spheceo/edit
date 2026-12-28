@@ -358,17 +358,7 @@ pub(super) fn report_background(app: &App, project: &str, report: &mut Value) {
 
 pub async fn wait(call: ToolCall) -> Answer {
     live(&call.app, &call.project)?;
-    let named: Vec<String> = call
-        .args
-        .array("for")
-        .map(|kinds| {
-            kinds
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
+    let named: Vec<String> = call.args.strings("for");
     let kinds: Vec<&str> = if named.is_empty() {
         WORK.to_vec()
     } else {

@@ -1440,14 +1440,7 @@ async fn round(app: &Arc<App>, data: &Path, pull: bool) -> Result<usize, Problem
         let Answer::Ok(value) = answer else {
             continue;
         };
-        let keys: Vec<String> = value
-            .array("keys")
-            .map(|keys| {
-                keys.iter()
-                    .filter_map(|key| key.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let keys: Vec<String> = value.strings("keys");
         remove(app, &keys).await;
         sync.change_ledger(data, |ledger| ledger.scripts.remove(&id).is_some())?;
         let left: Vec<String> = deleting(data)
@@ -2993,14 +2986,7 @@ async fn push(app: &Arc<App>, data: &Path, one: &Changed) -> Result<Pushed, Prob
                     "The saved revision of {title} needs to be checked again."
                 )));
             }
-            let stale: Vec<String> = value
-                .array("stale")
-                .map(|keys| {
-                    keys.iter()
-                        .filter_map(|key| key.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let stale: Vec<String> = value.strings("stale");
             remove(app, &stale).await;
             diag::info!(
                 "script",

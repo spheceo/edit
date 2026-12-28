@@ -495,10 +495,7 @@ async fn scan_video(app: &Arc<App>, working: &Working, args: &Value) -> Result<S
 }
 
 async fn grab_frames(app: &Arc<App>, working: &Working, args: &Value) -> Result<String, String> {
-    let asked: Vec<Option<f64>> = args
-        .array("times")
-        .map(|list| list.iter().map(frames::seconds_of).collect())
-        .unwrap_or_default();
+    let asked: Vec<Option<f64>> = args.items("times").iter().map(frames::seconds_of).collect();
     let refused = || {
         format!(
             "times are 1–{} times in the video, as \"m:ss\".",

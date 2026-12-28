@@ -384,15 +384,7 @@ fn decoded(value: &Value) -> Result<Drawn, String> {
         .decode(data.get(comma..).unwrap_or(""))
         .map_err(|error| format!("Chrome's picture: {error}"))?;
     crate::reject_if(bytes.is_empty(), "Chrome drew nothing")?;
-    let missing = value
-        .array("missing")
-        .map(|list| {
-            list.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
+    let missing = value.strings("missing");
     Ok((bytes, missing))
 }
 

@@ -52,15 +52,7 @@ fn sent_file(home: &Path, project: &str) -> PathBuf {
 fn sent_of(home: &Path, project: &str) -> (Map<String, Value>, Vec<String>) {
     let value: Value = crate::files::optional_json(sent_file(home, project)).unwrap_or(Value::Null);
     let lists = value.object("lists").cloned().unwrap_or_default();
-    let images = value
-        .array("images")
-        .map(|images| {
-            images
-                .iter()
-                .filter_map(|one| one.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+    let images = value.strings("images");
     (lists, images)
 }
 

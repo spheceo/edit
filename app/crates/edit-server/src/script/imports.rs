@@ -605,13 +605,10 @@ pub async fn from_compilation(app: &Arc<App>, body: &Value) -> ApiResult<Value> 
         return Err(bad("Give it a title (up to 180 characters)."));
     }
     let given: Vec<String> = body
-        .array("urls")
-        .map(|all| {
-            all.iter()
-                .map(|one| one.as_str().map_or_else(|| one.to_string(), str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+        .items("urls")
+        .iter()
+        .map(|one| one.as_str().map_or_else(|| one.to_string(), str::to_owned))
+        .collect();
     let one_case = body.get("case") == Some(&json!(true));
     // The cases it names without a link (one case has none of its own).
     let unlinked: Vec<String> = body
@@ -1728,14 +1725,7 @@ async fn drive_items(app: &Arc<App>, dir: &Path, script: &mut Value) -> Result<V
             manifest
         }
     };
-    let skipped: Vec<String> = manifest
-        .array("skipped")
-        .map(|all| {
-            all.iter()
-                .filter_map(|one| one.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+    let skipped: Vec<String> = manifest.strings("skipped");
     let items: Vec<Item> = manifest
         .items("recordings")
         .iter()
@@ -1941,14 +1931,7 @@ async fn compilation_items(app: &App, dir: &Path, script: &Value) -> Result<Vec<
             videos
         }
     };
-    let skipped: Vec<String> = videos
-        .array("skipped")
-        .map(|all| {
-            all.iter()
-                .filter_map(|one| one.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+    let skipped: Vec<String> = videos.strings("skipped");
     // Old manifests and replacements keep stable retry IDs. Append
     // additional entries to storage, then group them only in playback order.
     let mut expanded = false;

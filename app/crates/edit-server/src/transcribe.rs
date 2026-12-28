@@ -199,20 +199,16 @@ impl Transcript {
             .filter_map(Word::from_json)
             .collect();
         let events = value
-            .array("events")
-            .map(|events| {
-                events
-                    .iter()
-                    .filter_map(|event| {
-                        Some(SoundEvent {
-                            start: event.number("start")?,
-                            end: event.number("end")?,
-                            label: event.owned_string("label")?,
-                        })
-                    })
-                    .collect()
+            .items("events")
+            .iter()
+            .filter_map(|event| {
+                Some(SoundEvent {
+                    start: event.number("start")?,
+                    end: event.number("end")?,
+                    label: event.owned_string("label")?,
+                })
             })
-            .unwrap_or_default();
+            .collect();
         let heard = value.array("heard").map(|spans| {
             spans
                 .iter()
@@ -232,16 +228,7 @@ impl Transcript {
             colors: string_map(value.get("colors")),
             looks: string_map(value.get("looks")),
             cameras: string_map(value.get("cameras")),
-            keyterms: value
-                .array("keyterms")
-                .map(|terms| {
-                    terms
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default(),
+            keyterms: value.strings("keyterms"),
             voices: value.nonempty("voices").map(str::to_owned),
             heard,
             rough: value.nonempty("rough").map(str::to_owned),

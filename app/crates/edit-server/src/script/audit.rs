@@ -310,16 +310,7 @@ fn people(script: &Value) -> Vec<Vec<String>> {
                 .collect()
         })
         .unwrap_or_default();
-    given.extend(
-        script
-            .array("suspects")
-            .map(|all| {
-                all.iter()
-                    .filter_map(|one| one.as_str().map(str::to_owned))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default(),
-    );
+    given.extend(script.strings("suspects"));
     let mut out: Vec<Vec<String>> = Vec::new();
     for one in given {
         let name = one.split('(').next().unwrap_or("").trim().to_owned();
@@ -1237,14 +1228,7 @@ pub fn heading(script: &Value) -> String {
     } else {
         ""
     };
-    let suspects: Vec<String> = script
-        .array("suspects")
-        .map(|all| {
-            all.iter()
-                .filter_map(|one| one.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+    let suspects: Vec<String> = script.strings("suspects");
     let title = script.text("title");
     if script.get("compilation") == Some(&json!(true)) || suspects.is_empty() {
         format!("{series}{title}")

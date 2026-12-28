@@ -264,10 +264,7 @@ fn regions(options: &Options) -> Vec<(Region, Value)> {
         .map(|one| {
             let region = Region {
                 id: one.owned_string("id"),
-                bbox: one
-                    .array("bbox")
-                    .map(|values| values.iter().filter_map(Value::as_f64).collect())
-                    .unwrap_or_default(),
+                bbox: one.items("bbox").iter().filter_map(Value::as_f64).collect(),
                 start: one.number("start"),
                 end: one.number("end"),
             };

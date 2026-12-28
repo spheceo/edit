@@ -569,13 +569,10 @@ pub fn changed(design: &Design, args: &Value, sources: &HashSet<String>) -> Resu
         }
     }
     let removed: Vec<String> = args
-        .array("remove")
-        .map(|list| {
-            list.iter()
-                .map(|one| one.as_str().map_or_else(|| one.to_string(), str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+        .items("remove")
+        .iter()
+        .map(|one| one.as_str().map_or_else(|| one.to_string(), str::to_owned))
+        .collect();
     for id in &removed {
         if !layers.iter().any(|one| one.string("id") == Some(id)) {
             return Err(format!("There's no layer {id} to remove."));

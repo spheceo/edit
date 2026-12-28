@@ -94,34 +94,30 @@ pub fn project_for(app: &App, id: &str) -> Option<String> {
 
 /// A script clip's comments as its edit keeps them, each with the words it's on.
 pub fn comments_of(clip: &Value) -> Vec<ScriptComment> {
-    clip.array("notes")
-        .map(|notes| {
-            notes
-                .iter()
-                .enumerate()
-                .filter_map(|(index, note)| {
-                    let said = note.text("text").trim();
-                    if said.is_empty() {
-                        return None;
-                    }
-                    let on = note
-                        .pointer("/anchor/quote")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|on| !on.is_empty())
-                        .map(str::to_owned);
-                    let id = Some(note.text("id"))
-                        .filter(|id| !id.is_empty())
-                        .map_or_else(|| format!("note-{}", index + 1), str::to_owned);
-                    Some(ScriptComment {
-                        id,
-                        text: said.to_owned(),
-                        on,
-                    })
-                })
-                .collect()
+    clip.items("notes")
+        .iter()
+        .enumerate()
+        .filter_map(|(index, note)| {
+            let said = note.text("text").trim();
+            if said.is_empty() {
+                return None;
+            }
+            let on = note
+                .pointer("/anchor/quote")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|on| !on.is_empty())
+                .map(str::to_owned);
+            let id = Some(note.text("id"))
+                .filter(|id| !id.is_empty())
+                .map_or_else(|| format!("note-{}", index + 1), str::to_owned);
+            Some(ScriptComment {
+                id,
+                text: said.to_owned(),
+                on,
+            })
         })
-        .unwrap_or_default()
+        .collect()
 }
 
 /// The house style a script's kind edits in.

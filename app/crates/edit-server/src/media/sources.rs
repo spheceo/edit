@@ -51,7 +51,7 @@ pub fn sound_source<'a>(project: &'a Project, media: &'a Media) -> &'a Media {
 pub(crate) struct Sources<'a> {
     pub project: &'a Project,
     files: HashMap<&'a str, &'a Media>,
-    voices: OnceLock<HashSet<String>>,
+    voices: HashSet<&'a str>,
     originals: OnceLock<HashMap<String, Option<String>>>,
 }
 
@@ -65,7 +65,7 @@ impl<'a> Sources<'a> {
             } else {
                 by_id(&project.media)
             },
-            voices: OnceLock::new(),
+            voices: crate::voiceover::narration_ids(project).collect(),
             originals: OnceLock::new(),
         }
     }
@@ -81,15 +81,7 @@ impl<'a> Sources<'a> {
     pub fn is_voiceover(&self, clip: &Clip) -> bool {
         voiceover(
             clip,
-            || {
-                self.voices
-                    .get_or_init(|| {
-                        crate::voiceover::narration_ids(self.project)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .contains(clip.id.as_str())
-            },
+            || self.voices.contains(clip.id.as_str()),
             |id| self.file(id),
         )
     }

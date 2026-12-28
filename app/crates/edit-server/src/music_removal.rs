@@ -11,8 +11,7 @@
 
 use crate::fields::{Fields as _, WriteFields as _};
 use crate::keyed_locks::KeyedLocks;
-use edit_formats::JoinText as _;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -176,8 +175,7 @@ impl<'a> Sounds<'a> {
 
     /// Group eligible sounds by recording. Count left/right clips separately,
     /// even if marked as original, to explain why they kept their music.
-    fn select(&self, from: i64, to: i64) -> (BTreeMap<String, Vec<String>>, usize) {
-        let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    fn select<'b>(&'b self, from: i64, to: i64, mut take: impl FnMut(&'b str, &'a Clip)) -> usize {
         let mut sided = 0;
         for clip in self
             .sources
@@ -192,22 +190,26 @@ impl<'a> Sounds<'a> {
             if one_side(clip) {
                 sided += 1;
             } else if !is_original_piece(clip) {
-                groups
-                    .entry(self.sources.original(media).to_owned())
-                    .or_default()
-                    .push(clip.id.clone());
+                take(self.sources.original(media), clip);
             }
         }
-        (groups, sided)
+        sided
     }
 }
 
 pub fn sounds_to_clean(project: &Project, from: i64, to: i64) -> BTreeMap<String, Vec<String>> {
-    Sounds::new(project).select(from, to).0
+    let mut groups = BTreeMap::new();
+    Sounds::new(project).select(from, to, |id, clip| {
+        groups
+            .entry(id.to_owned())
+            .or_insert_with(Vec::new)
+            .push(clip.id.clone());
+    });
+    groups
 }
 
 pub fn one_sided_in(project: &Project, from: i64, to: i64) -> usize {
-    Sounds::new(project).select(from, to).1
+    Sounds::new(project).select(from, to, |_, _| {})
 }
 
 /// The seconds of its source a sound plays within frames from–to.
@@ -764,7 +766,10 @@ pub async fn remove_music(
     } else {
         out_of_fades(project, until, Side::End, &cuts)
     };
-    let (mut groups, sided) = sounds.select(first, last);
+    let mut groups = BTreeSet::new();
+    let sided = sounds.select(first, last, |source, _| {
+        groups.insert(source);
+    });
     if groups.is_empty() {
         return Err(if sided > 0 {
             "the footage sound there plays one side of its source (left or right), which music removal can't keep apart".to_owned()
@@ -772,28 +777,24 @@ pub async fn remove_music(
             "there's no footage sound in that span".to_owned()
         });
     }
-    let short: Vec<Media> = groups
-        .keys()
-        .filter_map(|one| sounds.sources.file(one))
-        .filter(|source| source.duration < LEAST_SECONDS)
-        .cloned()
-        .collect();
-    for source in &short {
-        groups.remove(&source.id);
-    }
+    let mut short = Vec::new();
+    groups.retain(|id| match sounds.sources.file(id) {
+        Some(source) if source.duration < LEAST_SECONDS => {
+            short.push(source.name.as_str());
+            false
+        }
+        _ => true,
+    });
     if groups.is_empty() {
         return Err(format!(
             "the only sound there is shorter than {LEAST_SECONDS} s ({}): too short to have music taken out",
-            short
-                .iter()
-                .map(|one| one.name.as_str())
-                .join_text(", ")
+            short.join(", ")
         ));
     }
     let mut paid_seconds = 0.0;
     let mut moved = 0;
-    for original_id in groups.keys() {
-        let Some(source) = project.media(original_id) else {
+    for original_id in groups {
+        let Some(source) = sounds.sources.file(original_id) else {
             continue;
         };
         let hashed = crate::ids::hex(&Sha256::digest(
@@ -821,10 +822,7 @@ pub async fn remove_music(
         "Listen back. Where the team hears a word lost, use bring_back_sound at that moment.",
     );
     if !short.is_empty() {
-        out.put(
-            "left_as_they_are",
-            json!(short.iter().map(|one| one.name.clone()).collect::<Vec<_>>()),
-        );
+        out.put("left_as_they_are", json!(short));
         out.put(
             "too_short",
             format!("under {LEAST_SECONDS} s, with no dialogue to clean"),
@@ -879,41 +877,36 @@ async fn clean_source(
         return Ok((0.0, 0));
     };
     let project = live.project;
-    let Some(original) = project.media(original_id).cloned() else {
+    let Some(original) = project.media(original_id) else {
         return Ok((0.0, 0));
     };
-    let sounds: Vec<String> = sounds_to_clean(&project, first, last)
-        .remove(original_id)
-        .unwrap_or_default();
-    let before = cleaned_of(&project, original_id).cloned();
-    let had: Vec<Stretch> = before
-        .as_ref()
+    let mut sounds = Vec::new();
+    let mut wanted = Vec::new();
+    Sounds::new(&project).select(first, last, |source, clip| {
+        if source == original_id {
+            let (start, end) = played_in(&project, clip, first, last);
+            sounds.push(clip.id.clone());
+            wanted.push((
+                (start - HANDLE).max(0.0),
+                (end + HANDLE).min(original.duration),
+            ));
+        }
+    });
+    let before = cleaned_of(&project, original_id);
+    let had = before
         .and_then(cleaned_info)
         .map(|info| info.stretches)
         .unwrap_or_default();
-    let wanted = merged(
-        &sounds
-            .iter()
-            .filter_map(|clip| project.clip(clip))
-            .map(|clip| {
-                let (start, end) = played_in(&project, clip, first, last);
-                (
-                    (start - HANDLE).max(0.0),
-                    (end + HANDLE).min(original.duration),
-                )
-            })
-            .collect::<Vec<_>>(),
-    );
     let need = missing(&wanted, &had);
     let mut paid_seconds = 0.0;
-    let mut cleaned_id = before.as_ref().map(|media| media.id.clone());
-    let mut stretches = had.clone();
+    let mut cleaned_id = before.map(|media| media.id.clone());
+    let mut stretches = had;
     if !need.is_empty() {
         // Its words first: the cleaned file shares them, so nothing is heard twice.
-        crate::captions_core::transcript_of(app, &original, Some(&project)).await?;
+        crate::captions_core::transcript_of(app, original, Some(&project)).await?;
         let dir = app.store.cache_dir().join("music-removed").join(key);
         std::fs::create_dir_all(&dir).or_message()?;
-        let input = removal_input(app, &original).await?;
+        let input = removal_input(app, original).await?;
         let sent = requests(&need, original.duration, MOST_SECONDS, LEAST_SECONDS)?;
         let mut pieces: Vec<(PathBuf, f64, f64)> = Vec::with_capacity(sent.len());
         for batch in sent.chunks(AT_ONCE) {
@@ -936,14 +929,14 @@ async fn clean_source(
             file_stem(&original.name),
             crate::files::now_ms()
         ));
-        let base = match &before {
+        let base = match before {
             Some(before) => Some(removal_input(app, before).await?),
             None => None,
         };
         build_file(
             app,
             base.as_ref(),
-            &layout(&pieces, &had),
+            &layout(&pieces, &stretches),
             original.duration,
             &out,
         )
@@ -969,20 +962,18 @@ async fn clean_source(
                 imported.errors.join("; ")
             ));
         }
-        let mut all = had.clone();
-        all.extend(sent);
-        stretches = merged(&all);
+        stretches.extend(sent);
+        stretches = merged(&stretches);
         let _ = std::fs::remove_dir_all(&dir);
     }
     let Some(new_id) = cleaned_id else {
         return Ok((paid_seconds, 0));
     };
-    let before_id = before.map(|media| media.id);
+    let before_id = before.map(|media| media.id.as_str());
     let (_, changed) = app
         .store
         .update(id, "agent", |draft| {
             let seams = before_id
-                .as_deref()
                 .and_then(|before| draft.media(before))
                 .and_then(cleaned_info)
                 .map(|info| info.seams)
@@ -996,7 +987,7 @@ async fn clean_source(
                 stretches: stretches.clone(),
                 seams,
             }));
-            if let Some(before) = before_id.as_deref() {
+            if let Some(before) = before_id {
                 if before != new_id {
                     replace_cleaned(draft, before, &new_id);
                 }
@@ -1035,30 +1026,21 @@ fn part_id(project: &Project, id: &str) -> String {
 }
 
 /// What a cut at `frame` through `clip` cuts: it, what's linked to it and what follows it, all crossing the frame.
-fn cut_with(project: &Project, clip: &str, frame: i64) -> Vec<String> {
-    let crosses = |one: &Clip| one.straddles(frame);
-    let mut group: Vec<String> = Vec::new();
-    if !project.clip(clip).is_some_and(crosses) {
-        return group;
-    }
-    let mut stack = vec![clip.to_owned()];
-    while let Some(at) = stack.pop() {
-        if group.contains(&at) {
+fn cut_with<'a>(project: &'a Project, first: &'a Clip, frame: i64) -> Vec<&'a Clip> {
+    let mut group = Vec::new();
+    let mut stack = vec![first];
+    let mut seen = HashSet::new();
+    while let Some(one) = stack.pop() {
+        if !seen.insert(one.id.as_str()) {
             continue;
         }
-        let Some(one) = project.clip(&at) else {
-            continue;
-        };
-        for other in &project.clips {
-            if !crosses(other) || group.contains(&other.id) || other.id == at {
-                continue;
-            }
-            let linked = one.link.is_some() && other.link == one.link;
-            if linked || other.parent.as_deref() == Some(one.id.as_str()) {
-                stack.push(other.id.clone());
-            }
-        }
-        group.push(at);
+        group.push(one);
+        stack.extend(project.clips.iter().filter(|other| {
+            other.straddles(frame)
+                && !seen.contains(other.id.as_str())
+                && ((one.link.is_some() && other.link == one.link)
+                    || other.parent.as_deref() == Some(one.id.as_str()))
+        }));
     }
     group
 }
@@ -1089,32 +1071,30 @@ fn word_times_of(clip: &Clip) -> Vec<f32> {
 /// The razor at `frame` through a clip, whatever's linked to it and whatever follows it, as the timeline's split
 /// does: each part after the cut follows the part it's on.
 pub fn split_linked(project: &mut Project, id: &str, frame: i64) {
-    let group = cut_with(project, id, frame);
-    if group.is_empty() {
+    let Some(first) = project.clip(id).filter(|clip| clip.straddles(frame)) else {
         return;
-    }
+    };
+    let group: Vec<Clip> = cut_with(project, first, frame)
+        .into_iter()
+        .cloned()
+        .collect();
     let rate = project.fps();
     let mut links: HashMap<String, String> = HashMap::new();
     let mut halves: HashMap<String, String> = HashMap::new();
-    for part in group {
-        let Some(mut right) = project.clip(&part).cloned() else {
-            continue;
-        };
+    for mut right in group {
         let offset = frame - right.start;
+        let part = right.id;
         right.id = part_id(project, &part);
         right.start = frame;
         right.duration -= offset;
         right.fade_in = 0;
         if let Some(link) = right.link.clone() {
-            let fresh = match links.get(&link) {
-                Some(fresh) => fresh.clone(),
-                None => {
-                    let fresh = project.fresh_id("l");
-                    links.insert(link, fresh.clone());
-                    fresh
-                }
-            };
-            right.link = Some(fresh);
+            right.link = Some(
+                links
+                    .entry(link)
+                    .or_insert_with(|| project.fresh_id("l"))
+                    .clone(),
+            );
         }
         #[allow(clippy::cast_precision_loss)]
         let moved = offset as f64 / rate;
@@ -1460,20 +1440,19 @@ pub fn apply_bring_back(
     undo: bool,
 ) -> Result<BroughtBack, String> {
     crate::reject_if(until <= asked, "end must be after start")?;
-    let snapshot = project.clone();
     let cleaned_sound = |clip: &Clip| {
         clip.is_audio()
-            && (is_cleaned_media(&snapshot, clip) || original_of_piece(&snapshot, clip).is_some())
+            && (is_cleaned_media(project, clip) || original_of_piece(project, clip).is_some())
     };
     let from = if undo {
         asked
     } else {
-        out_of_fades(&snapshot, asked, Side::Start, &cleaned_sound)
+        out_of_fades(project, asked, Side::Start, &cleaned_sound)
     };
     let to = if undo {
         until
     } else {
-        out_of_fades(&snapshot, until, Side::End, &cleaned_sound)
+        out_of_fades(project, until, Side::End, &cleaned_sound)
     };
     let mut undone = 0;
     let mut seams: Vec<i64> = Vec::new();
@@ -1548,16 +1527,9 @@ pub fn apply_bring_back(
         split_linked(project, &id, from);
         let inside = match project.clip(&id) {
             Some(clip) if clip.start >= from => Some(id.clone()),
-            _ => project
-                .clips
-                .iter()
-                .find(|one| {
-                    one.is_audio()
-                        && one.track == track
-                        && one.start == from
-                        && one.audio_id() == Some(media.as_str())
-                })
-                .map(|one| one.id.clone()),
+            _ => audio_at(project, &track, |one| {
+                one.start == from && one.audio_id() == Some(media.as_str())
+            }),
         };
         if let Some(inside) = inside {
             split_linked(project, &inside, to);
@@ -1684,9 +1656,8 @@ pub fn out_of_fades(
         let cut: Vec<&Clip> = project
             .clips
             .iter()
-            .filter(|clip| cuts(clip))
-            .flat_map(|clip| cut_with(project, &clip.id, at))
-            .filter_map(|id| project.clip(&id))
+            .filter(|clip| clip.straddles(at) && cuts(clip))
+            .flat_map(|clip| cut_with(project, clip, at))
             .collect();
         if let Some(shaped) = cut.iter().find(|clip| shaped_over_its_length(clip)) {
             at = match side {
@@ -1874,7 +1845,8 @@ mod tests {
             }));
         // Both direct lookups and larger, indexed projects use the first file.
         for _ in 0..2 {
-            let (groups, sided) = Sounds::new(&project).select(0, 60);
+            let groups = sounds_to_clean(&project, 0, 60);
+            let sided = one_sided_in(&project, 0, 60);
             assert_eq!(sided, 1);
             assert_eq!(groups.len(), 1);
             assert_eq!(groups["cam"], ["live", "clean"]);

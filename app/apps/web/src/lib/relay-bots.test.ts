@@ -344,11 +344,11 @@ describe("its tools", () => {
       answers["GET /api/host/projects/" + PROJECT + "/state"] = () => state();
       answers[`GET /api/projects/${PROJECT}/review`] = () => ({ url: "https://feedback.example/r/abc" });
       answers[`GET /api/host/projects/${PROJECT}/feedback`] = () => ({ notes: [] });
-      const said = async (name: string, bearer = admin): Promise<Json> => {
+      const status = async (name = "get_status", bearer = admin): Promise<Json> => {
         const { result } = await rpc("tools/call", { name, arguments: { work } }, bearer);
-        return JSON.parse(result.content[0].text).full_quality;
+        return JSON.parse(result.content[0].text);
       };
-      const quality = () => said("get_status");
+      const quality = async (name?: string, bearer?: string) => (await status(name, bearer)).full_quality;
       expect(await quality()).toBeUndefined();
       const folder = `edit/reviews/${PROJECT}/v1`;
       const languages = [{ code: "en", original: true }, { code: "es", key: `${folder}/es/video.mp4` }];
@@ -365,8 +365,7 @@ describe("its tools", () => {
       const replacedAt = Date.now() + 5_000;
       await set({ replacedAt });
       expect(await quality()).toMatchObject({ version: 1, shared_at: new Date(replacedAt).toISOString(), replaced_the_one_before: true });
-      expect(await said("get_feedback")).toMatchObject({ ready: true });
-      const status = () => use("get_status", { work }, admin);
+      expect(await quality("get_feedback")).toMatchObject({ ready: true });
       const job = { project: PROJECT, kind: "clean", state: "failed", error: "out of space", updated_ms: replacedAt - 1 };
       answers["GET /api/host/jobs"] = () => ({ jobs: [job] });
       expect(await status()).toMatchObject({ state: "completed", problems: [], earlier_failures: [{ what: "clean", why: "out of space" }] });
@@ -385,7 +384,7 @@ describe("its tools", () => {
       clock = Date.now() + 60 * 60_000;
       vi.spyOn(Date, "now").mockImplementation(() => clock);
       const later = await token({ admin: true });
-      expect(await said("get_status", later)).toMatchObject({ ready: false, state: "none" });
+      expect(await quality("get_status", later)).toMatchObject({ ready: false, state: "none" });
     } finally {
       await d1.dispose();
     }

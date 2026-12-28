@@ -701,10 +701,11 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
     const ready = given.when_ready === true;
     if (ready && work.kind !== "script") throw new Refused("Only a script can be shared when its draft is ready.");
     const path = work.kind === "edit" ? `/api/projects/${work.id}/share` : work.kind === "script" ? `/api/script/scripts/${work.id}/share${ready ? "?when_ready=true" : ""}` : `/api/thumbnails/${work.id}/share`;
+    // A script can finish before the POST returns. Register this request
+    // for mine-only hooks after the access check, without an offline watch.
+    if (work.kind === "script") await mine(ctx, work, computer, false);
     const answer = await ask(ctx, computer, "POST", path, work.kind === "edit" ? { reviewed: given.reviewed } : {});
-    // An immediate reply can arrive after the completion event. Don't reopen
-    // its offline watch when there's nothing left to upload.
-    await mine(ctx, work, computer, work.kind !== "script" || inner(answer, "sharing") !== null);
+    if (work.kind !== "script" || inner(answer, "sharing") !== null) await mine(ctx, work, computer);
     const url = text(answer, "url") ?? text(inner(answer, "review"), "url");
     const placed = { work: nameOf(work), computer: computer.name };
     if (work.kind === "script") {

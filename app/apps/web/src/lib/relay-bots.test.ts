@@ -78,7 +78,7 @@ const send = async (input: string | URL | Request, init: RequestInit = {}) => {
   asked.push(one);
   const answer = answers[`${one.host} ${one.method} ${url.pathname}`] ?? answers[`${one.method} ${url.pathname}`] ?? answers[one.host];
   if (answer === undefined) return Response.json({ error: "not found" }, { status: 404 });
-  const said = answer(one);
+  const said = await answer(one);
   return said instanceof Response ? said : Response.json(said);
 };
 
@@ -822,6 +822,22 @@ describe("telling bots", () => {
     expect(delivered()[0].body).toMatchObject({ what: "needs_answer", work: "edit:p123", text: "Which one?" });
     expect((await use("notify_me")).hooks[0].last_error).toBeNull();
     expect(await use("stop_notifying")).toEqual({ stopped: 1 });
+  });
+
+  it("delivers the first script review to a mine-only hook even if the event beats the reply", async () => {
+    const work = "script:fast";
+    const path = "/api/script/scripts/fast";
+    const review = "https://review.example.test/fast";
+    answers["GET " + path] = () => ({ status: "ready" });
+    answers["POST " + path + "/share"] = async () => {
+      await tell({ id: "script-share:fast:1", what: "finished", work, text: "Shared", review });
+      return { review: { url: review } };
+    };
+    await use("notify_me", { url: HOOK, key: "k", which: "mine" });
+    expect(await use("share_for_review", { work })).toMatchObject({ review_link: review });
+    await ring();
+    expect(delivered().map((one) => one.body)).toMatchObject([{ work, what: "finished", review_link: review }]);
+    expect(await store.get("open:" + work)).toBeUndefined();
   });
 
   it("queues a review on the writing computer and sends one webhook per script result", async () => {

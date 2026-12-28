@@ -1,4 +1,4 @@
-import { type CSSProperties, Fragment, type ReactNode, type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type CSSProperties, Fragment, type ReactNode, type RefObject, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useDialog } from "../lib/dialog";
 import { portalRoot } from "./portal";
@@ -136,18 +136,19 @@ function MenuList({
     if (open && mounted) list.current?.focus();
   }, [open, mounted]);
 
-  useEffect(() => {
-    if (!open) return;
+  const resetSelection = useEffectEvent(() => {
     const checked = items.findIndex((item) => item.checked && !item.disabled);
     setActive(checked >= 0 ? checked : items.findIndex((item) => !item.disabled));
-    const onDown = (event: PointerEvent) => {
-      const target = event.target as Node;
-      if (!list.current?.contains(target) && !trigger.current?.contains(target)) setOpen(false);
-    };
+  });
+  const onDown = useEffectEvent((event: PointerEvent) => {
+    const target = event.target as Node;
+    if (!list.current?.contains(target) && !trigger.current?.contains(target)) setOpen(false);
+  });
+  useEffect(() => {
+    if (!open) return;
+    resetSelection();
     window.addEventListener("pointerdown", onDown, true);
     return () => window.removeEventListener("pointerdown", onDown, true);
-    // Items are rebuilt on every render; only opening resets the highlight.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
   const choose = (item: MenuItem | undefined) => {

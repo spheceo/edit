@@ -6,7 +6,7 @@
 // import runs on Home, then the script or edit workflow starts by itself (the user, Oct 30).
 
 import { Mic, Search, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { isCard } from "@edit/types/cards";
 import { api, ApiError, START_EDITING, type ScriptRow } from "../lib/api";
@@ -91,9 +91,8 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
   const pickedScript = (scripts ?? []).find((one) => one.id === scriptId) ?? null;
   const listed = !writing && pickedScript !== null;
 
-  // A fresh dialog each time.
-  useEffect(() => {
-    if (!open) return;
+  // Seed the draft only on opening. A refreshed idea must not overwrite edits.
+  const resetDraft = useEffectEvent(() => {
     setTitle(start?.title ?? "");
     setText(start?.text ?? "");
     setRecording(null);
@@ -111,6 +110,9 @@ export function NewProject({ work, open, onClose, start = null }: { work: "edit"
     setQuery("");
     setScriptId(null);
     typedTitle.current = start !== null;
+  });
+  useEffect(() => {
+    if (open) resetDraft();
   }, [open]);
 
   // Only the destination can say which scripts are ready or which links it can reuse.

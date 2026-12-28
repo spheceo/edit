@@ -3,7 +3,7 @@
 
 import { hosted, machineFetch, selected } from "../lib/devices";
 import { ChevronDown, Ellipsis, LogIn, LogOut, ScrollText, Settings, UserRound } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { loadAccount, signIn, signOut, useAccount } from "../lib/account";
 import { chooseAppIcon, ICON_STYLES, iconUrl, useAppIcon } from "../lib/appIcon";
@@ -218,19 +218,21 @@ export function YoutubeGroup() {
   const [state, setState] = useState<YoutubeSignIn | null>(null);
   const [checking, setChecking] = useState(false);
   const [failed, setFailed] = useState<{ error: unknown; retry: () => void } | null>(null);
-  const ask = (what: () => Promise<YoutubeSignIn>): Promise<void> => {
+  const ask = useCallback(async function run(what: () => Promise<YoutubeSignIn>) {
     setFailed(null);
-    return what()
-      .then(setState)
-      .catch((error: unknown) => setFailed({ error, retry: () => (what === api.checkYoutubeSignIn ? check() : void ask(what)) }));
-  };
+    setChecking(what === api.checkYoutubeSignIn);
+    try {
+      setState(await what());
+    } catch (error) {
+      setFailed({ error, retry: () => void run(what) });
+    } finally {
+      setChecking(false);
+    }
+  }, []);
   useEffect(() => {
     void ask(api.youtubeSignIn);
-  }, []);
-  const check = () => {
-    setChecking(true);
-    void ask(api.checkYoutubeSignIn).finally(() => setChecking(false));
-  };
+  }, [ask]);
+  const check = () => void ask(api.checkYoutubeSignIn);
   // An older Edit always used it, and doesn't say.
   const on = state !== null && state.on !== false;
   // One line for where it stands (the user, Oct 30: the steps were "too verbose").

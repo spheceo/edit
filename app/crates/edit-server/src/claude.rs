@@ -661,10 +661,6 @@ impl Session {
         self.messages.lock().await.recv().await
     }
 
-    pub async fn end_input(&self) {
-        self.process.end_input().await;
-    }
-
     pub fn close(&self) {
         self.process.close();
     }
@@ -842,60 +838,6 @@ pub async fn run_turn(
     }
     session.finish().await;
     ran
-}
-
-/// A one-off question to a Claude model, outside any chat (claude.ts `ask`): no tools, no session kept,
-/// `instructions` as the system prompt, the answer held to `schema` when given (its JSON text), pictures (base64,
-/// type) before the words.
-#[derive(Clone, Debug)]
-pub struct Ask {
-    pub model: String,
-    pub effort: String,
-    pub instructions: String,
-    pub text: String,
-    pub schema: Option<Value>,
-    pub time: Duration,
-    pub pictures: Vec<(String, String)>,
-}
-
-/// The answer to `ask` on `binary` in `workspace` (its cost is the caller's to count: `Ran::result`).
-pub async fn ask(
-    binary: &Path,
-    workspace: &Path,
-    ask: &Ask,
-) -> (Result<String, String>, Option<Value>) {
-    let mut options = base(binary, workspace);
-    options.model = Some(ask.model.clone());
-    options.system_prompt = Some(ask.instructions.clone());
-    options.persist_session = false;
-    options.tools = Some(Vec::new());
-    if EFFORTS.contains(&ask.effort.as_str()) {
-        options.effort = Some(ask.effort.clone());
-    }
-    options.json_schema.clone_from(&ask.schema);
-    let ran = run_turn(
-        &options,
-        &user_message(&ask.text, &ask.pictures),
-        ask.time,
-        |_| {},
-    )
-    .await;
-    let answer = match (&ran.error, &ran.result) {
-        (Some(error), _) if error.starts_with("Claude Code didn't finish") => {
-            Err(format!("{} didn't answer in time", ask.model))
-        }
-        (Some(error), _) => Err(if sign_in_problem(error) {
-            SIGN_IN_AGAIN.to_owned()
-        } else {
-            error.clone()
-        }),
-        (None, Some(result)) => Ok(match result.get("structured_output") {
-            Some(shaped) if !shaped.is_null() => shaped.to_string(),
-            _ => result.text("result").to_owned(),
-        }),
-        (None, None) => Err("Claude Code ended without an answer".to_owned()),
-    };
-    (answer, ran.result)
 }
 
 #[cfg(test)]

@@ -468,7 +468,7 @@ impl Agents {
         &self.dir
     }
 
-    /// The agent's own working folder (`<home>/agent/workspace`): model lists and one-off questions run there.
+    /// The agent's own working folder (`<home>/agent/workspace`): where the model list is queried.
     pub fn workspace(&self) -> PathBuf {
         self.dir.join("workspace")
     }
@@ -3542,80 +3542,6 @@ pub fn attach(app: &Arc<App>) {
     sessions::start(app);
 }
 
-// ------------------------------------------------------------------------------------------- one-off questions
-
-/// Asks a Claude model ("claude-…") one question through the person's Claude Code, outside any chat and with no
-/// tools: text and images (`{type: "image", data, mime}`) in, its answer out, held to `schema` when given.
-pub async fn ask(
-    app: &Arc<App>,
-    model: &str,
-    effort: &str,
-    instructions: &str,
-    input: &[Value],
-    schema: Option<Value>,
-    time: Duration,
-) -> Result<String, String> {
-    if !model.starts_with("claude-") {
-        return Err(format!(
-            "{model} isn't a Claude model: Edit asks Claude only"
-        ));
-    }
-    let mut texts = Vec::new();
-    let mut images = Vec::new();
-    for item in input {
-        match (
-            item.string("type"),
-            item.string("text"),
-            item.string("data"),
-        ) {
-            (Some("text"), Some(text), _) => texts.push(text.to_owned()),
-            (Some("image"), _, Some(data)) => images.push((
-                data.to_owned(),
-                item.string("mime").unwrap_or("image/jpeg").to_owned(),
-            )),
-            _ => {
-                return Err(format!(
-                    "{model} through Claude Code takes text and images (base64 data) only"
-                ))
-            }
-        }
-    }
-    let found = binary(app)
-        .await
-        .ok_or_else(|| claude::NOT_INSTALLED.to_owned())?;
-    let workspace = app.agent.workspace();
-    let shape = schema.filter(Value::is_object);
-    let asked = claude::Ask {
-        model: model.to_owned(),
-        effort: effort.to_owned(),
-        instructions: instructions.to_owned(),
-        text: texts.join("\n\n"),
-        schema: shape,
-        time,
-        pictures: images,
-    };
-    let slot = app.platform.memory.claude_turn(model).await;
-    let (answer, result) = claude::ask(&found, &workspace, &asked).await;
-    drop(slot);
-    if let Some(total) = result
-        .as_ref()
-        .and_then(|result| result.get("total_cost_usd"))
-        .and_then(Value::as_f64)
-    {
-        let home = app.store.home().to_path_buf();
-        let label = format!("ask {model}");
-        let ms = result
-            .as_ref()
-            .and_then(|result| result.get("duration_ms"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let _ =
-            crate::spawn_blocking(move || plan::record(&home, &label, total, now_ms(), ms, None))
-                .await;
-    }
-    answer
-}
-
 // ---------------------------------------------------------------------------------- slots and waits (state)
 
 impl Agents {
@@ -3704,17 +3630,6 @@ pub async fn while_waiting<T>(
     let _waiting = Waiting(app, project);
     app.scheduler.wake();
     work.await
-}
-
-/// The pending messages as kept (tests).
-pub fn pending_chats(app: &App) -> Vec<String> {
-    app.agent
-        .state
-        .lock()
-        .pending
-        .iter()
-        .map(|(key, _)| key.clone())
-        .collect()
 }
 
 /// Only a completed turn the person started is eligible for an automatic

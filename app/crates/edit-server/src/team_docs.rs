@@ -390,33 +390,6 @@ impl<S: Doc> TeamDocs<S> {
         state.dir = None;
     }
 
-    /// How many documents have changes still on their way to the cloud.
-    pub fn waiting(&self) -> usize {
-        self.state
-            .lock()
-            .docs
-            .values()
-            .filter(|held| held.waiting)
-            .count()
-    }
-
-    /// Resolves once nothing made here is still going up, or the cloud can't be reached for it (tests).
-    pub async fn settled(&self) {
-        for _ in 0..500 {
-            {
-                let state = self.state.lock();
-                let quiet = state
-                    .docs
-                    .values()
-                    .all(|held| !held.pushing && (!held.waiting || held.timer.is_some()));
-                if quiet && state.fetching.is_empty() && state.listing.is_none() {
-                    return;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }
-
     /// Every document's row, newest change first: the cloud's list with what's here ahead of it.
     pub async fn list(self: &Arc<Self>) -> Result<Vec<Value>, Failure> {
         let (have_rows, listed_at) = {
@@ -632,46 +605,6 @@ impl<S: Doc> TeamDocs<S> {
             }
         }
         self.out(id)?.ok_or_else(S::missing)
-    }
-
-    /// Commits exactly `body` at `base_rev` in the cloud (no copy here first), and keeps it here: the new rev.
-    pub async fn commit(
-        self: &Arc<Self>,
-        body: &S,
-        base_rev: i64,
-        by: &str,
-    ) -> Result<i64, Failure> {
-        let app = self.app()?;
-        let rev = Self::push_revision(&app, body, base_rev, by).await?;
-        let id = body.id().to_owned();
-        self.load(&id);
-        let waiting = self
-            .state
-            .lock()
-            .docs
-            .get(&id)
-            .is_some_and(|held| held.waiting);
-        if waiting {
-            // Changes here wait on an older copy: made again on this one when they next go up.
-            self.push(&id);
-            return Ok(rev);
-        }
-        let mut kept = body.clone();
-        kept.set_updated_at(now());
-        let mut state = self.state.lock();
-        state.generation += 1;
-        let creator_sub = if base_rev == 0 {
-            app.store.signed.creator().map(|by| by.sub)
-        } else {
-            state
-                .docs
-                .get(&id)
-                .and_then(|held| held.creator_sub.clone())
-        };
-        let held = Held::current(kept, creator_sub, rev, by, state.generation);
-        save(state.dir.as_deref(), &held);
-        state.docs.insert(id, held);
-        Ok(rev)
     }
 
     /// Deletes a document in the cloud (it has to answer), then here.

@@ -84,6 +84,7 @@ describe("the library, channels and groups on D1", () => {
         ["edit:saveLibraryVersion", "mutation", { key: "k", name: "x", files: [{ path: "a", sha256: "s", size: null }] }, ".files[0].size"],
         ["edit:listLibrary", "query", { caller: { ...TEACH, perms: [true] } }, ".caller.perms[0]"],
         ["channels:getChannel", "query", { key: "c", toString: "extra" }, ".toString"],
+        ["channels:getChannel", "query", { key: "c", ["__proto__"]: "extra" }, ".__proto__"],
       ] as const;
       for (const [path, kind, fields, where] of invalid) {
         const raw = Object.freeze({ token: "ignored", ...fields });

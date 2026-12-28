@@ -51,10 +51,9 @@ export const ATTEMPTS = 5;
 export function convexOrder<T>(value: T): T {
   if (Array.isArray(value)) return value.map(convexOrder) as T;
   if (value === null || typeof value !== "object" || Object.getPrototypeOf(value) !== Object.prototype) return value;
-  const out: Record<string, unknown> = {};
-  const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => (a === b ? 0 : a < b ? -1 : 1));
-  for (const [key, item] of entries) if (item !== undefined) out[key] = convexOrder(item);
-  return out as T;
+  // Define own fields even for names such as "__proto__". A validator must see every supplied key.
+  const fields = value as Record<string, unknown>;
+  return Object.fromEntries(Object.keys(fields).sort().filter((key) => fields[key] !== undefined).map((key) => [key, convexOrder(fields[key])])) as T;
 }
 
 /** A row as Convex's document: an optional field left out when empty, a JSON field parsed, a boolean a boolean. */

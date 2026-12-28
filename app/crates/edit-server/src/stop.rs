@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Stop {
     flag: Arc<AtomicBool>,
     wake: Arc<Notify>,
@@ -15,6 +15,10 @@ impl Stop {
     pub fn stop(&self) {
         self.flag.store(true, Ordering::Release);
         self.wake.notify_waiters();
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.flag, &other.flag)
     }
 
     pub fn stopped(&self) -> bool {

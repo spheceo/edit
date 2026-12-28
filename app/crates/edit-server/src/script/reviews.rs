@@ -110,7 +110,7 @@ struct Step {
 struct Running {
     started_at: u64,
     stage: String,
-    cancelled: bool,
+    stop: crate::stop::Stop,
     version: Option<i64>,
     steps: Vec<Step>,
 }
@@ -243,7 +243,7 @@ impl Running {
     fn state(&self) -> Value {
         let steps = self.steps(now_ms());
         let (progress, left) = overall(&steps);
-        let stage = if self.cancelled {
+        let stage = if self.stop.stopped() {
             "cancelling"
         } else {
             &self.stage
@@ -257,7 +257,7 @@ impl Running {
 
     fn end(&mut self, id: &str, data: &Path, result: &mut Result<Value, Stopped>) -> Ended {
         let now = now_ms();
-        if self.cancelled {
+        if self.stop.stopped() {
             *result = Err(Stopped::Cancelled);
         }
         let mut preview = None;
@@ -354,10 +354,10 @@ impl Reviews {
     }
 
     pub fn cancel(&self, id: &str) -> bool {
-        let Some(mut running) = self.running(id) else {
+        let Some(running) = self.running(id) else {
             return false;
         };
-        running.cancelled = true;
+        running.stop.stop();
         true
     }
 
@@ -366,7 +366,10 @@ impl Reviews {
     }
 
     fn halt(&self, id: &str) -> Result<(), Stopped> {
-        if self.running(id).is_some_and(|running| running.cancelled) {
+        if self
+            .running(id)
+            .is_some_and(|running| running.stop.stopped())
+        {
             Err(Stopped::Cancelled)
         } else {
             Ok(())

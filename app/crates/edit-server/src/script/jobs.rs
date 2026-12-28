@@ -7,16 +7,17 @@
 //! status is returned to clients. Stopping or finishing a job removes the restart data.
 
 use crate::fields::{Fields as _, WriteFields as _};
+use crate::stop::Stop;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use tokio::sync::{watch, Notify};
+use tokio::sync::watch;
 
 use super::live::Turn;
 use super::{chat, store};
@@ -79,24 +80,23 @@ struct Running {
     status: Value,
     recovery: Option<Value>,
     title: String,
-    stop: Arc<AtomicBool>,
-    stopped: Arc<Notify>,
+    stop: Stop,
     ended: watch::Receiver<bool>,
     turn: Arc<Mutex<Turn>>,
 }
 
 impl Running {
     fn stop_now(&mut self, id: &str) -> Result<(), String> {
-        if self.stop.swap(true, Ordering::AcqRel) {
+        if self.stop.stopped() {
             return Err("This job is already finishing.".to_owned());
         }
+        self.stop.stop();
         // A restart before the task has unwound must not revive a cancelled job.
         let mut stopped = interrupted(&self.status);
         store::object(&mut stopped).put("error", json!(STOPPED));
         if self.kept {
             keep(&self.data, id, &stopped);
         }
-        self.stopped.notify_waiters();
         store::object(&mut self.status).put("stage", "Stopping…");
         Ok(())
     }
@@ -115,8 +115,7 @@ impl Running {
 #[derive(Clone)]
 pub struct Job {
     pub id: String,
-    stop: Arc<AtomicBool>,
-    stopped: Arc<Notify>,
+    stop: Stop,
     jobs: Arc<Mutex<HashMap<String, Running>>>,
     turn: Arc<Mutex<Turn>>,
 }
@@ -129,10 +128,7 @@ impl Job {
         let Some(job) = jobs.get_mut(&self.id) else {
             return;
         };
-        if !Arc::ptr_eq(&job.stop, &self.stop)
-            || self.is_stopped()
-            || !job.status.is_true("running")
-        {
+        if !job.stop.same(&self.stop) || self.is_stopped() || !job.status.is_true("running") {
             return;
         }
         let Some(recovery) = job.recovery.as_mut() else {
@@ -162,7 +158,7 @@ impl Job {
     }
 
     pub fn is_stopped(&self) -> bool {
-        self.stop.load(Ordering::Acquire)
+        self.stop.stopped()
     }
 
     /// Errs when the job was stopped.
@@ -176,19 +172,12 @@ impl Job {
 
     /// Waits, ending early (with the stop) when the job is stopped.
     pub async fn wait(&self, ms: u64) -> Result<(), String> {
-        // Register before reading the flag so a simultaneous stop cannot be missed.
-        let stopped = self.stopped.notified();
-        self.check()?;
-        tokio::select! {
-            () = tokio::time::sleep(Duration::from_millis(ms)) => {}
-            () = stopped => {}
-        }
-        self.check()
+        self.stop.rest(ms).await.map_err(|_| STOPPED.to_owned())
     }
 
     /// Ends once the job is stopped.
     pub async fn until_stopped(&self) {
-        while self.wait(1_000).await.is_ok() {}
+        self.stop.wait().await;
     }
 
     /// What it says it's doing now.
@@ -203,7 +192,7 @@ impl Job {
 
     /// The flag a transfer checks to stop.
     pub fn flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.stop)
+        self.stop.flag()
     }
 }
 
@@ -385,9 +374,7 @@ impl Jobs {
         move || {
             let mut all = jobs.lock();
             if let Some(job) = all.get_mut(&id).filter(|j| {
-                target
-                    .as_ref()
-                    .is_some_and(|flag| Arc::ptr_eq(flag, &j.stop))
+                target.as_ref().is_some_and(|flag| flag.same(&j.stop))
                     && j.status.is_true("running")
             }) {
                 job.stop_now(&id)?;
@@ -461,8 +448,7 @@ impl Jobs {
         Fut: Future<Output = Outcome> + Send + 'static,
     {
         let status = json!({"running": true, "stage": work.first_stage(), "startedAt": now_ms(), "finishedAt": null, "report": null, "costUsd": null, "error": null});
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = Arc::new(Notify::new());
+        let stop = Stop::default();
         let (done, ended) = watch::channel(false);
         let turn = Arc::new(Mutex::new(Turn::begin()));
         {
@@ -485,8 +471,7 @@ impl Jobs {
                     status: status.clone(),
                     recovery,
                     title: title.to_owned(),
-                    stop: Arc::clone(&stop),
-                    stopped: Arc::clone(&stopped),
+                    stop: stop.clone(),
                     ended,
                     turn: Arc::clone(&turn),
                 },
@@ -496,8 +481,7 @@ impl Jobs {
         diag::info!("script", "{name}: started: {}", work.what);
         let job = Job {
             id: id.to_owned(),
-            stop: Arc::clone(&stop),
-            stopped,
+            stop: stop.clone(),
             jobs: Arc::clone(&self.jobs),
             turn,
         };
@@ -517,7 +501,7 @@ impl Jobs {
             let seconds = now_ms().saturating_sub(began) / 1000;
             let outcome = {
                 let mut all = jobs.lock();
-                let outcome = if stop.load(Ordering::Acquire) {
+                let outcome = if stop.stopped() {
                     Err(STOPPED.to_owned())
                 } else {
                     outcome
@@ -656,13 +640,7 @@ mod tests {
         jobs.finished("abcd").await;
         start();
         stop().unwrap();
-        assert!(!jobs
-            .jobs
-            .lock()
-            .get("abcd")
-            .unwrap()
-            .stop
-            .load(Ordering::Acquire));
+        assert!(!jobs.jobs.lock().get("abcd").unwrap().stop.stopped());
         jobs.finished("abcd").await;
     }
 

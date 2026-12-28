@@ -29,14 +29,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use axum::body::Body;
+use crate::keyed_locks::InFlight;
+use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use parking_lot::Mutex;
 use reqwest::Method;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::sync::OnceCell;
 
 use crate::files::now_ms;
 use crate::relay::{auth_headers, Relay, UNREACHABLE};
@@ -132,7 +132,7 @@ impl Default for TileRetry {
 /// A kept tile still good.
 #[derive(Clone, Debug)]
 pub struct Tile {
-    pub body: Vec<u8>,
+    pub body: Bytes,
     pub kind: String,
     pub etag: Option<String>,
     /// Seconds it's good for still.
@@ -143,25 +143,22 @@ pub struct Tile {
 struct Fetched {
     status: u16,
     headers: reqwest::header::HeaderMap,
-    body: Vec<u8>,
+    body: Bytes,
 }
 
 struct Shared {
-    body: Vec<u8>,
+    body: Bytes,
     kind: String,
     session: Option<String>,
     at: u64,
 }
-
-/// A tile being fetched: every ask for it waits on the one fetch.
-type Coming = Arc<OnceCell<Result<Fetched, String>>>;
 
 /// The relay's map state: the shared root session, the tiles being fetched, and what each folder holds.
 #[derive(Default)]
 pub struct Tiles {
     shared: Mutex<Option<Shared>>,
     asking_root: tokio::sync::Mutex<()>,
-    coming: Mutex<HashMap<String, Coming>>,
+    coming: InFlight<PathBuf, Result<Fetched, String>>,
     sizes: Mutex<HashMap<PathBuf, u64>>,
     pub retry: Mutex<TileRetry>,
     pace: Mutex<Pace>,
@@ -281,7 +278,7 @@ pub fn read(dir: &Path, path: &str, query: &str, now: u64) -> Option<Tile> {
     };
     set_used(&file, now);
     Some(Tile {
-        body: bytes.get(end + 1..).map(<[u8]>::to_vec).unwrap_or_default(),
+        body: Bytes::from(bytes).slice(end + 1..),
         kind: head
             .string("type")
             .unwrap_or("application/octet-stream")
@@ -461,7 +458,7 @@ async fn ask_tile(relay: &Relay, path: &str, query: &str, accept: &str) -> Resul
                     return Ok(Fetched {
                         status: answer.status,
                         headers: answer.headers,
-                        body: answer.body,
+                        body: answer.body.into(),
                     });
                 }
                 last = format!("the relay answered {}", answer.status);
@@ -550,7 +547,7 @@ fn tile_answer(relay: &Relay, origin: Option<HeaderValue>, query: &str, got: Fet
 
 /// The tileset's root: the shared session while it's good, else asked once for every map opening at once.
 async fn shared_root(relay: &Relay, origin: Option<HeaderValue>, query: &str) -> Response {
-    let answer = |status: u16, kind: &str, body: Vec<u8>| {
+    let answer = |status: u16, kind: &str, body: Bytes| {
         let mut response = Response::new(Body::from(body));
         *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
         if let Ok(kind) = HeaderValue::from_str(kind) {
@@ -622,9 +619,10 @@ async fn shared_root(relay: &Relay, origin: Option<HeaderValue>, query: &str) ->
         .header("content-type")
         .unwrap_or("application/json")
         .to_owned();
+    let body = Bytes::from(got.body);
     // A refusal (today's maps used up, signed out) is passed on as it is, and asked again next time.
     if got.status == 200 {
-        let text = String::from_utf8_lossy(&got.body);
+        let text = String::from_utf8_lossy(&body);
         let session = text
             .find("session=")
             .and_then(|at| text.get(at + "session=".len()..))
@@ -635,13 +633,13 @@ async fn shared_root(relay: &Relay, origin: Option<HeaderValue>, query: &str) ->
             })
             .filter(|session| !session.is_empty());
         *relay.tiles.shared.lock() = Some(Shared {
-            body: got.body.clone(),
+            body: body.clone(),
             kind: kind.clone(),
             session,
             at: now_ms(),
         });
     }
-    answer(got.status, &kind, got.body)
+    answer(got.status, &kind, body)
 }
 
 /// The map page's tiles (`GET /v1/3dtiles/…`), passed on to the relay with this Edit's token. With `kept_in`, each
@@ -688,17 +686,10 @@ pub async fn forward_tiles(
         }
         return response;
     }
-    let name = dir.join(name_of(path, query)).display().to_string();
-    let cell = Arc::clone(
-        relay
-            .tiles
-            .coming
-            .lock()
-            .entry(name.clone())
-            .or_insert_with(|| Arc::new(OnceCell::new())),
-    );
-    let got = cell
-        .get_or_init(|| async {
+    let got = relay
+        .tiles
+        .coming
+        .share(dir.join(name_of(path, query)), async {
             let got = ask_in_turn(relay, path, query, &accept).await?;
             // Kept before the asking ends, so a page asking again meanwhile waits on this rather than fetching again.
             if got.status == 200 {
@@ -720,9 +711,7 @@ pub async fn forward_tiles(
             }
             Ok(got)
         })
-        .await
-        .clone();
-    relay.tiles.coming.lock().remove(&name);
+        .await;
     match got {
         Ok(got) => tile_answer(relay, origin, query, got),
         Err(error) => unreachable(origin, &error),
@@ -772,7 +761,7 @@ mod tests {
         let said = |status: u16, body: &str| Fetched {
             status,
             headers: reqwest::header::HeaderMap::new(),
-            body: body.as_bytes().to_vec(),
+            body: Bytes::copy_from_slice(body.as_bytes()),
         };
         let google = r#"{"error":{"code":429,"message":"Quota exceeded for quota metric '3D Tiles renderer uncharged requests' and limit '... per minute'","status":"RESOURCE_EXHAUSTED"}}"#;
         assert!(over_the_minute(&said(429, google)));
@@ -835,7 +824,7 @@ mod tests {
             1_000,
         );
         let tile = read(&dir, "/v1/3dtiles/x", "a=1&session=s", 2_000).unwrap();
-        assert_eq!(tile.body, b"tile");
+        assert_eq!(tile.body.as_ref(), b"tile");
         assert_eq!(tile.kind, "model/gltf-binary");
         assert_eq!(tile.left, 59);
         assert!(read(&dir, "/v1/3dtiles/x", "a=1", 62_000).is_none());

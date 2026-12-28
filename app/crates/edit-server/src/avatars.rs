@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
+use crate::keyed_locks::InFlight;
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{header, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -17,7 +19,6 @@ use axum::routing::get;
 use axum::Router;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
-use tokio::sync::OnceCell;
 
 use crate::http::host::QueryParams as _;
 use crate::{diag, App};
@@ -67,13 +68,8 @@ pub fn source(given: &str) -> Option<String> {
 
 pub use crate::thumbnails::size::type_of;
 
-#[derive(Default)]
-struct Asked {
-    missed: HashMap<String, Instant>,
-    fetching: HashMap<String, Arc<OnceCell<bool>>>,
-}
-
-static ASKED: LazyLock<Mutex<Asked>> = LazyLock::new(Mutex::default);
+static MISSED: LazyLock<Mutex<HashMap<PathBuf, Instant>>> = LazyLock::new(Mutex::default);
+static FETCHING: LazyLock<InFlight<PathBuf, Option<Bytes>>> = LazyLock::new(Default::default);
 
 /// No redirects (a photo host that sends one elsewhere isn't followed), no referrer, no cookies.
 static HTTP: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| {
@@ -90,7 +86,7 @@ fn file_of(cache: &Path, url: &str) -> PathBuf {
     cache.join("avatars").join(hex.get(..32).unwrap_or(&hex))
 }
 
-async fn fetch_to(url: &str, out: &Path) -> Result<bool, String> {
+async fn fetch_to(url: &str, out: &Path) -> Result<Option<Bytes>, String> {
     let http = HTTP.as_ref().ok_or("no HTTP client")?;
     let response = http
         .get(url)
@@ -99,20 +95,20 @@ async fn fetch_to(url: &str, out: &Path) -> Result<bool, String> {
         .await
         .map_err(|error| error.without_url().to_string())?;
     if !response.status().is_success() {
-        return Ok(false);
+        return Ok(None);
     }
     let bytes = crate::service::read_at_most(response, MAX_BYTES, "avatar too large").await?;
     if bytes.is_empty() || type_of(&bytes).is_none() {
-        return Ok(false);
+        return Ok(None);
     }
     let out = out.to_path_buf();
-    crate::blocking(move || -> std::io::Result<()> {
+    crate::blocking(move || -> std::io::Result<_> {
         crate::files::ensure_parent(&out)?;
-        crate::files::write_cache(&out, &bytes)
+        crate::files::write_cache(&out, &bytes)?;
+        Ok(Some(Bytes::from(bytes)))
     })
     .await?
-    .map_err(|error| error.to_string())?;
-    Ok(true)
+    .map_err(|error| error.to_string())
 }
 
 fn none() -> Response {
@@ -120,46 +116,34 @@ fn none() -> Response {
 }
 
 /// The photo kept for `url`, fetched first when it isn't (once at a time per address).
-async fn photo(app: &App, url: &str) -> Option<Vec<u8>> {
+async fn photo(app: &App, url: &str) -> Option<Bytes> {
     let out = file_of(&app.store.cache_dir(), url);
-    let reading = out.clone();
-    let kept = crate::blocking_default(move || std::fs::read(&reading).ok()).await;
-    if kept.is_some() {
-        return kept;
-    }
-    let cell = {
-        let mut asked = ASKED.lock();
-        if asked.missed.get(url).is_some_and(|at| at.elapsed() < MISS) {
-            return None;
-        }
-        Arc::clone(asked.fetching.entry(url.to_owned()).or_default())
-    };
-    let came = *cell
-        .get_or_init(|| async {
-            fetch_to(url, &out).await.unwrap_or_else(|error| {
+    FETCHING
+        .share(out.clone(), async move {
+            let reading = out.clone();
+            if let Some(bytes) = crate::blocking_default(move || std::fs::read(reading).ok()).await
+            {
+                return Some(Bytes::from(bytes));
+            }
+            if MISSED
+                .lock()
+                .get(&out)
+                .is_some_and(|at| at.elapsed() < MISS)
+            {
+                return None;
+            }
+            let came = fetch_to(url, &out).await.unwrap_or_else(|error| {
                 diag::warn!("avatars", "a photo: {error}");
-                false
-            })
+                None
+            });
+            if came.is_none() {
+                let mut missed = MISSED.lock();
+                missed.insert(out, Instant::now());
+                missed.retain(|_, at| at.elapsed() < MISS);
+            }
+            came
         })
-        .await;
-    {
-        let mut asked = ASKED.lock();
-        if asked
-            .fetching
-            .get(url)
-            .is_some_and(|kept| Arc::ptr_eq(kept, &cell))
-        {
-            asked.fetching.remove(url);
-        }
-        if !came {
-            asked.missed.insert(url.to_owned(), Instant::now());
-            asked.missed.retain(|_, at| at.elapsed() < MISS);
-        }
-    }
-    if !came {
-        return None;
-    }
-    crate::blocking_default(move || std::fs::read(&out).ok()).await
+        .await
 }
 
 async fn avatar(State(app): State<Arc<App>>, uri: Uri) -> Response {

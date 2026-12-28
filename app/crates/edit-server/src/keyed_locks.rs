@@ -11,6 +11,21 @@ use std::sync::{
 
 type Async = tokio::sync::Mutex<()>;
 
+/// Only overlapping requests share a result. After the last one finishes or
+/// cancels, the next request can retry. An initializer that gets cancelled
+/// hands the work to the next waiter without keeping a background task.
+pub(crate) type InFlight<K, T> = KeyedLocks<K, tokio::sync::OnceCell<T>>;
+
+impl<K: Eq + Hash, T: Clone> InFlight<K, T> {
+    pub(crate) async fn share(
+        &self,
+        key: impl Into<K>,
+        work: impl std::future::Future<Output = T>,
+    ) -> T {
+        self.get(key).get_or_init(|| work).await.clone()
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct KeyedLocks<K, L = Async>(Mutex<HashMap<K, Weak<L>>>);
 
@@ -63,6 +78,34 @@ pub(crate) fn file_turn<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn overlapping_requests_share_outcomes_and_cancelled_owners_can_be_replaced() {
+        let calls = InFlight::<String, Result<u8, ()>>::default();
+        for result in [Ok(2), Err(())] {
+            let (a, b, c) = tokio::join!(biased;
+                calls.share("one",async { tokio::task::yield_now().await; result }),
+                calls.share("one",async { panic!("duplicate call") }),
+                calls.share("two",async { Ok(9) })
+            );
+            assert_eq!((a, b, c), (result, result, Ok(9)));
+        }
+        let mut waiter = std::pin::pin!(calls.share("one", async { Ok(4) }));
+        {
+            let mut owner = std::pin::pin!(calls.share("one", std::future::pending()));
+            tokio::select! { biased;
+                _ = &mut owner => panic!("owner completed"),
+                _ = &mut waiter => panic!("did not join the owner"),
+                _ = std::future::ready(()) => {}
+            }
+        }
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+                .await
+                .unwrap(),
+            Ok(4)
+        );
+        assert_eq!(calls.share("one", async { Ok(5) }).await, Ok(5));
+    }
     #[test]
     fn cancelled_file_workers_do_not_hold_up_the_next_attempt() {
         let gate = Mutex::new(());

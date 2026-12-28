@@ -10,9 +10,10 @@
 //! words stay as they were: subtitles never fail for it. Each wait ends with the question's own timeout.
 
 use crate::fields::Fields as _;
-use std::collections::{BTreeMap, HashMap};
+use crate::keyed_locks::InFlight;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use crate::fields::required_object;
@@ -272,9 +273,7 @@ fn apply(words: &mut [TimedWord], mut turns: Vec<Turn>, cuts: &BTreeMap<usize, C
     moved
 }
 
-type Answer = Arc<tokio::sync::OnceCell<Vec<Cut>>>;
-/// Questions being asked now, by their answer's file: the same one asked twice at once waits for the first.
-static ASKING: parking_lot::Mutex<Option<HashMap<PathBuf, Answer>>> = parking_lot::Mutex::new(None);
+static ASKING: LazyLock<InFlight<PathBuf, Vec<Cut>>> = LazyLock::new(Default::default);
 static PLACES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(AT_ONCE);
 
 /// Claude's cuts for one window: from the answers kept in `dir`, else asked once; none when it can't be asked.
@@ -285,29 +284,12 @@ async fn ask(app: &App, text: &str, dir: &Path) -> Vec<Cut> {
     if let Some(kept) = crate::seats::read(&file) {
         return read_cuts(&kept);
     }
-    let answer = Arc::clone(
-        ASKING
-            .lock()
-            .get_or_insert_default()
-            .entry(file.clone())
-            .or_default(),
-    );
-    let cuts = answer
-        .get_or_init(|| async {
+    ASKING
+        .share(file.clone(), async {
             let _place = PLACES.acquire().await;
             ask_now(app, text, &file).await
         })
         .await
-        .clone();
-    if let Some(asking) = ASKING.lock().as_mut() {
-        if asking
-            .get(&file)
-            .is_some_and(|one| Arc::ptr_eq(one, &answer))
-        {
-            asking.remove(&file);
-        }
-    }
-    cuts
 }
 
 async fn ask_now(app: &App, text: &str, file: &Path) -> Vec<Cut> {

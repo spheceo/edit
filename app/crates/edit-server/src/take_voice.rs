@@ -80,29 +80,11 @@ pub fn channel_voice(app: &App, project: &Project) -> Option<(String, String)> {
     ))
 }
 
-const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-
 /// "Nov 23, 2026", as `toLocaleDateString("en-US", {month: "short", day: "numeric", year: "numeric"})` says it (UTC).
 fn day_of(ms: u64) -> String {
     let days = i64::try_from(ms / 86_400_000).unwrap_or(0);
-    // Civil from days (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    let name = usize::try_from(month - 1)
-        .ok()
-        .and_then(|at| MONTHS.get(at))
-        .copied()
-        .unwrap_or("");
-    format!("{name} {day}, {year}")
+    let (year, month, day) = crate::dates::civil_from_days(days);
+    format!("{} {day}, {year}", crate::dates::month_name(month))
 }
 
 /// "Sphe's voice · eleven_v4 · Nov 23, 2026", "unknown voice", "recording", "no voice-over".

@@ -14,7 +14,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 
 use super::store;
-use crate::camera_clock::{civil_from_days, days_from_civil};
+use crate::dates::{civil_from_days, days_from_civil};
 use crate::diag;
 
 pub const MONTHS: [&str; 12] = [

@@ -117,25 +117,7 @@ pub fn local_log(dir: &Path, from: u64) -> Vec<Chunk> {
 
 /// A log line's time (ms since the epoch) from its local stamp and the zone it was written in.
 pub fn line_time(line: &str, tz: i64) -> Option<u64> {
-    crate::re!(
-        STAMP,
-        r"^(\d{4})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)\.(\d{3}) "
-    );
-    let found = STAMP.as_ref()?.captures(line)?;
-    let part = |at: usize| -> Option<i64> { found.get(at)?.as_str().parse().ok() };
-    let days = days_from_civil(part(1)?, part(2)?, part(3)?);
-    let ms = (((days * 24 + part(4)?) * 60 + part(5)?) * 60 + part(6)?) * 1000 + part(7)?;
-    u64::try_from(ms - tz * 60_000).ok()
-}
-
-/// Days since 1970-01-01 of a civil date (Howard Hinnant's).
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let of_era = year - era * 400;
-    let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
-    let of_cycle = of_era * 365 + of_era / 4 - of_era / 100 + of_year;
-    era * 146_097 + of_cycle - 719_468
+    u64::try_from(crate::dates::log_millis(line, tz)?).ok()
 }
 
 /// A test an entry (its lines and time) passes to be picked.

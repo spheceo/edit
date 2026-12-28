@@ -39,26 +39,9 @@ pub fn without_copy_marks(name: &str) -> Option<String> {
 
 /// A day as "14 Dec" (en-GB), in this machine's time.
 fn day(ms: u64) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
     let local = ms as i64 + diag::zone_minutes(ms) * 60_000;
-    let days = local.div_euclid(86_400_000);
-    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let month = usize::try_from(m - 1)
-        .ok()
-        .and_then(|at| MONTHS.get(at))
-        .copied()
-        .unwrap_or("?");
-    format!("{d} {month}")
+    let (_, month, day) = crate::dates::civil_from_days(local.div_euclid(86_400_000));
+    format!("{day} {}", crate::dates::month_name(month))
 }
 
 /// When a project id says it was made (`p<ms>-…`).

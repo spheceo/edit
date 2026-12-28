@@ -71,33 +71,11 @@ fn reset_parts(said: &str) -> Option<ResetParts> {
     })
 }
 
-const MONTHS: [&str; 12] = [
-    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
-];
+use crate::dates::{days_from_civil, month_name, month_number};
 
-/// Days since 1970-01-01 of a civil date.
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let yoe = year - era * 400;
-    let month = i64::from(month);
-    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// The civil date (year, month 1–12, day) and weekday (0 Sunday) of days since 1970-01-01.
-fn civil_from_days(days: i64) -> (i64, u32, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = u32::try_from(doy - (153 * mp + 2) / 5 + 1).unwrap_or(1);
-    let month = u32::try_from(if mp < 10 { mp + 3 } else { mp - 9 }).unwrap_or(1);
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    let weekday = u32::try_from((days + 4).rem_euclid(7)).unwrap_or(0);
+fn civil_from_days(days: i64) -> (i64, i64, i64, usize) {
+    let (year, month, day) = crate::dates::civil_from_days(days);
+    let weekday = usize::try_from((days + 4).rem_euclid(7)).unwrap_or(0);
     (year, month, day, weekday)
 }
 
@@ -109,30 +87,22 @@ pub fn reset_of(said: &str, now: u64, offset_minutes: i64) -> Option<u64> {
     let now_i = i64::try_from(now).ok()?;
     let wall_now = now_i + offset;
     let days_now = wall_now.div_euclid(86_400_000);
-    let (year_now, month_now, day_now, _) = civil_from_days(days_now);
+    let (year, month_now, day_now) = crate::dates::civil_from_days(days_now);
+    let (month, day) = match &parts.month {
+        Some(name) => (month_number(name)?, i64::from(parts.day?)),
+        None => (month_now, day_now),
+    };
     let hour = parts.hour % 12 + if parts.pm { 12 } else { 0 };
-    let minute = parts.minute;
-    let at = |year: i64, month: u32, day: u32| {
-        days_from_civil(year, month, day) * 86_400_000
-            + i64::from(hour) * 3_600_000
-            + i64::from(minute) * 60_000
-    };
-    let mut wall = match &parts.month {
-        Some(month) => {
-            let index = MONTHS.iter().position(|one| one == month)?;
-            at(year_now, u32::try_from(index + 1).ok()?, parts.day?)
-        }
-        None => at(year_now, month_now, day_now),
-    };
-    // A time already past today is tomorrow's; a date already past is next year's.
+    let time = i64::from(hour) * 3_600_000 + i64::from(parts.minute) * 60_000;
+    let at = |year| days_from_civil(year, month, day) * 86_400_000 + time;
+    let mut wall = at(year);
+    // A time already past today is tomorrow's. An explicit date repeats next year.
     if wall <= wall_now {
-        match &parts.month {
-            None => wall += 86_400_000,
-            Some(month) => {
-                let index = MONTHS.iter().position(|one| one == month)?;
-                wall = at(year_now + 1, u32::try_from(index + 1).ok()?, parts.day?);
-            }
-        }
+        wall = if parts.month.is_some() {
+            at(year + 1)
+        } else {
+            wall + 86_400_000
+        };
     }
     u64::try_from(wall - offset).ok()
 }
@@ -203,17 +173,9 @@ pub fn when(at: u64, now: u64) -> String {
     }
     if at.saturating_sub(now) < 6 * 24 * 60 * 60_000 {
         const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-        return format!("{} {time}", DAYS.get(weekday as usize).unwrap_or(&"Sun"));
+        return format!("{} {time}", DAYS.get(weekday).unwrap_or(&"Sun"));
     }
-    const NAMES: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    format!(
-        "{} {day}, {time}",
-        NAMES
-            .get(month.saturating_sub(1) as usize)
-            .unwrap_or(&"Jan")
-    )
+    format!("{} {day}, {time}", month_name(month))
 }
 
 /// What the person sees when the work won't wait (a reset too far off).

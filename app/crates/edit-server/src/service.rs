@@ -154,46 +154,15 @@ pub fn retry_after_of(headers: &HeaderMap) -> Option<u64> {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         return (seconds.is_finite() && seconds >= 0.0).then_some((seconds * 1000.0) as u64);
     }
-    let at = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(http_date_seconds(said)?);
+    let at = std::time::SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(
+        crate::http::files::parse_http_date(said)?,
+    ))?;
     Some(
         at.duration_since(std::time::SystemTime::now())
             .map_or(0, |left| {
                 u64::try_from(left.as_millis()).unwrap_or(u64::MAX)
             }),
     )
-}
-
-/// An IMF-fixdate ("Sun, 06 Nov 1994 08:49:37 GMT") as seconds since 1970.
-fn http_date_seconds(text: &str) -> Option<u64> {
-    let mut parts = text.split_whitespace().skip(1);
-    let day: u64 = parts.next()?.parse().ok()?;
-    let month = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ]
-    .iter()
-    .position(|name| Some(*name) == parts.clone().next())?;
-    parts.next()?;
-    let year: i64 = parts.next()?.parse().ok()?;
-    let mut clock = parts.next()?.split(':').map(str::parse::<u64>);
-    let (hour, minute, second) = (
-        clock.next()?.ok()?,
-        clock.next()?.ok()?,
-        clock.next()?.ok()?,
-    );
-    // Days from civil (Howard Hinnant's algorithm).
-    let month = i64::try_from(month).ok()? + 1;
-    let (y, m) = if month <= 2 {
-        (year - 1, month + 9)
-    } else {
-        (year, month - 3)
-    };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * m + 2) / 5 + i64::try_from(day).ok()? - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    let seconds = days * 86_400 + i64::try_from(hour * 3600 + minute * 60 + second).ok()?;
-    u64::try_from(seconds).ok()
 }
 
 /// A reqwest error in words, with its causes, never its URL.
@@ -303,8 +272,15 @@ mod tests {
             "Sun, 06 Nov 1994 08:49:37 GMT".parse().unwrap(),
         );
         assert_eq!(retry_after_of(&headers), Some(0));
+        headers.insert(
+            "retry-after",
+            "Fri, 10 Dec 9223372036854775807 00:00:00 GMT"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(retry_after_of(&headers), None);
         assert_eq!(
-            http_date_seconds("Sun, 06 Nov 1994 08:49:37 GMT"),
+            crate::http::files::parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
             Some(784_111_777)
         );
     }

@@ -119,9 +119,6 @@ pub fn parse_range(value: &str, size: u64) -> Range {
 /// An HTTP date (IMF-fixdate): `Sun, 06 Nov 1994 08:49:37 GMT`.
 pub fn http_date(secs: u64) -> String {
     const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
     let days = secs / 86_400;
     let rest = secs % 86_400;
     let (year, month, day) = civil(i64::try_from(days).unwrap_or(0));
@@ -129,10 +126,7 @@ pub fn http_date(secs: u64) -> String {
         .get(usize::try_from(days % 7).unwrap_or(0))
         .copied()
         .unwrap_or("Thu");
-    let month = MONTHS
-        .get(usize::try_from(month - 1).unwrap_or(0))
-        .copied()
-        .unwrap_or("Jan");
+    let month = crate::dates::month_name(month);
     format!(
         "{weekday}, {day:02} {month} {year} {:02}:{:02}:{:02} GMT",
         rest / 3600,
@@ -141,72 +135,38 @@ pub fn http_date(secs: u64) -> String {
     )
 }
 
-/// Days since 1970 as (year, month 1–12, day 1–31) (Howard Hinnant's `civil_from_days`).
-pub fn civil(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    (year, month, day)
-}
-
-/// A moment (ms since 1970) as JavaScript's `toISOString` writes it: `2026-12-14T09:05:03.120Z`.
-pub fn iso_time(ms: u64) -> String {
-    let secs = ms / 1000;
-    let (year, month, day) = civil(i64::try_from(secs / 86_400).unwrap_or(0));
-    let rest = secs % 86_400;
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
-        rest / 3600,
-        rest % 3600 / 60,
-        rest % 60,
-        ms % 1000
-    )
-}
-
-/// Days since 1970 of a civil date (`days_from_civil`).
-fn days_from(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let yoe = year.rem_euclid(400);
-    let mp = (month + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
+use crate::dates::civil_from_days as civil;
+pub use crate::dates::iso as iso_time;
 
 /// An HTTP date's seconds since 1970 (IMF-fixdate, as browsers send it); `None` for anything else.
 pub fn parse_http_date(text: &str) -> Option<u64> {
     let mut words = text.split_whitespace();
     let _weekday = words.next()?;
-    let day: i64 = words.next()?.parse().ok()?;
-    let month = words.next()?;
-    let year: i64 = words.next()?.parse().ok()?;
+    let day = words.next()?.parse::<i64>().ok()?;
+    let month = crate::dates::month_number(words.next()?)?;
+    let year = words.next()?.parse::<i64>().ok()?;
     let time = words.next()?;
-    if words.next()? != "GMT" {
+    if !(1970..=9999).contains(&year)
+        || !(1..=31).contains(&day)
+        || words.next()? != "GMT"
+        || words.next().is_some()
+    {
         return None;
     }
-    let month = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ]
-    .iter()
-    .position(|name| name.eq_ignore_ascii_case(month))?;
-    let mut clock = time.split(':').map(str::parse::<i64>);
+    let mut clock = time.split(':').map(str::parse::<u64>);
     let (hour, minute, second) = (
         clock.next()?.ok()?,
         clock.next()?.ok()?,
         clock.next()?.ok()?,
     );
-    if !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+    if hour > 23 || minute > 59 || second > 60 || clock.next().is_some() {
         return None;
     }
-    let days = days_from(year, i64::try_from(month).ok()? + 1, day);
-    u64::try_from(days * 86_400 + hour * 3600 + minute * 60 + second).ok()
+    let days = crate::dates::days_from_civil(year, month, day);
+    if civil(days) != (year, month, day) {
+        return None;
+    }
+    Some(u64::try_from(days).ok()? * 86_400 + hour * 3600 + minute * 60 + second)
 }
 
 /// What a file is now, for its answer.
@@ -458,7 +418,21 @@ mod tests {
             Some(784_111_777)
         );
         assert_eq!(http_date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
-        assert_eq!(parse_http_date("yesterday"), None);
+        for bad in [
+            "yesterday",
+            "Fri, 10 Dec 9223372036854775807 00:00:00 GMT",
+            "Fri, 10 Dec 2026 999999999999999999:00:00 GMT",
+            "Fri, 31 Feb 2026 00:00:00 GMT",
+            "Fri, 10 Dec 2026 -1:00:00 GMT",
+            "Sun, 06 Nov 1994 08:49:37:01 GMT",
+            "Sun, 06 Nov 1994 08:49:37 GMT trailing",
+        ] {
+            assert_eq!(parse_http_date(bad), None, "{bad}");
+        }
+        assert_eq!(
+            parse_http_date("Tue, 29 Feb 2000 00:00:00 GMT"),
+            Some(951_782_400)
+        );
         let now = 1_797_000_123;
         assert_eq!(parse_http_date(&http_date(now)), Some(now));
         assert_eq!(iso_time(784_111_777_120), "1994-11-06T08:49:37.120Z");

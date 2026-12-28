@@ -156,35 +156,26 @@ pub fn crash_key(machine: &str, at: u64, name: &str) -> String {
 
 /// When a chunk's or crash's key says it was sent or written (ms), or `None` when it isn't one of these.
 pub fn key_time(key: &str) -> Option<u64> {
-    static TIME: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
-    let time = TIME
-        .get_or_init(|| {
-            regex::Regex::new(r"^(\d{4})-(\d\d)-(\d\d)T(\d\d)-(\d\d)-(\d\d)(?:\.(\d{3}))?Z").ok()
-        })
-        .as_ref()?;
+    crate::re!(
+        TIME,
+        r"^(\d{4})-(\d\d)-(\d\d)T(\d\d)-(\d\d)-(\d\d)(?:\.(\d{3}))?Z"
+    );
+    let time = TIME.as_ref()?;
     let name = key.rsplit('/').next().unwrap_or(key);
     let found = time.captures(name)?;
     let number = |n: usize| -> Option<u64> { found.get(n)?.as_str().parse().ok() };
     let (year, month, day) = (number(1)?, number(2)?, number(3)?);
-    let days = days_from_civil(i64::try_from(year).ok()?, month, day)?;
+    let days = u64::try_from(crate::dates::days_from_civil(
+        i64::try_from(year).ok()?,
+        i64::try_from(month).ok()?,
+        i64::try_from(day).ok()?,
+    ))
+    .ok()?;
     let ms = found
         .get(7)
         .and_then(|ms| ms.as_str().parse::<u64>().ok())
         .unwrap_or(0);
     Some(days * DAY + number(4)? * 3_600_000 + number(5)? * 60_000 + number(6)? * 1000 + ms)
-}
-
-/// Days since 1970-01-01 of a calendar date (Howard Hinnant's `days_from_civil`).
-fn days_from_civil(year: i64, month: u64, day: u64) -> Option<u64> {
-    let month = i64::try_from(month).ok()?;
-    let day = i64::try_from(day).ok()?;
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let yoe = year - era * 400;
-    let mp = (month + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    u64::try_from(era * 146_097 + doe - 719_468).ok()
 }
 
 /// This computer's offset from UTC at `at`, as `+02:00`.

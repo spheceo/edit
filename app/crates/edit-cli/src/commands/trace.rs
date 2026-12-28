@@ -464,39 +464,9 @@ fn zone_minutes(ms: f64) -> i64 {
     }
 }
 
-/// Days since 1970-01-01 of a civil date (Howard Hinnant's).
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let of_era = year - era * 400;
-    let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
-    let of_cycle = of_era * 365 + of_era / 4 - of_era / 100 + of_year;
-    era * 146_097 + of_cycle - 719_468
-}
-
 /// A log line's time (ms) from its local stamp (`2026-10-22 21:23:05.123 `) and the zone it was written in.
 pub fn line_time(line: &str, tz: i64) -> Option<f64> {
-    let stamp = line.get(..24)?;
-    let bytes = stamp.as_bytes();
-    let shape = "dddd-dd-dd dd:dd:dd.ddd ";
-    if !shape.bytes().zip(bytes).all(|(want, got)| {
-        if want == b'd' {
-            got.is_ascii_digit()
-        } else {
-            want == *got
-        }
-    }) {
-        return None;
-    }
-    let part = |from: usize, to: usize| {
-        stamp
-            .get(from..to)
-            .and_then(|text| text.parse::<i64>().ok())
-    };
-    let days = days_from_civil(part(0, 4)?, part(5, 7)?, part(8, 10)?);
-    let ms = (((days * 24 + part(11, 13)?) * 60 + part(14, 16)?) * 60 + part(17, 19)?) * 1000
-        + part(20, 23)?;
-    Some((ms - tz * 60_000) as f64)
+    crate::dates::log_millis(line, tz).map(|ms| ms as f64)
 }
 
 fn log_path(client: &Client, n: u32) -> PathBuf {

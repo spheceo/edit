@@ -605,12 +605,7 @@ fn name_flags(script: &Value, cut_ins: &[CutIn<'_>], flags: &mut Vec<String>) {
 }
 
 /// script mode's house rules on the narration.
-pub(crate) fn text_flags(
-    script: &Value,
-    clips: &[Value],
-    roles: &[&str],
-    compilation: bool,
-) -> Vec<String> {
+fn text_flags(script: &Value, clips: &[Value], roles: &[&str], compilation: bool) -> Vec<String> {
     let cut_ins: Vec<_> = clips
         .iter()
         .filter(|clip| store::is_cut_in(clip))
@@ -710,26 +705,28 @@ pub(crate) fn text_flags(
     flags
 }
 
+fn clip_length(clip: &Value) -> f64 {
+    (clip.number_or_zero("endMs") - clip.number_or_zero("startMs")).max(0.0)
+}
+
 /// The opening and the pacing, as the producers revised them.
-pub(crate) fn pace_flags(script: &Value, clips: &[Value], single: bool) -> Vec<String> {
-    let times = store::WordIndex::new(script);
+fn pace_flags(
+    script: &Value,
+    clips: &[Value],
+    single: bool,
+    times: &store::WordIndex,
+) -> Vec<String> {
     let words = store::words(script);
-    let said_in = |clip: &Value| -> Vec<&str> {
-        let (from, to) = (
-            clip.number_or_zero("startMs") - 50.,
-            clip.number_or_zero("endMs"),
-        );
+    let said_in = |clip: &Value| {
+        let from = clip.number_or_zero("startMs") - 50.;
+        let to = clip.number_or_zero("endMs");
         times
-            .indexes(|a, _| a < from, |a, _| a < to)
+            .indexes(move |a, _| a < from, move |a, _| a < to)
             .filter_map(|i| words.get(i))
             .map(|word| word.text("text"))
-            .collect()
     };
     let mut flags = Vec::new();
-    let footage: Vec<&Value> = clips
-        .iter()
-        .filter(|clip| !store::is_cut_in(clip))
-        .collect();
+    let footage = clips.iter().filter(|clip| !store::is_cut_in(clip));
     let parts = store::parts(script);
     let sound_only = |clip: &Value| {
         parts.iter().any(|part| {
@@ -739,24 +736,25 @@ pub(crate) fn pace_flags(script: &Value, clips: &[Value], single: bool) -> Vec<S
                     < part.number_or_zero("startMs") + part.number_or_zero("durationMs")
         })
     };
-    if let Some(first) = footage.first().filter(|first| sound_only(first)) {
-        flags.push(format!("The video opens on a sound-only recording ({}). The first clip is the title's moment with picture: the person confronted with what the title promises; a sound-only clip can come later in the intro, with an edit note saying what it is.", quote(&said_in(first).join(" "))));
+    if let Some(first) = footage.clone().next().filter(|first| sound_only(first)) {
+        flags.push(format!("The video opens on a sound-only recording ({}). The first clip is the title's moment with picture: the person confronted with what the title promises; a sound-only clip can come later in the intro, with an edit note saying what it is.", quote(&said_in(first).join_text(" "))));
     }
     let mut blocks: Vec<(f64, f64)> = Vec::new();
-    let (mut run, mut played) = ((0.0, 0.0), 0.0);
+    let (mut run, mut played, mut total) = ((0.0, 0.0), 0.0, 0.0);
     for clip in clips {
-        let length = (clip.number_or_zero("endMs") - clip.number_or_zero("startMs")).max(0.0);
         if store::is_cut_in(clip) {
             blocks.push(run);
             played += 3000.0;
             run = (0.0, played);
             continue;
         }
+        let length = clip_length(clip);
         run.0 += length;
         played += length;
+        total += length;
     }
     blocks.push(run);
-    let body: Vec<(f64, f64)> = blocks.iter().skip(2).copied().collect();
+    let body = blocks.get(2..).unwrap_or_default();
     let most = if single { BLOCK_MOST_MS } else { 260_000.0 };
     let long: Vec<String> = body
         .iter()
@@ -766,10 +764,6 @@ pub(crate) fn pace_flags(script: &Value, clips: &[Value], single: bool) -> Vec<S
     if !long.is_empty() {
         flags.push(format!("Footage blocks over about {} minutes ({}). Break each where the conversation turns, with a cut-in that adds what the footage can't (the people's life, the motive, what changed), early or late in the video.", if single { "three" } else { "four" }, long.join("; ")));
     }
-    let total: f64 = footage
-        .iter()
-        .map(|clip| (clip.number_or_zero("endMs") - clip.number_or_zero("startMs")).max(0.0))
-        .sum();
     if single && total >= 600_000.0 {
         let short: Vec<String> = body
             .iter()
@@ -780,25 +774,23 @@ pub(crate) fn pace_flags(script: &Value, clips: &[Value], single: bool) -> Vec<S
         flags.extend(edit_formats::list_note!(short, "; ", "Cut-ins after too little footage ({}). A cut-in needs a block worth breaking, about a minute or more: join it to the next, or move the cut-in."));
     }
     let crumbs: Vec<String> = footage
-        .iter()
-        .filter(|clip| {
-            let said: Vec<String> = said_in(clip)
-                .iter()
-                .map(|word| {
-                    word.to_lowercase()
+        .filter_map(|clip| {
+            let said: Vec<_> = said_in(clip).take(5).collect();
+            if said.is_empty() || said.len() > 4 {
+                return None;
+            }
+            said.iter()
+                .all(|word| {
+                    let clean: String = word
+                        .to_lowercase()
                         .chars()
-                        .filter(|char| char.is_alphabetic() || *char == '\'')
-                        .collect()
+                        .filter(|c| c.is_alphabetic() || *c == '\'')
+                        .collect();
+                    clean.is_empty() || PACE_FILLER.contains(&clean.as_str())
                 })
-                .collect();
-            !said.is_empty()
-                && said.len() <= 4
-                && said
-                    .iter()
-                    .all(|word| word.is_empty() || PACE_FILLER.contains(&word.as_str()))
+                .then(|| quote(&said.join(" ")))
         })
         .take(6)
-        .map(|clip| quote(&said_in(clip).join(" ")))
         .collect();
     flags.extend(edit_formats::list_note!(
         crumbs,
@@ -822,14 +814,12 @@ pub(crate) fn pace_flags(script: &Value, clips: &[Value], single: bool) -> Vec<S
 }
 
 /// What the team flagged in past compilations that a count can find.
-pub(crate) fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Vec<String> {
-    if !format.compilation || format.kind == "courtroom" {
-        return Vec::new();
-    }
-    let roles = purposes(clips, format, false);
-    let length =
-        |clip: &Value| (clip.number_or_zero("endMs") - clip.number_or_zero("startMs")).max(0.0);
-    let times = store::WordIndex::new(script);
+fn team_flags(
+    script: &Value,
+    clips: &[Value],
+    roles: &[&str],
+    times: &store::WordIndex,
+) -> Vec<String> {
     let words = store::words(script);
     let parts = store::parts(script);
     let mut blocks = clips.split(store::is_cut_in);
@@ -839,10 +829,10 @@ pub(crate) fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Ve
     let mut last: Option<&Value> = None;
     let (mut long_intros, mut first_blocks, mut back) = (Vec::new(), Vec::new(), Vec::new());
     // Each cut-in names the block after it. Duration limits apply to closed blocks only.
-    for (i, (block, &role)) in blocks.zip(&roles).enumerate() {
+    for (i, (block, &role)) in blocks.zip(roles).enumerate() {
         let intro = matches!(role, "transition" | "intro");
         if i + 1 < roles.len() && (intro || role == "case-opening") {
-            let duration: f64 = block.iter().map(length).sum();
+            let duration: f64 = block.iter().map(clip_length).sum();
             if let Some(first) = block.first() {
                 if intro && duration > CASE_INTRO_MS {
                     long_intros.push(format!("{} from {} on", clock(duration), range(first)));
@@ -897,14 +887,14 @@ pub(crate) fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Ve
         if spoken < 2 {
             filler.push(range(clip));
         }
-        if length(clip) > INTRO_CLIP_MS {
+        if clip_length(clip) > INTRO_CLIP_MS {
             long.push(range(clip));
         }
     }
     if !paused.is_empty() {
         flags.push(format!("{} intro clips hold a pause over {:.1} s: {}. The team: \"Dead space like this must be removed.\" Cut each at its pause, or choose a tighter moment.", paused.len(), TEASER_PAUSE_MS / 1000.0, paused.iter().take(4).join_text(", ")));
     }
-    let opening: f64 = opening.iter().map(length).sum();
+    let opening: f64 = opening.iter().map(clip_length).sum();
     if opening > OPENING_MS {
         flags.push(format!("The opening's clips run {} before the first cut-in. Keep it under {} s: the few strongest moments, each short.", clock(opening), OPENING_MS / 1000.0));
     }
@@ -965,7 +955,7 @@ pub(crate) fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Ve
     flags.extend(edit_formats::list_note!(first_blocks, "; ", "A case's first block runs long ({}). After the case opening, the first block runs one to two minutes, then a cut-in."));
     let empty: Vec<String> = clips
         .iter()
-        .filter(|clip| !store::is_cut_in(clip) && length(clip) < 500.0)
+        .filter(|clip| !store::is_cut_in(clip) && clip_length(clip) < 500.0)
         .map(range)
         .collect();
     flags.extend(edit_formats::list_note!(
@@ -973,29 +963,28 @@ pub(crate) fn team_flags(script: &Value, format: &Format, clips: &[Value]) -> Ve
         ", ",
         "Clips under half a second: {}. Take them out."
     ));
-    flags.extend(text_flags(script, clips, &roles, true));
+    flags.extend(text_flags(script, clips, roles, true));
     flags
 }
 
 /// What the team would flag on a footage script as it's saved.
 pub fn audit(script: &Value) -> Vec<String> {
-    let format = format_of(script);
-    if format.taught {
+    flags_for(script, &format_of(script), store::clips(script))
+}
+
+/// Check a proposed or saved layout with the same roles, word timings and warning order.
+pub(super) fn flags_for(script: &Value, format: &Format, clips: &[Value]) -> Vec<String> {
+    if format.taught || format.kind == "courtroom" {
         return Vec::new();
     }
-    let clips = store::clips(script);
-    let pace = if format.kind == "courtroom" {
-        Vec::new()
+    let times = store::WordIndex::new(script);
+    let roles = purposes(clips, format, false);
+    let mut flags = if format.compilation {
+        team_flags(script, clips, &roles, &times)
     } else {
-        pace_flags(script, clips, !format.compilation)
+        text_flags(script, clips, &roles, false)
     };
-    if !format.compilation && format.kind != "courtroom" {
-        let mut flags = text_flags(script, clips, &purposes(clips, &format, false), false);
-        flags.extend(pace);
-        return flags;
-    }
-    let mut flags = team_flags(script, &format, clips);
-    flags.extend(pace);
+    flags.extend(pace_flags(script, clips, !format.compilation, &times));
     flags
 }
 

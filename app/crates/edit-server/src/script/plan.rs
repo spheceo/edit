@@ -787,29 +787,19 @@ pub fn off_target(script: &Value, format: &Format, done: &Compiled, pages: u64) 
             };
             return Some(format!("The script runs {pages} Letter pages; a compilation's runs {least} to {most}. {change}, keeping every case."));
         }
-        let mut flags = audit::team_flags(script, format, clips);
-        if format.kind != "courtroom" {
-            flags.extend(audit::pace_flags(script, clips, false));
-        }
-        if !flags.is_empty() {
-            return Some(format!("The team would flag this: {}", flags.join(" ")));
-        }
     }
     if format.foia() && done.below_floor {
         return Some("The cut runs under a FOIA video's ten-minute floor even with every pause kept. Keep more of the footage.".to_owned());
     }
-    if format.kind != "courtroom" && !format.compilation {
-        let roles = audit::purposes(clips, format, false);
-        let mut flags = audit::text_flags(script, clips, &roles, false);
-        flags.extend(audit::pace_flags(script, clips, true));
-        if !flags.is_empty() {
-            return Some(format!(
-                "Writer's house rules would flag this: {}",
-                flags.join(" ")
-            ));
-        }
-    }
-    None
+    let flags = audit::flags_for(script, format, clips);
+    (!flags.is_empty()).then(|| {
+        let who = if format.compilation {
+            "The team"
+        } else {
+            "Writer's house rules"
+        };
+        format!("{who} would flag this: {}", flags.join(" "))
+    })
 }
 
 /// What the clean-up did, as the build's report says it.

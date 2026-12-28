@@ -27,7 +27,7 @@ use serde_json::{json, Map, Value};
 
 use super::{blocks, cloud, store};
 use crate::cloud::SCRIPT_KEYS;
-use crate::files::{now_ms, write_atomic};
+use crate::files::{now_ms, optional_json, write_atomic};
 use crate::review_notes;
 use crate::{diag, App};
 
@@ -62,6 +62,18 @@ pub enum Stopped {
     /// The person stopped it.
     Cancelled,
     Failed(String),
+}
+
+impl From<crate::http::error::ApiError> for Stopped {
+    fn from(error: crate::http::error::ApiError) -> Self {
+        Self::Failed(error.message)
+    }
+}
+
+impl From<cloud::Problem> for Stopped {
+    fn from(problem: cloud::Problem) -> Self {
+        Self::Failed(problem.message)
+    }
 }
 
 impl Stopped {
@@ -853,13 +865,13 @@ pub async fn unapprove(app: &App, data: &Path, id: &str) -> Result<(), String> {
 }
 
 fn read_shared(dir: &Path) -> Option<Value> {
-    serde_json::from_str(&std::fs::read_to_string(dir.join(SHARED_TEXT)).ok()?).ok()
+    optional_json(dir.join(SHARED_TEXT))
 }
 
-fn keep_shared(dir: &Path, version: i64, found: &[Value]) {
+fn keep_shared(dir: &Path, version: i64, texts: Map<String, Value>) {
     let _ = write_atomic(
         &dir.join(SHARED_TEXT),
-        json!({"version": version, "blocks": blocks::texts(found)})
+        json!({"version": version, "blocks": texts})
             .to_string()
             .as_bytes(),
     );
@@ -875,7 +887,7 @@ async fn shared_text_from_cloud(app: &App, dir: &Path, id: &str, version: i64) {
         return;
     };
     if let Ok(snapshot) = serde_json::from_slice::<Value>(&bytes) {
-        keep_shared(dir, version, &blocks::blocks_of(&snapshot));
+        keep_shared(dir, version, blocks::texts(&blocks::blocks_of(&snapshot)));
     }
 }
 
@@ -1284,28 +1296,35 @@ async fn preview_up(
     }
 }
 
-/// What the review page shows and plays: the blocks, the outline rail against the format's target, and the preview
-/// the clips play from (put under the review, again only when it changed).
-async fn meta_of(
+/// Normal shares track the upload of an already measured snapshot. Making
+/// the current script v1 sends the same files without the progress panel.
+async fn upload(
     app: &Arc<App>,
     data: &Path,
     id: &str,
     script: &Value,
-    found: &[Value],
-    track: bool,
+    found: Vec<Value>,
+    measured: Option<(i64, String)>,
 ) -> Result<Value, Stopped> {
+    let track = measured.is_some();
+    let (version, snapshot) = measured.unwrap_or_else(|| (1, script.to_string()));
+    let script_key = format!("{SCRIPT_KEYS}reviews/{id}/v{version}/script.json");
+    cloud::put_bytes(app, &script_key, snapshot.into_bytes(), "application/json").await?;
+    let reviews = &app.script.reviews;
+    if track {
+        reviews.halt(id)?;
+    }
     let mut meta = json!({
         "format": "footage",
-        "revision": script.get("revision").cloned().unwrap_or(json!(1)),
-        "outline": blocks::outline(script, found),
+        "revision": revision(script),
+        "outline": blocks::outline(script, &found),
     });
     if let Some([low, aim, high]) = blocks::target_ms(script) {
         let fields = store::object(&mut meta);
         fields.put("targetMs", json!(aim));
         fields.put("targetRangeMs", json!([low, high]));
     }
-    let reviews = &app.script.reviews;
-    let dir = store::script_dir(data, id).map_err(|error| Stopped::Failed(error.message))?;
+    let dir = store::script_dir(data, id)?;
     if track && !store::proxy_path(&dir).is_file() {
         reviews.begin(id, "fetch");
     }
@@ -1319,9 +1338,7 @@ async fn meta_of(
         reviews.begin(id, "footage");
     }
     reviews.halt(id)?;
-    let there = cloud::head(app, &key)
-        .await
-        .map_err(|problem| Stopped::Failed(problem.message))?;
+    let there = cloud::head(app, &key).await?;
     if there == Some(size) {
         if track {
             reviews.skip(id, "footage");
@@ -1333,55 +1350,64 @@ async fn meta_of(
                 app.script.reviews.moved(&id, "footage", done, total);
             }) as crate::cloud::Report
         });
-        cloud::put_file(app, id, &key, &proxy, report)
-            .await
-            .map_err(|problem| Stopped::Failed(problem.message))?;
+        cloud::put_file(app, id, &key, &proxy, report).await?;
     }
     store::object(&mut meta).put("preview", json!({"key": key, "durationMs": script.get("durationMs").cloned().unwrap_or(json!(0)), "sizeBytes": size}));
-    store::object(&mut meta).put("blocks", json!(found));
-    if meta.to_string().len() > META_BYTES {
-        let words: Map<String, Value> = found
-            .iter()
-            .filter(|block| block.array("words").is_some_and(|all| !all.is_empty()))
-            .map(|block| (block.text("id").to_owned(), block.value_or_null("words")))
-            .collect();
-        let key = format!(
-            "{SCRIPT_KEYS}reviews/{id}/{}/words.json",
-            crate::ids::uuid()
-        );
+    meta.put_if_object("blocks", Value::Array(found));
+    if let Some((key, words)) = words_file(&mut meta, id)? {
         cloud::put_bytes(
             app,
             &key,
-            Value::Object(words).to_string().into_bytes(),
+            words.to_string().into_bytes(),
             "application/json",
         )
-        .await
-        .map_err(|problem| Stopped::Failed(problem.message))?;
-        let slim: Vec<Value> = found
-            .iter()
-            .map(|block| {
-                let mut block = block.clone();
-                store::object(&mut block).remove("words");
-                block
-            })
-            .collect();
-        let fields = store::object(&mut meta);
-        fields.put("blocks", json!(slim));
-        fields.put("wordsKey", json!(key));
-        if meta.to_string().len() > META_BYTES {
-            return Err(Stopped::Failed(
-                "This script is too long to share in one review page.".to_owned(),
-            ));
+        .await?;
+    }
+    let mut request = json!({
+        "sourceId":id, "key":script_key, "sourceRev":revision(script), "by":by(app),
+    });
+    request.put_if_object("meta", meta);
+    Ok(request)
+}
+
+fn revision(script: &Value) -> Value {
+    script.get("revision").cloned().unwrap_or(json!(1))
+}
+
+/// Move large word lists into a separate file. Keep every block in place.
+fn words_file(meta: &mut Value, id: &str) -> Result<Option<(String, Value)>, Stopped> {
+    if meta.to_string().len() <= META_BYTES {
+        return Ok(None);
+    }
+
+    let mut words = Map::new();
+    if let Some(Value::Array(blocks)) = meta.get_mut("blocks") {
+        for block in blocks {
+            if let Some(Value::Array(items)) = store::object(block).remove("words") {
+                if !items.is_empty() {
+                    words.insert(block.text("id").to_owned(), Value::Array(items));
+                }
+            }
         }
     }
-    Ok(meta)
+    let key = format!(
+        "{SCRIPT_KEYS}reviews/{id}/{}/words.json",
+        crate::ids::uuid()
+    );
+    meta.put_if_object("wordsKey", json!(key));
+    if meta.to_string().len() > META_BYTES {
+        return Err(Stopped::Failed(
+            "This script is too long to share in one review page.".to_owned(),
+        ));
+    }
+    Ok(Some((key, Value::Object(words))))
 }
 
 /// Publishes the script as it stands: its first version, or the next under the same link.
 async fn share_next(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, Stopped> {
     let reviews = &app.script.reviews;
-    let dir = store::script_dir(data, id).map_err(|error| Stopped::Failed(error.message))?;
-    let script = store::read(&dir).map_err(|error| Stopped::Failed(error.message))?;
+    let dir = store::script_dir(data, id)?;
+    let script = store::read(&dir)?;
     let found = shareable(&script)?;
     reviews.halt(id)?;
     let next = script.child("review").signed("version").unwrap_or(0) + 1;
@@ -1408,27 +1434,25 @@ async fn share_next(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, Stop
     reviews.begin(id, "check");
     preview_up(app, data, id, &dir, &script).await?;
     reviews.halt(id)?;
-    let key = format!("{SCRIPT_KEYS}reviews/{id}/v{next}/script.json");
     reviews.begin(id, "script");
-    cloud::put_bytes(app, &key, snapshot.into_bytes(), "application/json")
-        .await
-        .map_err(|problem| Stopped::Failed(problem.message))?;
-    reviews.halt(id)?;
-    let meta = meta_of(app, data, id, &script, &found, true).await?;
+    let count = found.len();
+    let texts = blocks::texts(&found);
+    let mut request = upload(app, data, id, &script, found, Some((next, snapshot))).await?;
     reviews.halt(id)?;
     reviews.begin(id, "publish");
-    let title = script.text("title").to_owned();
-    let value = call(
-        app,
-        "mutation",
-        "reviews:publish",
-        json!({"sourceId": id, "title": title, "kind": "script", "key": key, "meta": meta, "sourceRev": script.get("revision").cloned().unwrap_or(json!(1)), "by": by(app)}),
-    )
-    .await
-    .map_err(|error| {
-        diag::error!("script", "{}: couldn't share: {error}", cloud::named(id, &title));
-        Stopped::Failed(error)
-    })?;
+    let title = script.text("title");
+    request.put_if_object("title", json!(title));
+    request.put_if_object("kind", json!("script"));
+    let value = call(app, "mutation", "reviews:publish", request)
+        .await
+        .map_err(|error| {
+            diag::error!(
+                "script",
+                "{}: couldn't share: {error}",
+                cloud::named(id, title)
+            );
+            Stopped::Failed(error)
+        })?;
     let (Some(review), Some(url)) = (value.owned_string("reviewId"), value.owned_string("url"))
     else {
         return Err(Stopped::Failed(
@@ -1438,24 +1462,20 @@ async fn share_next(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, Stop
     let version = value.number("version").map_or(1, |one| one.trunc() as i64);
     diag::info!(
         "script",
-        "{}: shared as v{version} ({} blocks) at {url}",
-        cloud::named(id, &title),
-        found.len()
+        "{}: shared as v{version} ({count} blocks) at {url}",
+        cloud::named(id, title)
     );
-    let link = json!({"reviewId": review, "token": value.text("token"), "url": url, "version": version, "revision": script.get("revision").cloned().unwrap_or(json!(1)), "sharedAt": now_ms()});
-    let now = app
-        .script
-        .update(
-            &dir,
-            |kept| {
-                store::object(kept).insert("review".to_owned(), link);
-            },
-            true,
-        )
-        .map_err(|error| Stopped::Failed(error.message))?;
-    keep_shared(&dir, version, &found);
+    let link = json!({"reviewId": review, "token": value.text("token"), "url": url, "version": version, "revision": revision(&script), "sharedAt": now_ms()});
+    let now = app.script.update(
+        &dir,
+        |kept| {
+            store::object(kept).insert("review".to_owned(), link);
+        },
+        true,
+    )?;
+    keep_shared(&dir, version, texts);
     change(data, |known| {
-        field(known, "links").insert(review.clone(), json!(id));
+        field(known, "links").insert(review, json!(id));
         field(known, "approved").remove(id);
     });
     Ok(now)
@@ -1534,31 +1554,20 @@ pub async fn compress(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, St
     preview_in_cloud(app, data, id, &dir)
         .await
         .map_err(|stopped| stopped.message())?;
-    let key = format!("{SCRIPT_KEYS}reviews/{id}/v1/script.json");
-    cloud::put_bytes(
-        app,
-        &key,
-        script.to_string().into_bytes(),
-        "application/json",
-    )
-    .await?;
-    let meta = meta_of(app, data, id, &script, &found, false)
+    let count = found.len();
+    let texts = blocks::texts(&found);
+    let request = upload(app, data, id, &script, found, None)
         .await
         .map_err(|stopped| stopped.message())?;
-    let answer = call(
-        app,
-        "mutation",
-        "reviews:compress",
-        json!({"sourceId": id, "key": key, "meta": meta, "sourceRev": script.get("revision").cloned().unwrap_or(json!(1)), "by": by(app)}),
-    )
-    .await
-    .map_err(|error| {
-        if error.contains("Could not find public function") {
-            "Making a review v1 needs Repack's latest update.".to_owned()
-        } else {
-            error
-        }
-    })?;
+    let answer = call(app, "mutation", "reviews:compress", request)
+        .await
+        .map_err(|error| {
+            if error.contains("Could not find public function") {
+                "Making a review v1 needs Repack's latest update.".to_owned()
+            } else {
+                error
+            }
+        })?;
     let removed: Vec<String> = answer
         .items("removed")
         .iter()
@@ -1569,15 +1578,15 @@ pub async fn compress(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, St
         "script",
         "{}: made v1 on the same link ({} blocks), removing v{} at {}",
         cloud::named(id, script.text("title")),
-        found.len(),
+        count,
         removed.join(", v"),
         link.text("url")
     );
-    let revision = script.get("revision").cloned().unwrap_or(json!(1));
+    let revision = revision(&script);
     let now = app.script.update(
         &dir,
         |kept| {
-            let mut review = link.clone();
+            let mut review = link;
             let fields = store::object(&mut review);
             fields.put("version", 1);
             fields.insert("revision".to_owned(), revision);
@@ -1593,7 +1602,7 @@ pub async fn compress(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, St
             preview: None,
         })),
     );
-    keep_shared(&dir, 1, &found);
+    keep_shared(&dir, 1, texts);
     change(data, |known| {
         field(known, "approved").remove(id);
     });
@@ -1676,6 +1685,29 @@ pub async fn remove_link(app: &Arc<App>, data: &Path, id: &str) -> Result<Value,
 #[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_long_reviews_send_a_word_file_and_the_page_must_still_fit() {
+        let mut small = json!({"blocks":[{"id":"b","words":[{"text":"hello"}]}]});
+        let len = small.to_string().len();
+        small["blocks"][0]["words"][0]["text"] = json!("a".repeat(META_BYTES - len + 5));
+        assert_eq!(small.to_string().len(), META_BYTES);
+        let mut large = small.clone();
+        assert!(words_file(&mut small, "id").unwrap().is_none());
+        assert_eq!(large, small);
+        large["blocks"][0]["text"] = json!("🚀");
+        let (key, words) = words_file(&mut large, "id").unwrap().unwrap();
+        assert_eq!(words["b"], small["blocks"][0]["words"]);
+        assert_eq!(
+            large,
+            json!({"blocks":[{"id":"b","text":"🚀"}],"wordsKey":key})
+        );
+        let mut huge = json!({"blocks":[{"text":"x".repeat(META_BYTES)}]});
+        assert!(matches!(
+            words_file(&mut huge, "id"),
+            Err(Stopped::Failed(_))
+        ));
+    }
 
     #[test]
     fn a_note_as_repack_sends_it() {

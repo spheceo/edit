@@ -823,19 +823,18 @@ pub enum Answer {
 
 /// A `scripts:`, `reviews:` or `edit:` function's value; its refusal's code and data.
 pub async fn convex(app: &App, kind: &str, path: &str, args: Value) -> Result<Answer, Problem> {
-    let answer = call(
-        app,
-        "convex",
-        &json!({"kind": kind, "path": path, "args": args}),
-    )
-    .await?;
+    let mut body = json!({"kind":kind, "path":path});
+    body.put_if_object("args", args);
+    let mut answer = call(app, "convex", &body).await?;
     match answer.string("status") {
-        Some("success") => Ok(Answer::Ok(answer.value_or_null("value"))),
+        Some("success") => Ok(Answer::Ok(
+            answer.get_mut("value").map(Value::take).unwrap_or_default(),
+        )),
         Some("error") => {
             let data = answer
-                .get("errorData")
+                .get_mut("errorData")
                 .filter(|one| one.is_object())
-                .cloned()
+                .map(Value::take)
                 .unwrap_or_else(|| json!({}));
             let code = data.text("code").to_owned();
             if code.is_empty() {

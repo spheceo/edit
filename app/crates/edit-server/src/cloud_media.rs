@@ -3642,6 +3642,65 @@ fn write_shared(dir: &Path, updates: Map<String, Value>) {
     let _ = write_compact_json(&dir.join(SHARED), &shared);
 }
 
+/// Opening a project can start an upload before the first fetch. Never
+/// replace another computer's keys with our subset. A concurrent change
+/// leaves this file pending for the next sync.
+async fn share_watch_keys(
+    app: &App,
+    key: &str,
+    dir: &Path,
+) -> Result<(usize, Option<String>), String> {
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct List {
+        keys: Vec<String>,
+    }
+
+    let folder = dir.to_owned();
+    let mut local =
+        crate::blocking(move || crate::files::optional_json::<List>(folder.join(WATCH_KEYS)))
+            .await?
+            .ok_or("unreadable local watch keys")?;
+    let head = app.cloud.head(key).await?;
+    let mut send = true;
+    let condition = if let Some(object) = &head {
+        let etag = object
+            .etag
+            .as_deref()
+            .map(crate::cloud::strong_etag)
+            .filter(|s| s.starts_with('"') && s.ends_with('"'))
+            .ok_or("no version for the shared watch keys")?;
+        let text = app
+            .cloud
+            .download_text_object(key, dir, object.clone())
+            .await?
+            .ok_or("watch keys changed while reading")?;
+        let remote: List = serde_json::from_str(&text).or_message()?;
+        if local.keys.iter().all(|k| remote.keys.contains(k)) {
+            send = false;
+            local = remote;
+        } else {
+            crate::extend_unique(&mut local.keys, &remote.keys);
+        }
+        ("if-match", etag)
+    } else {
+        ("if-none-match", "*")
+    };
+    if send {
+        app.cloud
+            .send_document(
+                key,
+                serde_json::to_vec(&local).or_message()?.into(),
+                "application/json",
+                Some(condition),
+            )
+            .await?;
+    }
+    let folder = dir.to_owned();
+    let shared = crate::blocking(move || add_watch_keys(&folder, &local.keys)).await?;
+    Ok((usize::from(send), shared))
+}
+
 pub fn watch_keys(dir: &Path) -> Vec<String> {
     crate::files::read_json(&dir.join(WATCH_KEYS))
         .map(|value| value.strings("keys"))
@@ -3772,19 +3831,27 @@ pub async fn share_analysis(app: &Arc<App>, id: &str) -> usize {
         .await;
         let mut updates = Map::new();
         for (name, path, now) in files {
-            match app
-                .cloud
-                .upload_file(&path, &format!("{prefix}{name}"), None, None)
-                .await
-            {
-                Ok(()) => {
-                    updates.insert(name, Value::String(now));
-                    sent += 1;
+            let target = format!("{prefix}{name}");
+            let result = if name == WATCH_KEYS {
+                share_watch_keys(app, &target, &dir).await
+            } else {
+                app.cloud
+                    .upload_file(&path, &target, None, None)
+                    .await
+                    .map(|()| (1, Some(now)))
+                    .map_err(String::from)
+            };
+            match result {
+                Ok((count, mark)) => {
+                    if let Some(now) = mark {
+                        updates.insert(name, Value::String(now));
+                    }
+                    sent += count;
                 }
                 Err(error) => diag::warn!(
                     "cloud",
                     "sharing {name} of {source}: {}",
-                    diag::scrub(error.message())
+                    diag::scrub(&error)
                 ),
             }
         }

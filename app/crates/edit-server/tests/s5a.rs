@@ -218,6 +218,15 @@ async fn object_put(
     {
         return refused(StatusCode::PRECONDITION_FAILED, "PreconditionFailed");
     }
+    if let Some(expected) = headers.get(header::IF_MATCH) {
+        if remote
+            .objects
+            .get(&key)
+            .is_none_or(|body| expected != format!("\"e{}\"", body.len()).as_str())
+        {
+            return refused(StatusCode::PRECONDITION_FAILED, "PreconditionFailed");
+        }
+    }
     if key.starts_with("edit/footage-recovery/") {
         if let Some((fixture, file)) = remote.backfill_file.take() {
             std::fs::rename(file, fixture).unwrap();
@@ -1773,6 +1782,69 @@ async fn a_cloud_export_asks_the_source_machine_and_finishes_without_giving_up_i
         lock_of(&world.lock().unwrap(), &id).unwrap().holder,
         b.app.cloud_projects.holder()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_watch_key_upload_merges_the_other_computer_and_checks_the_version() {
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base, false);
+    let id = client.new_project("Watch keys").await;
+    let original = "edit/originals/drive/tape/audio.wav";
+    let path = cloud_media::playback_path(original, client.app.port());
+    let dir = client.app.media.media_dir(&path);
+    change(&client, &id, move |p| {
+        p.media = vec![media(json!({
+            "id":"m","name":"audio.wav","kind":"audio","duration":1.0,"path":path,
+            "cloud":{"source":"drive:tape","original":original,"size":128}
+        }))];
+    })
+    .await;
+    let key = "edit/analysis/drive/tape/watch/keys.json";
+    let file = dir.join(cloud_media::WATCH_KEYS);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let list = |keys: &[&str]| json!({"keys":keys}).to_string().into_bytes();
+    let put = || cloud_media::share_analysis(&client.app, &id);
+    for (i, prior) in [None, Some(list(&["earlier"]))].into_iter().enumerate() {
+        std::fs::write(&file, list(&["here", &i.to_string()])).unwrap();
+        let (release, hold) = tokio::sync::oneshot::channel();
+        {
+            let mut state = world.lock().unwrap();
+            if let Some(bytes) = prior {
+                state.objects.insert(key.into(), bytes);
+            }
+            state.pause_put = Some((key.into(), hold));
+        }
+        let other = list(&["earlier", "elsewhere"]);
+        let late = async {
+            until("the watch list is ready to send", || {
+                world.lock().unwrap().pause_put.is_none()
+            })
+            .await;
+            world
+                .lock()
+                .unwrap()
+                .objects
+                .insert(key.into(), other.clone());
+            release.send(()).unwrap();
+        };
+        let (sent, ()) = tokio::join!(put(), late);
+        assert_eq!(world.lock().unwrap().objects[key], other);
+        assert_eq!(sent, 0);
+        assert!(!cloud_media::analysis_held(&dir).1);
+        assert_eq!(put().await, 1);
+        assert_eq!(
+            world.lock().unwrap().objects[key],
+            list(&["here", &i.to_string(), "earlier", "elsewhere"])
+        );
+        assert_eq!(
+            cloud_media::watch_keys(&dir),
+            ["here", &i.to_string(), "earlier", "elsewhere"]
+        );
+        assert!(cloud_media::analysis_held(&dir).1);
+        assert_eq!(put().await, 0);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

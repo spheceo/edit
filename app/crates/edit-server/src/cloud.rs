@@ -1159,16 +1159,26 @@ impl Cloud {
         data: impl Into<axum::body::Bytes>,
         kind: &str,
     ) -> Result<(), CloudError> {
-        let data = data.into();
-        let (waits, timeout, what): (&[u32], _, _) = if key.starts_with(SCRIPT_KEYS) {
-            (
-                &[],
-                Duration::from_millis((data.len() as u64 / 50).max(60_000)),
-                key.rsplit('/').next().unwrap_or("file"),
-            )
-        } else {
-            (&[2, 8, 30], Duration::from_secs(120), "the picture")
-        };
+        self.send_document(key, data.into(), kind, None).await
+    }
+
+    pub(crate) async fn send_document(
+        &self,
+        key: &str,
+        data: axum::body::Bytes,
+        kind: &str,
+        condition: Option<(&'static str, &str)>,
+    ) -> Result<(), CloudError> {
+        let (waits, timeout, what): (&[u32], _, _) =
+            if key.starts_with(SCRIPT_KEYS) || condition.is_some() {
+                (
+                    &[],
+                    Duration::from_millis((data.len() as u64 / 50).max(60_000)),
+                    key.rsplit('/').next().unwrap_or("file"),
+                )
+            } else {
+                (&[2, 8, 30], Duration::from_secs(120), "the picture")
+            };
         let owner = self.relay.accounts.who();
         let check = || {
             crate::reject_if(
@@ -1188,6 +1198,10 @@ impl Cloud {
                 .header("content-type", kind)
                 .timeout(timeout)
                 .body(data.clone());
+            let request = match condition {
+                Some((header, value)) => request.header(header, value),
+                None => request,
+            };
             let answer = self.send_r2(request, "could not reach R2").await?;
             if answer.status().is_success() {
                 return Ok(());
@@ -1804,6 +1818,15 @@ impl Cloud {
         let Some(object) = self.head(key).await? else {
             return Ok(None);
         };
+        self.download_text_object(key, dir, object).await
+    }
+
+    pub(crate) async fn download_text_object(
+        &self,
+        key: &str,
+        dir: &Path,
+        object: Head,
+    ) -> Result<Option<String>, String> {
         let parent = dir.to_owned();
         let scratch = crate::blocking(move || crate::files::Scratch::new(&parent, ".read-"))
             .await?

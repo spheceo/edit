@@ -187,6 +187,51 @@ fn project_detail_uses_one_listing_even_for_an_ambiguous_prefix_and_tolerates_mi
 }
 
 #[test]
+fn ideas_and_thumbnails_only_load_channel_names_for_display() {
+    for (list, command, what, field) in [
+        ("ideas", "idea", "ideas", "idea"),
+        ("thumbs", "thumb", "thumbnails", "thumb"),
+    ] {
+        let path = format!("/api/{what}");
+        let row = j!({"id":"abc","summary":{"title":"A","channel":"ch-1"}});
+        let data = row.clone();
+        let server = mock(move |req| match req.route() {
+            "/api/channels" => Some(json(channels())),
+            p if p == path => Some(json(j!({(what):[data]}))),
+            p if p == format!("{path}/abc") => Some(json(j!({(field):{"id":"abc","title":"A"}}))),
+            p if p == format!("{path}/abc/stop") => Some(json(j!({"stopped":true}))),
+            _ => None,
+        });
+        let home = running_home(server.port);
+        for (args, want) in [
+            (vec![list, "--json"], j!([row])),
+            (vec![command, "abc", "--json"], j!({"id":"abc","title":"A"})),
+            (
+                vec![command, "abc", "stop", "--json"],
+                j!({"id":"abc","stopped":true}),
+            ),
+        ] {
+            let ran = edit(home.path(), server.port, &args);
+            assert_eq!(ran.code, 0, "{args:?} {}", ran.stderr);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&ran.stdout).unwrap(),
+                want
+            );
+        }
+        assert!(server
+            .find("POST", &format!("/api/{what}/abc/stop"))
+            .is_some());
+        assert!(server.find("GET", "/api/channels").is_none());
+        let ran = edit(home.path(), server.port, &[list]);
+        assert!(
+            ran.stdout.contains("Female Felons"),
+            "{list} {}",
+            ran.stdout
+        );
+    }
+}
+
+#[test]
 fn projects_lists_them_with_their_channels() {
     let server = mock(|req| match req.route() {
         "/api/host/projects" => Some(json(projects())),

@@ -65,9 +65,8 @@ pub async fn run(client: &Client, command: &str, args: &[String]) -> Res<()> {
     let done = match command {
         "thumbs" => list(client, &given, "thumbnails", THUMB_USAGE).await,
         "ideas" => list(client, &given, "ideas", IDEA_USAGE).await,
-        "idea" => idea(client, &given).await,
         "overlay" => overlay(client, &given).await,
-        _ => thumb(client, &given).await,
+        _ => card(client, &given, ideas).await,
     };
     done.map_err(|fail| {
         if fail.message.is_empty() {
@@ -105,13 +104,7 @@ pub fn thumbs_table(rows: &[J], names: &[(String, String)], room: usize) -> Stri
     if rows.is_empty() {
         return "No thumbnails yet (edit thumb new \"<idea>\" makes one)".to_owned();
     }
-    let shown: Vec<J> = rows
-        .iter()
-        .map(|row| {
-            let summary = row.get("summary");
-            obj! { "id" => row.get("id").clone(), "title" => summary.get("title").clone(), "channel" => channel_of(summary.get("channel"), names), "doing" => doing(summary), "changed" => ago_of(row.get("updatedAt")) }
-        })
-        .collect();
+    let shown = cards(rows, names, false);
     table_fit(
         &shown,
         &["id", "title", "channel", "doing", "changed"],
@@ -129,14 +122,7 @@ pub fn ideas_table(rows: &[J], names: &[(String, String)], room: usize) -> Strin
     if rows.is_empty() {
         return "No ideas yet (edit idea new <link> makes one)".to_owned();
     }
-    let shown: Vec<J> = rows
-        .iter()
-        .map(|row| {
-            let summary = row.get("summary");
-            let status = row.get("place").string("list").map_or_else(|| summary.cell_at("status"), str::to_owned);
-            obj! { "id" => row.get("id").clone(), "title" => summary.get("title").clone(), "channel" => channel_of(summary.get("channel"), names), "status" => status, "doing" => doing(summary), "changed" => ago_of(row.get("updatedAt")) }
-        })
-        .collect();
+    let shown = cards(rows, names, true);
     table_fit(
         &shown,
         &["id", "title", "channel", "status", "doing", "changed"],
@@ -149,19 +135,74 @@ pub fn ideas_table(rows: &[J], names: &[(String, String)], room: usize) -> Strin
     )
 }
 
+fn cards(rows: &[J], names: &[(String, String)], ideas: bool) -> Vec<J> {
+    rows.iter()
+        .map(|row| {
+            let summary = row.get("summary");
+            let mut entry = obj! {
+                "id" => row.get("id").clone(),
+                "title" => summary.get("title").clone(),
+                "channel" => channel_of(summary.get("channel"), names),
+                "doing" => doing(summary),
+                "changed" => ago_of(row.get("updatedAt"))
+            };
+            if ideas {
+                let status = row
+                    .get("place")
+                    .string("list")
+                    .map_or_else(|| summary.cell_at("status"), str::to_owned);
+                entry.set("status", J::from(status));
+            }
+            entry
+        })
+        .collect()
+}
+
 async fn list(client: &Client, given: &Flags, what: &str, usage: &str) -> Res<()> {
     given.check(&[], usage)?;
     given.no_positionals(usage)?;
-    let path = format!("/api/{what}");
-    let (rows, names) = tokio::join!(client.api("GET", &path, None), client.channel_names());
-    let rows = rows?.get(what).arr().to_vec();
-    out(&if given.json {
-        J::Arr(rows).pretty()
-    } else if what == "ideas" {
-        ideas_table(&rows, &names, width())
-    } else {
-        thumbs_table(&rows, &names, width())
+    show(client, given, what, None).await
+}
+
+async fn show(client: &Client, given: &Flags, what: &str, id: Option<&str>) -> Res<()> {
+    let ideas = what == "ideas";
+    let mut path = format!("/api/{what}");
+    if let Some(id) = id {
+        path.push('/');
+        path.push_str(&encode(id));
+    }
+    let (data, names) = tokio::join!(client.get(&path), async {
+        if given.json {
+            Vec::new()
+        } else {
+            client.channel_names().await
+        }
     });
+    let answer = data?;
+    let shown = if let Some(id) = id {
+        let one = answer.get(if ideas { "idea" } else { "thumb" });
+        if given.json {
+            one.pretty()
+        } else if ideas {
+            idea_text(one, id, &names)
+        } else {
+            thumb_text(one, &names)
+        }
+    } else {
+        let rows = answer.get(what);
+        if given.json {
+            if matches!(rows, J::Arr(_)) {
+                rows.pretty()
+            } else {
+                "[]".to_owned()
+            }
+        } else if ideas {
+            ideas_table(rows.arr(), &names, width())
+        } else {
+            thumbs_table(rows.arr(), &names, width())
+        }
+    };
+    out(&shown);
     Ok(())
 }
 
@@ -193,13 +234,8 @@ pub fn pick<'a>(reference: &str, rows: &'a [J]) -> Vec<&'a J> {
 async fn resolve(client: &Client, reference: &str, what: &str) -> Res<J> {
     let id = super::devices::linked_id(reference, what);
     let reference = id.as_deref().unwrap_or(reference);
-    let rows = client
-        .get(&format!("/api/{what}"))
-        .await?
-        .get(what)
-        .arr()
-        .to_vec();
-    let found = pick(reference, &rows);
+    let listed = client.get(&format!("/api/{what}")).await?;
+    let found = pick(reference, listed.items(what));
     let (one, many) = if what == "ideas" {
         ("idea", "ideas")
     } else {
@@ -280,22 +316,30 @@ pub fn message_of(words: &[String]) -> (String, Vec<String>) {
     (text, pictures)
 }
 
-async fn thumb(client: &Client, given: &Flags) -> Res<()> {
-    let (reference, words) = given.rest.split_first().ok_or(THUMB_USAGE)?;
+async fn card(client: &Client, given: &Flags, ideas: bool) -> Res<()> {
+    let (what, usage) = if ideas {
+        ("ideas", IDEA_USAGE)
+    } else {
+        ("thumbnails", THUMB_USAGE)
+    };
+    let (reference, words) = given.rest.split_first().ok_or(usage)?;
     if reference == "new" {
-        return make_thumb(client, given, words).await;
+        return if ideas {
+            make_ideas(client, given, words).await
+        } else {
+            make_thumb(client, given, words).await
+        };
     }
-    given.check(&["out", "o"], THUMB_USAGE)?;
-    let row = resolve(client, reference, "thumbnails").await?;
+    given.check(if ideas { &[] } else { &["out", "o"] }, usage)?;
+    let row = resolve(client, reference, what).await?;
     let id = row.cell_at("id");
     match words {
-        [] => show_thumb(client, given, &id).await,
-        [save] if save == "save" => {
+        [] => show(client, given, what, Some(&id)).await,
+        [save] if !ideas && save == "save" => {
             let thumb = client
                 .get(&format!("/api/thumbnails/{}", encode(&id)))
                 .await?
-                .get("thumb")
-                .clone();
+                .into_field("thumb");
             if thumb.get("design").items("layers").is_empty() {
                 return Err(Fail::new(format!(
                     "{} has nothing on it yet",
@@ -311,14 +355,10 @@ async fn thumb(client: &Client, given: &Flags) -> Res<()> {
             Ok(())
         }
         [stop] if stop == "stop" => {
-            let answer = client
-                .api(
-                    "POST",
-                    &format!("/api/thumbnails/{}/stop", encode(&id)),
-                    None,
-                )
-                .await?;
-            let stopped = answer.flag("stopped");
+            let stopped = client
+                .api("POST", &format!("/api/{what}/{}/stop", encode(&id)), None)
+                .await?
+                .flag("stopped");
             let title = row.get("summary").text_at("title");
             out(&if given.json {
                 obj! { "id" => id.as_str(), "stopped" => stopped }.compact()
@@ -328,6 +368,20 @@ async fn thumb(client: &Client, given: &Flags) -> Res<()> {
                 format!("Claude wasn't working on {title}")
             });
             Ok(())
+        }
+        _ if ideas => {
+            let asked = now_ms();
+            client
+                .post(
+                    &format!("/api/ideas/{}/chat", encode(&id)),
+                    &obj! { "text" => words.join(" ") },
+                )
+                .await?;
+            if ended(client, given, &id, asked).await? {
+                Ok(())
+            } else {
+                Err(Fail::silent(1))
+            }
         }
         _ => {
             let (text, pictures) = message_of(words);
@@ -496,7 +550,7 @@ async fn ask(client: &Client, given: &Flags, id: &str, text: &str, pictures: &[S
         .await?;
     let path = format!("/api/thumbnails/{at}");
     let thumb = follow(
-        || async { Ok(client.get(&path).await?.get("thumb").clone()) },
+        || async { Ok(client.get(&path).await?.into_field("thumb")) },
         asked,
     )
     .await?;
@@ -729,61 +783,7 @@ pub fn thumb_text(thumb: &J, names: &[(String, String)]) -> String {
     lines.join("\n")
 }
 
-async fn show_thumb(client: &Client, given: &Flags, id: &str) -> Res<()> {
-    let path = format!("/api/thumbnails/{}", encode(id));
-    let (thumb, names) = tokio::join!(client.api("GET", &path, None), client.channel_names());
-    let thumb = thumb?.get("thumb").clone();
-    out(&if given.json {
-        thumb.pretty()
-    } else {
-        thumb_text(&thumb, &names)
-    });
-    Ok(())
-}
-
 // ---------------------------------------------------------------- ideas
-
-async fn idea(client: &Client, given: &Flags) -> Res<()> {
-    let (reference, words) = given.rest.split_first().ok_or(IDEA_USAGE)?;
-    if reference == "new" {
-        return make_ideas(client, given, words).await;
-    }
-    given.check(&[], IDEA_USAGE)?;
-    let row = resolve(client, reference, "ideas").await?;
-    let id = row.cell_at("id");
-    match words {
-        [] => show_idea(client, given, &id).await,
-        [stop] if stop == "stop" => {
-            let stopped = client
-                .api("POST", &format!("/api/ideas/{}/stop", encode(&id)), None)
-                .await?
-                .flag("stopped");
-            let title = row.get("summary").text_at("title");
-            out(&if given.json {
-                obj! { "id" => id.as_str(), "stopped" => stopped }.compact()
-            } else if stopped {
-                format!("Stopped Claude on {title}")
-            } else {
-                format!("Claude wasn't working on {title}")
-            });
-            Ok(())
-        }
-        _ => {
-            let asked = now_ms();
-            client
-                .post(
-                    &format!("/api/ideas/{}/chat", encode(&id)),
-                    &obj! { "text" => words.join(" ") },
-                )
-                .await?;
-            if ended(client, given, &id, asked).await? {
-                Ok(())
-            } else {
-                Err(Fail::silent(1))
-            }
-        }
-    }
-}
 
 async fn make_ideas(client: &Client, given: &Flags, words: &[String]) -> Res<()> {
     given.check(&["channel"], IDEA_USAGE)?;
@@ -829,32 +829,28 @@ async fn make_ideas(client: &Client, given: &Flags, words: &[String]) -> Res<()>
     }
 }
 
+fn title_lines(idea: &J) -> impl Iterator<Item = String> + '_ {
+    let main = idea.string("main");
+    idea.items("titles").iter().map(move |one| {
+        let mark = if main.is_some() && one.string("id") == main {
+            "* "
+        } else {
+            "  "
+        };
+        format!("{mark}{}", one.text_at("text"))
+    })
+}
+
 /// Its turn followed to the end, then its answer and titles said: whether it ended done.
 async fn ended(client: &Client, given: &Flags, id: &str, asked: f64) -> Res<bool> {
     let path = format!("/api/ideas/{}", encode(id));
     let idea = follow(
-        || async { Ok(client.get(&path).await?.get("idea").clone()) },
+        || async { Ok(client.get(&path).await?.into_field("idea")) },
         asked,
     )
     .await?;
     let run = idea.get("run");
     let said = said_since(&idea, asked);
-    let main = idea.string("main");
-    let titles: Vec<String> = idea
-        .items("titles")
-        .iter()
-        .map(|one| {
-            format!(
-                "{}{}",
-                if one.string("id").is_some() && one.string("id") == main {
-                    "* "
-                } else {
-                    "  "
-                },
-                one.text_at("text")
-            )
-        })
-        .collect();
     let state = run.text_at("state");
     if given.json {
         out(&obj! { "id" => id, "state" => state, "error" => run.get("error").clone(), "said" => said.as_str(), "titles" => idea.get("titles").clone(), "main" => idea.get("main").clone() }.pretty());
@@ -868,7 +864,7 @@ async fn ended(client: &Client, given: &Flags, id: &str, asked: f64) -> Res<bool
         if !said.is_empty() {
             lines.push(said);
         }
-        lines.extend(titles);
+        lines.extend(title_lines(&idea));
         out(&lines.join("\n"));
     }
     Ok(state == "done")
@@ -895,17 +891,7 @@ pub fn idea_text(idea: &J, id: &str, names: &[(String, String)]) -> String {
     )];
     if titles.len() > 1 {
         lines.push("Titles (* the card's):".to_owned());
-        lines.extend(titles.iter().map(|one| {
-            format!(
-                "{}{}",
-                if one.string("id").is_some() && one.string("id") == main {
-                    "* "
-                } else {
-                    "  "
-                },
-                one.text_at("text")
-            )
-        }));
+        lines.extend(title_lines(idea));
     }
     for (key, label) in [
         ("thumbnailGuide", "Thumbnail guide"),
@@ -929,18 +915,6 @@ pub fn idea_text(idea: &J, id: &str, names: &[(String, String)]) -> String {
         lines.push(format!("Not repackaged: {skipped}"));
     }
     lines.join("\n")
-}
-
-async fn show_idea(client: &Client, given: &Flags, id: &str) -> Res<()> {
-    let path = format!("/api/ideas/{}", encode(id));
-    let (idea, names) = tokio::join!(client.api("GET", &path, None), client.channel_names());
-    let idea = idea?.get("idea").clone();
-    out(&if given.json {
-        idea.pretty()
-    } else {
-        idea_text(&idea, id, &names)
-    });
-    Ok(())
 }
 
 #[cfg(test)]

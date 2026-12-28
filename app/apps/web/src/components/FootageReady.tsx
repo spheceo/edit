@@ -1,4 +1,5 @@
 import type { FootageReady as Ready } from "@edit/types/footage_ready";
+import { usePopover } from "../lib/dialog";
 import { CloudDownload } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
@@ -9,7 +10,7 @@ import { thisMachine } from "../lib/platform";
 import { navigate } from "../lib/route";
 import type { ScriptJob } from "../lib/types";
 import { StepList } from "./ExportSteps";
-import { Button, cx, escapeCloses, IconButton, Modal, ProgressRing } from "./ui";
+import { Button, cx, IconButton, Modal, ProgressRing } from "./ui";
 
 /**
  * A project whose footage isn't here enough to play smoothly from the start
@@ -264,20 +265,7 @@ export function BackCloud({ job }: { job: ScriptJob }) {
 /** `share`: how much of it is here; null, no more of it is coming; "unknown", it's coming and nothing says how far. */
 export function ComingCloud({ title, line, share }: { title: string; line: string; share: number | "unknown" | null }) {
   const [open, setOpen] = useState(true);
-  const box = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    // A press anywhere else hides it and goes on to what was pressed (a play, a clip): nothing is swallowed.
-    const away = (event: PointerEvent) => {
-      if (!box.current?.contains(event.target as Node)) setOpen(false);
-    };
-    window.addEventListener("pointerdown", away, true);
-    const leave = escapeCloses(() => setOpen(false));
-    return () => {
-      window.removeEventListener("pointerdown", away, true);
-      leave();
-    };
-  }, [open]);
+  const box = usePopover(open, () => setOpen(false));
   return (
     <div ref={box} className="relative">
       <IconButton label={`${title} · ${line}`} active={open} aria-expanded={open} aria-haspopup="dialog" onClick={() => setOpen((was) => !was)}>

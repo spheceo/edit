@@ -3,15 +3,16 @@
 // (Sphe, Dec 21: the menu it was, thirty rows down the page, was "one of the worst dropdowns i've seen"): only channels
 // and kinds with something in this list are offered, so there's never a row of zeros to read past.
 
+import { usePopover } from "../lib/dialog";
 import { ChevronDown, ListFilter, Search, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
 import type { Account } from "../lib/account";
 import { useChannels } from "../lib/channels";
 import { STYLES, type Style } from "../lib/types";
 import { ChannelAvatar } from "./Channels";
-import { Button, cx, escapeCloses, spring, Tabs } from "./ui";
+import { Button, cx, spring, Tabs } from "./ui";
 
 /** How far back a list looks: what changed in the last 7, 30 or 365 days, or everything. */
 export const PERIODS = [
@@ -150,20 +151,8 @@ export function FindBar({ query, onQuery, placeholder, filters, channels, kinds 
 
 function Filter({ filters, channels, kinds, disabled }: { filters: Filters; channels: Counted<string>[]; kinds: Counted<Style>[]; disabled: boolean }) {
   const [open, setOpen] = useState(false);
-  const box = useRef<HTMLDivElement>(null);
+  const box = usePopover(open, () => setOpen(false));
   const known = useChannels((state) => state.channels) ?? [];
-  useEffect(() => {
-    if (!open) return;
-    const outside = (event: PointerEvent) => {
-      if (!box.current?.contains(event.target as Node)) setOpen(false);
-    };
-    window.addEventListener("pointerdown", outside, true);
-    const leave = escapeCloses(() => setOpen(false));
-    return () => {
-      window.removeEventListener("pointerdown", outside, true);
-      leave();
-    };
-  }, [open]);
   useEffect(() => {
     if (disabled) setOpen(false);
   }, [disabled]);

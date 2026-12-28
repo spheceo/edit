@@ -10,6 +10,7 @@
 // AgentChat owns delivery and displays the server queue above this composer.
 // Words quoted into the chat (chatQuotes.ts) sit in the island until sent.
 
+import { usePopover } from "../lib/dialog";
 import { machinePath } from "../lib/devices";
 import { AnimatePresence, motion } from "motion/react";
 import { AlertCircle, ArrowUp, Check, FileText, Film, Image as ImageIcon, Music, Plus, Square, X } from "lucide-react";
@@ -779,25 +780,8 @@ function ModelMenu({ name: given, revising, editChat = false, project }: { name?
   const effort = codexSelected ? CODEX_EFFORT : editChat ? choice.edit_effort : choice.effort;
   const name = given || (own === null ? modelFor(revising, choice) : editChat || revising ? own : BUILD_MODEL).name;
   const pick = (id: string) => void (project === undefined ? pickModel({ revision: id }) : pickProjectModel(project, id));
-  const box = useRef<HTMLDivElement>(null);
+  const box = usePopover(open, () => setOpen(false));
   useEffect(() => void loadModelChoice(), []);
-  useEffect(() => {
-    if (!open) return;
-    const away = (event: PointerEvent) => {
-      if (!box.current?.contains(event.target as Node)) setOpen(false);
-    };
-    const escape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.stopPropagation();
-      setOpen(false);
-    };
-    window.addEventListener("pointerdown", away, true);
-    window.addEventListener("keydown", escape, true);
-    return () => {
-      window.removeEventListener("pointerdown", away, true);
-      window.removeEventListener("keydown", escape, true);
-    };
-  }, [open]);
   const row = "flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-[12.5px] text-fg transition-colors hover:bg-menu-hover";
   const tick = (on: boolean) => <span className="flex w-3.5 shrink-0 justify-center">{on && <Check size={13} strokeWidth={2.6} />}</span>;
   return (

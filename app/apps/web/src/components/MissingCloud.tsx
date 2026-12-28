@@ -1,12 +1,13 @@
 import type { EditMissing, MissingFootage } from "@edit/types/footage_ready";
+import { usePopover } from "../lib/dialog";
 import { explain } from "@edit/types/problems";
 import { Cloud } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 
 import { api } from "../lib/api";
 import { clock } from "../lib/time";
-import { Button, ConfirmDialog, escapeCloses, IconButton } from "./ui";
+import { Button, ConfirmDialog, IconButton } from "./ui";
 
 /**
  * Footage that didn't come in, at the top bar's cloud (Sphe, Nov 18: an
@@ -117,26 +118,13 @@ export function MissingCloud({
   const [open, setOpen] = useState(true);
   const [asking, setAsking] = useState(false);
   const [busy, setBusy] = useState<"retry" | "without" | null>(null);
-  const box = useRef<HTMLDivElement>(null);
+  const box = usePopover(open && !asking, () => setOpen(false));
   // With a line for each file below, the names aren't said twice (#191).
   const perFile = onLink !== undefined && items.some((item) => item.link === true);
   const line = perFile && items.length > 1 ? `${items.length} ${noun}s didn't come in` : missingWords(items, noun);
   const covers = coverWords(items, whole);
   const retry = items.some((item) => item.asked === true && item.same !== true && item.coming !== true);
   const it = items.length === 1 ? "it" : "them";
-  useEffect(() => {
-    if (!open || asking) return;
-    // A press anywhere else hides it and goes on to what was pressed: nothing is swallowed.
-    const away = (event: PointerEvent) => {
-      if (!box.current?.contains(event.target as Node)) setOpen(false);
-    };
-    window.addEventListener("pointerdown", away, true);
-    const leave = escapeCloses(() => setOpen(false));
-    return () => {
-      window.removeEventListener("pointerdown", away, true);
-      leave();
-    };
-  }, [open, asking]);
   const run = async (which: "retry" | "without", work: () => Promise<unknown>) => {
     setBusy(which);
     try {

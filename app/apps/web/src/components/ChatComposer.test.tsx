@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { addQuote, inlineQuote, takeQuotes, type ChatQuote } from "../lib/chatQuotes";
 import { restoreQueued } from "../lib/sentNow";
 import * as devices from "../lib/devices";
+import { escapeCloses } from "../lib/dialog";
 import { ChatComposer, SentFiles, type SendResult } from "./ChatComposer";
 
 // happy-dom's Web Animations reject when cancelled; motion animates by itself without them.
@@ -19,12 +20,13 @@ let saved: string[];
 let answer: SendResult;
 
 /** A chat controlled by its parent. */
-function Controlled({ initial }: { initial: string }) {
+function Controlled({ initial, revising }: { initial: string; revising?: boolean }) {
   const [value, setValue] = useState(initial);
   return (
     <ChatComposer
       chat={CHAT}
       running={false}
+      revising={revising}
       disabled={false}
       placeholder="Ask"
       value={value}
@@ -41,11 +43,11 @@ function Controlled({ initial }: { initial: string }) {
   );
 }
 
-function mount(initial = "") {
+function mount(initial = "", revising?: boolean) {
   const container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
-  act(() => root.render(<Controlled initial={initial} />));
+  act(() => root.render(<Controlled initial={initial} revising={revising} />));
   return container.querySelector<HTMLElement>('[role="textbox"]')!;
 }
 
@@ -64,6 +66,31 @@ const enter = (box: HTMLElement, keyCode = 13) => {
 };
 
 describe("the chat's composer", () => {
+  it("closes the model menu before its parent and leaves outside clicks alone", () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise(() => {}));
+    mount("", true);
+    const button = document.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!;
+    const parent = vi.fn();
+    const leave = escapeCloses(parent);
+    const escape = () => act(() => void window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true })));
+    try {
+      act(() => button.click());
+      expect(button.getAttribute("aria-expanded")).toBe("true");
+      escape();
+      expect(button.getAttribute("aria-expanded")).toBe("false");
+      expect(parent).not.toHaveBeenCalled();
+      act(() => button.click());
+      const click = new PointerEvent("pointerdown", { bubbles: true, cancelable: true });
+      act(() => void document.body.dispatchEvent(click));
+      expect(click.defaultPrevented).toBe(false);
+      expect(button.getAttribute("aria-expanded")).toBe("false");
+      escape();
+      expect(parent).toHaveBeenCalledTimes(1);
+    } finally {
+      leave();
+    }
+  });
+
   beforeEach(() => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     sent = [];

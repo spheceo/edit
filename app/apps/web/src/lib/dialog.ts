@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useRef } from "react";
+import { type RefObject, useEffect, useEffectEvent, useRef } from "react";
 
 // Script dialogs, shared modals and transient overlays form one stack.
 const dialogs: { close: () => void; box?: HTMLElement }[] = [];
@@ -37,6 +37,27 @@ export function escapeCloses(close: () => void, box?: HTMLElement): () => void {
 export function useEscape(open: boolean, onClose: () => void) {
   const close = useEffectEvent(onClose);
   useEffect(() => open ? escapeCloses(close) : undefined, [open]);
+}
+
+/** A popover closes on Escape or an outside press. The press still reaches
+ * its target. A separate trigger (for a portal) regains focus on Escape. */
+export function usePopover(open: boolean, onClose: () => void, trigger?: RefObject<HTMLElement | null>) {
+  const box = useRef<HTMLDivElement>(null);
+  const close = useEffectEvent(onClose);
+  useEscape(open, () => {
+    onClose();
+    trigger?.current?.focus();
+  });
+  useEffect(() => {
+    if (!open) return;
+    const away = (event: PointerEvent) => {
+      const target = event.target as Node;
+      if (!box.current?.contains(target) && !trigger?.current?.contains(target)) close();
+    };
+    window.addEventListener("pointerdown", away, true);
+    return () => window.removeEventListener("pointerdown", away, true);
+  }, [open, trigger]);
+  return box;
 }
 
 /** Register only once per opening. A new callback must not move an outer

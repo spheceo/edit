@@ -4,13 +4,14 @@
 // for a niche or another channel first, each saying for whom, then the
 // editor's own recording, then the rest. A voice's sample plays from its row.
 
+import { usePopover } from "../lib/dialog";
 import { Check, ChevronDown, Mic, Pause, Play, Search } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import type { Narration, Used, Voice } from "../lib/channels";
-import { cx, escapeCloses } from "./ui";
+import { cx } from "./ui";
 
 const RECORDED = "recorded";
 const WIDTH = 340;
@@ -48,7 +49,7 @@ export function VoicePicker({ value, voices, used, channel, onChange, className 
   const [sample, setSample] = useState<string | null>(null);
   const [at, setAt] = useState<{ left: number; top: number; width: number; up: boolean } | null>(null);
   const button = useRef<HTMLButtonElement>(null);
-  const panel = useRef<HTMLDivElement>(null);
+  const panel = usePopover(open, () => setOpen(false), button);
   const list = useRef<HTMLDivElement>(null);
 
   const rows = useMemo(() => {
@@ -92,22 +93,8 @@ export function VoicePicker({ value, voices, used, channel, onChange, className 
 
   useEffect(() => {
     if (!open) return;
-    const away = (event: PointerEvent) => {
-      const target = event.target as Node;
-      if (!panel.current?.contains(target) && !button.current?.contains(target)) setOpen(false);
-    };
-    // Escape closes this, not the dialog it's in.
-    const leave = escapeCloses(() => {
-      setOpen(false);
-      button.current?.focus();
-    });
-    window.addEventListener("pointerdown", away, true);
     window.addEventListener("resize", place);
-    return () => {
-      leave();
-      window.removeEventListener("pointerdown", away, true);
-      window.removeEventListener("resize", place);
-    };
+    return () => window.removeEventListener("resize", place);
   }, [open]);
 
   // Closing stops a sample and starts the next search afresh.

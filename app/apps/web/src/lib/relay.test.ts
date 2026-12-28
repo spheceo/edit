@@ -79,20 +79,25 @@ afterAll(async () => {
   await d1?.dispose();
 });
 
+function dailyStorage() {
+  const values = new Map<string, number>();
+  let chain = Promise.resolve();
+  type Storage = ConstructorParameters<typeof TranscriptionBudget>[0]["storage"];
+  const storage: Storage = {
+    get: async <T>(key: string) => values.get(key) as T | undefined,
+    put: async (key: string, value: number) => { values.set(key, value); },
+    transaction: <T>(callback: (store: Storage) => Promise<T>): Promise<T> => {
+      const result = chain.then(() => callback(storage));
+      chain = result.then(() => {}); return result;
+    },
+    setAlarm: async () => {}, deleteAll: async () => { values.clear(); },
+  };
+  return { storage, values };
+}
+
 describe("relay atomic spend reservations", () => {
   it("counts concurrent in-flight requests before permitting more spend", async () => {
-    const values = new Map<string, number>();
-    let chain = Promise.resolve();
-    type Storage = ConstructorParameters<typeof TranscriptionBudget>[0]["storage"];
-    const storage: Storage = {
-      get: async <T>(key: string) => values.get(key) as T | undefined,
-      put: async (key: string, value: number) => { values.set(key, value); },
-      transaction: <T>(callback: (store: Storage) => Promise<T>): Promise<T> => {
-        const result = chain.then(() => callback(storage));
-        chain = result.then(() => {}); return result;
-      },
-      setAlarm: async () => {}, deleteAll: async () => { values.clear(); },
-    };
+    const { storage, values } = dailyStorage();
     const budget = new TranscriptionBudget({ storage }, { DAILY_BYTES_PER_IP: "100", DAILY_BYTES_TOTAL: "120", MAX_UPLOAD_BYTES: "100" } as Env);
     const reserve = (client: string, size: number) => budget.fetch(new Request("https://budget/reserve", { method: "POST", body: JSON.stringify({ client: client.repeat(64), size }) }));
     const responses = await Promise.all([reserve("a", 70), reserve("a", 70), reserve("b", 70)]);
@@ -111,19 +116,61 @@ describe("relay atomic spend reservations", () => {
     await budget.alarm(); expect(values.size).toBe(0);
   });
 
+  it("reserves a voice or map allowance once, without charging a rejected request", async () => {
+    const { storage, values } = dailyStorage();
+    const env = { DAILY_SPEECH_CHARS_PER_IP: "4", DAILY_SPEECH_CHARS_TOTAL: "6", DAILY_MAP_SESSIONS_PER_IP: "1", DAILY_MAP_SESSIONS_TOTAL: "2" };
+    const budget = new TranscriptionBudget({ storage }, env as Env);
+    const client = "a".repeat(64);
+    const take = (path: string, who = client, chars = 4) => budget.fetch(new Request("https://budget/" + path, {
+      method: "POST", body: JSON.stringify({ client: who, chars }),
+    }));
+    expect((await take("speech", client, 0.5)).status).toBe(400);
+    expect((await take("speech")).status).toBe(200);
+    expect((await take("speech", client, 1)).status).toBe(429);
+    expect((await take("speech", "b".repeat(64))).status).toBe(429);
+    expect(values.get("speech")).toBe(4);
+    expect(values.has("speech:" + "b".repeat(64))).toBe(false);
+    expect((await take("maps")).status).toBe(200);
+    expect((await take("maps")).status).toBe(429);
+    expect(values.get("maps")).toBe(1);
+    expect((await take("isolate", client)).status).toBe(400);
+    expect(values.has("isolate")).toBe(false);
+  });
+
+  it("rejects malformed daily limits before a billable call", async () => {
+    const { storage, values } = dailyStorage();
+    const budget = new TranscriptionBudget({ storage }, {
+      DAILY_BYTES_PER_IP: "10", DAILY_BYTES_TOTAL: "missing", MAX_UPLOAD_BYTES: "10",
+      DAILY_SPEECH_CHARS_PER_IP: "bad", DAILY_SPEECH_CHARS_TOTAL: "10",
+    } as Env);
+    for (const name of ["speech", "reserve", "maps"]) {
+      const response = await budget.fetch(new Request("https://budget/" + name, {
+        method: "POST", body: JSON.stringify({ client: "a".repeat(64), size: 5, chars: 4 }),
+      }));
+      expect(response.status).toBe(503);
+    }
+    expect(values.size).toBe(0);
+  });
+
+  it("keeps disabled re-hearing separate from new imports and refuses corrupt counters", async () => {
+    const { storage, values } = dailyStorage();
+    const budget = new TranscriptionBudget({ storage }, {
+      MAX_UPLOAD_BYTES: "50", DAILY_BYTES_PER_IP: "100", DAILY_BYTES_TOTAL: "100", DAILY_REHEAR_BYTES: "0",
+    } as Env);
+    const client = "a".repeat(64);
+    const take = (again: boolean) => budget.fetch(new Request("https://budget/reserve", {
+      method: "POST", body: JSON.stringify({ client, size: 25, again }),
+    }));
+    expect((await take(true)).status).toBe(429);
+    expect((await take(false)).status).toBe(200);
+    values.set("all", NaN);
+    expect((await take(false)).status).toBe(503);
+    expect(values.get("ip:" + client)).toBe(25);
+    expect(values.has("again")).toBe(false);
+  });
+
   it("counts map lookups per account and across everyone", async () => {
-    const values = new Map<string, number>();
-    let chain = Promise.resolve();
-    type Storage = ConstructorParameters<typeof TranscriptionBudget>[0]["storage"];
-    const storage: Storage = {
-      get: async <T>(key: string) => values.get(key) as T | undefined,
-      put: async (key: string, value: number) => { values.set(key, value); },
-      transaction: <T>(callback: (store: Storage) => Promise<T>): Promise<T> => {
-        const result = chain.then(() => callback(storage));
-        chain = result.then(() => {}); return result;
-      },
-      setAlarm: async () => {}, deleteAll: async () => { values.clear(); },
-    };
+    const { storage } = dailyStorage();
     const budget = new TranscriptionBudget({ storage }, { DAILY_LOOKUPS_PER_IP: "2", DAILY_LOOKUPS_TOTAL: "3" } as Env);
     // Map lookups: two a day for this account, three for everyone.
     const lookup = (client: string) => budget.fetch(new Request("https://budget/lookups", { method: "POST", body: JSON.stringify({ client: client.repeat(64) }) }));
@@ -131,14 +178,7 @@ describe("relay atomic spend reservations", () => {
   });
 
   it("hearing footage again for its names gets only a share of the day; new footage still gets the rest", async () => {
-    const values = new Map<string, number>();
-    type Storage = ConstructorParameters<typeof TranscriptionBudget>[0]["storage"];
-    const storage: Storage = {
-      get: async <T>(key: string) => values.get(key) as T | undefined,
-      put: async (key: string, value: number) => { values.set(key, value); },
-      transaction: <T>(callback: (store: Storage) => Promise<T>) => callback(storage),
-      setAlarm: async () => {}, deleteAll: async () => { values.clear(); },
-    };
+    const { storage, values } = dailyStorage();
     const budget = new TranscriptionBudget({ storage }, { DAILY_BYTES_PER_IP: "100", DAILY_BYTES_TOTAL: "100", DAILY_REHEAR_BYTES: "30", MAX_UPLOAD_BYTES: "100" } as Env);
     const reserve = (size: number, again: boolean) => budget.fetch(new Request("https://budget/reserve", { method: "POST", body: JSON.stringify({ client: "a".repeat(64), size, again }) }));
     expect((await reserve(20, true)).status).toBe(200);
@@ -1401,14 +1441,7 @@ describe("relay music removal", () => {
   });
 
   it("caps each connection and the team per day", async () => {
-    const values = new Map<string, number>();
-    type Storage = ConstructorParameters<typeof TranscriptionBudget>[0]["storage"];
-    const storage: Storage = {
-      get: async <T>(key: string) => values.get(key) as T | undefined,
-      put: async (key: string, value: number) => { values.set(key, value); },
-      transaction: <T>(callback: (store: Storage) => Promise<T>): Promise<T> => callback(storage),
-      setAlarm: async () => {}, deleteAll: async () => { values.clear(); },
-    };
+    const { storage } = dailyStorage();
     const budget = new TranscriptionBudget({ storage }, {} as Env);
     const reserve = (client: string, seconds: number) => budget.fetch(new Request("https://budget/isolate", { method: "POST", body: JSON.stringify({ client: client.repeat(64), seconds }) }));
     for (let turn = 0; turn < 12; turn++) expect((await reserve("a", 600)).status).toBe(200);

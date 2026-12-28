@@ -688,18 +688,32 @@ interface BudgetStorage {
   deleteAll(): Promise<void>;
 }
 interface BudgetState { storage: BudgetStorage }
+type DailyLimit = [key: string, cap: number, denied: string];
+
+// A map endpoint requires a positive allocation. Media allowances can be
+// deliberately disabled with zero, in which case the normal quota message applies.
+function mapLimit(value: string | number): number {
+  const cap = Number(value);
+  return cap > 0 ? cap : NaN;
+}
+
+function validClient(client: unknown): client is string {
+  return typeof client === "string" && /^[a-f0-9]{64}$/.test(client);
+}
+
 export class TranscriptionBudget {
   constructor(private state: BudgetState, private env: Env) {}
   async fetch(request: Request): Promise<Response> {
-    if (new URL(request.url).pathname === "/openart") return openartToken(request, this.state.storage, this.env);
+    const { pathname: path } = new URL(request.url);
+    if (path === "/openart") return openartToken(request, this.state.storage, this.env);
     // The "footage-used" instance: footage's last reads and the unread report (footage_use.ts); never given an alarm.
-    if (new URL(request.url).pathname.startsWith("/footage/")) return useRoute(request, this.state.storage as unknown as UseStorage);
-    if (new URL(request.url).pathname === "/maps") return this.mapSession(request);
-    if (new URL(request.url).pathname === "/lookups") return this.lookup(request);
-    if (new URL(request.url).pathname === "/owner") return this.owner(request);
-    if (new URL(request.url).pathname === "/speech") return this.speech(request);
-    if (new URL(request.url).pathname === "/isolate") return this.isolate(request);
-    if (new URL(request.url).pathname === "/usage") {
+    if (path.startsWith("/footage/")) return useRoute(request, this.state.storage as unknown as UseStorage);
+    if (path === "/maps") return this.mapSession(request);
+    if (path === "/lookups") return this.lookup(request);
+    if (path === "/owner") return this.owner(request);
+    if (path === "/speech") return this.speech(request);
+    if (path === "/isolate") return this.isolate(request);
+    if (path === "/usage") {
       const { client } = await request.json() as { client: string };
       return json(200, { connection: await this.state.storage.get<number>(`ip:${client}`) ?? 0, total: await this.state.storage.get<number>("all") ?? 0, again: await this.state.storage.get<number>("again") ?? 0 });
     }
@@ -707,45 +721,26 @@ export class TranscriptionBudget {
     // A recording heard by link (transcribe_jobs.ts) goes past one request's limit, up to what Scribe fetches (Nov 1:
     // every 5-hour job was refused here, "Invalid budget reservation", and heard the old way); the day's caps still hold.
     const most = job === true ? MAX_JOB_BYTES : Number(this.env.MAX_UPLOAD_BYTES);
-    if (!/^[a-f0-9]{64}$/.test(client) || !Number.isSafeInteger(size) || size <= 0 || size > most) return json(400, { error: "Invalid budget reservation." });
-    const answer = await this.state.storage.transaction(async storage => {
-      const ipKey = `ip:${client}`;
-      const ipUsed = await storage.get<number>(ipKey) ?? 0;
-      const allUsed = await storage.get<number>("all") ?? 0;
-      if (ipUsed + size > Number(this.env.DAILY_BYTES_PER_IP)) return json(429, { error: "Today's transcription allowance for this connection is used up; it resets at midnight UTC." });
-      if (allUsed + size > Number(this.env.DAILY_BYTES_TOTAL)) return json(429, { error: "Edit's shared transcription budget for today is used up; it resets at midnight UTC." });
-      // Hearing finished footage again for its names is an improvement, not a
-      // need: it gets a share of the day, so a new import is never left unheard
-      // (Oct 22: re-hearing teaching copies spent the day by 00:20 UTC).
-      const rehearUsed = again ? (await storage.get<number>("again") ?? 0) : 0;
-      if (again && rehearUsed + size > Number(this.env.DAILY_REHEAR_BYTES ?? this.env.DAILY_BYTES_TOTAL)) return json(429, { error: "Today's share for hearing footage again with the case's names is used up; new footage is still heard. It resets at midnight UTC." });
-      await storage.put(ipKey, ipUsed + size);
-      await storage.put("all", allUsed + size);
-      if (again) await storage.put("again", rehearUsed + size);
-      return json(200, { ok: true });
-    });
-    await this.state.storage.setAlarm(Date.now() + 2 * 86400_000);
-    return answer;
+    if (!Number.isSafeInteger(most) || most < 0) return json(503, { error: "Upload budget is misconfigured." });
+    if (!validClient(client) || !Number.isSafeInteger(size) || size <= 0 || size > most) return json(400, { error: "Invalid budget reservation." });
+    const limits: DailyLimit[] = [
+      [`ip:${client}`, Number(this.env.DAILY_BYTES_PER_IP), "Today's transcription allowance for this connection is used up; it resets at midnight UTC."],
+      ["all", Number(this.env.DAILY_BYTES_TOTAL), "Edit's shared transcription budget for today is used up; it resets at midnight UTC."],
+    ];
+    // Re-hearing must leave room for new imports. All three counters commit together.
+    if (again) limits.push(["again", Number(this.env.DAILY_REHEAR_BYTES ?? this.env.DAILY_BYTES_TOTAL), "Today's share for hearing footage again with the case's names is used up; new footage is still heard. It resets at midnight UTC."]);
+    return this.reserve("Transcription", size, limits);
   }
   /** One map session (what Google bills), within today's caps. */
   async mapSession(request: Request): Promise<Response> {
     const { client } = await request.json() as { client: string };
-    const perIp = Number(this.env.DAILY_MAP_SESSIONS_PER_IP);
-    const total = Number(this.env.DAILY_MAP_SESSIONS_TOTAL);
-    if (!/^[a-f0-9]{64}$/.test(client)) return json(400, { error: "Invalid map reservation." });
-    if (![perIp, total].every((value) => Number.isSafeInteger(value) && value > 0)) return json(503, { error: "Map budget is misconfigured." });
-    const answer = await this.state.storage.transaction(async storage => {
-      const ipKey = `maps:${client}`;
-      const ipUsed = await storage.get<number>(ipKey) ?? 0;
-      const allUsed = await storage.get<number>("maps") ?? 0;
-      if (ipUsed + 1 > perIp) return json(429, { error: "Today's map allowance for this connection is used up; it resets at midnight UTC." });
-      if (allUsed + 1 > total) return json(429, { error: "Edit's shared map budget for today is used up; it resets at midnight UTC." });
-      await storage.put(ipKey, ipUsed + 1);
-      await storage.put("maps", allUsed + 1);
-      return json(200, { ok: true });
-    });
-    await this.state.storage.setAlarm(Date.now() + 2 * 86400_000);
-    return answer;
+    const perIp = mapLimit(this.env.DAILY_MAP_SESSIONS_PER_IP);
+    const total = mapLimit(this.env.DAILY_MAP_SESSIONS_TOTAL);
+    if (!validClient(client)) return json(400, { error: "Invalid map reservation." });
+    return this.reserve("Map", 1, [
+      [`maps:${client}`, perIp, "Today's map allowance for this connection is used up; it resets at midnight UTC."],
+      ["maps", total, "Edit's shared map budget for today is used up; it resets at midnight UTC."],
+    ]);
   }
 
   /**
@@ -778,22 +773,13 @@ export class TranscriptionBudget {
   /** One geocode or outline lookup (each a billed Google call), within today's caps. */
   async lookup(request: Request): Promise<Response> {
     const { client } = await request.json() as { client: string };
-    const perIp = Number(this.env.DAILY_LOOKUPS_PER_IP ?? 200);
-    const total = Number(this.env.DAILY_LOOKUPS_TOTAL ?? 600);
-    if (!/^[a-f0-9]{64}$/.test(client)) return json(400, { error: "Invalid lookup reservation." });
-    if (![perIp, total].every((value) => Number.isSafeInteger(value) && value > 0)) return json(503, { error: "Lookup budget is misconfigured." });
-    const answer = await this.state.storage.transaction(async storage => {
-      const ipKey = `lookups:${client}`;
-      const ipUsed = await storage.get<number>(ipKey) ?? 0;
-      const allUsed = await storage.get<number>("lookups") ?? 0;
-      if (ipUsed + 1 > perIp) return json(429, { error: "Today's map lookups for this account are used up; they reset at midnight UTC." });
-      if (allUsed + 1 > total) return json(429, { error: "Edit's shared map lookups for today are used up; they reset at midnight UTC." });
-      await storage.put(ipKey, ipUsed + 1);
-      await storage.put("lookups", allUsed + 1);
-      return json(200, { ok: true });
-    });
-    await this.state.storage.setAlarm(Date.now() + 2 * 86400_000);
-    return answer;
+    const perIp = mapLimit(this.env.DAILY_LOOKUPS_PER_IP ?? 200);
+    const total = mapLimit(this.env.DAILY_LOOKUPS_TOTAL ?? 600);
+    if (!validClient(client)) return json(400, { error: "Invalid lookup reservation." });
+    return this.reserve("Lookup", 1, [
+      [`lookups:${client}`, perIp, "Today's map lookups for this account are used up; they reset at midnight UTC."],
+      ["lookups", total, "Edit's shared map lookups for today are used up; they reset at midnight UTC."],
+    ]);
   }
 
   /** Characters of speech, within today's caps (reserved before the call). */
@@ -801,33 +787,36 @@ export class TranscriptionBudget {
     const { client, chars } = await request.json() as { client: string; chars: number };
     const perIp = Number(this.env.DAILY_SPEECH_CHARS_PER_IP);
     const total = Number(this.env.DAILY_SPEECH_CHARS_TOTAL);
-    if (!/^[a-f0-9]{64}$/.test(client) || !Number.isSafeInteger(chars) || chars <= 0) return json(400, { error: "Invalid speech reservation." });
-    const answer = await this.state.storage.transaction(async storage => {
-      const ipKey = `speech:${client}`;
-      const ipUsed = await storage.get<number>(ipKey) ?? 0;
-      const allUsed = await storage.get<number>("speech") ?? 0;
-      if (ipUsed + chars > perIp) return json(429, { error: `Today's voice allowance for this connection is used up (${perIp.toLocaleString()} characters); it resets at midnight UTC.` });
-      if (allUsed + chars > total) return json(429, { error: "Edit's shared voice budget for today is used up; it resets at midnight UTC." });
-      await storage.put(ipKey, ipUsed + chars);
-      await storage.put("speech", allUsed + chars);
-      return json(200, { ok: true });
-    });
-    await this.state.storage.setAlarm(Date.now() + 2 * 86400_000);
-    return answer;
+    if (!validClient(client) || !Number.isSafeInteger(chars) || chars <= 0) return json(400, { error: "Invalid speech reservation." });
+    return this.reserve("Speech", chars, [
+      [`speech:${client}`, perIp, `Today's voice allowance for this connection is used up (${perIp.toLocaleString()} characters); it resets at midnight UTC.`],
+      ["speech", total, "Edit's shared voice budget for today is used up; it resets at midnight UTC."],
+    ]);
   }
 
   /** Seconds of music removal, within today's caps (reserved before the call). */
   async isolate(request: Request): Promise<Response> {
     const { client, seconds } = await request.json() as { client: string; seconds: number };
-    if (!/^[a-f0-9]{64}$/.test(client) || !Number.isFinite(seconds) || seconds <= 0 || seconds > ISOLATE_MAX_SECONDS) return json(400, { error: "Invalid music removal reservation." });
+    if (!validClient(client) || !Number.isFinite(seconds) || seconds <= 0 || seconds > ISOLATE_MAX_SECONDS) return json(400, { error: "Invalid music removal reservation." });
+    return this.reserve("Music removal", seconds, [
+      [`isolate:${client}`, ISOLATE_DAILY_SECONDS_PER_CLIENT, `Today's music removal for this connection is used up (${ISOLATE_DAILY_SECONDS_PER_CLIENT / 3600} hours); it resets at midnight UTC.`],
+      ["isolate", ISOLATE_DAILY_SECONDS_TOTAL, `The team's music removal for today is used up (${ISOLATE_DAILY_SECONDS_TOTAL / 3600} hours); it resets at midnight UTC.`],
+    ]);
+  }
+
+  /** Check every limit before writing any counter. The storage transaction may
+   * run again on a conflict, so only schedule expiry after it commits. */
+  private async reserve(service: string, amount: number, limits: DailyLimit[]): Promise<Response> {
+    if (limits.some(([, cap]) => !Number.isSafeInteger(cap) || cap < 0)) {
+      return json(503, { error: service + " budget is misconfigured." });
+    }
     const answer = await this.state.storage.transaction(async storage => {
-      const ipKey = `isolate:${client}`;
-      const ipUsed = await storage.get<number>(ipKey) ?? 0;
-      const allUsed = await storage.get<number>("isolate") ?? 0;
-      if (ipUsed + seconds > ISOLATE_DAILY_SECONDS_PER_CLIENT) return json(429, { error: `Today's music removal for this connection is used up (${ISOLATE_DAILY_SECONDS_PER_CLIENT / 3600} hours); it resets at midnight UTC.` });
-      if (allUsed + seconds > ISOLATE_DAILY_SECONDS_TOTAL) return json(429, { error: `The team's music removal for today is used up (${ISOLATE_DAILY_SECONDS_TOTAL / 3600} hours); it resets at midnight UTC.` });
-      await storage.put(ipKey, ipUsed + seconds);
-      await storage.put("isolate", allUsed + seconds);
+      const usage = await Promise.all(limits.map(async ([key]) => await storage.get<number>(key) ?? 0));
+      for (const [i, [, cap, denied]] of limits.entries()) {
+        if (!Number.isFinite(usage[i]) || usage[i] < 0) return json(503, { error: service + " usage is unavailable." });
+        if (usage[i] + amount > cap) return json(429, { error: denied });
+      }
+      await Promise.all(limits.map(([key], i) => storage.put(key, usage[i] + amount)));
       return json(200, { ok: true });
     });
     await this.state.storage.setAlarm(Date.now() + 2 * 86400_000);

@@ -1065,46 +1065,40 @@ async fn join_on(
     let written = store::written(&before);
     let original = proxy.to_string_lossy().into_owned();
     let gate = app.script.save_lock(dir);
-    let _held = gate.lock();
+    let held = gate.lock();
     job.check()?;
-    let current = store::read(dir)?;
-    if current.get("revision") != before.get("revision")
-        || current.get("channel") != before.get("channel")
-        || store::words(&current) != store::words(&before)
-        || store::parts(&current) != store::parts(&before)
-    {
+    let mut current = store::read(dir)?;
+    if !store::same_recordings(&current, &before) {
         return Err(
             "The script changed before the joined footage could be saved. Ask again.".into(),
         );
     }
-    let saved = app.script.update(
-        dir,
-        |script| {
-            let fields = store::object(script);
-            fields.insert("parts".to_owned(), json!(parts));
-            fields.insert("words".to_owned(), json!(words));
-            fields.insert("durationMs".to_owned(), json!(duration));
-            fields.insert("originalPath".to_owned(), json!(original));
-            fields.insert("overview".to_owned(), json!(tidy::overview(&peaks, 800)));
-            fields.put_value("speakers", speakers.as_ref().cloned());
-            if !exact.is_empty() {
-                let mut spans = fields.items("exact").to_vec();
-                if spans.is_empty() {
-                    fields.insert("exactKeyterms".to_owned(), json!(names));
-                }
-                spans.append(&mut exact);
-                fields.insert("exact".to_owned(), json!(spans));
-            }
-            // Not written yet: its one clip still spans the whole footage, as the import laid it out.
-            if !written {
-                fields.insert(
-                    "clips".to_owned(),
-                    json!([{"id": crate::ids::uuid(), "startMs": 0, "endMs": duration}]),
-                );
-            }
-        },
-        false,
-    )?;
+
+    let fields = store::object(&mut current);
+    fields.insert("parts".to_owned(), Value::Array(parts));
+    fields.insert("words".to_owned(), Value::Array(words));
+    fields.insert("durationMs".to_owned(), json!(duration));
+    fields.insert("originalPath".to_owned(), json!(original));
+    fields.insert("overview".to_owned(), json!(tidy::overview(&peaks, 800)));
+    fields.put_value("speakers", speakers.as_ref().cloned());
+    if !exact.is_empty() {
+        let mut spans = fields.items("exact").to_vec();
+        if spans.is_empty() {
+            fields.insert("exactKeyterms".to_owned(), json!(names));
+        }
+        spans.append(&mut exact);
+        fields.insert("exact".to_owned(), Value::Array(spans));
+    }
+    // Not written yet: its one clip still spans the whole footage, as the import laid it out.
+    if !written {
+        fields.insert(
+            "clips".to_owned(),
+            json!([{"id": crate::ids::uuid(), "startMs": 0, "endMs": duration}]),
+        );
+    }
+
+    job.check()?;
+    let saved = app.script.save_locked(dir, &held, current, false)?;
     if let Err(error) = std::fs::rename(&joined, &proxy) {
         // The preview stayed as it was: so does the script's footage.
         let _ = app.script.update(

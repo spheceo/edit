@@ -299,6 +299,14 @@ pub fn words(script: &Value) -> &[Value] {
     script.items("words")
 }
 
+/// Cloud restores can replace a recording without changing the local revision.
+pub(super) fn same_recordings(now: &Value, expected: &Value) -> bool {
+    now.get("revision") == expected.get("revision")
+        && now.get("channel") == expected.get("channel")
+        && words(now) == words(expected)
+        && parts(now) == parts(expected)
+}
+
 pub fn is_cut_in(clip: &Value) -> bool {
     clip.string("kind") == Some("cut-in")
 }

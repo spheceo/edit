@@ -146,29 +146,29 @@ fn read(dir: &Path) -> Result<Value, String> {
 }
 
 /// Saves the script after Claude's work on it, as a version of Claude's.
-fn save(
+fn save<T>(
     app: &App,
     job: &Job,
     dir: &Path,
     expected: &Value,
-    change: impl FnOnce(&mut Value),
-) -> Result<(Value, Value), String> {
+    change: impl FnOnce(&mut Value) -> Result<T, String>,
+) -> Result<(T, Value), String> {
     let gate = app.script.save_lock(dir);
-    let _held = gate.lock();
+    let held = gate.lock();
     job.check()?;
-    let before = read(dir)?;
-    if before.get("revision") != expected.get("revision")
-        || before.get("channel") != expected.get("channel")
-        || store::clips(&before) != store::clips(expected)
-        || store::words(&before) != store::words(expected)
-        || before.get("corrections") != expected.get("corrections")
-        || store::parts(&before) != store::parts(expected)
+    let mut current = read(dir)?;
+    if !store::same_recordings(&current, expected)
+        || store::clips(&current) != store::clips(expected)
+        || current.get("corrections") != expected.get("corrections")
     {
         return Err(CHANGED.into());
     }
-    let after = app.script.update(dir, change, false)?;
-    versions::keep(dir, versions::Author::Claude, &before, &after);
-    Ok((before, after))
+    let previous = versions::snapshot_of(&current);
+    let result = change(&mut current)?;
+    job.check()?;
+    let after = app.script.save_locked(dir, &held, current, false)?;
+    versions::keep_snapshot(dir, versions::Author::Claude, &previous, &after, None);
+    Ok((result, after))
 }
 
 // ------------------------------------------------------------------------------------------------- the build
@@ -302,9 +302,9 @@ async fn named_voices(app: &App, dir: &Path, script: Value, job: &Job) -> Result
     match or_stopped(job, naming::name_voices(app, &script)).await? {
         Ok((speakers, suspects)) => {
             let gate = app.script.save_lock(dir);
-            let _held = gate.lock();
+            let held = gate.lock();
             job.check()?;
-            let current = read(dir)?;
+            let mut current = read(dir)?;
             if current.get("revision") != script.get("revision")
                 || current.get("channel") != script.get("channel")
                 || store::words(&script) != store::words(&current)
@@ -312,17 +312,13 @@ async fn named_voices(app: &App, dir: &Path, script: Value, job: &Job) -> Result
             {
                 return Err(CHANGED.into());
             }
+            let fields = store::object(&mut current);
+            fields.insert("speakers".into(), Value::Object(speakers));
+            fields.put_some("suspects", suspects);
+            job.check()?;
             app.script
-                .update(
-                    dir,
-                    |now| {
-                        let fields = store::object(now);
-                        fields.insert("speakers".into(), Value::Object(speakers));
-                        fields.put_some("suspects", suspects);
-                    },
-                    true,
-                )
-                .map_err(|error| error.message)
+                .save_locked(dir, &held, current, true)
+                .map_err(Into::into)
         }
         Err(error) => {
             diag::warn!(
@@ -427,22 +423,19 @@ async fn build_once(
         .await
         .map_err(|error| failed(job, dir, error, None))?;
     job.check()?;
-    let now = read(dir)?;
-    let duration = now.number_or_zero("durationMs");
-    let clips = edits::check_clips(built.clips, duration)
-        .map_err(|error| failed(job, dir, error.message, Some(built.cost)))?;
     job.stage("Saving");
-    let mut muted = 0;
-    let (_, saved) = save(app, job, dir, &brief.script, |script| {
+    let (muted, saved) = save(app, job, dir, &brief.script, |script| {
+        let clips = edits::check_clips(built.clips, script.number_or_zero("durationMs"))?;
         let fields = store::object(script);
-        fields.insert("clips".to_owned(), json!(clips));
+        fields.insert("clips".to_owned(), Value::Array(clips));
         fields.insert("proposals".to_owned(), json!([]));
         fields.remove("runFailed");
         if fields.get("builtAt").is_none_or(Value::is_null) {
             fields.insert("builtAt".to_owned(), json!(crate::files::now_ms()));
         }
-        muted = audit::with_mute_notes(script);
+        let muted = audit::with_mute_notes(script);
         ready::set(script, built.blockers, asked.review);
+        Ok(muted)
     })
     .map_err(|error| failed(job, dir, error, Some(built.cost)))?;
     let mut report = Vec::new();
@@ -801,19 +794,6 @@ async fn turn(
         chat::ask_reset(dir, &answer, Some(cost)).map_err(|error| error.to_string())?;
         return Ok((answer, cost));
     }
-    // Edits made by hand while Claude worked would be lost: ask again instead.
-    let now = read(dir)?;
-    if now.get("revision") != script.get("revision") {
-        return Err(failed(job, dir, CHANGED.to_owned(), Some(cost)));
-    }
-    let duration = now.number_or_zero("durationMs");
-    let clips = edits::check_clips(done.clips, duration).map_err(|error| {
-        let said = format!(
-            "Claude's edits left the timeline unusable ({}), so nothing was applied. Ask again.",
-            error.message
-        );
-        failed(job, dir, said, Some(cost))
-    })?;
     let pending = done.proposals.len();
     // A pass of Edit's own that doesn't say what's left hasn't checked it.
     let blockers = match done.blockers {
@@ -823,8 +803,11 @@ async fn turn(
         said => said,
     };
     let (before, after) = save(app, job, dir, script, |script| {
-        let fields = store::object(script);
-        fields.insert("clips".to_owned(), json!(clips));
+        let clips=edits::check_clips(done.clips,script.number_or_zero("durationMs")).map_err(|error|
+            format!("Claude's edits left the timeline unusable ({}), so nothing was applied. Ask again.",error.message))?;
+        let before=script.clone();
+        let fields=store::object(script);
+        fields.insert("clips".to_owned(),Value::Array(clips));
         fields.insert("corrections".to_owned(), Value::Object(done.corrections));
         fields.insert("proposals".to_owned(), json!(done.proposals));
         audit::with_mute_notes(script);
@@ -833,6 +816,7 @@ async fn turn(
             let pending = script.pointer("/check/pending") == Some(&json!(true));
             ready::set(script, blockers, pending);
         }
+        Ok(before)
     })
     .map_err(|error| failed(job, dir, error, Some(cost)))?;
     let pulled = tools
@@ -956,6 +940,94 @@ pub(super) fn resume(app: &Arc<App>, data: &Path, id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_revision_validates_the_latest_script_and_only_commits_uninterrupted_work() {
+        use crate::script::jobs::{Jobs, Work, STOPPED};
+
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        let data = crate::script::data_of(&app);
+        let id = "ab12";
+        let dir = store::script_dir(&data, id).unwrap();
+        let initial = json!({
+            "id":id, "title":"Draft", "revision":1, "channel":"ch", "durationMs":1000,
+            "clips":[], "words":[{"id":"w1","text":"Hello","startMs":0,"endMs":1000}],
+            "parts":[{"startMs":0,"durationMs":1000}]
+        });
+        app.script.write(&dir, &initial).unwrap();
+        let expected = read(&dir).unwrap();
+        let disk = || std::fs::read(dir.join("script.json")).unwrap();
+        let jobs = Jobs::behind();
+        let work = Work {
+            kind: "revise",
+            what: "editing".into(),
+        };
+        let (release, hold) = tokio::sync::oneshot::channel();
+        let mut started = None;
+        jobs.start(&data, id, "Draft", work, |job| {
+            started = Some(job);
+            async move {
+                let _ = hold.await;
+                Ok(("done".to_owned(), 0.0))
+            }
+        })
+        .unwrap();
+        let job = started.unwrap();
+
+        // A restore or refreshed transcript need not have advanced the revision.
+        for (field, value) in [
+            ("revision", json!(2)),
+            ("channel", json!("changed")),
+            ("clips", json!([{"kind":"cut-in","text":"new"}])),
+            ("corrections", json!({"w1":"Hi"})),
+            ("words", json!([])),
+            ("parts", json!([])),
+        ] {
+            let mut changed = initial.clone();
+            changed[field] = value;
+            app.script.write(&dir, &changed).unwrap();
+            let before = disk();
+            let result = save::<()>(&app, &job, &dir, &expected, |_| panic!("stale {field}"));
+            assert_eq!(result, Err(CHANGED.into()), "{field}");
+            assert_eq!(disk(), before);
+        }
+
+        let mut latest = initial;
+        latest["title"] = json!("Renamed");
+        latest["durationMs"] = json!(1500);
+        app.script.write(&dir, &latest).unwrap();
+        let before = disk();
+        let rejected = save::<()>(&app, &job, &dir, &expected, |current| {
+            assert_eq!(current["durationMs"], 1500);
+            current["title"] = json!("Discard me");
+            Err("invalid cut".into())
+        });
+        assert_eq!(rejected, Err("invalid cut".into()));
+        assert_eq!(disk(), before);
+        assert!(versions::list(&dir).is_empty());
+
+        let (_, after) = save(&app, &job, &dir, &expected, |current| {
+            current["heading"] = json!("Accepted");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(after["revision"], 2);
+        assert_eq!(after["title"], "Renamed");
+        assert_eq!(read(&dir).unwrap()["heading"], "Accepted");
+        let history = versions::list(&dir);
+        assert_eq!(history.len(), 1);
+        let saved = disk();
+        let stopped = save(&app, &job, &dir, &after, |current| {
+            current["heading"] = json!("Cancelled");
+            jobs.stop(id)
+        });
+        assert_eq!(stopped, Err(STOPPED.into()));
+        assert_eq!(disk(), saved);
+        assert_eq!(versions::list(&dir), history);
+        release.send(()).unwrap();
+        jobs.finished(id).await;
+    }
 
     #[test]
     fn a_style_not_brought_whole_says_why() {

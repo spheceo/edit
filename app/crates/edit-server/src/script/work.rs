@@ -191,7 +191,6 @@ pub(super) async fn complete_now(
                 .to_owned(),
         );
     }
-    let revision = script.value_or_null("revision");
     let before = store::words(&script).len();
     // Only fetch the preview when a recording has no completed hearing.
     let data = super::data_of(app);
@@ -351,34 +350,8 @@ pub(super) async fn complete_now(
         super::turns::read_turns(app, dir, &mut checked, &|_, _| {}).await;
         super::turns::fix_spills(app, dir, &mut checked, None).await;
     }
-    let words = store::words(&checked);
-    job.check()?;
-    let gate = app.script.save_lock(dir);
-    let _held = gate.lock();
-    let fresh = store::read(dir)?;
-    if fresh.value_or_null("revision") != revision
-        || store::words(&fresh) != store::words(&script)
-        || fresh.get("channel") != script.get("channel")
-    {
-        return Err("The project changed during transcription. The transcripts are saved; complete transcription again to apply them.".to_owned());
-    }
-    let count = words.len();
-    let saved = app.script.update(
-        dir,
-        |kept| {
-            let fields = store::object(kept);
-            fields.insert("words".to_owned(), json!(words));
-            if before == 0 {
-                for key in ["speakers", "suspects", "notes"] {
-                    fields.put_value(key, checked.get(key).cloned());
-                }
-                fields.remove("rough");
-                fields.remove("exact");
-            }
-        },
-        false,
-    )?;
-    versions::keep(dir, versions::Author::Claude, &fresh, &saved);
+    let count = store::words(&checked).len();
+    save_words(app, &job, dir, &script, checked, false)?;
     Ok((
         format!(
             "Transcription completed: {} words added; {count} words in total. Saved words, corrections, highlights, cuts and narration kept.",
@@ -413,7 +386,6 @@ pub(super) async fn speakers_now(
     dir: &Path,
 ) -> Result<(String, f64), String> {
     let script = store::read(dir)?;
-    let revision = script.value_or_null("revision");
     job.stage("Reading who says each line");
     let mut checked = script.clone();
     let result = if store::truthy(script.get("rough"))
@@ -465,30 +437,55 @@ pub(super) async fn speakers_now(
         let moved = super::turns::fix_spills(app, dir, &mut checked, None).await;
         format!("Named {count} voices. Reassigned {moved} words.")
     };
+    save_words(app, &job, dir, &script, checked, true)?;
+    Ok((result, 0.0))
+}
+
+/// Commit only the fields this job produced. A partial transcription keeps
+/// the current speaker labels. Only a saved speaker pass clears its warning.
+fn save_words(
+    app: &App,
+    job: &Job,
+    dir: &Path,
+    script: &Value,
+    mut checked: Value,
+    speakers: bool,
+) -> Result<(), String> {
     job.check()?;
     let gate = app.script.save_lock(dir);
-    let _held = gate.lock();
-    let fresh = store::read(dir)?;
-    if fresh.value_or_null("revision") != revision
-        || store::words(&fresh) != store::words(&script)
+    let held = gate.lock();
+    let mut fresh = store::read(dir)?;
+    if fresh.child("revision") != script.child("revision")
+        || store::words(&fresh) != store::words(script)
         || fresh.get("channel") != script.get("channel")
     {
-        return Err("The script changed while checking speakers. Retry to apply them.".into());
+        return Err(if speakers {
+            "The script changed while checking speakers. Retry to apply them."
+        } else {
+            "The project changed during transcription. The transcripts are saved; complete transcription again to apply them."
+        }.to_owned());
     }
-    let saved = app.script.update(
-        dir,
-        |kept| {
-            for field in ["words", "speakers", "notes", "suspects"] {
-                if let Some(value) = checked.get(field) {
-                    store::object(kept).insert(field.into(), value.clone());
-                }
-            }
-        },
-        false,
-    )?;
-    applied(dir);
-    versions::keep(dir, versions::Author::Claude, &fresh, &saved);
-    Ok((result, 0.0))
+    let previous = versions::snapshot_of(&fresh);
+    let fields = store::object(&mut fresh);
+    let answers = store::object(&mut checked);
+    fields.put_value("words", answers.remove("words"));
+    let first = !speakers && store::words(script).is_empty();
+    if speakers || first {
+        for key in ["speakers", "suspects", "notes"] {
+            fields.put_value(key, answers.remove(key));
+        }
+    }
+    if first {
+        fields.remove("rough");
+        fields.remove("exact");
+    }
+    job.check()?;
+    let saved = app.script.save_locked(dir, &held, fresh, false)?;
+    if speakers {
+        applied(dir);
+    }
+    versions::keep_snapshot(dir, versions::Author::Claude, &previous, &saved, None);
+    Ok(())
 }
 
 // ---------------------------------------------------------------- attached files

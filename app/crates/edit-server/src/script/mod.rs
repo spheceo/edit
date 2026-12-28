@@ -174,9 +174,21 @@ impl ScriptMode {
         keep_revision: bool,
     ) -> ApiResult<Value> {
         let gate = self.save_lock(dir);
-        let _save = gate.lock();
+        let save = gate.lock();
         let mut script = store::read(dir)?;
         change(&mut script);
+        self.save_locked(dir, &save, script, keep_revision)
+    }
+
+    /// Persist the body read and checked under this directory's save lock.
+    /// Keep the lock through any checkpoint, preview swap or version record.
+    pub(super) fn save_locked(
+        &self,
+        dir: &Path,
+        _held: &parking_lot::ReentrantMutexGuard<'_, ()>,
+        mut script: Value,
+        keep_revision: bool,
+    ) -> ApiResult<Value> {
         let fields = store::object(&mut script);
         if !keep_revision {
             let revision = fields.number_or_zero("revision");

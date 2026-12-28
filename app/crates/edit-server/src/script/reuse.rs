@@ -693,36 +693,29 @@ async fn pick_missing(app: &Arc<App>, job: &Job, dir: &Path) -> Result<Picked, S
         return Ok(done);
     }
     let gate = app.script.save_lock(dir);
-    let _held = gate.lock();
+    let held = gate.lock();
     job.check()?;
-    let current = store::read(dir)?;
-    if current.get("revision") != script.get("revision")
-        || current.get("channel") != script.get("channel")
-        || store::words(&current) != store::words(&script)
-        || store::parts(&current) != store::parts(&script)
-    {
+    let mut current = store::read(dir)?;
+    if !store::same_recordings(&current, &script) {
         return Err(
             "The reused footage changed before its moments could be saved. Ask again.".into(),
         );
     }
-    let saved = app.script.update(
-        dir,
-        |now| {
-            let parts = store::object(now)
-                .get_mut("parts")
-                .and_then(Value::as_array_mut);
-            for part in parts.into_iter().flatten().filter(|part| unpicked(part)) {
-                let moments = found.iter().find(|(known, _)| {
-                    known.get("reuse") == part.get("reuse")
-                        && known.get("startMs") == part.get("startMs")
-                });
-                if let Some((_, moments)) = moments {
-                    store::object(part).insert("highlights".to_owned(), json!(moments));
-                }
-            }
-        },
-        true,
-    )?;
+
+    let parts = store::object(&mut current)
+        .get_mut("parts")
+        .and_then(Value::as_array_mut);
+    for part in parts.into_iter().flatten().filter(|part| unpicked(part)) {
+        let moments = found.iter().find(|(known, _)| {
+            known.get("reuse") == part.get("reuse") && known.get("startMs") == part.get("startMs")
+        });
+        if let Some((_, moments)) = moments {
+            store::object(part).insert("highlights".to_owned(), json!(moments));
+        }
+    }
+
+    job.check()?;
+    let saved = app.script.save_locked(dir, &held, current, true)?;
     super::recovery::checkpoint(job, &saved, None);
     Ok(done)
 }

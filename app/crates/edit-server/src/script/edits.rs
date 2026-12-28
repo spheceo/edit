@@ -138,7 +138,7 @@ fn edit(
     let restored = change(&mut script)?;
     bump(&mut script);
     mode.write(dir, &script)?;
-    versions::keep_producer(dir, &before, &script, restored);
+    versions::keep_snapshot(dir, versions::Author::You, &before, &script, restored);
     Ok(script)
 }
 

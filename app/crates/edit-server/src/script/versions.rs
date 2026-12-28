@@ -234,25 +234,19 @@ impl Author {
 
 /// Records a save: `before` as the script was, `after` as it is now. Never fails a save.
 pub fn keep(dir: &Path, author: Author, before: &Value, after: &Value) {
-    let _ = record(
-        dir,
-        author.name(),
-        &snapshot_of(before),
-        &snapshot_of(after),
-        None,
-    );
+    keep_snapshot(dir, author, &snapshot_of(before), after, None);
 }
 
 /// Only clips, corrections and the heading need to survive an edit.
 /// A restore gets its own entry, even immediately after another save.
-pub(super) fn keep_producer(dir: &Path, previous: &Value, after: &Value, restored: Option<u64>) {
-    let _ = record(
-        dir,
-        Author::You.name(),
-        previous,
-        &snapshot_of(after),
-        restored,
-    );
+pub(super) fn keep_snapshot(
+    dir: &Path,
+    author: Author,
+    previous: &Value,
+    after: &Value,
+    restored: Option<u64>,
+) {
+    let _ = record(dir, author.name(), previous, &snapshot_of(after), restored);
 }
 
 /// Records `ours`, a Mac's version of the script the cloud overtook before it got there, as a version of its own

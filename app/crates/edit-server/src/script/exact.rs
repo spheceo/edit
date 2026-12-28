@@ -432,13 +432,10 @@ pub(super) async fn resume_cut(
     refine_with(app, dir, Some(build), Some(job)).await
 }
 
-fn said(before: &Value, after: &Value, spans: &[[f64; 2]]) -> String {
+fn said(duration: f64, before: &[Value], after: &Value, spans: &[[f64; 2]]) -> String {
     let heard = spans.iter().map(|[a, b]| b - a).sum::<f64>();
-    let duration = before.number_or_zero("durationMs");
-    let original: std::collections::HashMap<_, _> = store::words(before)
-        .iter()
-        .map(|word| (word.text("id"), word))
-        .collect();
+    let original: std::collections::HashMap<_, _> =
+        before.iter().map(|word| (word.text("id"), word)).collect();
     let (mut retimed, mut respelled, mut added, mut relabelled) = (0, 0, 0, 0);
     for word in store::words(after) {
         let Some(old) = original.get(word.text("id")) else {
@@ -857,8 +854,8 @@ async fn run(
     });
     // Hold only for local persistence. Never block a correction on transcription.
     let gate = app.script.save_lock(dir);
-    let _save = gate.lock();
-    let fresh = store::read(dir)?;
+    let save = gate.lock();
+    let mut fresh = store::read(dir)?;
     if let Some(job) = job {
         job.check()?;
     }
@@ -868,34 +865,49 @@ async fn run(
     {
         return Err(CHANGED.into());
     }
-    let saved = app.script.update(
+    let previous = super::versions::snapshot_of(&fresh);
+    let duration = fresh.number_or_zero("durationMs");
+    let words = store::object(&mut changed)
+        .remove("words")
+        .filter(Value::is_array)
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    let fields = store::object(&mut fresh);
+    fields.insert("exact".into(), Value::Array(exact));
+    fields.insert("exactKeyterms".into(), json!(shared));
+    let original = fields.insert("words".into(), words).unwrap_or_default();
+    fields.insert("clips".into(), Value::Array(clips));
+    if let Some(labels) = changed.object("speakers") {
+        let saved = fields.entry("speakers").or_insert_with(|| json!({}));
+        for (id, label) in labels {
+            store::object(saved)
+                .entry(id.clone())
+                .or_insert_with(|| label.clone());
+        }
+    }
+    if is_build {
+        super::audit::with_mute_notes(&mut fresh);
+    }
+    if let Some(job) = job {
+        job.check()?;
+    }
+    let saved = app.script.save_locked(dir, &save, fresh, false)?;
+    super::versions::keep_snapshot(
         dir,
-        |kept| {
-            let fields = store::object(kept);
-            fields.insert("exact".into(), Value::Array(exact));
-            fields.insert("exactKeyterms".into(), json!(shared));
-            fields.insert("words".into(), json!(store::words(&changed)));
-            fields.insert("clips".into(), Value::Array(clips));
-            if let Some(labels) = changed.object("speakers") {
-                let saved = fields.entry("speakers").or_insert_with(|| json!({}));
-                for (id, label) in labels {
-                    store::object(saved)
-                        .entry(id.clone())
-                        .or_insert_with(|| label.clone());
-                }
-            }
-            if is_build {
-                super::audit::with_mute_notes(kept);
-            }
-        },
-        false,
-    )?;
-    super::versions::keep(dir, super::versions::Author::Claude, &fresh, &saved);
+        super::versions::Author::Claude,
+        &previous,
+        &saved,
+        None,
+    );
     if let Some(job) = job {
         super::recovery::checkpoint(job, &saved, None);
     }
-    drop(_save);
-    Ok(said(&fresh, &saved, &spans))
+    drop(save);
+    Ok(said(
+        duration,
+        original.as_array().map_or(&[], Vec::as_slice),
+        &saved,
+        &spans,
+    ))
 }
 
 #[test]
@@ -1159,10 +1171,6 @@ fn caption_only_word_is_interpolated_with_its_neighbours_voice() {
     );
     assert_eq!(fixed.get(1).map(|w| w.number_or_zero("endMs")), Some(3000.));
     assert_eq!(voices.get("b").map(String::as_str), Some("A"));
-    let report = said(
-        &json!({"words":rough,"durationMs":8000}),
-        &json!({"words":fixed}),
-        &[[0., 4000.]],
-    );
+    let report = said(8000., &rough, &json!({"words":fixed}), &[[0., 4000.]]);
     assert!(report.contains("50%") && report.contains("3 words retimed"));
 }

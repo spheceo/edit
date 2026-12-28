@@ -109,7 +109,7 @@ pub(super) struct Pieces {
 
 impl Pieces {
     fn path(&self, index: u64) -> PathBuf {
-        self.dir.join(format!("chunk-{index:05}.mp4"))
+        path(&self.dir, index)
     }
 
     /// Its frames' names, once it's whole.
@@ -192,44 +192,123 @@ impl Pieces {
     }
 
     fn join(&self, app: &App, output: &Path) -> Result<(), String> {
-        let partial = output.with_extension("partial.mp4");
-        if self.count() == 1 {
-            return std::fs::rename(self.path(0), output).map_err(|e| e.to_string());
-        }
-        let bytes = (0..self.count())
-            .try_fold(0_u64, |size, index| {
-                std::fs::metadata(self.path(index)).map(|meta| size.saturating_add(meta.len()))
-            })
-            .map_err(|e| e.to_string())?;
-        make_room(app, &self.dir, "Joining the effect", bytes)?;
-        let mut list = String::new();
-        let mut setup = None;
-        for i in 0..self.count() {
-            let now = edit_engine::probe::picture_setup(&self.path(i))?
-                .ok_or("missing chunk encoder setup")?;
-            if setup.get_or_insert_with(|| now.clone()) != &now {
-                // Do not feed different SPS/PPS to a stream-copy join.
-                return Err("render chunks used different encoder setups".into());
-            }
-            list.push_str(&format!("file 'chunk-{i:05}.mp4'\n"));
-        }
-        let manifest = self.dir.join("chunks.txt");
-        std::fs::write(&manifest, list).map_err(|e| e.to_string())?;
-        let mut argv = vec![crate::config::tool("ffmpeg").to_string_lossy().into_owned()];
-        argv.extend(["-v", "error", "-y", "-f", "concat", "-i"].map(str::to_owned));
-        argv.push(manifest.to_string_lossy().into_owned());
-        argv.extend(["-c", "copy", "-an", "-movflags", "+faststart"].map(str::to_owned));
-        argv.push(partial.to_string_lossy().into_owned());
-        let done =
-            crate::process::run(&argv, Duration::from_secs(3600)).map_err(|e| e.to_string())?;
-        if !done.status.success() || !complete(&partial, self.frames) {
-            return Err(format!(
-                "its frames didn't join into a video: {}",
-                done.stderr_text()
-            ));
-        }
-        std::fs::rename(partial, output).map_err(|e| e.to_string())
+        join(app, &self.dir, self.count(), self.frames, output)
     }
+}
+
+fn path(dir: &Path, index: u64) -> PathBuf {
+    dir.join(format!("chunk-{index:05}.mp4"))
+}
+
+fn join(app: &App, dir: &Path, count: u64, frames: u64, output: &Path) -> Result<(), String> {
+    let partial = output.with_extension("partial.mp4");
+    if count == 1 {
+        return std::fs::rename(path(dir, 0), output).map_err(|e| e.to_string());
+    }
+    let bytes = (0..count)
+        .try_fold(0_u64, |size, index| {
+            std::fs::metadata(path(dir, index)).map(|meta| size.saturating_add(meta.len()))
+        })
+        .map_err(|e| e.to_string())?;
+    make_room(app, dir, "Joining the effect", bytes)?;
+    let mut list = String::new();
+    let mut setup = None;
+    for i in 0..count {
+        let now = edit_engine::probe::picture_setup(&path(dir, i))?
+            .ok_or("missing chunk encoder setup")?;
+        if setup.get_or_insert_with(|| now.clone()) != &now {
+            // Do not feed different SPS/PPS to a stream-copy join.
+            return Err("render chunks used different encoder setups".into());
+        }
+        list.push_str(&format!("file 'chunk-{i:05}.mp4'\n"));
+    }
+    let manifest = dir.join("chunks.txt");
+    std::fs::write(&manifest, list).map_err(|e| e.to_string())?;
+    let mut argv = vec![crate::config::tool("ffmpeg").to_string_lossy().into_owned()];
+    argv.extend(["-v", "error", "-y", "-f", "concat", "-i"].map(str::to_owned));
+    argv.push(manifest.to_string_lossy().into_owned());
+    argv.extend(["-c", "copy", "-an", "-movflags", "+faststart"].map(str::to_owned));
+    argv.push(partial.to_string_lossy().into_owned());
+    let done = crate::process::run(&argv, Duration::from_secs(3600)).map_err(|e| e.to_string())?;
+    if !done.status.success() || !complete(&partial, frames) {
+        return Err(format!(
+            "its frames didn't join into a video: {}",
+            done.stderr_text()
+        ));
+    }
+    std::fs::rename(partial, output).map_err(|e| e.to_string())
+}
+
+/// The compositor streams a single file in the usual case. Only a pause cuts it into
+/// pieces, joined with the same encoder and frame checks as a browser render.
+pub(super) fn compositor(
+    app: &App,
+    render: &Running,
+    effect: &edit_engine::fast_effect::FastEffect,
+    out: &Path,
+) -> Result<bool, String> {
+    let total = effect.frames();
+    let root = out.with_extension("chunks");
+    let (index, first, previous) = {
+        let saved = render.pieces.lock();
+        (
+            saved.len() as u64,
+            saved.values().sum::<u64>(),
+            saved
+                .keys()
+                .next()
+                .and_then(|file| file.parent())
+                .map(Path::to_owned),
+        )
+    };
+    let label = format!("rendering {}", render.name);
+    let software = root.join("compositor-software");
+    let (hardware, _slot) = if previous.as_ref() == Some(&software) {
+        (None, None)
+    } else {
+        super::hardware(&label, first > 0)
+    };
+    let dir = if hardware.is_some() {
+        root.join("compositor-hardware")
+    } else {
+        software
+    };
+    if previous.is_some_and(|started| started != dir) {
+        return Err("the video encoder used before pausing is unavailable".into());
+    }
+    let partial = out.with_extension("partial.mp4");
+    let mut renderer = edit_engine::render::new_renderer(effect.width, effect.height)?;
+    let rendered = edit_engine::fast_effect::render_to(
+        effect,
+        &mut renderer,
+        &partial,
+        hardware.as_deref(),
+        first,
+        |next| {
+            render.drawn.store(next, Ordering::Release);
+            !render.interrupted(app)
+        },
+    )?;
+    let end = first + rendered.frames;
+    render.drawn.store(end, Ordering::Release);
+    if first == 0 && end == total {
+        std::fs::rename(&partial, out).map_err(|e| e.to_string())?;
+    } else {
+        if !complete(&partial, rendered.frames) {
+            return Err("the compositor didn't save every frame".into());
+        }
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let piece = path(&dir, index);
+        std::fs::rename(&partial, &piece).map_err(|e| e.to_string())?;
+        if end < total {
+            render.pieces.lock().insert(piece, rendered.frames);
+            return Ok(false);
+        }
+        join(app, &dir, index + 1, total, out)?;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    crate::export_speeds::note_graphic(app.store.home(), false, rendered.frames, rendered.seconds);
+    Ok(true)
 }
 
 /// How many finished pieces `root` holds of the renders named `variant` (plain or see-through).
@@ -388,7 +467,8 @@ impl Capture<'_> {
                 Ok(held) => held,
                 Err(outcome) => return outcome,
             }
-        } else if self.turn.software_only() {
+        } else if self.turn.software_only() || !self.app.effects.browsers.gpu_allowed() {
+            // A CPU-only run needs the same encoder even as other renders free up the card.
             (None, None)
         } else {
             super::hardware(&format!("rendering {}", self.render.name), false)
@@ -435,7 +515,7 @@ impl Capture<'_> {
             Err(error)
                 if hardware.is_some()
                     && error.starts_with("ffmpeg:")
-                    && !self.render.cancelled() =>
+                    && !self.render.interrupted(self.app) =>
             {
                 // Once more on the card first when it has made some already: a session refused for a moment isn't
                 // worth drawing all of them again.
@@ -474,7 +554,7 @@ impl Capture<'_> {
         let began = std::time::Instant::now();
         self.render.hold("waiting for a place on the video encoder");
         let held = loop {
-            if self.render.cancelled() {
+            if self.render.interrupted(self.app) {
                 break Err(Err("cancelled".to_owned()));
             }
             let over = began.elapsed() >= ENCODER_WAIT;
@@ -623,7 +703,7 @@ impl Capture<'_> {
         let mut index = 0;
         let mut since = Instant::now();
         while index < pieces.count() {
-            if self.render.cancelled() {
+            if self.render.interrupted(self.app) {
                 return Err("cancelled".into());
             }
             if hand.line.see_through() {
@@ -804,7 +884,7 @@ impl Capture<'_> {
                 // No place for it now.
                 Ok(false) => line.wait(LOOK),
                 Err(error) => {
-                    if !line.over() && !self.render.cancelled() {
+                    if !line.over() && !self.render.interrupted(self.app) {
                         crate::diag::info!(
                             "effects",
                             "{}: one page fewer draws it: {error}",
@@ -894,7 +974,8 @@ fn chunks_of(root: &Path, variant: &str, stacked: bool) -> PathBuf {
 impl Hand<'_> {
     /// Whether it leaves off in the middle of a chunk.
     pub fn stopped(&self) -> bool {
-        self.of.render.cancelled() || self.spare && self.of.app.effects.browsers.slots.usage().1 > 0
+        self.of.render.interrupted(self.of.app)
+            || self.spare && self.of.app.effects.browsers.slots.usage().1 > 0
     }
 
     /// Before the render's own page draws: whether it gives up its turn instead.
@@ -903,7 +984,7 @@ impl Hand<'_> {
         let began = Instant::now();
         let mut play = super::turns::PlayFirst::default();
         while play.waiting(of.app, of.render) {
-            if of.render.cancelled() {
+            if of.render.interrupted(of.app) {
                 return Err("cancelled".into());
             }
             if of.turn.should_yield(of.app) {
@@ -976,7 +1057,7 @@ impl Hand<'_> {
         }
         let indexes: Vec<_> = range.clone().collect();
         let encoded = self.piece(&indexes, &partial, stacked)?;
-        if of.render.cancelled() {
+        if of.render.interrupted(of.app) {
             return Err("cancelled".into());
         }
         let (pieces, stacked, made) = match encoded {
@@ -1234,7 +1315,7 @@ impl Hand<'_> {
                 },
             )?,
         }
-        if self.of.render.cancelled() {
+        if self.of.render.interrupted(self.of.app) {
             return Err("cancelled".into());
         }
         let see_through = !stacked
@@ -1338,7 +1419,7 @@ impl Hand<'_> {
             },
         );
         drop(writer);
-        if self.of.render.cancelled() {
+        if self.of.render.interrupted(self.of.app) {
             return Err("cancelled".into());
         }
         if matches!(drawn, Ok(true)) {

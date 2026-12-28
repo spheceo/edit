@@ -193,7 +193,7 @@ async fn rendered(client: &Client, id: &str, name: &str) -> edit_core::Media {
         if media.effect_key.as_deref() == Some(key.as_str()) && media.path.ends_with(".mp4") {
             return media;
         }
-        if let Some(state) = client.app.effects.renders.state(id, name, &key) {
+        if let Some(state) = client.app.render_state(id, name, &key) {
             assert!(!state.starts_with("its render failed"), "{state}");
         }
         assert!(started.elapsed() < PATIENCE, "{name} never rendered");
@@ -1969,6 +1969,70 @@ window.seek = (t) => { box.value = t > 0.31 && t < 0.55 ? "MMMMMM" : "M"; };
         said.contains("typed rendered in Chrome")
             && !said.contains("typed's pictures aren't what their names say"),
         "{said}"
+    );
+    server.stop().await;
+}
+
+/// Pause during a piece. Only complete chunks count, and the browser is free even before resume (#290).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pausing_an_edit_parks_its_render_and_keeps_the_finished_pieces() {
+    let home = Home::new();
+    let Some((client, server)) = drawing(&home, 1).await else {
+        return;
+    };
+    let id = project(&client, "Pause midway", 1920, 1080, false).await;
+    let app = &client.app;
+    let dir = folder(&client, &id, "moving");
+    std::fs::write(dir.join("scene.html"), moving_page(1920, 1080, 6, false)).unwrap();
+    placed(&client, &id, "moving", 180).await;
+    let start = client
+        .post(
+            &format!("/api/projects/{id}/effects/render"),
+            json!({"name":"moving"}),
+        )
+        .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.text());
+    let began = Instant::now();
+    let drawing = loop {
+        let rows = effects::render::under_way(app);
+        if let Some(row) = rows.first() {
+            let drawn = app.effects.renders.all()[0].pace().drawn;
+            if row["drawn"] == 60 && drawn > 60 {
+                break row.clone();
+            }
+            assert!(drawn < 120, "missed the second piece: {rows:?}");
+        }
+        assert!(began.elapsed() < PATIENCE, "{rows:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let agent = format!("/api/projects/{id}/agent");
+    let paused = client.post(&format!("{agent}/pause"), json!({})).await;
+    assert_eq!(paused.json()["paused"], true);
+    assert_eq!(app.effects.browsers.slots.usage(), (0, 0));
+    assert!(effects::render::under_way(app).is_empty());
+    assert!(app.effects.renders.drawing_projects(app).is_empty());
+    let status = || edit_server::project_state::state_of(app, &id, &None, None).unwrap();
+    let held = status();
+    let row = &held["progress"][0];
+    assert_eq!(row["state"], "paused", "{held}");
+    assert_eq!(row["done"], 60);
+    assert_eq!(row["run_id"], drawing["run_id"]);
+    assert!(row.get("in_progress").is_none() && row.get("eta_seconds").is_none());
+    assert!(held["renders"].as_str().unwrap().contains("paused"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(status()["progress"][0]["done"], 60);
+    let resumed = client.post(&format!("{agent}/resume"), json!({})).await;
+    assert_eq!(resumed.json()["paused"], false);
+    let back = status();
+    assert_eq!(back["progress"][0]["run_id"], drawing["run_id"]);
+    assert_eq!(back["progress"][0]["done"], 60);
+    let made = rendered(&client, &id, "moving").await;
+    assert_eq!(
+        pictures_of(&made.path)
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .count(),
+        180
     );
     server.stop().await;
 }

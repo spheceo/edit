@@ -758,7 +758,7 @@ pub fn busy_with(app: &App) -> Vec<String> {
     out.extend(
         app.effects
             .renders
-            .drawing_projects()
+            .drawing_projects(app)
             .into_iter()
             .map(|id| format!("effects for {id}")),
     );

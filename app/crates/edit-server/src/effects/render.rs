@@ -186,10 +186,12 @@ impl Running {
         self.pieces.lock().values().sum::<u64>().min(pace.frames)
     }
 
-    pub(crate) fn progress(&self, now: u64) -> Value {
+    pub(crate) fn progress(&self, now: u64, paused: bool) -> Value {
         let pace = self.pace();
         let done = self.saved(&pace);
-        let state = if self.placing.load(Ordering::Acquire) {
+        let state = if paused && !self.at_work() {
+            "paused"
+        } else if self.placing.load(Ordering::Acquire) {
             "placing"
         } else if !self.at_work() {
             "waiting its turn"
@@ -210,13 +212,15 @@ impl Running {
         let Value::Object(fields) = &mut row else {
             return row;
         };
-        if pace.drawn > done {
-            fields.insert("in_progress".to_owned(), json!(pace.drawn - done));
+        if state != "paused" {
+            if pace.drawn > done {
+                fields.insert("in_progress".to_owned(), json!(pace.drawn - done));
+            }
+            if let Some(fps) = pace.fps {
+                fields.insert("per_second".to_owned(), json!(round(fps)));
+            }
+            fields.put_some("eta_seconds", pace.left_s);
         }
-        if let Some(fps) = pace.fps {
-            fields.insert("per_second".to_owned(), json!(round(fps)));
-        }
-        fields.put_some("eta_seconds", pace.left_s);
         let (times, why) = self.started_over();
         if times > 0 {
             fields.insert("started_over".to_owned(), json!({"times":times,"why":why}));
@@ -297,6 +301,11 @@ impl Running {
             RenderUpload::Restore(_) => effect_cloud::may_repair(app, &self.project),
             _ => app.cloud_projects.holds_here(&self.project),
         }
+    }
+
+    /// An in-flight page should close for either. Only Stop abandons its ticket and pins.
+    fn interrupted(&self, app: &App) -> bool {
+        self.cancelled() || app.agent.paused(&self.project)
     }
 
     pub fn cancelled(&self) -> bool {
@@ -445,14 +454,38 @@ impl Renders {
         self.running.lock().values().cloned().collect()
     }
 
-    /// `busy_projects` but for those that only wait for room on the disk: an update needn't wait for that.
-    pub fn drawing_projects(&self) -> Vec<String> {
+    /// Pausing waits for a frame boundary and for the pages, encoders and turn to be released.
+    /// The render stays registered so resume reuses the same verified pieces and queue position.
+    pub(crate) async fn until_parked(&self, project: &str) -> Result<(), String> {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let changed = self.turns.updated.notified();
+                if !self
+                    .running
+                    .lock()
+                    .values()
+                    .any(|r| r.project == project && r.at_work())
+                {
+                    break;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .map_err(|_| "the agent is paused but an effect render is still stopping".to_owned())
+    }
+
+    /// Updates needn't wait for a parked render or one waiting for disk space.
+    pub fn drawing_projects(&self, app: &App) -> Vec<String> {
         let waiting: Vec<Arc<Running>> = self.all();
         self.busy_projects()
             .into_iter()
             .filter(|id| {
                 let mut own = waiting.iter().filter(|one| one.project == *id).peekable();
-                own.peek().is_none() || own.any(|one| one.short.lock().is_empty())
+                own.peek().is_none()
+                    || own.any(|one| {
+                        one.at_work() || (!app.agent.paused(id) && one.short.lock().is_empty())
+                    })
             })
             .collect()
     }
@@ -528,10 +561,16 @@ impl Renders {
     pub fn running(&self, project: &str, name: &str, key: &str) -> Option<Arc<Running>> {
         self.running.lock().get(&id(project, name, key)).cloned()
     }
+}
 
+impl App {
     /// What an effect's render is doing, for the agent and the person: None when there's nothing to say.
-    pub fn state(&self, project: &str, name: &str, key: &str) -> Option<String> {
-        if let Some(running) = self.running(project, name, key) {
+    pub fn render_state(&self, project: &str, name: &str, key: &str) -> Option<String> {
+        let renders = &self.effects.renders;
+        if let Some(running) = renders.running(project, name, key) {
+            if self.agent.paused(project) && !running.at_work() {
+                return Some("paused".to_owned());
+            }
             if running.placing.load(Ordering::Acquire) {
                 return Some("placing its rendered video in the edit".to_owned());
             }
@@ -567,7 +606,7 @@ impl Renders {
             };
             return Some(format!("rendering, {drawn} of {frames} frames{holding}"));
         }
-        let failed = self.failed.lock();
+        let failed = renders.failed.lock();
         let (said, at) = failed.get(&id(project, name, key))?;
         let again = if tried_again(said) {
             ". Nothing in its code to fix: Edit tries again by itself within 5 minutes"
@@ -767,7 +806,7 @@ pub async fn start_renders(
         let key = id(project, &one.name, &current.key);
         if retry_failed {
             app.effects.renders.failed.lock().remove(&key);
-        } else if let Some(state) = app.effects.renders.state(project, &one.name, &current.key) {
+        } else if let Some(state) = app.render_state(project, &one.name, &current.key) {
             if state.starts_with("its render failed") {
                 failed.push(json!({ "name": one.name, "state": state }));
                 continue;
@@ -1019,6 +1058,7 @@ fn queue_render(
         // Publish the terminal state before making the slot available to
         // another request. Otherwise a fast retry can inherit the old error.
         app.effects.renders.running.lock().remove(&slot);
+        app.effects.renders.turns.wake();
     });
     Some(running)
 }
@@ -1074,47 +1114,47 @@ async fn run(app: &Arc<App>, render: &Arc<Running>) -> Result<(), Ended> {
         .await
         .unwrap_or(false)
     };
-    let ticket = Arc::new(app.effects.renders.turns.register(
-        &render.project,
-        &render.name,
-        software,
-    ));
+    let register = || {
+        Arc::new(
+            app.effects
+                .renders
+                .turns
+                .register(&render.project, &render.name, software),
+        )
+    };
+    let mut ticket = register();
     let mut retried = false;
     loop {
         if !ticket.take(app, render).await {
             return Err(Ended::Cancelled);
         }
         let outcome = draw_turn(app, render, &ticket, software).await;
+        if let Ok(Some(ref out)) = outcome {
+            drop(ticket);
+            render.placing.store(true, Ordering::Release);
+            let mut play = turns::PlayFirst::default();
+            while play.waiting(app, render) && !render.interrupted(app) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            render.hold("");
+            if !render.interrupted(app) {
+                return place(app, render, out.clone()).await;
+            }
+            // Pick up the finished file as soon as the project resumes.
+            render.placing.store(false, Ordering::Release);
+            ticket = register();
+        } else {
+            ticket.release();
+        }
+        render.started.store(false, Ordering::Release);
+        app.effects.renders.turns.wake();
         match outcome {
-            Ok(None) => {
-                render.started.store(false, Ordering::Release);
-                ticket.release();
-            }
-            Ok(Some(out)) => {
-                if render.cancelled() {
-                    return Err(Ended::Cancelled);
-                }
-                render.placing.store(true, Ordering::Release);
-                drop(ticket);
-                let mut play = turns::PlayFirst::default();
-                while play.waiting(app, render) {
-                    if render.cancelled() {
-                        return Err(Ended::Cancelled);
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                render.hold("");
-                return place(app, render, out).await;
-            }
+            Ok(_) => {}
             Err(Ended::Failed(why)) if why.contains(NO_SPACE) => {
-                render.started.store(false, Ordering::Release);
-                ticket.release();
                 wait_for_room(app, render, why).await?;
             }
             Err(Ended::Failed(why)) if !retried && retry_draw(&why) => {
                 retried = true;
-                render.started.store(false, Ordering::Release);
-                ticket.release();
                 crate::diag::warn!("effects", "{}: {why}; reopening the renderer", render.name);
             }
             Err(why) => return Err(why),
@@ -1220,6 +1260,10 @@ async fn draw_turn(
     }
     render.hold("");
     render.started.store(true, Ordering::Release);
+    // Pause might have arrived between scheduler admission and starting this turn.
+    if render.interrupted(app) {
+        return Ok(None);
+    }
     let since = crate::files::now_ms();
     let drawn = {
         let app = Arc::clone(app);
@@ -1232,9 +1276,16 @@ async fn draw_turn(
         .await
         .map_err(|error| Ended::Failed(format!("its render crashed ({error})")))??
     };
+    // Closing a WebKit helper or Chrome page midway through a piece can return an error.
+    // A completed file is picked up by draw on resume, before opening any browser.
+    if render.cancelled() {
+        return Err(Ended::Cancelled);
+    }
+    if app.agent.paused(&render.project) {
+        return Ok(None);
+    }
     let out = match drawn {
         Ok(out) => out,
-        Err(_) if render.cancelled() => return Err(Ended::Cancelled),
         Err(said) => {
             let reach = app.relay.reach();
             if code_failure(&said)
@@ -1524,35 +1575,15 @@ fn draw(
         *render.engine.lock() = "Edit's compositor";
         let effect = fast_effect(&scene, frame)?;
         render.frames.store(effect.frames(), Ordering::Release);
-        let partial = renders.join(format!("{}-{}.partial.mp4", render.name, render.key));
-        let (hardware, _slot) = hardware(&format!("rendering {}", render.name), false);
-        let mut renderer = edit_engine::render::new_renderer(effect.width, effect.height)?;
-        let total = effect.frames();
-        let done = edit_engine::fast_effect::render_to(
-            &effect,
-            &mut renderer,
-            &partial,
-            hardware.as_deref(),
-            |share| {
-                render
-                    .drawn
-                    .store((share * total as f64) as u64, Ordering::Release);
-            },
-        )?;
-        std::fs::rename(&partial, &out).map_err(|error| error.to_string())?;
-        render.drawn.store(done.frames, Ordering::Release);
-        crate::export_speeds::note_graphic(
-            app.store.home(),
-            false,
-            done.frames,
-            started.elapsed().as_secs_f64(),
-        );
+        if !chunks::compositor(app, render, &effect, &out)? {
+            return Ok(None);
+        }
         crate::diag::info!(
             "effects",
             "{}: {} rendered by Edit's compositor ({} frames in {:.1} s)",
             render.project,
             render.name,
-            done.frames,
+            effect.frames(),
             started.elapsed().as_secs_f64()
         );
         return Ok(Some(out));
@@ -1564,7 +1595,7 @@ fn draw(
     let drawn = if webkit {
         match in_browser(app, render, frame, &out, true, ticket, software, CARD_WAIT) {
             Ok(outcome) => Ok(outcome),
-            Err(_) if render.cancelled() => return Err("cancelled".to_owned()),
+            Err(_) if render.interrupted(app) => return Err("cancelled".to_owned()),
             Err(error) if error.contains(NO_SPACE) || error.contains("drawing limit") => {
                 return Err(error)
             }
@@ -1671,12 +1702,12 @@ fn in_browser(
     } else {
         render.hold("waiting for a place on the graphics card");
         let card = browser::card(&app.effects.browsers, &opening.what, card_wait, &|| {
-            render.cancelled()
+            render.interrupted(app)
         });
         render.hold("");
         card
     };
-    if render.cancelled() {
+    if render.interrupted(app) {
         return Err("cancelled".to_owned());
     }
     let page = browser::open_on(&app.effects.browsers, &opening, card)
@@ -2200,7 +2231,7 @@ pub fn render_line(app: &App, project: &str, name: &str) -> Option<String> {
     let state = effect
         .current
         .as_ref()
-        .and_then(|current| app.effects.renders.state(project, name, &current.key));
+        .and_then(|current| app.render_state(project, name, &current.key));
     if state
         .as_deref()
         .is_some_and(|line| line.starts_with("its render failed"))
@@ -2223,7 +2254,7 @@ pub fn under_way(app: &App) -> Vec<Value> {
         .renders
         .all()
         .into_iter()
-        .filter(|r| !r.cancelled())
+        .filter(|r| !r.interrupted(app))
         .map(|r| {
             let pace = r.pace();
             let saved = r.saved(&pace);
@@ -2302,16 +2333,16 @@ mod tests {
         running.frames.store(14049, Ordering::Release);
         running.pieces.lock().insert("chunk".into(), 3000);
         running.drawn.store(3300, Ordering::Release);
-        let first = running.progress(1);
+        let first = running.progress(1, false);
         assert_eq!(first["done"], 3000);
         assert_eq!(first["in_progress"], 300);
         running.drawn.store(3000, Ordering::Release);
-        let yielded = running.progress(2);
+        let yielded = running.progress(2, false);
         assert_eq!(yielded["done"], first["done"]);
         assert_eq!(yielded["run_id"], first["run_id"]);
-        assert_ne!(make().progress(2)["run_id"], first["run_id"]);
+        assert_ne!(make().progress(2, false)["run_id"], first["run_id"]);
         running.start_over(3000, "encoder changed");
-        let after = running.progress(3);
+        let after = running.progress(3, false);
         assert_eq!(after["done"], 0);
         assert!(after.get("in_progress").is_none());
         assert_eq!(after["started_over"]["why"], "encoder changed");

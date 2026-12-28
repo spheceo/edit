@@ -427,7 +427,7 @@ impl RenderStatus for Live<'_> {
             .into_iter()
             .map(|one| {
                 let state = match one.current {
-                    Some(current) => app.effects.renders.state(project, &one.name, &current.key),
+                    Some(current) => app.render_state(project, &one.name, &current.key),
                     None if !one.fresh => Some(
                         "not made yet: made on another computer and never rendered there".into(),
                     ),

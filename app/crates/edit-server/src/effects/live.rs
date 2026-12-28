@@ -264,10 +264,7 @@ pub(crate) async fn projects_for_visible(
             .find(|one| one.name == live.effect)
             .and_then(|one| one.current.as_ref())
         {
-            live.render = app
-                .effects
-                .renders
-                .state(&project.id, &live.effect, &current.key);
+            live.render = app.render_state(&project.id, &live.effect, &current.key);
             live.failed = live
                 .render
                 .as_ref()

@@ -417,7 +417,7 @@ async fn check(
                     let state = one
                         .current
                         .as_ref()
-                        .and_then(|c| app.effects.renders.state(id, &one.name, &c.key));
+                        .and_then(|c| app.render_state(id, &one.name, &c.key));
                     format!(
                         "{} ({})",
                         one.name,

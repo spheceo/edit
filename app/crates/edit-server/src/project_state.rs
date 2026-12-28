@@ -379,15 +379,20 @@ fn renders_of(app: &App, id: &str, progress: &[Value]) -> Value {
         } else {
             String::new()
         };
-        let holding = match now.string("state") {
-            Some(why) if why != "drawing" => format!(" ({why})"),
-            _ => String::new(),
+        let action = match now.string("state") {
+            Some("paused") => format!("paused the {name} effect"),
+            _ => format!("rendering the {name} effect"),
         };
-        if frames > 0 {
-            format!("rendering the {name} effect · {drawn} of {frames} frames{holding}{more}")
+        let holding = match now.string("state") {
+            Some("drawing" | "paused") | None => String::new(),
+            Some(why) => format!(" ({why})"),
+        };
+        let count = if frames > 0 {
+            format!(" · {drawn} of {frames} frames")
         } else {
-            format!("rendering the {name} effect{holding}{more}")
-        }
+            String::new()
+        };
+        format!("{action}{count}{holding}{more}")
     });
     let held = app.cloud_projects.holds_here(id);
     let unrendered: Vec<(String, Option<String>)> = app
@@ -399,7 +404,7 @@ fn renders_of(app: &App, id: &str, progress: &[Value]) -> Value {
             let state = one
                 .current
                 .as_ref()
-                .and_then(|current| app.effects.renders.state(id, &one.name, &current.key));
+                .and_then(|current| app.render_state(id, &one.name, &current.key));
             (one.name, state)
         })
         .collect();
@@ -447,7 +452,8 @@ fn progress_of(app: &App, id: &str) -> Vec<Value> {
         .filter(|r| r.project == id && !r.cancelled())
         .collect();
     renders.sort_by_key(|r| (!r.at_work(), r.name.clone(), r.key.clone()));
-    let mut out: Vec<Value> = renders.iter().map(|r| r.progress(now)).collect();
+    let paused = app.agent.paused(id);
+    let mut out: Vec<Value> = renders.iter().map(|r| r.progress(now, paused)).collect();
     if let Some(export) = app
         .exports
         .now(id)

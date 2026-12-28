@@ -275,10 +275,20 @@ struct Flight {
 pub fn draw(
     effect: &FastEffect,
     renderer: &mut Renderer,
+    frame: impl FnMut(u64, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    draw_frames(effect, renderer, 0..effect.frames(), frame)
+}
+
+fn draw_frames(
+    effect: &FastEffect,
+    renderer: &mut Renderer,
+    mut frames: impl Iterator<Item = u64>,
     mut frame: impl FnMut(u64, &[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
+    let first = frames.next().ok_or("no frames to draw")?;
     renderer.set_see_through(effect.stacked());
-    renderer.render(&effect.scene_at(0));
+    renderer.render(&effect.scene_at(first));
     let (width, height) = renderer.picture_size();
     let padded = renderer.output_row_bytes() as usize;
     let row = width as usize * 4;
@@ -341,8 +351,8 @@ pub fn draw(
         buffer.unmap();
         landed
     };
-    for index in 0..effect.frames() {
-        if index > 0 {
+    for index in std::iter::once(first).chain(frames) {
+        if index != first {
             renderer.render(&effect.scene_at(index));
         }
         let slot = index as usize % IN_FLIGHT;
@@ -468,14 +478,15 @@ pub fn encode_args(effect: &FastEffect, hardware: Option<&[String]>) -> Vec<Stri
     args
 }
 
-/// Renders `effect` into `out` (an MP4, its index first): drawn by `renderer`
-/// (its fonts loaded), encoded as `encode_args` says. `progress` hears 0–1.
+/// Stream from `first` until `advance` declines the next frame. Drain in-flight frames
+/// and finish the MP4 so a pause leaves an independently playable piece.
 pub fn render_to(
     effect: &FastEffect,
     renderer: &mut Renderer,
     out: &Path,
     hardware: Option<&[String]>,
-    mut progress: impl FnMut(f64),
+    first: u64,
+    mut advance: impl FnMut(u64) -> bool,
 ) -> Result<Rendered, String> {
     let started = Instant::now();
     let mut command = crate::util::ffmpeg_command();
@@ -522,18 +533,15 @@ pub fn render_to(
         }
         stdin.flush()
     });
-    let total = effect.frames();
-    let mut last = Instant::now();
-    let drawn = draw(effect, renderer, |index, pixels| {
+    let frames = (first..effect.frames()).take_while(|&index| index == first || advance(index));
+    let mut written = 0;
+    let drawn = draw_frames(effect, renderer, frames, |_, pixels| {
         let mut owned = returned.try_recv().unwrap_or_default();
         owned.clear();
         owned.extend_from_slice(pixels);
         send.send(owned)
             .map_err(|_| "FFmpeg stopped taking frames".to_owned())?;
-        if last.elapsed() > Duration::from_millis(200) {
-            last = Instant::now();
-            progress((index + 1) as f64 / total as f64);
-        }
+        written += 1;
         Ok(())
     });
     drop(send);
@@ -562,9 +570,8 @@ pub fn render_to(
     if let Err(error) = wrote {
         return failed(format!("writing frames to FFmpeg: {error}"));
     }
-    progress(1.0);
     Ok(Rendered {
-        frames: total,
+        frames: written,
         seconds: started.elapsed().as_secs_f64(),
         stacked: effect.stacked(),
     })

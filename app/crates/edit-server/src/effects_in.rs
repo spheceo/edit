@@ -327,7 +327,7 @@ async fn rendered(app: &Arc<App>, id: &str, name: &str, media: &str) -> Result<(
         if placed.as_deref() == Some(key.as_str()) {
             return Ok(());
         }
-        match app.effects.renders.state(id, name, &key) {
+        match app.render_state(id, name, &key) {
             Some(said) if said.starts_with("its render failed") => return Err(said),
             Some(_) => {}
             None => {

@@ -3193,24 +3193,23 @@ fn abandon(app: &Arc<App>, key: &str, error: &str) {
 
 /// Pause (#134): the running turn interrupted after its current call, its conversation and queue kept.
 pub async fn pause(app: &Arc<App>, key: &str) -> Result<(), String> {
-    let root = project_of(key).to_owned();
-    crate::reject_if(app.store.get(&root).is_none(), "no such project")?;
+    let root = project_of(key);
+    crate::reject_if(app.store.get(root).is_none(), "no such project")?;
     {
         let mut state = app.agent.state.lock();
-        state.paused.insert(root);
+        state.paused.insert(root.to_owned());
         app.agent.save_paused(&state);
     }
-    wake::cancel(app, project_of(key));
+    wake::cancel(app, root);
     ensure_loaded(app, key).await;
     if app.agent.running(key) {
         app.agent.state.lock().steering.insert(key.to_owned());
-        // Renders already under way finish: only the turn is interrupted.
         stop(app, key, false, false).await;
         let ended = until_ended(app, key).await;
         app.agent.state.lock().steering.remove(key);
         ended?;
     }
-    Ok(())
+    app.effects.renders.until_parked(root).await
 }
 
 /// Resume a paused project: a new turn on the same conversation, told what it was doing.
@@ -3242,6 +3241,7 @@ fn unpause(app: &App, project: &str) -> bool {
     let was = state.paused.remove(project);
     if was {
         app.agent.save_paused(&state);
+        app.scheduler.changed.notify_waiters();
     }
     was
 }

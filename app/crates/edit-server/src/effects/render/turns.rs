@@ -250,7 +250,7 @@ impl Line {
 
 pub(crate) struct Turns {
     line: Mutex<Line>,
-    updated: Notify,
+    pub(super) updated: Notify,
 }
 
 impl Default for Turns {
@@ -409,7 +409,6 @@ impl Ticket {
     pub(super) fn release(&self) {
         self.turns.line.lock().release(self.id, Instant::now());
         self.heavy.lock().take();
-        self.turns.wake();
     }
 }
 

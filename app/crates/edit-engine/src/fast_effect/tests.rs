@@ -174,13 +174,43 @@ fn a_fast_effect_draws_hundreds_of_frames_a_second() {
 }
 
 #[test]
+fn a_pause_finishes_the_frames_in_flight_and_the_next_piece_starts_at_the_right_frame() {
+    let effect = lower_third(320, 180, 2.0, None);
+    let dir = std::env::temp_dir().join(format!("edit-effect-pause-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut renderer = renderer(&effect);
+    for (first, end) in [(0, 17), (17, 60)] {
+        let path = dir.join(format!("from-{first}.mp4"));
+        let part = render_to(&effect, &mut renderer, &path, None, first, |next| {
+            next < end
+        })
+        .unwrap();
+        assert_eq!(part.frames, end - first);
+        let info = crate::probe::info(&path).unwrap();
+        assert_eq!(
+            info.selected("v:0").unwrap().nb_frames.unwrap() as u64,
+            end - first
+        );
+    }
+    let all = frames(&effect);
+    let mut rest = Vec::new();
+    draw_frames(&effect, &mut renderer, 17..60, |_, pixels| {
+        rest.push(pixels.to_owned());
+        Ok(())
+    })
+    .unwrap();
+    assert!(rest == all[17..]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn its_video_is_an_effect_pages_render() {
     let dir = std::env::temp_dir().join(format!("edit-fast-effect-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("a folder");
     let out = dir.join("lower-third.mp4");
     let effect = lower_third(640, 360, 2.0, None);
     let mut renderer = renderer(&effect);
-    let rendered = render_to(&effect, &mut renderer, &out, None, |_| {}).expect("rendered");
+    let rendered = render_to(&effect, &mut renderer, &out, None, 0, |_| true).expect("rendered");
     assert_eq!(rendered.frames, 60);
     assert!(rendered.stacked);
     // Stacked: the picture over its alpha, twice the height, tagged as footage.

@@ -95,7 +95,7 @@ pub async fn renders(
                     one.name
                 ));
             };
-            let state = app.effects.renders.state(project, &one.name, &current.key);
+            let state = app.render_state(project, &one.name, &current.key);
             match state {
                 // Room is made by a person: said now, not after an hour's wait, and tried again by itself as any
                 // full disk is.

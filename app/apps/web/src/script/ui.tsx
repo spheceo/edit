@@ -339,44 +339,6 @@ export function Select<T extends string>({
   );
 }
 
-/** A segmented switch whose highlight slides to the chosen option. */
-export function Tabs<T extends string>({
-  value,
-  options,
-  onChange,
-}: {
-  value: T;
-  options: { value: T; label: ReactNode }[];
-  onChange: (value: T) => void;
-}) {
-  const root = useRef<HTMLDivElement>(null);
-  const [pill, setPill] = useState<{ left: number; width: number } | null>(null);
-  useLayoutEffect(() => {
-    const node = root.current?.querySelector<HTMLElement>(`[data-value="${value}"]`);
-    if (node) setPill({ left: node.offsetLeft, width: node.offsetWidth });
-  }, [value]);
-  return (
-    <div className="tabs" role="tablist" ref={root}>
-      {pill && <span className="tabs-pill" style={{ transform: `translateX(${pill.left - 3}px)`, width: pill.width }} />}
-      {options.map((option) => (
-        <button
-          type="button"
-          role="tab"
-          key={option.value}
-          data-value={option.value}
-          aria-selected={option.value === value}
-          className={option.value === value ? "on" : ""}
-          onClick={() => onChange(option.value)}
-        >
-          {option.label}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-export type ToastMessage = { id: number; text: ReactNode; action?: { label: string; onClick: () => void } };
-
 /** How long a bottom-right toast stays before it leaves on its own. */
 export const TOAST_MS = 5000;
 
@@ -384,40 +346,6 @@ export const TOAST_MS = 5000;
 export function startToastTimer(dismiss: () => void, ms = TOAST_MS): () => void {
   const timer = window.setTimeout(dismiss, ms);
   return () => window.clearTimeout(timer);
-}
-
-export function Toasts({ toasts, onDismiss }: { toasts: ToastMessage[]; onDismiss: (id: number) => void }) {
-  return (
-    <div className="toasts" aria-live="polite">
-      {toasts.map((toast) => (
-        <Toast key={toast.id} toast={toast} onDismiss={() => onDismiss(toast.id)} />
-      ))}
-    </div>
-  );
-}
-
-function Toast({ toast, onDismiss }: { toast: ToastMessage; onDismiss: () => void }) {
-  // The list re-renders all the time (polling), handing a new onDismiss each time: the timer starts once and reads the latest.
-  const dismiss = useRef(onDismiss);
-  dismiss.current = onDismiss;
-  useEffect(() => startToastTimer(() => dismiss.current()), []);
-  return (
-    <div className="toast">
-      <span>{toast.text}</span>
-      {toast.action && (
-        <button
-          type="button"
-          className="ghost sm"
-          onClick={() => {
-            toast.action?.onClick();
-            onDismiss();
-          }}
-        >
-          {toast.action.label}
-        </button>
-      )}
-    </div>
-  );
 }
 
 const PATHS: Record<string, ReactNode> = {

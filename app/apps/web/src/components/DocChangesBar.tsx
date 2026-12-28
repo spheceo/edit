@@ -113,6 +113,3 @@ export function DocChangesButton() {
     </Button>
   );
 }
-
-/** The old banner's name, kept for anything still importing it. */
-export const DocChangesBar = DocChangesButton;

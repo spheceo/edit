@@ -218,7 +218,6 @@
 @keyframes script-pop-out { to { opacity: 0; transform: translateY(4px) scale(0.98); } }
 @keyframes script-fade-out { to { opacity: 0; } }
 /* Import */
-.script-root .importer { display: flex; flex-direction: column; gap: 14px; }
 .script-root .source { display: flex; flex-direction: column; gap: 8px; animation: script-rise 0.22s ease-out both; }
 .script-root .source input { height: 38px; }
 .script-root .source textarea.links { min-height: 104px; font-family: var(--font-mono); font-size: 12px; line-height: 1.6; }
@@ -245,38 +244,6 @@
 .script-root .failures { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .script-root .failures li { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border: 1px solid #f0a39326; background: #f0a39308; border-radius: 8px; }
 .script-root .failures span { color: var(--muted); font-size: 12px; }
-/* Tabs */
-.script-root .tabs {
-  position: relative;
-  display: flex;
-  padding: 3px;
-  background: var(--bg);
-  border: 1px solid var(--line-strong);
-  border-radius: 10px;
-}
-.script-root .tabs button {
-  position: relative;
-  z-index: 1;
-  flex: 1;
-  height: 30px;
-  gap: 7px;
-  background: none;
-  border: 0;
-  color: var(--muted);
-  font-size: 12.5px;
-}
-.script-root .tabs button:hover:not(:disabled) { background: none; border: 0; color: var(--text); }
-.script-root .tabs button.on { color: var(--text); }
-.script-root .tabs-pill {
-  position: absolute;
-  top: 3px;
-  bottom: 3px;
-  left: 3px;
-  border-radius: 7px;
-  background: var(--surface);
-  box-shadow: inset 0 0 0 1px var(--line-strong);
-  transition: transform 0.22s cubic-bezier(0.3, 0.8, 0.3, 1), width 0.22s cubic-bezier(0.3, 0.8, 0.3, 1);
-}
 /* Menu */
 .script-root .menu { position: relative; flex-shrink: 0; }
 .script-root .menu-list {
@@ -665,21 +632,6 @@
   color: var(--muted);
 }
 .script-root .icon-tool:hover:not(:disabled) { background: var(--hover); border: 0; color: var(--text); }
-.script-root .agent-working {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  margin: 0 5px;
-  padding: 6px 9px;
-  border: 1px solid #5595ff30;
-  border-radius: 999px;
-  background: #5595ff0c;
-  color: #8bb6ff;
-  font-size: 11px;
-  font-weight: 500;
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-}
 .script-root .tool {
   height: 26px;
   padding: 0 9px;
@@ -772,7 +724,6 @@
 .script-root .avatar.bot { background: #2b2b2b; color: var(--text-2); }
 .script-root .page-body { position: relative; }
 .script-root .page ::selection { background: #3b82f6; color: #fff; }
-.script-root .page .doc-heading { margin: 0 0 12pt; font-size: 13pt; font-weight: 700; line-height: 1.15; white-space: pre-wrap; }
 .script-root .page .block { position: relative; margin: 0 0 12pt; }
 .script-root .page .ranges { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 0.3em; margin: 0 0 6pt; }
 .script-root .page .block > .ranges:last-of-type:last-child { margin-bottom: 0; }
@@ -849,14 +800,10 @@
 .script-root .avatar { display: grid; place-items: center; flex: none; width: 22px; height: 22px; border-radius: 50%; background: var(--line-strong); color: var(--muted); font-size: 11px; font-weight: 600; }
 .script-root .comment-author { flex: 1; min-width: 0; overflow: hidden; color: var(--text); font-size: 12.5px; font-weight: 600; line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
 .script-root .card-text { display: -webkit-box; overflow: hidden; color: var(--text); overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 4; }
-.script-root .card-verify { color: #f5b45a; font-size: 12px; line-height: 17px; }
 .script-root .comment.human { background: #16130b; border-color: #3a3220; }
 .script-root .comment.human .avatar { background: var(--surface); color: var(--text-2); box-shadow: inset 0 0 0 1px var(--line-strong); }
-.script-root .comment .card-field { width: 100%; padding: 0; border: 0; background: none; color: var(--text); font-size: 13px; line-height: 18px; overflow: hidden; resize: none; }
-.script-root .comment .card-field:focus { outline: none; }
 /* Claude and the sources, where Repack keeps its agent */
 .script-root .agent { background: var(--panel); }
-.script-root .agent-head { display: flex; align-items: center; gap: 10px; flex-shrink: 0; height: 38px; padding: 0 6px 0 12px; border-bottom: 1px solid var(--line); }
 /* Four tabs can outgrow a narrow panel: they scroll within it rather than pushing it wider. */
 .script-root .panel-tabs { display: flex; align-self: stretch; gap: 12px; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
 .script-root .panel-tabs button { flex: none; white-space: nowrap; }
@@ -878,28 +825,8 @@
 .script-root .panel-tabs small { min-width: 18px; padding: 0 5px; border-radius: 999px; background: var(--hover); color: var(--muted); font-size: 10.5px; font-weight: 500; line-height: 16px; text-align: center; font-variant-numeric: tabular-nums; }
 .script-root .link-button { all: unset; color: var(--text); text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
 .script-root .sources { flex: 1; min-height: 0; overflow: auto; padding: 6px; }
-.script-root .sources-sum { padding: 4px 8px 6px; font-size: 12px; }
 .script-root .sources .empty { padding: 32px 12px; display: flex; flex-direction: column; gap: 6px; }
-.script-root .source-row { display: flex; align-items: center; gap: 8px; padding: 8px 4px 8px 8px; border-radius: 8px; }
-.script-root .source-row:hover, .script-root .source-row:focus-within { background: var(--hover); }
-.script-root .source-row .open { all: unset; flex: 1; min-width: 0; cursor: pointer; display: flex; flex-direction: column; gap: 1px; }
-.script-root .source-row .open:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
-:root[data-pointer] .script-root .source-row .open:focus-visible { outline: none; }
-.script-root .source-row strong { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.script-root .source-row .meta { color: var(--faint); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .script-root .badge { flex-shrink: 0; min-width: 28px; text-align: center; padding: 1px 5px; border-radius: 5px; background: var(--surface); border: 1px solid var(--line-strong); color: var(--text-2); font-size: 11px; }
-.script-root .source-row select, .script-root .role-pick select {
-  height: 26px;
-  padding: 0 6px;
-  border-radius: 6px;
-  background: transparent;
-  border: 1px solid var(--line);
-  color: var(--text-2);
-  font: inherit;
-  font-size: 12px;
-}
-.script-root .role-pick { margin-top: 4px; }
-.script-root .source-text { margin: 0; max-height: 62vh; overflow: auto; white-space: pre-wrap; word-break: break-word; font-family: var(--font-mono); font-size: 11.5px; line-height: 1.55; color: var(--text-2); }
 .script-root .checklist input[type="radio"] { width: auto; height: auto; padding: 0; margin: 0; border: 0; accent-color: var(--play); }
 /* Google Doc dialog */
 .script-root .doc-state { display: flex; flex-direction: column; gap: 4px; }
@@ -956,32 +883,6 @@
 @container (max-width: 420px) {
 .script-root .page-of { display: none; }
 }
-/* A source: its title in full, then what it is used as and where it is from */
-.script-root .source-row { align-items: flex-start; padding: 10px 4px 10px 8px; }
-.script-root .source-row .badge { margin-top: 1px; }
-.script-root .source-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
-.script-root .source-body .open {
-  all: unset;
-  display: -webkit-box;
-  overflow: hidden;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  color: var(--text);
-  font-weight: 500;
-  font-size: 13px;
-  line-height: 1.4;
-  cursor: pointer;
-  overflow-wrap: anywhere;
-}
-.script-root .source-body .open:hover { text-decoration: underline; text-underline-offset: 2px; }
-.script-root .source-meta { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.script-root .source-meta .meta { min-width: 0; color: var(--faint); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.script-root .role-chip { position: relative; display: inline-flex; align-items: center; flex-shrink: 0; height: 22px; border-radius: 999px; background: var(--hover); color: var(--text-2); }
-.script-root .role-chip .select { height: 22px; padding: 0 7px 0 9px; border-radius: 999px; color: inherit; font-size: 11.5px; font-weight: 500; }
-.script-root .role-chip .select:hover:not(:disabled), .script-root .role-chip .select.on { background: #ffffff0f; color: inherit; }
-.script-root .role-chip.brief { background: var(--accent-soft); color: var(--text); }
-.script-root .role-chip.style { background: #a27ce01f; color: #cdb6f0; }
-.script-root .source-row .menu { margin-top: -4px; }
 .script-root .cut-in-card.described strong { color: var(--muted); font-size: 12.5px; font-weight: 500; letter-spacing: 0; text-transform: none; }
 /* Shortcuts sheet and hints */
 .script-root .shortcuts { display: flex; flex-direction: column; gap: 18px; }
@@ -1024,53 +925,6 @@
 /* A Courtroom script: after its first block, timestamps and cut-ins follow on without blank lines, as Repack's Script view shows the Doc's run-on. */
 .script-root .page .ranges[data-tight], .script-root .page > .page-body > .ranges[data-tight] { margin-bottom: 0; }
 .script-root .page .cue[data-tight] { margin-bottom: 0; }
-/* Feedback: what a reviewer marked, the lesson drawn from it, and the rounds that test it. */
-.script-root .fb-status { flex: none; }
-.script-root .fb-problems { margin: 0; padding-left: 16px; font-size: 12px; }
-.script-root .fb-section { display: flex; flex-direction: column; gap: 6px; }
-.script-root .fb-section-head { display: flex; align-items: center; gap: 6px; padding: 0; background: none; border: 0; color: inherit; text-align: left; cursor: default; }
-.script-root .feedback-panel button.fb-section-head, .script-root .feedback-panel button.fb-round-head { height: auto; justify-content: flex-start; background: none; border: 0; border-radius: 0; font-weight: inherit; cursor: pointer; }
-.script-root .feedback-panel button.fb-section-head { padding: 0; }
-.script-root .feedback-panel button.fb-section-head:hover:not(:disabled), .script-root .feedback-panel button.fb-round-head:hover:not(:disabled) { background: none; border: 0; }
-.script-root .fb-section-head h3 { margin: 6px 0 0; font-size: 13px; font-weight: 500; color: var(--muted); }
-.script-root .fb-section-head .faint { margin-top: 6px; font-size: 11.5px; }
-.script-root button.fb-section-head[aria-expanded="false"] svg { transform: rotate(-90deg); }
-.script-root .fb-section-head svg { margin-top: 6px; color: var(--faint); }
-.script-root .fb-items { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
-.script-root .fb-item { display: flex; flex-direction: column; gap: 4px; padding-left: 8px; border-left: 2px solid var(--line); }
-.script-root .fb-item[data-skip] { opacity: 0.5; }
-.script-root .fb-item-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.script-root .fb-use { display: flex; align-items: center; gap: 4px; }
-.script-root .fb-place { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; }
-.script-root .fb-swatch { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; vertical-align: -0.5px; }
-.script-root .fb-item blockquote { margin: 0; color: var(--text-2); font-style: italic; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; white-space: pre-line; }
-.script-root .fb-reply { color: var(--text-2); padding-left: 10px; }
-.script-root .fb-note { font-size: 12px; padding: 3px 6px; }
-.script-root .fb-lesson { width: 100%; font: 12px/1.5 var(--mono, ui-monospace, monospace); resize: vertical; }
-.script-root .fb-leaks { color: var(--danger, #c0392b); }
-.script-root .fb-actions { display: flex; flex-wrap: wrap; gap: 6px; }
-.script-root .fb-round { border: 1px solid var(--line); border-radius: 8px; }
-.script-root .fb-round-head { display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 9px; background: none; border: 0; color: inherit; text-align: left; cursor: pointer; }
-.script-root .fb-round-head .faint { flex: 1; min-width: 0; font-size: 11.5px; }
-.script-root .fb-round:not([data-open]) .fb-round-head svg { transform: rotate(-90deg); }
-.script-root .fb-score { font-variant-numeric: tabular-nums; font-weight: 600; padding: 0 6px; border-radius: 999px; background: color-mix(in srgb, var(--accent) calc(var(--score) * 30%), transparent); }
-.script-root .fb-round-body { display: flex; flex-direction: column; gap: 8px; padding: 0 9px 9px; }
-.script-root .fb-verdicts { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
-.script-root .fb-verdict-head { display: flex; align-items: baseline; gap: 6px; }
-.script-root .fb-verdict-head .chip, .script-root .fb-verdict-head .badge { flex: none; }
-.script-root .fb-why { color: var(--text-2); }
-.script-root .feedback-panel .chip.grade-fixed { color: var(--text); border-color: var(--accent); }
-.script-root .feedback-panel .chip.grade-partly { color: var(--text); }
-.script-root .feedback-panel .chip.grade-wrong, .script-root .feedback-panel .chip.grade-missed { color: var(--danger, #c0392b); border-color: currentColor; }
-.script-root .fb-change { display: flex; flex-direction: column; gap: 3px; margin-top: 4px; padding: 6px 8px; border-radius: 6px; background: var(--panel-2, rgba(127, 127, 127, 0.08)); font-size: 12px; }
-.script-root .fb-change .faint { font-size: 11px; }
-.script-root .fb-before { text-decoration: line-through; text-decoration-color: rgba(192, 57, 43, 0.6); color: var(--text-2); }
-.script-root .fb-after { color: var(--text); }
-.script-root .fb-key summary, .script-root .fb-lesson-then summary, .script-root .fb-kept summary { cursor: pointer; color: var(--text-2); }
-.script-root .fb-key, .script-root .fb-lesson-then { display: flex; flex-direction: column; gap: 4px; }
-.script-root .feedback-panel pre { margin: 4px 0; white-space: pre-wrap; font: 12px/1.5 var(--mono, ui-monospace, monospace); color: var(--text-2); }
-.script-root .fb-kept details { padding: 4px 0; border-top: 1px solid var(--line); }
-.script-root .fb-kept summary { display: flex; justify-content: space-between; gap: 8px; }
 /* Review on a Repack link: the Share button, its dialog, and the bands a fix leaves on the page (review.tsx). */
 .script-root .count-badge { flex: none; display: inline-grid; place-items: center; min-width: 22px; height: 22px; padding: 0 7px; border-radius: 999px; background: var(--accent-soft); color: var(--text); font-size: 10.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .script-root .review-button { gap: 6px; }

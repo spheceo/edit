@@ -68,14 +68,6 @@ export function blocks(clips: Clip[]): Block[] {
   return out;
 }
 
-/** What a cut-in is for, read from where it sits. */
-export function purpose(index: number, count: number) {
-  if (index === 0) return "Intro";
-  if (index === count - 1) return "Conclusion";
-  if (index === 1) return "Case opening";
-  return "Story";
-}
-
 const LABELS: Record<string, string> = {
   intro: "Intro",
   hook: "Hook",

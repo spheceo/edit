@@ -67,20 +67,14 @@ export function rate(settings: Settings): number {
 
 export const CLIP_COLORS = ["blue", "cyan", "green", "yellow", "orange", "red", "purple", "pink"] as const;
 
-/** Each kind of clip, as its own type. */
-export type VideoClip = Extract<Clip, { type: "video" }>;
+/** Clip types used in the editor. */
 export type AudioClip = Extract<Clip, { type: "audio" }>;
 export type TextClip = Extract<Clip, { type: "text" }>;
-export type AdjustmentClip = Extract<Clip, { type: "adjustment" }>;
-export type SolidClip = Extract<Clip, { type: "solid" }>;
-export type WaveformClip = Extract<Clip, { type: "waveform" }>;
 /** How long a mute fades out and back in, outside its stretch (seconds): a cosine ramp, as edit-core's. */
 export const MUTE_FADE_SECONDS = 0.012;
 /** How long a lowered stretch takes to go down before it and to come back after it (seconds), straight in dB, as edit-core's. */
 export const LOWER_SECONDS = 0.012;
 export const RAISE_SECONDS = 0.06;
-
-export type ClipType = Clip["type"];
 
 export const STYLES: { value: Style; label: string }[] = [
   { value: "bodycam", label: "Bodycam" },
@@ -189,24 +183,4 @@ export interface MediaStatus {
   error?: string;
   /** Each preview file's version, for URLs the browser can cache for good. */
   stamps?: { preview?: string | null; light?: string | null };
-}
-
-/** A spoken word; times are seconds into the source. */
-export interface Word {
-  text: string;
-  start: number;
-  end: number;
-  speaker?: string;
-}
-
-export interface Transcript {
-  model: string;
-  language?: string | null;
-  words: Word[];
-  /** Who each voice is ("speaker_0" → "Officer"), named from the conversation. */
-  speakers?: Record<string, string>;
-  /** Each voice's role in Repack's colour code (officer, suspect, witness…). */
-  roles?: Record<string, string>;
-  /** Each voice's colour ("#00e5c7"), from its role. */
-  colors?: Record<string, string>;
 }

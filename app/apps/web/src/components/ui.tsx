@@ -1,7 +1,7 @@
 import { ChevronDown } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { createPortal } from "react-dom";
-import { useEffect, useRef, useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode } from "react";
+import { useEffect, useRef, type ButtonHTMLAttributes, type ReactNode } from "react";
 
 import { toggleMenu } from "./ContextMenu";
 
@@ -64,115 +64,6 @@ export function IconButton({
         className,
       )}
     />
-  );
-}
-
-/** Number field you can drag horizontally to scrub, Premiere-style. Click to type. */
-export function Scrub({
-  value,
-  onChange,
-  onStart,
-  onEnd,
-  step = 1,
-  min = -Infinity,
-  max = Infinity,
-  precision = 0,
-  suffix,
-  className,
-}: {
-  value: number;
-  onChange: (value: number) => void;
-  onStart?: () => void;
-  onEnd?: () => void;
-  step?: number;
-  min?: number;
-  max?: number;
-  precision?: number;
-  suffix?: string;
-  className?: string;
-}) {
-  const [editing, setEditing] = useState(false);
-  const [text, setText] = useState("");
-  const drag = useRef<{ x: number; value: number; moved: boolean } | null>(null);
-  const clamp = (v: number) => Math.min(max, Math.max(min, v));
-  const shown = Number.isFinite(value) ? value.toFixed(precision) : "–";
-
-  if (editing) {
-    return (
-      <input
-        autoFocus
-        value={text}
-        onChange={(event) => setText(event.target.value)}
-        onBlur={() => {
-          const parsed = Number.parseFloat(text);
-          if (Number.isFinite(parsed)) {
-            onStart?.();
-            onChange(clamp(parsed));
-            onEnd?.();
-          }
-          setEditing(false);
-        }}
-        onKeyDown={(event) => {
-          event.stopPropagation();
-          if (event.key === "Enter") (event.target as HTMLInputElement).blur();
-          if (event.key === "Escape") setEditing(false);
-        }}
-        className={cx("h-6 w-full rounded-md bg-active px-1.5 text-right font-mono text-[12px] text-fg outline-none tabular", className)}
-      />
-    );
-  }
-  return (
-    <div
-      role="spinbutton"
-      aria-valuenow={value}
-      tabIndex={0}
-      onPointerDown={(event) => {
-        (event.target as HTMLElement).setPointerCapture(event.pointerId);
-        drag.current = { x: event.clientX, value, moved: false };
-      }}
-      onPointerMove={(event) => {
-        const state = drag.current;
-        if (!state) return;
-        const dx = event.clientX - state.x;
-        if (!state.moved && Math.abs(dx) < 3) return;
-        if (!state.moved) {
-          state.moved = true;
-          onStart?.();
-        }
-        const factor = event.shiftKey ? 10 : event.altKey ? 0.1 : 1;
-        onChange(clamp(Number((state.value + dx * step * factor).toFixed(Math.max(precision, 3)))));
-      }}
-      onPointerUp={() => {
-        const state = drag.current;
-        drag.current = null;
-        if (state?.moved) onEnd?.();
-        else {
-          setText(shown);
-          setEditing(true);
-        }
-      }}
-      onPointerCancel={() => {
-        const state = drag.current;
-        drag.current = null;
-        if (state?.moved) onEnd?.();
-      }}
-      onKeyDown={(event) => {
-        if (event.key === "ArrowUp" || event.key === "ArrowDown") {
-          event.preventDefault();
-          event.stopPropagation();
-          onStart?.();
-          onChange(clamp(value + (event.key === "ArrowUp" ? 1 : -1) * step * (event.shiftKey ? 10 : 1)));
-          onEnd?.();
-        }
-      }}
-      className={cx(
-        "flex h-6 w-full cursor-ew-resize items-center justify-end rounded-md px-1.5 font-mono text-[12px] text-fg tabular transition-colors hover:bg-hover",
-        className,
-      )}
-    >
-      {shown}
-      {suffix && <span className="ml-0.5 text-faint">{suffix}</span>}
-    </div>
   );
 }
 
@@ -392,46 +283,6 @@ export function ProgressRing({ value, size = 16 }: { value: number; size?: numbe
       />
     </svg>
   );
-}
-
-// ---------------------------------------------------------------- fields and sections
-
-/**
- * A titled group of fields, divided from the next. `toggle` puts a switch in
- * its title for something that can be off (a drop shadow) and hides the
- * fields while it is; `roomy` is a dialog's padding.
- */
-export function Section({ title, aside, toggle, roomy, children }: { title: string; aside?: ReactNode; toggle?: { on: boolean; onChange: (on: boolean) => void }; roomy?: boolean; children?: ReactNode }) {
-  const open = toggle === undefined || toggle.on;
-  return (
-    <div className={cx("border-b border-line last:border-b-0", roomy ? "px-4 py-3" : "px-3 py-2.5")}>
-      <div className={cx("flex items-center justify-between gap-2", roomy ? "h-6" : "h-5")}>
-        <span className="text-[12px] font-medium text-muted">{title}</span>
-        {toggle !== undefined ? <Switch checked={toggle.on} onChange={toggle.onChange} /> : aside}
-      </div>
-      {open && children !== undefined && children !== null && children !== false && <div className={cx("flex flex-col", roomy ? "mt-1.5 gap-1" : "mt-1.5 gap-0.5")}>{children}</div>}
-    </div>
-  );
-}
-
-/** A card with a small titled head: a side panel's group (a thumbnail's layers, its pictures). */
-export function Panel({ title, icon, action, children, className }: { title: string; icon?: ReactNode; action?: ReactNode; children: ReactNode; className?: string }) {
-  return (
-    <section className={cx("rounded-xl border border-line bg-panel", className)}>
-      <div className="flex h-9 items-center gap-1.5 pr-1.5 pl-2.5 text-[12px] font-medium text-secondary">
-        {icon && <span className="text-faint">{icon}</span>}
-        <span className="min-w-0 flex-1 truncate">{title}</span>
-        {action}
-      </div>
-      <div className="px-1.5 pb-1.5">{children}</div>
-    </section>
-  );
-}
-
-const textBox = "w-full rounded-md border border-line bg-bg px-2 text-[13px] text-fg outline-none transition-colors placeholder:text-faint focus:border-line-strong";
-
-export function TextField({ className, ...props }: InputHTMLAttributes<HTMLInputElement>) {
-  return <input {...props} className={cx("h-8", textBox, className)} />;
 }
 
 /** A small word beside something: its state ("Final"), where it's from ("OpenArt"). `over` is for one sitting on a picture. */

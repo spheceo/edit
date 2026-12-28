@@ -16,8 +16,6 @@ export function heardPing(event: { team?: unknown } | null): void {
   live = event !== null && event.team === true;
 }
 
-export const teamLive = (): boolean => live;
-
 /** `topics` from a `team` event, handed to every page following them (lib/store.ts). */
 export function heardTeam(topics: unknown): void {
   if (!Array.isArray(topics)) return;

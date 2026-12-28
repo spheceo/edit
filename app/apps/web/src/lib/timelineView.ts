@@ -14,8 +14,6 @@ import { rate } from "./types";
 const BAND = 18;
 /** Height of the time scale under the band, in px. */
 const SCALE = 28;
-/** Height of the time ruler (the sections band and the time scale), in px. */
-export const RULER = BAND + SCALE;
 /** The V2 timeline's ruler: the time scale alone (its sections are the player's chapters), in px. */
 export const SCALE_ONLY = SCALE;
 

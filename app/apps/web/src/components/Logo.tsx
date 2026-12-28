@@ -6,15 +6,6 @@ export function Tile({ size = 22 }: { size?: number }) {
   return <img src={iconUrl(style)} width={size} height={size} alt="" aria-hidden className="block shrink-0" />;
 }
 
-export function Logo({ size = 22 }: { size?: number }) {
-  return (
-    <span className="inline-flex items-center gap-2">
-      <Tile size={size} />
-      <span className="text-[15px] font-semibold tracking-[-0.01em] text-fg">Edit</span>
-    </span>
-  );
-}
-
 /** The mark's own grid (assets/brand/icons, 24 units), its bars and playhead centred: index.html's boot loader has the same. */
 const MARK_VIEW = "-0.86 0.4 24 24";
 const PLAYHEAD = "M16.5 1.9h3.7q.8 0 .8.8v2l-1.45 2.1v15q-1.2 2.1-2.4 0v-15L15.7 4.7v-2q0-.8.8-.8z";

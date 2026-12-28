@@ -18,7 +18,7 @@ pub struct View<'a> {
 }
 
 pub fn name(clip: &Clip) -> &str {
-    clip.name.as_deref().unwrap_or("")
+    clip.name()
 }
 
 /// A subtitle, by its name ("Subtitle · …").

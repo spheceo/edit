@@ -982,13 +982,9 @@ pub async fn caption_speakers(
     let starred_extra = crate::subtitles::starred_words(&project);
     let (saved, (placed, under_faces, removed)) =
         app.store.update(id, crate::mcp::ORIGIN, |project| {
-            project.clips.retain(|clip| {
-                !(clip
-                    .name
-                    .as_deref()
-                    .is_some_and(|name| name.starts_with(NAME))
-                    && clip.overlaps(from, to))
-            });
+            project
+                .clips
+                .retain(|clip| !(clip.name().starts_with(NAME) && clip.overlaps(from, to)));
             let mut placed = 0;
             let mut under_faces = 0;
             for (mut clip, under) in made {
@@ -1003,12 +999,7 @@ pub async fn caption_speakers(
             let captions: Vec<(i64, i64)> = project
                 .clips
                 .iter()
-                .filter(|clip| {
-                    clip.name
-                        .as_deref()
-                        .is_some_and(|name| name.starts_with(PREFIX))
-                        && clip.overlaps(from, to)
-                })
+                .filter(|clip| clip.name().starts_with(PREFIX) && clip.overlaps(from, to))
                 .map(|clip| (clip.start, clip.end()))
                 .collect();
             let doubled: Vec<String> = project
@@ -1016,10 +1007,7 @@ pub async fn caption_speakers(
                 .iter()
                 .filter(|clip| {
                     clip.is_text()
-                        && clip
-                            .name
-                            .as_deref()
-                            .is_some_and(|name| name.starts_with(SUBTITLE_PREFIX))
+                        && clip.name().starts_with(SUBTITLE_PREFIX)
                         && clip.overlaps(from, to)
                 })
                 .filter(|clip| {
@@ -1099,12 +1087,7 @@ pub async fn place_captions(
         else {
             continue;
         };
-        if !clip
-            .name
-            .as_deref()
-            .is_some_and(|name| name.starts_with(PREFIX))
-            || !clip.overlaps(from, to)
-        {
+        if !clip.name().starts_with(PREFIX) || !clip.overlaps(from, to) {
             continue;
         }
         let middle = clip.start + clip.duration / 2;

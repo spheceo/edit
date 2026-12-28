@@ -56,14 +56,6 @@ pub fn enforce(before: Option<&Project>, after: &mut Project, cache: &Path) {
     enforce_sound_room(before, after, &mut read);
 }
 
-fn name_of(clip: &Clip) -> &str {
-    clip.name.as_deref().unwrap_or("")
-}
-
-fn overlaps(a: &Clip, b: &Clip) -> bool {
-    a.start < b.end() && b.start < a.end()
-}
-
 /// Where track `id` is in the stack (0: the bottom), -1 when it isn't there.
 fn track_level(project: &Project, id: &str) -> i64 {
     project
@@ -96,7 +88,7 @@ use crate::people::SUBTITLE_PREFIX;
 const MIN_PIECE_FRAMES: i64 = 15;
 
 pub fn is_subtitle(clip: &Clip) -> bool {
-    clip.is_text() && name_of(clip).starts_with(SUBTITLE_PREFIX)
+    clip.is_text() && clip.name().starts_with(SUBTITLE_PREFIX)
 }
 
 /// The fonts Edit draws with, as the renderer has them.
@@ -415,13 +407,13 @@ pub fn is_pointer(clip: &Clip) -> bool {
     match &clip.content {
         ClipContent::Text { style, .. } => {
             style.leader.is_some()
-                || name_of(clip).strip_prefix("Callout").is_some_and(|rest| {
+                || clip.name().strip_prefix("Callout").is_some_and(|rest| {
                     rest.chars()
                         .next()
                         .is_none_or(|next| !(next.is_ascii_alphanumeric() || next == '_'))
                 })
         }
-        ClipContent::Adjustment { .. } => name_of(clip).starts_with("Spotlight "),
+        ClipContent::Adjustment { .. } => clip.name().starts_with("Spotlight "),
         _ => false,
     }
 }
@@ -681,7 +673,7 @@ pub fn lift_text_over_blurs(project: &mut Project) -> usize {
                 other.is_video()
                     && !graphic(project, other)
                     && track_level(project, &other.track) > level
-                    && overlaps(other, clip)
+                    && other.overlaps(clip.start, clip.end())
             })
         {
             continue;
@@ -817,13 +809,13 @@ pub(crate) const COVER: &str = "Burned-in cover";
 const STAND_IN: &str = "Burned-in cover · until removed";
 
 fn named_overlay(clip: &Clip, kind: &str) -> bool {
-    name_of(clip)
+    clip.name()
         .strip_prefix(kind)
         .is_some_and(|rest| rest.starts_with(" · "))
 }
 
 fn is_stand_in(clip: &Clip) -> bool {
-    matches!(clip.content, ClipContent::Adjustment { .. }) && name_of(clip).starts_with(STAND_IN)
+    matches!(clip.content, ClipContent::Adjustment { .. }) && clip.name().starts_with(STAND_IN)
 }
 
 pub fn is_overlay(clip: &Clip) -> bool {
@@ -1217,11 +1209,11 @@ fn tracked_frames(project: &Project) -> HashMap<String, Vec<(i64, i64)>> {
     let mut out: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
     for clip in &project.clips {
         if !matches!(clip.content, ClipContent::Adjustment { .. })
-            || !name_of(clip).starts_with(&prefix)
+            || !clip.name().starts_with(&prefix)
         {
             continue;
         }
-        if let Some(owner) = owner_of(name_of(clip)) {
+        if let Some(owner) = owner_of(clip.name()) {
             out.entry(owner.to_owned())
                 .or_default()
                 .push((clip.start, clip.end()));
@@ -1258,9 +1250,9 @@ fn trim_covers(project: &mut Project, stripped: &HashMap<String, Vec<(i64, i64)>
     let mut next = Vec::with_capacity(old.len());
     for clip in old {
         let holes = if matches!(clip.content, ClipContent::Adjustment { .. })
-            && name_of(&clip).starts_with(COVER)
+            && clip.name().starts_with(COVER)
         {
-            owner_of(name_of(&clip)).and_then(|owner| stripped.get(owner))
+            owner_of(clip.name()).and_then(|owner| stripped.get(owner))
         } else {
             None
         };
@@ -1307,10 +1299,10 @@ const RESERVED: [(&str, bool); 4] = [
 /// the strips laid here that wasn't in the project before (`None`: none).
 pub fn reserved_name_refusal(before: Option<&Project>, after: &Project) -> Option<String> {
     let had: HashSet<&str> = before
-        .map(|before| before.clips.iter().map(name_of).collect())
+        .map(|before| before.clips.iter().map(Clip::name).collect())
         .unwrap_or_default();
     let taken = after.clips.iter().find(|clip| {
-        let name = name_of(clip);
+        let name = clip.name();
         RESERVED.iter().any(|(prefix, video)| {
             let kind = if *video {
                 clip.is_video()
@@ -1326,7 +1318,7 @@ pub fn reserved_name_refusal(before: Option<&Project>, after: &Project) -> Optio
         .collect();
     Some(format!(
         "\"{}\" is a name Edit keeps for the cleaned strips and blurs it laid, and a clip under it is taken away or counted as theirs: name it something else (e.g. \"Logo blur · …\"; names starting {} are Edit's).",
-        name_of(taken),
+        taken.name(),
         names.join(", ")
     ))
 }
@@ -1397,7 +1389,7 @@ pub fn enforce_clean_strips(project: &mut Project) {
         let above_text = kept_entries.iter().any(|(text, _, text_owner)| {
             !is_watermark_overlay(text)
                 && (text.parent == clip.parent || text_owner == owner_track)
-                && overlaps(clip, text)
+                && clip.overlaps(text.start, text.end())
                 && at >= level(&text.track)
         });
         if above_text {

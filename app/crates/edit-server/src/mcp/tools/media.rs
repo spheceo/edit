@@ -572,10 +572,7 @@ pub async fn voice_polish(call: ToolCall) -> Answer {
         for clip in &project.clips {
             let voiced = matches!(&clip.content, ClipContent::Audio { media, .. }
                 if project.media(media).is_some_and(|media| media.spoken_by.is_some()))
-                || clip
-                    .name
-                    .as_deref()
-                    .is_some_and(|name| name.to_lowercase().contains("voice"));
+                || clip.name().to_lowercase().contains("voice");
             if voiced {
                 sounds.insert(clip.id.clone());
             }

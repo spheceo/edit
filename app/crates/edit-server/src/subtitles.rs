@@ -1777,12 +1777,7 @@ pub async fn repack_subtitles(
         let styled: Vec<(i64, i64, TextStyle)> = project
             .clips
             .iter()
-            .filter(|clip| {
-                clip.name
-                    .as_deref()
-                    .is_some_and(|name| name.starts_with(NAME))
-                    && clip.overlaps(from, to)
-            })
+            .filter(|clip| clip.name().starts_with(NAME) && clip.overlaps(from, to))
             .filter_map(|clip| match &clip.content {
                 ClipContent::Text { style, .. } => Some((clip.start, clip.end(), style.clone())),
                 _ => None,
@@ -1795,23 +1790,13 @@ pub async fn repack_subtitles(
             .tracks
             .iter()
             .filter(|track| track.kind == TrackKind::Video && !track.subtitles)
-            .filter(|track| {
-                project.holds_only(&track.id, |clip| {
-                    clip.name
-                        .as_deref()
-                        .is_some_and(|name| name.starts_with(NAME))
-                })
-            })
+            .filter(|track| project.holds_only(&track.id, |clip| clip.name().starts_with(NAME)))
             .map(|track| track.id.clone())
             .rev()
             .collect();
-        project.clips.retain(|clip| {
-            !(clip
-                .name
-                .as_deref()
-                .is_some_and(|name| name.starts_with(NAME))
-                && clip.overlaps(from, to))
-        });
+        project
+            .clips
+            .retain(|clip| !(clip.name().starts_with(NAME) && clip.overlaps(from, to)));
         write_mutes(project, &mutes);
         tracks.push(subtitles_track(project));
         tracks.extend(stacked);
@@ -2512,10 +2497,7 @@ pub async fn mute_house_words(
 fn star_subtitles(project: &mut Project, found: &[Found], from: i64, to: i64, fps: f64) -> usize {
     let mut changed = 0;
     for clip in &mut project.clips {
-        let subtitle = clip
-            .name
-            .as_deref()
-            .is_some_and(|name| name.starts_with(NAME));
+        let subtitle = clip.name().starts_with(NAME);
         if !subtitle || !clip.overlaps(from, to) {
             continue;
         }

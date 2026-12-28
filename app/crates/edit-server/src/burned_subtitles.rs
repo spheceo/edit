@@ -791,10 +791,7 @@ pub fn refusal(before: &Project, after: &Project) -> Option<String> {
     fn ours(project: &Project) -> impl Iterator<Item = &Clip> {
         project.clips.iter().filter(|clip| {
             clip.is_text()
-                && (clip
-                    .name
-                    .as_deref()
-                    .is_some_and(|name| name.starts_with("Subtitle"))
+                && (clip.name().starts_with("Subtitle")
                     || project
                         .track(&clip.track)
                         .is_some_and(|track| track.subtitles))
@@ -1014,9 +1011,7 @@ fn lane(project: &mut Project, start: i64, end: i64) -> String {
 }
 
 fn is_cover(clip: &Clip) -> bool {
-    clip.name
-        .as_deref()
-        .is_some_and(|name| name.starts_with(COVER))
+    clip.name().starts_with(COVER)
 }
 
 /// Covers each of `shown` with a blur over the band, stuck to its clip (it follows a push-in and fades with a

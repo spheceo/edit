@@ -76,7 +76,7 @@ pub fn shots(project: &Project) -> Vec<(String, i64, i64)> {
         match &clip.content {
             ClipContent::Solid { .. } => {}
             ClipContent::Video { .. }
-                if !crate::patterns::matches(over, clip.name.as_deref().unwrap_or_default())
+                if !crate::patterns::matches(over, clip.name())
                     && !view.media(clip).is_some_and(|file| shows(file, &OVER)) => {}
             _ => continue,
         }
@@ -129,11 +129,7 @@ fn narration(
     for clip in &project.clips {
         if !clip.overlaps(from, to)
             || !clip.is_audio()
-            || !(voices.contains(clip.id.as_str())
-                || clip
-                    .name
-                    .as_deref()
-                    .is_some_and(|name| name.starts_with("Voice-over")))
+            || !(voices.contains(clip.id.as_str()) || clip.name().starts_with("Voice-over"))
         {
             continue;
         }

@@ -894,6 +894,12 @@ pub struct Clip {
 }
 
 impl Clip {
+    /// Unnamed clips have no visible name. Check the optional field directly
+    /// when absence and an explicitly empty name mean different things.
+    pub fn name(&self) -> &str {
+        self.name.as_deref().unwrap_or_default()
+    }
+
     pub fn end(&self) -> i64 {
         self.start.saturating_add(self.duration)
     }

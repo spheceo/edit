@@ -213,10 +213,7 @@ pub(super) fn place(p: &mut Project, op: &str, args: &Args) -> Result<Value, Str
                 if !clip.is_text() || !(start..end).contains(&clip.start) {
                     continue;
                 }
-                if !clip
-                    .name
-                    .as_deref()
-                    .is_some_and(|s| s.starts_with("Subtitle"))
+                if !clip.name().starts_with("Subtitle")
                     && !p.tracks.iter().any(|t| t.id == clip.track && t.subtitles)
                 {
                     continue;

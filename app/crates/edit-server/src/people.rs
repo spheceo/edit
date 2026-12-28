@@ -85,7 +85,7 @@ fn words_of(clip: &Clip) -> Option<Words> {
     let ClipContent::Text { style, .. } = &clip.content else {
         return None;
     };
-    let name = clip.name.as_deref().unwrap_or_default();
+    let name = clip.name();
     let subtitle = name.strip_prefix(SUBTITLE_PREFIX);
     if let Some(label) = &style.label {
         return Some(Words::Subtitle {

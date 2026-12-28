@@ -1295,11 +1295,7 @@ pub fn shape_of(project: &Project) -> crate::kinds::Shape {
         .collect();
     let mut subtitles = false;
     for clip in &project.clips {
-        if clip
-            .name
-            .as_deref()
-            .is_some_and(|name| name.starts_with(crate::people::SUBTITLE_PREFIX))
-        {
+        if clip.name().starts_with(crate::people::SUBTITLE_PREFIX) {
             subtitles = true;
         } else if !clip.media_id().is_some_and(|id| video.contains(id)) {
             return crate::kinds::Shape {

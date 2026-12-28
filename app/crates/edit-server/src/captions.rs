@@ -603,11 +603,7 @@ pub async fn subtitles(
     // A subtitle across either edge of the span is made again whole.
     if !missing_only {
         for clip in &project.clips {
-            if !clip
-                .name
-                .as_deref()
-                .is_some_and(|name| name.starts_with(SUBTITLE))
-            {
+            if !clip.name().starts_with(SUBTITLE) {
                 continue;
             }
             if clip.straddles(from) {
@@ -1012,9 +1008,7 @@ fn looks(project: &Project) -> Vec<Clip> {
 }
 
 fn is_subtitle(clip: &Clip) -> bool {
-    clip.name
-        .as_deref()
-        .is_some_and(|name| name.starts_with(SUBTITLE))
+    clip.name().starts_with(SUBTITLE)
 }
 
 /// The transcript voice a subtitle is of ("Subtitle · Mother" → "Mother").
@@ -1027,10 +1021,7 @@ fn voice_of(clip: &Clip) -> Option<&str> {
 
 /// A subtitle or a caption, or any text on the subtitles' track.
 fn is_spoken_text(project: &Project, clip: &Clip) -> bool {
-    let named = clip
-        .name
-        .as_deref()
-        .is_some_and(|name| name.starts_with(SUBTITLE) || name.starts_with("Caption"));
+    let named = clip.name().starts_with(SUBTITLE) || clip.name().starts_with("Caption");
     clip.is_text()
         && (named
             || project

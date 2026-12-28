@@ -409,11 +409,7 @@ fn designed(media: &Media, clip: &Clip) -> Option<&'static str> {
     if let ClipContent::Video { frame: Some(_), .. } = &clip.content {
         return Some("framed");
     }
-    if clip
-        .name
-        .as_deref()
-        .is_some_and(|name| name.contains("Desktop · "))
-    {
+    if clip.name().contains("Desktop · ") {
         return Some("desktop");
     }
     None

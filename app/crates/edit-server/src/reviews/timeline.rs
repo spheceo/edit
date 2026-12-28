@@ -67,10 +67,7 @@ fn kind_of(project: &Project, clip: &Clip) -> Option<&'static str> {
                 "cover"
             } else if media.is_some_and(|media| media.effect.is_some()) {
                 "graphics"
-            } else if matches(
-                crate::re!(r"^Cut-in \d+\b"),
-                clip.name.as_deref().unwrap_or_default(),
-            ) {
+            } else if matches(crate::re!(r"^Cut-in \d+\b"), clip.name()) {
                 "cutins"
             } else {
                 "footage"
@@ -91,7 +88,7 @@ fn name_of(project: &Project, clip: &Clip) -> String {
             let name = clip.name.as_deref().or_else(|| media(id));
             shown(name.unwrap_or_default())
         }
-        _ => shown(clip.name.as_deref().unwrap_or_default()),
+        _ => shown(clip.name()),
     };
     name.chars().take(NAME_MOST).collect()
 }

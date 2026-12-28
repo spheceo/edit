@@ -139,10 +139,7 @@ pub fn lock_subtitles(project: &mut Project, from: i64, to: i64) -> usize {
     let (x, y) = bottom_middle(project);
     let mut moved = 0;
     for clip in &mut project.clips {
-        let subtitle = clip
-            .name
-            .as_deref()
-            .is_some_and(|name| name.starts_with("Subtitle"));
+        let subtitle = clip.name().starts_with("Subtitle");
         if !subtitle || !clip.overlaps(from, to) {
             continue;
         }

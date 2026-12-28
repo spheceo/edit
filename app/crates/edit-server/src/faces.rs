@@ -559,10 +559,7 @@ struct Line<'a> {
 
 fn is_subtitle(clip: &Clip, from: i64, to: i64) -> bool {
     clip.overlaps(from, to)
-        && clip
-            .name
-            .as_deref()
-            .is_some_and(|name| name.starts_with("Subtitle"))
+        && clip.name().starts_with("Subtitle")
         && matches!(&clip.content, ClipContent::Text { style, .. } if style.label.is_some())
 }
 

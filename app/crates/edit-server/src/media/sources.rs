@@ -33,10 +33,7 @@ fn voiceover<'a>(
 ) -> bool {
     clip.audio_id().is_some_and(|id| {
         listed()
-            || clip
-                .name
-                .as_deref()
-                .is_some_and(|name| name.starts_with("Voice-over"))
+            || clip.name().starts_with("Voice-over")
             || file(id).is_some_and(|m| m.name.contains(" - Cut-in "))
     })
 }

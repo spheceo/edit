@@ -8,6 +8,108 @@ use serde_json::Value;
 pub(crate) use edit_engine::util::time_ms;
 pub use edit_engine::util::{next_file_id, now_ms, write_atomic, write_cache};
 
+/// A private folder for one piece of work, gone with it.
+pub struct Scratch(tempfile::TempDir);
+
+impl Scratch {
+    pub fn new(cache: &Path, prefix: &str) -> std::io::Result<Self> {
+        std::fs::create_dir_all(cache)?;
+        tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(cache)
+            .map(Self)
+    }
+
+    pub fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+/// Build a complete folder beside its destination. The previous version remains
+/// available during downloads and can be restored if the final rename fails.
+pub(crate) struct FolderUpdate {
+    scratch: Scratch,
+    next: PathBuf,
+    destination: PathBuf,
+}
+
+impl FolderUpdate {
+    pub(crate) fn new(destination: &Path, prefix: &str) -> std::io::Result<Self> {
+        let parent = destination
+            .parent()
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        let scratch = Scratch::new(parent, prefix)?;
+        let next = scratch.path().join("next");
+        std::fs::create_dir(&next)?;
+        Ok(Self {
+            scratch,
+            next,
+            destination: destination.to_owned(),
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.next
+    }
+
+    /// Only the final local exchange is serialized. Check ownership again under
+    /// the lock so a transfer can't displace a newer edit while waiting.
+    pub(crate) fn install_if(self, prepare: impl FnOnce(&Path) -> bool) -> Result<bool, String> {
+        static EXCHANGE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _guard = EXCHANGE.lock();
+        if !prepare(&self.next) {
+            return Ok(false);
+        }
+        let dir = &self.destination;
+        let old = self.scratch.path().join("previous");
+        let had = dir.try_exists().map_err(|e| e.to_string())?;
+        if had {
+            std::fs::rename(dir, &old).map_err(|e| e.to_string())?;
+        }
+        if let Err(error) = std::fs::rename(&self.next, dir) {
+            if had && std::fs::rename(&old, dir).is_err() {
+                let _ = self.scratch.0.keep();
+                return Err(format!(
+                    "{error}; the previous version is safe at {}",
+                    old.display()
+                ));
+            }
+            return Err(error.to_string());
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn independent_folder_updates_keep_the_last_complete_version_even_after_a_failed_rename() {
+    let home = tempfile::tempdir().unwrap();
+    let target = home.path().join("fonts/font");
+    let update = |bytes: &[u8]| {
+        let stage = FolderUpdate::new(&target, ".transfer-").unwrap();
+        std::fs::write(stage.path().join("face.ttf"), bytes).unwrap();
+        stage
+    };
+    let first = update(b"first");
+    let second = update(b"second");
+    let remote = update(b"remote");
+    assert_ne!(first.path(), second.path());
+    assert!(first.install_if(|_| true).unwrap());
+    assert!(!remote.install_if(|_| !target.exists()).unwrap());
+    assert_eq!(std::fs::read(target.join("face.ttf")).unwrap(), b"first");
+    assert!(second.install_if(|_| true).unwrap());
+    let broken = update(b"partial");
+    std::fs::remove_dir_all(broken.path()).unwrap();
+    assert!(broken.install_if(|_| true).is_err());
+    assert_eq!(std::fs::read(target.join("face.ttf")).unwrap(), b"second");
+    let cancelled = update(b"abandoned");
+    drop(cancelled);
+    assert_eq!(
+        std::fs::read_dir(target.parent().unwrap()).unwrap().count(),
+        1
+    );
+}
+
 /// Read the document as untyped JSON when a missing or invalid file means no cached data.
 pub(crate) fn read_json(path: &Path) -> Option<Value> {
     optional_json(path)

@@ -1396,11 +1396,7 @@ pub async fn use_from_library(call: Call) -> Answer {
     }
     let from = listed;
     let parent = into.parent().ok_or("Missing effects directory")?;
-    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let stage = tempfile::Builder::new()
-        .prefix(".import-")
-        .tempdir_in(parent)
-        .map_err(|e| e.to_string())?;
+    let stage = crate::files::Scratch::new(parent, ".import-").map_err(|e| e.to_string())?;
     let fresh = stage.path().join("item");
     let files = from.files.as_deref().ok_or_else(missing)?;
     if let Some(slot) = slot.filter(|_| kind == "template") {

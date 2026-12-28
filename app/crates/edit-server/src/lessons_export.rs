@@ -588,11 +588,7 @@ async fn export(app: &Arc<App>, keys: Option<Vec<String>>) -> ApiResult<Value> {
     }
 
     let cache = app.store.cache_dir();
-    std::fs::create_dir_all(&cache).map_err(broken)?;
-    let work = tempfile::Builder::new()
-        .prefix("lessons-export-")
-        .tempdir_in(&cache)
-        .map_err(broken)?;
+    let work = crate::files::Scratch::new(&cache, "lessons-export-").map_err(broken)?;
     let (pieces, code) = (work.path().join("pieces"), work.path().join("code.zip"));
     std::fs::create_dir_all(pieces.join("library")).map_err(broken)?;
     let mut wanted: Vec<(String, String)> = homes.clone().into_iter().collect();

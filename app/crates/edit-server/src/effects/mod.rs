@@ -1002,22 +1002,7 @@ pub fn first_lines(error: &str) -> String {
     }
 }
 
-/// A folder of the cache's for one piece of work, gone with it.
-pub struct Scratch(tempfile::TempDir);
-
-impl Scratch {
-    pub fn new(cache: &Path, prefix: &str) -> std::io::Result<Self> {
-        std::fs::create_dir_all(cache)?;
-        tempfile::Builder::new()
-            .prefix(prefix)
-            .tempdir_in(cache)
-            .map(Self)
-    }
-
-    pub fn path(&self) -> &Path {
-        self.0.path()
-    }
-}
+pub use crate::files::Scratch;
 
 /// Where an effect's folder says it came from in the library (effect_kept.ts `FROM`): the item's name.
 pub const FROM: &str = ".from.json";

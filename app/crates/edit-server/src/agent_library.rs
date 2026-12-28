@@ -470,14 +470,8 @@ pub(crate) async fn get_files_from(
             return Err(format!("invalid or duplicate library file: {}", file.path));
         }
     }
-    let parent = dir.parent().ok_or("the library folder needs a parent")?;
-    std::fs::create_dir_all(parent).map_err(failed)?;
-    let stage = tempfile::Builder::new()
-        .prefix(".library-")
-        .tempdir_in(parent)
-        .map_err(failed)?;
-    let fresh = stage.path().join("next");
-    std::fs::create_dir(&fresh).map_err(failed)?;
+    let stage = crate::files::FolderUpdate::new(dir, ".library-").map_err(failed)?;
+    let fresh = stage.path();
     let downloads = files
         .iter()
         .map(|file| {
@@ -529,38 +523,21 @@ pub(crate) async fn get_files_from(
         .buffer_unordered(FILES_AT_ONCE)
         .try_collect::<Vec<()>>()
         .await?;
-    // Only the final local exchange is serialized. Parallel downloads remain independent.
-    static EXCHANGE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-    let _guard = EXCHANGE.lock();
-    if !still() {
-        return Ok(false);
-    }
-    for path in REMADE {
-        let source = dir.join(path);
-        if files.iter().any(|file| file.path == path)
-            || !std::fs::symlink_metadata(&source).is_ok_and(|m| m.is_file())
-        {
-            continue;
+    stage.install_if(|fresh| {
+        if !still() {
+            return false;
         }
-        let _ = std::fs::hard_link(&source, fresh.join(path));
-    }
-    let old = stage.path().join("previous");
-    let had = dir.exists();
-    if had {
-        std::fs::rename(dir, &old).map_err(failed)?;
-    }
-    if let Err(error) = std::fs::rename(&fresh, dir) {
-        if had && std::fs::rename(&old, dir).is_err() {
-            let _ = stage.keep();
-            return Err(format!(
-                "{error}; the previous version is safe at {}",
-                old.display()
-            ));
+        for path in REMADE {
+            let source = dir.join(path);
+            if files.iter().any(|file| file.path == path)
+                || !std::fs::symlink_metadata(&source).is_ok_and(|m| m.is_file())
+            {
+                continue;
+            }
+            let _ = std::fs::hard_link(&source, fresh.join(path));
         }
-        return Err(failed(error));
-    }
-    drop(_guard);
-    Ok(true)
+        true
+    })
 }
 
 fn matches_file(path: &Path, expected: &File) -> bool {

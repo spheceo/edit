@@ -605,9 +605,11 @@ pub async fn fetch_google(
     }
     let slug = slug_of(&name);
     let dir = project_dir(store, project).join(&slug);
-    let partial = PathBuf::from(format!("{}.partial", dir.display()));
-    let _ = std::fs::remove_dir_all(&partial);
-    std::fs::create_dir_all(&partial).map_err(|error| error.to_string())?;
+    let destination = dir.clone();
+    let stage =
+        crate::blocking(move || crate::files::FolderUpdate::new(&destination, ".download-"))
+            .await?
+            .map_err(|error| error.to_string())?;
     let mut faces = Vec::new();
     for (weight, style, url) in found {
         let got = fetch(&url).await?;
@@ -625,7 +627,9 @@ pub async fn fetch_google(
             if style == "italic" { "i" } else { "" }
         );
         let bytes = got.bytes().await.map_err(crate::service::request_error)?;
-        std::fs::write(partial.join(&file), &bytes).map_err(|error| error.to_string())?;
+        tokio::fs::write(stage.path().join(&file), &bytes)
+            .await
+            .map_err(|error| error.to_string())?;
         faces.push(Face {
             weight,
             style,
@@ -634,10 +638,12 @@ pub async fn fetch_google(
     }
     let source = "Google Fonts (open licence: free to use in videos)".to_owned();
     let manifest = json!({ "family": name, "faces": faces, "source": source });
-    let text = serde_json::to_string_pretty(&manifest).map_err(|error| error.to_string())?;
-    std::fs::write(partial.join(MANIFEST), text).map_err(|error| error.to_string())?;
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::rename(&partial, &dir).map_err(|error| error.to_string())?;
+    crate::tool_work(move || {
+        crate::files::write_json(&stage.path().join(MANIFEST), &manifest)
+            .map_err(|error| error.to_string())?;
+        stage.install_if(|_| true)
+    })
+    .await?;
     Ok(Font {
         slug,
         family: name,

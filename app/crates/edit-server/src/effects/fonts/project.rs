@@ -107,11 +107,7 @@ async fn bring(app: &App, id: &str, slug: &str, files: &BTreeSet<String>) -> Res
     if dest.exists() || !files.contains(MANIFEST) {
         return Ok(());
     }
-    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    let stage = tempfile::Builder::new()
-        .prefix(".transfer-")
-        .tempdir_in(&root)
-        .map_err(|e| e.to_string())?;
+    let stage = crate::files::FolderUpdate::new(&dest, ".transfer-").map_err(|e| e.to_string())?;
     let base = format!("{}{slug}/", prefix(id));
     app.cloud
         .download(
@@ -138,9 +134,7 @@ async fn bring(app: &App, id: &str, slug: &str, files: &BTreeSet<String>) -> Res
         .try_collect::<Vec<_>>()
         .await?;
     crate::reject_if(read(stage.path(), slug).is_none(), "invalid font manifest")?;
-    if !dest.exists() && crate::cloud_media::cloud_project(app, id) {
-        std::fs::rename(stage.path(), dest).map_err(|e| e.to_string())?;
-    }
+    stage.install_if(|_| !dest.exists() && crate::cloud_media::cloud_project(app, id))?;
     Ok(())
 }
 

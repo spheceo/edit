@@ -599,12 +599,9 @@ fn launch<S: Workspace>(app: &Arc<App>, id: &str, lease: Lease, input: S::Input,
                 return Ok(Ending::stopped());
             }
             let cache = app.store.cache_dir().join(runs.area);
-            let folder = crate::blocking(move || {
-                std::fs::create_dir_all(&cache)?;
-                tempfile::Builder::new().prefix("run-").tempdir_in(cache)
-            })
-            .await?
-            .map_err(|e| format!("The run's folder: {e}"))?;
+            let folder = crate::blocking(move || crate::files::Scratch::new(&cache, "run-"))
+                .await?
+                .map_err(|e| format!("The run's folder: {e}"))?;
             let cx = Context::<S> {
                 app: &app,
                 docs,
@@ -616,7 +613,7 @@ fn launch<S: Workspace>(app: &Arc<App>, id: &str, lease: Lease, input: S::Input,
                 folder: folder.path().to_owned(),
             };
             let result = S::turn(&cx, input).await;
-            let _ = crate::spawn_blocking(move || folder.close()).await;
+            let _ = crate::spawn_blocking(move || drop(folder)).await;
             result
         };
         let ending = work

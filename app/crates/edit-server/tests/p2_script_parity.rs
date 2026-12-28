@@ -56,6 +56,7 @@ struct World {
     asked: Vec<String>,
     /// Script mode's R2.
     objects: HashMap<String, Vec<u8>>,
+    review_keys: Vec<String>,
     /// Each `reviews:`/`scripts:` call: its path and args.
     calls: Vec<(String, Value)>,
     /// Notes on Repack's review, as `reviews:changes` sends them.
@@ -321,7 +322,9 @@ async fn scripts_convex(State(world): State<Shared>, Json(body): Json<Value>) ->
             world.version = 1;
             json!({ "removed": removed })
         }
-        "reviews:remove" => json!({ "removed": true, "keys": [], "notes": world.notes.len() }),
+        "reviews:remove" => {
+            json!({ "removed": true, "keys": world.review_keys, "notes": world.notes.len() })
+        }
         _ => Value::Null,
     };
     success(value)
@@ -2291,4 +2294,41 @@ async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
         .await
         .json();
     assert_eq!(state["shareFailed"]["why"], "refused", "{state}");
+}
+
+#[tokio::test]
+async fn deleting_a_script_link_does_not_remove_a_different_scripts_review_or_source() {
+    let _serial = SERIAL.lock().await;
+    let home = Home::new();
+    let (base, world) = mock().await;
+    let client = open(&home, &base);
+    let id = "a7a0b000-0000-4000-8000-000000000009";
+    put_script(
+        &client,
+        id,
+        json!({"review":{"url":"https://review.local/r/own","reviewId":"ours","version":1}}),
+    );
+    let keep = [
+        "writer/reviews/other/preview.mp4",
+        "writer/scripts/source.mp4",
+    ];
+    let ours = format!("writer/reviews/{id}/v1/script.json");
+    {
+        let mut world = world.lock().unwrap();
+        for key in keep {
+            world.objects.insert(key.into(), vec![1]);
+            world.review_keys.push(key.into());
+        }
+        world.review_keys.push(ours.clone());
+        world.objects.insert(ours.clone(), vec![2]);
+    }
+    let deleted = client
+        .delete(&format!("/api/script/scripts/{id}/review"))
+        .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.text());
+    let world = world.lock().unwrap();
+    assert!(!world.objects.contains_key(&ours));
+    for key in keep {
+        assert_eq!(world.objects.get(key), Some(&vec![1]), "{key}");
+    }
 }

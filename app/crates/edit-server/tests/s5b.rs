@@ -55,6 +55,8 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 struct World {
     base: String,
     objects: HashMap<String, Vec<u8>>,
+    object_pages: std::collections::VecDeque<Value>,
+    delete_batches: Vec<usize>,
     // The ranges asked of them, and how many answers to break off half-way.
     ranges: Vec<String>,
     broken: usize,
@@ -154,6 +156,9 @@ async fn r2(
             None => json!({ "exists": false }),
         },
         "list" => {
+            if let Some(page) = world.object_pages.pop_front() {
+                return Json(page).into_response();
+            }
             let prefix = body["prefix"].as_str().unwrap_or_default();
             let mut objects: Vec<Value> = world
                 .objects
@@ -165,6 +170,9 @@ async fn r2(
             json!({ "objects": objects })
         }
         "delete" => {
+            world
+                .delete_batches
+                .push(body["keys"].as_array().unwrap().len());
             for key in body["keys"].as_array().into_iter().flatten() {
                 world.objects.remove(key.as_str().unwrap_or_default());
             }
@@ -4025,6 +4033,71 @@ async fn a_refused_cloud_copy_never_promises_a_missing_review_download() {
     assert!(called(&mock, "reviews:setMeta")
         .iter()
         .any(|args| args["meta"]["fullKey"] == full.key));
+}
+
+#[tokio::test]
+async fn a_repeated_storage_cursor_stops_the_listing_and_the_next_call_can_retry() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let prefix = "edit/reviews/sample/";
+    {
+        let mut world = mock.world.lock().unwrap();
+        for token in ["first", "second", "first"] {
+            world
+                .object_pages
+                .push_back(json!({"objects":[],"cursor":token}));
+        }
+        world
+            .objects
+            .insert(format!("{prefix}latest"), vec![1, 2, 3]);
+    }
+    let error = client.app.cloud.list(prefix).await.unwrap_err();
+    assert!(error.to_string().contains("cursor"), "{error}");
+    let retry = client.app.cloud.list(prefix).await.unwrap();
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0].size, 3);
+}
+
+#[tokio::test]
+async fn a_review_deletes_each_of_its_files_once_even_across_pages() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let app = &client.app;
+    reviews::update(app, |state| {
+        state.insert("shared".into(),json!({"sample":{"url":"https://review.local/r/sample","reviewId":"sample","versions":[]}}));
+    });
+    let other = "edit/reviews/sample2/video.mp4";
+    let video = "edit/reviews/sample/video.mp4";
+    {
+        let mut world = mock.world.lock().unwrap();
+        world.objects.insert(other.into(), vec![2]);
+        world.objects.insert(video.into(), vec![3]);
+        let mut listed = vec![json!({"key":other}), json!({"key":video})];
+        for n in 0..41 {
+            let key = format!("edit/reviews/sample/thumb-{n}.jpg");
+            listed.push(json!({"key":key}));
+            world.objects.insert(key, vec![4]);
+        }
+        world
+            .object_pages
+            .push_back(json!({"objects":listed,"cursor":"last"}));
+        world.object_pages.push_back(
+            json!({"objects":[{"key":video},{"key":"edit/reviews/sample/thumb-2.jpg"}]}),
+        );
+    }
+    let answer = reviews::remove_link(app, "sample").await.unwrap();
+    assert_eq!(answer["files"], 42);
+    let world = mock.world.lock().unwrap();
+    assert_eq!(world.delete_batches, [40, 2]);
+    assert_eq!(world.objects.get(other), Some(&vec![2]));
+    assert!(!world
+        .objects
+        .keys()
+        .any(|k| k.starts_with("edit/reviews/sample/")));
 }
 
 #[tokio::test]

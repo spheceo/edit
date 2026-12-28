@@ -26,6 +26,7 @@
 //! a secret: no error or log line ever carries one.
 
 use crate::fields::Fields as _;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -983,27 +984,86 @@ impl Cloud {
                 debug_str(prefix)
             )));
         }
+        self.list_under(prefix).await
+    }
+
+    async fn list_under(&self, prefix: &str) -> Result<Vec<CloudObject>, CloudError> {
         let mut objects = Vec::new();
-        let mut cursor: Option<String> = None;
+        let mut cursors = HashSet::new();
+        let mut body = json!({"prefix":prefix});
+        let route = r2(prefix, "list");
         loop {
-            let body = match &cursor {
-                Some(cursor) => json!({ "prefix": prefix, "cursor": cursor }),
-                None => json!({ "prefix": prefix }),
-            };
-            let answer = self.relay_json("r2/list", &body).await?;
+            let answer = self.relay_json(&route, &body).await?;
             for object in answer.items("objects") {
-                if let Some(key) = object.string("key") {
+                if let Some(key) = object.string("key").filter(|key| key.starts_with(prefix)) {
                     objects.push(CloudObject {
                         key: key.to_owned(),
                         size: as_u64(object.get("size")).unwrap_or(0),
                     });
                 }
             }
-            match answer.string("cursor") {
-                Some(next) if !next.is_empty() => cursor = Some(next.to_owned()),
-                _ => return Ok(objects),
+            let Some(next) = answer.nonempty("cursor") else {
+                return Ok(objects);
+            };
+            if !cursors.insert(next.to_owned()) {
+                return Err(CloudError::lacking(
+                    "the cloud repeated a storage listing cursor",
+                ));
+            }
+            body = json!({"prefix":prefix, "cursor":next});
+        }
+    }
+
+    /// The link is already gone and cleanup is queued on the relay. Only
+    /// remove files under this review, once each, after a complete listing.
+    pub(crate) async fn remove_review_files(&self, prefix: &str, answer: &Value) -> usize {
+        // Require a single review directory even if another caller is added.
+        let Some(dir) = prefix.strip_suffix('/') else {
+            return 0;
+        };
+        let root = dir
+            .strip_prefix("edit/")
+            .or_else(|| dir.strip_prefix(SCRIPT_KEYS));
+        if !root
+            .and_then(|path| path.strip_prefix("reviews/"))
+            .is_some_and(|id| !id.contains('/'))
+            || check_upload_key(dir).is_err()
+        {
+            return 0;
+        }
+        let listed = match self.list_under(prefix).await {
+            Ok(listed) => listed,
+            Err(error) => {
+                diag::info!(
+                    "review",
+                    "listing {prefix}: {error}; leaving it to cloud cleanup"
+                );
+                return 0;
+            }
+        };
+        let mut seen = HashSet::new();
+        let keys: Vec<_> = answer
+            .items("keys")
+            .iter()
+            .filter_map(Value::as_str)
+            .chain(listed.iter().map(|item| item.key.as_str()))
+            .filter(|key| {
+                key.starts_with(prefix) && seen.insert(*key) && check_upload_key(key).is_ok()
+            })
+            .collect();
+        let route = r2(prefix, "delete");
+        let mut deleted = 0;
+        for batch in keys.chunks(DELETE_BATCH) {
+            match self.relay_json(&route, &json!({"keys":batch})).await {
+                Ok(_) => deleted += batch.len(),
+                Err(error) => diag::info!(
+                    "review",
+                    "deleting {} files under {prefix}: {error}; leaving them to cloud cleanup",
+                    batch.len()
+                ),
             }
         }
+        deleted
     }
 
     /// Deletes `keys` (missing ones are fine), forty at a time.

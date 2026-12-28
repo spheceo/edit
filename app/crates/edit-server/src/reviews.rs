@@ -4405,38 +4405,10 @@ pub async fn remove_link(app: &Arc<App>, project: &str) -> Result<Value, String>
         .cloud
         .mutation("reviews:remove", &json!({ "sourceId": project }))
         .await?;
-    let mut keys: Vec<String> = answer
-        .items("keys")
-        .iter()
-        .filter_map(Value::as_str)
-        .filter(|key| key.starts_with(&prefix))
-        .map(str::to_owned)
-        .collect();
-    let mut files = 0;
-    match app.cloud.list(&prefix).await {
-        Ok(listed) => {
-            for object in listed {
-                if !keys.contains(&object.key) {
-                    keys.push(object.key);
-                }
-            }
-            match app.cloud.remove(&keys).await {
-                Ok(()) => files = keys.len(),
-                Err(error) => crate::diag::info!(
-                    "review",
-                    "{project}: the deleted review's {} files: {error}; the cleanup deletes them",
-                    keys.len()
-                ),
-            }
-        }
-        Err(error) => crate::diag::info!(
-            "review",
-            "{project}: the deleted review's {} files: {error}; the cleanup deletes them",
-            keys.len()
-        ),
-    }
+    let files = app.cloud.remove_review_files(&prefix, &answer).await;
     forget(app, project);
-    let _ = std::fs::remove_dir_all(app.store.home().join("cache").join("reviews").join(project));
+    let _ = tokio::fs::remove_dir_all(app.store.home().join("cache").join("reviews").join(project))
+        .await;
     let removed = answer.get("removed") == Some(&Value::Bool(true));
     let count = |name: &str| answer.unsigned(name).unwrap_or(0);
     let name = app

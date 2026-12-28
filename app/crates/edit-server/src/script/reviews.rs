@@ -1631,10 +1631,10 @@ pub async fn remove_link(app: &Arc<App>, data: &Path, id: &str) -> Result<Value,
                 error
             }
         })?;
-    let keys = answer.strings("keys");
-    let deleted = cloud::remove_under(app, &format!("{SCRIPT_KEYS}reviews/{id}/"), &keys)
-        .await
-        .unwrap_or(0);
+    let deleted = app
+        .cloud
+        .remove_review_files(&format!("{SCRIPT_KEYS}reviews/{id}/"), &answer)
+        .await;
     let now = app.script.update(
         &dir,
         |kept| {
@@ -1642,7 +1642,7 @@ pub async fn remove_link(app: &Arc<App>, data: &Path, id: &str) -> Result<Value,
         },
         true,
     )?;
-    let _ = std::fs::remove_file(dir.join(SHARED_TEXT));
+    let _ = tokio::fs::remove_file(dir.join(SHARED_TEXT)).await;
     let review = link.text("reviewId").to_owned();
     change(data, |known| {
         let links = known.get("links").cloned().unwrap_or_else(|| json!({}));

@@ -868,49 +868,6 @@ async fn remove(app: &App, keys: &[String]) {
     }
 }
 
-/// Deletes `keys` (script mode's own, under `SCRIPT_KEYS`) and everything under `prefix`: how many it deleted.
-pub async fn remove_under(app: &App, prefix: &str, keys: &[String]) -> Result<usize, String> {
-    if !prefix.starts_with(SCRIPT_KEYS) || !prefix.ends_with('/') {
-        return Err(format!("not a prefix Script mode deletes under: {prefix}"));
-    }
-    let mut found: Vec<String> = keys
-        .iter()
-        .filter(|key| key.starts_with(SCRIPT_KEYS))
-        .cloned()
-        .collect();
-    let mut cursor: Option<String> = None;
-    for _ in 0..50 {
-        let body = match &cursor {
-            None => json!({"prefix": prefix}),
-            Some(cursor) => json!({"prefix": prefix, "cursor": cursor}),
-        };
-        let answer = call(app, "r2/list", &body).await?;
-        for object in answer.items("objects") {
-            let key = object.text("key");
-            if key.starts_with(prefix) && !found.iter().any(|one| one == key) {
-                found.push(key.to_owned());
-            }
-        }
-        cursor = answer.nonempty("cursor").map(str::to_owned);
-        if cursor.is_none() {
-            break;
-        }
-    }
-    let mut count = 0;
-    for batch in found.chunks(40) {
-        match call(app, "r2/delete", &json!({"keys": batch})).await {
-            Ok(_) => count += batch.len(),
-            Err(problem) => diag::info!(
-                "script",
-                "deleting {} review files under {prefix}: {}; Repack's cleanup deletes them",
-                batch.len(),
-                problem.message
-            ),
-        }
-    }
-    Ok(count)
-}
-
 fn transfer_problem(error: crate::cloud::CloudError, name: &str) -> Problem {
     match error {
         crate::cloud::CloudError::Service(error) => Problem {

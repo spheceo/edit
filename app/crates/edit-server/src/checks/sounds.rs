@@ -13,8 +13,7 @@ use edit_core::{Clip, ClipContent, Media, MediaKind, TextPreset};
 use serde_json::{json, Map, Value};
 
 use super::view::{
-    float, is_narration, joined, name, one, pattern, source_of, text_of, two, uncovered, whole,
-    View,
+    float, is_narration, joined, name, one, pattern, text_of, two, uncovered, whole, View,
 };
 use crate::App;
 
@@ -93,7 +92,7 @@ fn placed<'a>(view: &'a View<'a>) -> impl Iterator<Item = (&'a Clip, &'a Media)>
 
 /// Source seconds a clip plays: from, to.
 fn played(view: &View, clip: &Clip) -> (f64, f64, f64) {
-    let (from, speed) = source_of(clip).unwrap_or((0.0, 1.0));
+    let (from, speed) = clip.source_timing().unwrap_or((0.0, 1.0));
     (from, from + view.seconds(clip.duration) * speed, speed)
 }
 
@@ -547,7 +546,8 @@ fn typed_lines<'a>(view: &'a View) -> Vec<Line<'a>> {
         })
         .collect();
     for clip in view.clips().filter(|clip| clip.is_video()) {
-        let (Some(media), Some((source_in, speed))) = (view.media(clip), source_of(clip)) else {
+        let (Some(media), Some((source_in, speed))) = (view.media(clip), clip.source_timing())
+        else {
             continue;
         };
         if speed <= 0.0 {
@@ -630,7 +630,7 @@ pub fn fit_typing(project: &mut edit_core::Project, waves: &Waves) -> usize {
         .collect();
     let mut fits: Vec<Fit> = Vec::new();
     for (clip, media, line) in &sounds {
-        let (own, speed) = source_of(clip).unwrap_or((0.0, 1.0));
+        let (own, speed) = clip.source_timing().unwrap_or((0.0, 1.0));
         let speed = if speed > 0.0 { speed } else { 1.0 };
         let cut = |from: i64, to: i64, own: f64| {
             let need = view.seconds(to - from) * speed;

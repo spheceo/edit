@@ -901,12 +901,37 @@ impl Clip {
         matches!(self.content, ClipContent::Text { .. })
     }
 
-    /// Waveforms may also reference files, but they do not play them.
-    pub fn media_id(&self) -> Option<&str> {
+    pub fn video_id(&self) -> Option<&str> {
         match &self.content {
-            ClipContent::Video { media, .. } | ClipContent::Audio { media, .. } => Some(media),
+            ClipContent::Video { media, .. } => Some(media),
             _ => None,
         }
+    }
+
+    pub fn audio_id(&self) -> Option<&str> {
+        match &self.content {
+            ClipContent::Audio { media, .. } => Some(media),
+            _ => None,
+        }
+    }
+
+    /// Source time in seconds and playback speed. Frozen and reversed clips
+    /// are retained here; callers converting back to timeline time need a positive speed.
+    pub fn source_timing(&self) -> Option<(f64, f64)> {
+        match self.content {
+            ClipContent::Video {
+                source_in, speed, ..
+            }
+            | ClipContent::Audio {
+                source_in, speed, ..
+            } => Some((source_in, speed)),
+            _ => None,
+        }
+    }
+
+    /// Waveforms may also reference files, but they do not play them.
+    pub fn media_id(&self) -> Option<&str> {
+        self.video_id().or_else(|| self.audio_id())
     }
 }
 
@@ -2360,6 +2385,18 @@ impl Project {
             _ => self.tracks.push(track),
         }
         id
+    }
+
+    pub fn script_blocks(&self) -> &[ScriptBlock] {
+        self.script
+            .as_ref()
+            .map_or(&[], |script| script.blocks.as_slice())
+    }
+
+    pub fn script_blocks_mut(&mut self) -> &mut [ScriptBlock] {
+        self.script
+            .as_mut()
+            .map_or(&mut [], |script| script.blocks.as_mut_slice())
     }
 
     pub fn track(&self, id: &str) -> Option<&Track> {

@@ -116,15 +116,7 @@ pub(crate) fn catch_up_comments(app: &App, project: &str) {
 }
 
 fn timing(clip: &Clip) -> Option<(f64, f64)> {
-    match clip.content {
-        ClipContent::Video {
-            source_in, speed, ..
-        }
-        | ClipContent::Audio {
-            source_in, speed, ..
-        } if speed > 0. => Some((source_in, speed)),
-        _ => None,
-    }
+    clip.source_timing().filter(|(_, speed)| *speed > 0.)
 }
 fn source(p: &Project, media: &str) -> String {
     crate::captions_core::sound_source_id(p, media)
@@ -670,9 +662,8 @@ fn from_script(p: &mut Project, script: &Value, link: &Value) -> Result<Narratio
             trim(p, id, false, tail)?;
             trim(p, id, true, head)?;
             let mut own = p
-                .script
+                .script_blocks_mut()
                 .iter_mut()
-                .flat_map(|s| &mut s.blocks)
                 .filter(|b| origin(b) == Some(id))
                 .peekable();
             let mut first = true;
@@ -902,12 +893,7 @@ fn adopt(app: &App, project: &str, id: &str) -> Result<(), String> {
                 if p.script != current.script {
                     return Err("The project changed while linking its script.".into());
                 }
-                for (b, from) in p
-                    .script
-                    .iter_mut()
-                    .flat_map(|s| &mut s.blocks)
-                    .zip(parsed.blocks)
-                {
+                for (b, from) in p.script_blocks_mut().iter_mut().zip(parsed.blocks) {
                     match b {
                         ScriptBlock::Footage { origin: slot, .. }
                         | ScriptBlock::Narration { origin: slot, .. } => {

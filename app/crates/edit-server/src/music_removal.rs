@@ -137,13 +137,6 @@ pub fn source_range(project: &Project, clip: &Clip) -> Stretch {
     (*source_in, source_in + (length / project.fps()) * speed)
 }
 
-fn audio_media(clip: &Clip) -> Option<&str> {
-    match &clip.content {
-        ClipContent::Audio { media, .. } => Some(media),
-        _ => None,
-    }
-}
-
 fn audio_parts(clip: &Clip) -> Option<(f64, f64, i64, Option<SoundChannel>)> {
     match &clip.content {
         ClipContent::Audio {
@@ -192,7 +185,7 @@ fn without_label(name: Option<&str>) -> Option<String> {
 }
 
 fn is_footage_sound(project: &Project, clip: &Clip) -> bool {
-    let Some(media) = audio_media(clip).and_then(|id| project.media(id)) else {
+    let Some(media) = clip.audio_id().and_then(|id| project.media(id)) else {
         return false;
     };
     media.has_audio
@@ -234,7 +227,7 @@ pub fn sounds_to_clean(project: &Project, from: i64, to: i64) -> BTreeMap<String
         if clip.end() <= from || clip.start >= to || !cleanable(project, &muted, clip) {
             continue;
         }
-        let Some(media) = audio_media(clip).and_then(|id| project.media(id)) else {
+        let Some(media) = clip.audio_id().and_then(|id| project.media(id)) else {
             continue;
         };
         let source = cleaned_info(media).map_or_else(|| media.id.clone(), |info| info.of);
@@ -292,7 +285,7 @@ pub fn move_to_cleaned(
         .filter_map(|id| {
             let clip = project
                 .clip(id)
-                .filter(|one| audio_media(one) == Some(original))?;
+                .filter(|one| one.audio_id() == Some(original))?;
             if clip.end() <= from || clip.start >= to {
                 return None;
             }
@@ -304,7 +297,7 @@ pub fn move_to_cleaned(
     for (track, place_from, place_to) in &places {
         for frame in [*place_from, *place_to] {
             let through = audio_at(project, track, |one| {
-                audio_media(one) == Some(original) && one.start < frame && one.end() > frame
+                one.audio_id() == Some(original) && one.start < frame && one.end() > frame
             });
             if let Some(id) = through {
                 split_linked(project, &id, frame);
@@ -314,19 +307,19 @@ pub fn move_to_cleaned(
     let mut count = 0;
     for (track, place_from, place_to) in &places {
         let Some(inside) = audio_at(project, track, |one| {
-            audio_media(one) == Some(original) && one.start == *place_from && one.end() == *place_to
+            one.audio_id() == Some(original) && one.start == *place_from && one.end() == *place_to
         })
         .and_then(|id| project.clip(&id).cloned()) else {
             continue;
         };
         let before = audio_at(project, &inside.track, |one| {
             one.end() == inside.start
-                && audio_media(one) == Some(original)
+                && one.audio_id() == Some(original)
                 && continues(project, one, &inside)
         });
         let after = audio_at(project, &inside.track, |one| {
             one.start == inside.end()
-                && audio_media(one) == Some(original)
+                && one.audio_id() == Some(original)
                 && continues(project, &inside, one)
         });
         if let Some(clip) = project.clip_mut(&inside.id) {
@@ -1488,7 +1481,7 @@ fn original_of_piece(project: &Project, clip: &Clip) -> Option<String> {
     if !is_original_piece(clip) {
         return None;
     }
-    let media = audio_media(clip)?;
+    let media = clip.audio_id()?;
     cleaned_of(project, media).map(|cleaned| cleaned.id.clone())
 }
 
@@ -1509,7 +1502,7 @@ fn set_seams(project: &mut Project, media: &str, seams: BTreeMap<String, i64>) {
 }
 
 fn is_cleaned_media(project: &Project, clip: &Clip) -> bool {
-    audio_media(clip)
+    clip.audio_id()
         .and_then(|id| project.media(id))
         .is_some_and(|media| cleaned_info(media).is_some())
 }
@@ -1575,7 +1568,7 @@ pub fn apply_bring_back(
             .map(|info| info.seams)
             .unwrap_or_default();
         let after = audio_at(project, &clip.track, |one| {
-            one.start == clip.end() && audio_media(one) == Some(cleaned.as_str())
+            one.start == clip.end() && one.audio_id() == Some(cleaned.as_str())
         });
         for id in after.iter().chain([&piece]) {
             if let Some(one) = project.clip_mut(id) {
@@ -1616,7 +1609,7 @@ pub fn apply_bring_back(
             (
                 clip.id.clone(),
                 clip.track.clone(),
-                audio_media(clip).unwrap_or_default().to_owned(),
+                clip.audio_id().unwrap_or_default().to_owned(),
             )
         })
         .collect();
@@ -1634,7 +1627,7 @@ pub fn apply_bring_back(
                     one.is_audio()
                         && one.track == track
                         && one.start == from
-                        && audio_media(one) == Some(media.as_str())
+                        && one.audio_id() == Some(media.as_str())
                 })
                 .map(|one| one.id.clone()),
         };
@@ -1657,17 +1650,17 @@ pub fn apply_bring_back(
         let Some(clip) = project.clip(middle).cloned() else {
             continue;
         };
-        let cleaned_id = audio_media(&clip).unwrap_or_default().to_owned();
+        let cleaned_id = clip.audio_id().unwrap_or_default().to_owned();
         let Some(info) = project.media(&cleaned_id).and_then(cleaned_info) else {
             continue;
         };
         let before = audio_at(project, &clip.track, |one| {
             one.end() == clip.start
-                && audio_media(one) == Some(cleaned_id.as_str())
+                && one.audio_id() == Some(cleaned_id.as_str())
                 && continues(project, one, &clip)
         });
         let after = audio_at(project, &clip.track, |one| {
-            one.start == clip.end() && audio_media(one) == Some(cleaned_id.as_str())
+            one.start == clip.end() && one.audio_id() == Some(cleaned_id.as_str())
         })
         .and_then(|after| project.clip(&after).cloned());
         let mut kept = info.seams.clone();
@@ -1828,7 +1821,7 @@ fn edge_off_word(app: &App, project: &Project, frame: i64, side: Side) -> i64 {
     }) else {
         return frame;
     };
-    let Some(media) = audio_media(clip).and_then(|id| project.media(id)) else {
+    let Some(media) = clip.audio_id().and_then(|id| project.media(id)) else {
         return frame;
     };
     let words = crate::captions_core::cached_transcript(app, media)

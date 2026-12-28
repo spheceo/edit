@@ -485,7 +485,7 @@ fn evidence(project: &Project, heard: &Heard, research: &str) -> String {
         parts.extend([person.name.clone(), person.label.clone()]);
         parts.extend(person.names.iter().cloned());
     }
-    for block in project.script.iter().flat_map(|script| &script.blocks) {
+    for block in project.script_blocks() {
         let (notes, comments) = match block {
             ScriptBlock::Narration {
                 text,

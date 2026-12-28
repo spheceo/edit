@@ -44,7 +44,7 @@ fn spaced(mut chapters: Vec<Chapter>, fps: f64) -> Vec<Chapter> {
 pub fn of(project: &Project) -> Vec<Chapter> {
     let sections = edit_core::sections(project);
     let mut words: HashMap<i64, &str> = HashMap::new();
-    for block in project.script.iter().flat_map(|script| &script.blocks) {
+    for block in project.script_blocks() {
         if let ScriptBlock::Narration {
             text,
             clip: Some(clip),

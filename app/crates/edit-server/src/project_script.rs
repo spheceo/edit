@@ -146,7 +146,7 @@ pub fn pending_case(project: &Project) -> bool {
 /// Footage files the script needs that aren't media in the project yet, in script order.
 pub fn missing_files(project: &Project) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for block in project.script.iter().flat_map(|script| &script.blocks) {
+    for block in project.script_blocks() {
         let ScriptBlock::Footage { file, media, .. } = block else {
             continue;
         };
@@ -265,9 +265,8 @@ fn waiting_for(app: &App, id: &str, file: &str) -> Result<Arc<Project>, String> 
     }
     let has = live
         .project
-        .script
+        .script_blocks()
         .iter()
-        .flat_map(|script| &script.blocks)
         .any(|block| matches!(block, ScriptBlock::Footage { file: own, .. } if own == file));
     if !has {
         return Err(format!("The script has no footage file {file}."));
@@ -286,11 +285,7 @@ pub fn replace_footage(app: &Arc<App>, id: &str, file: &str, url: &str) -> Resul
         "Give a link to one video: a Google Drive file or a YouTube video (not a folder or a Doc).",
     )?;
     update_script(app, id, |project| {
-        for block in project
-            .script
-            .iter_mut()
-            .flat_map(|script| &mut script.blocks)
-        {
+        for block in project.script_blocks_mut() {
             if let ScriptBlock::Footage {
                 file: own,
                 url: link,
@@ -343,14 +338,10 @@ pub fn skip_footage(app: &Arc<App>, id: &str, file: &str) -> Result<(), String> 
         }
     }
     let project = waiting_for(app, id, first)?;
-    let others = project
-        .script
-        .iter()
-        .flat_map(|script| &script.blocks)
-        .any(|block| {
-            matches!(block, ScriptBlock::Footage { file: own, .. } if !files.contains(own))
-                && !gone_without(block)
-        });
+    let others = project.script_blocks().iter().any(|block| {
+        matches!(block, ScriptBlock::Footage { file: own, .. } if !files.contains(own))
+            && !gone_without(block)
+    });
     if !others {
         return Err(
             "That's the only footage in the script: give another link for it instead.".to_owned(),
@@ -367,11 +358,7 @@ pub fn skip_footage(app: &Arc<App>, id: &str, file: &str) -> Result<(), String> 
             .map_or_else(|| one.to_owned(), str::to_owned)
     };
     update_script(app, id, |edited| {
-        for block in edited
-            .script
-            .iter_mut()
-            .flat_map(|script| &mut script.blocks)
-        {
+        for block in edited.script_blocks_mut() {
             let skip = matches!(block, ScriptBlock::Footage { file: own, .. } if files.contains(own))
                 && !gone_without(block);
             if let (

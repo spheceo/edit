@@ -1505,7 +1505,7 @@ pub fn preview_project_clean(
 /// The media a script plays as one of our finished videos (project.ts `reusedMedia`).
 pub(crate) fn reused_media(project: &Project) -> HashSet<String> {
     let mut out = HashSet::new();
-    for block in project.script.iter().flat_map(|script| &script.blocks) {
+    for block in project.script_blocks() {
         if let ScriptBlock::Footage {
             label,
             media: Some(media),
@@ -1882,19 +1882,9 @@ pub fn put_back(project: &Project, original: &str) -> HashSet<String> {
     project
         .clips
         .iter()
-        .filter(|clip| {
-            matches!(&clip.content, ClipContent::Video { media, .. } if media == original)
-                && moved.contains(&clip.id)
-        })
+        .filter(|clip| clip.video_id().is_some_and(|id| id == original) && moved.contains(&clip.id))
         .map(|clip| clip.id.clone())
         .collect()
-}
-
-fn video_media(clip: &Clip) -> Option<&str> {
-    match &clip.content {
-        ClipContent::Video { media, .. } => Some(media),
-        _ => None,
-    }
 }
 
 /// The originals whose cleaned copy a clip of `project` plays outside where it's clean (`clean_through`).
@@ -1916,7 +1906,7 @@ pub fn played_uncleaned(project: &Project) -> Vec<String> {
             continue;
         };
         let outside = project.clips.iter().any(|clip| {
-            video_media(clip) == Some(media.id.as_str())
+            clip.video_id() == Some(media.id.as_str())
                 && pieces_of(project, clip, &covers, rate)
                     .iter()
                     .any(|piece| !clean_through(media, piece.from, piece.to))
@@ -1924,7 +1914,7 @@ pub fn played_uncleaned(project: &Project) -> Vec<String> {
         // A clip cut in from the original itself since; one put back on it stays there on purpose (#91).
         let back = put_back(project, &original);
         let fresh = project.clips.iter().any(|clip| {
-            video_media(clip) == Some(original.as_str())
+            clip.video_id() == Some(original.as_str())
                 && !back.contains(&clip.id)
                 && !pieces_of(project, clip, &covers, rate).is_empty()
         });
@@ -2705,7 +2695,7 @@ pub fn adopt_cleaned(
             // doesn't count.
             let mut moves: Vec<(usize, bool)> = Vec::new();
             for (at, clip) in project.clips.iter().enumerate() {
-                let Some(media) = video_media(clip) else {
+                let Some(media) = clip.video_id() else {
                     continue;
                 };
                 if !replaceable.contains(media) || back.contains(&clip.id) {
@@ -3555,7 +3545,7 @@ pub fn clean_project_media(
                 && now
                     .clips
                     .iter()
-                    .filter_map(video_media)
+                    .filter_map(Clip::video_id)
                     .any(|id| id != original.id && ids.contains(id));
             if selected_detections(&merged, &found).is_empty() && !has_requests(&merged) && !restore
             {

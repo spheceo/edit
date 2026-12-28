@@ -365,7 +365,7 @@ pub fn narration_recovery(project: &Project) -> Vec<Value> {
     let locked = |track: &str| project.track(track).is_some_and(|track| track.locked);
     let mut number = 0;
     let mut out = Vec::new();
-    for block in project.script.iter().flat_map(|script| &script.blocks) {
+    for block in project.script_blocks() {
         let ScriptBlock::Narration {
             text,
             clip,
@@ -459,9 +459,8 @@ pub fn unvoiced(project: &Project) -> bool {
 /// Media the script's narration already plays as voice-overs.
 fn placed_voiceovers(project: &Project) -> Vec<String> {
     project
-        .script
+        .script_blocks()
         .iter()
-        .flat_map(|script| &script.blocks)
         .filter_map(|block| match block {
             ScriptBlock::Narration {
                 voiceover: Some(id),
@@ -475,9 +474,8 @@ fn placed_voiceovers(project: &Project) -> Vec<String> {
 /// The audio track voice-overs go on: where they are already, else a new one.
 fn voiceover_track(project: &mut Project) -> String {
     let before = project
-        .script
+        .script_blocks()
         .iter()
-        .flat_map(|script| &script.blocks)
         .find_map(|block| match block {
             ScriptBlock::Narration {
                 voiceover: Some(id),
@@ -572,9 +570,8 @@ fn lay(
 /// The block index and card of each cut-in by its number (from 1).
 fn cut_ins(project: &Project) -> Vec<(usize, Option<String>, String)> {
     project
-        .script
+        .script_blocks()
         .iter()
-        .flat_map(|script| &script.blocks)
         .enumerate()
         .filter_map(|(index, block)| match block {
             ScriptBlock::Narration { text, clip, .. } if !text.trim().is_empty() => {
@@ -643,9 +640,7 @@ pub async fn place(app: &Arc<App>, id: &str, given: Option<Vec<String>>) -> Resu
 
 fn can_place_chat_recording(project: &Project) -> bool {
     let has_cut_ins = project
-        .script
-        .iter()
-        .flat_map(|script| &script.blocks)
+        .script_blocks().iter()
         .any(|block| matches!(block, ScriptBlock::Narration { clip: Some(id), .. } if project.clip(id).is_some()));
     has_cut_ins
         && placed_voiceovers(project)
@@ -926,11 +921,7 @@ pub async fn generate_case(app: &Arc<App>, id: &str, request: &str) -> Result<Va
 
 fn case_cut_ins(project: &Project, request: &str) -> Result<Vec<usize>, String> {
     let tag = format!("{}{request}", crate::script_layout::CASE);
-    let blocks = project
-        .script
-        .iter()
-        .flat_map(|script| &script.blocks)
-        .collect::<Vec<_>>();
+    let blocks = project.script_blocks().iter().collect::<Vec<_>>();
     cut_ins(project)
         .iter()
         .enumerate()
@@ -1176,9 +1167,8 @@ pub(crate) async fn revoice_for(
         .ok_or_else(|| format!("there's no cut-in {cut_in} (the script has {})", all.len()))?;
     let placed = live
         .project
-        .script
+        .script_blocks()
         .iter()
-        .flat_map(|script| &script.blocks)
         .filter(
             |block| matches!(block, ScriptBlock::Narration { text, .. } if !text.trim().is_empty()),
         )
@@ -1342,9 +1332,8 @@ fn voiceovers_in(project: &Project, from: i64, to: i64) -> Vec<Clip> {
 /// The script's footage excerpts' sound playing in frames `[from, to)`, in order.
 fn excerpts_in(project: &Project, from: i64, to: i64) -> Vec<Clip> {
     let placed: HashSet<&String> = project
-        .script
+        .script_blocks()
         .iter()
-        .flat_map(|script| &script.blocks)
         .filter_map(|block| match block {
             ScriptBlock::Footage {
                 clip: Some(clip), ..

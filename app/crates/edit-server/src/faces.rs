@@ -272,7 +272,7 @@ pub fn picture_at(project: &Project, at: i64) -> Option<&Clip> {
         .iter()
         .filter(|clip| clip.contains(at))
         .filter(|clip| {
-            picture_media(clip)
+            clip.video_id()
                 .and_then(|media| project.media(media))
                 .is_some_and(|media| media.kind == MediaKind::Video && media.effect.is_none())
         })
@@ -392,14 +392,6 @@ pub fn placed_by_edit(
         && spots(size, label_room(style, height), frame, bottom)
             .iter()
             .any(|(x, y)| (x - transform.x).abs() < 1.0 && (y - transform.y).abs() < 1.0)
-}
-
-/// The media a picture clip shows.
-fn picture_media(clip: &Clip) -> Option<&str> {
-    match &clip.content {
-        ClipContent::Video { media, .. } => Some(media),
-        _ => None,
-    }
 }
 
 /// The footage under a line: its file, picture size, framing, and how its frames map to the source.

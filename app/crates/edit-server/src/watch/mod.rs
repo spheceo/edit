@@ -1611,15 +1611,11 @@ pub fn watched_uses(project: &Project) -> Value {
             .into_iter()
             .map(|clip| {
                 let media = footage_of(project, clip).and_then(|id| project.media(&id).cloned());
-                let (source_in, speed) = match &clip.content {
-                    ClipContent::Video {
-                        source_in, speed, ..
-                    }
-                    | ClipContent::Audio {
-                        source_in, speed, ..
-                    } => (json!(*source_in), json!(*speed)),
-                    _ => (Value::Null, Value::Null),
-                };
+                let (source_in, speed) = clip
+                    .source_timing()
+                    .map_or((Value::Null, Value::Null), |(at, speed)| {
+                        (json!(at), json!(speed))
+                    });
                 let one = json!({
                     "source": media.map(|media| media_key(&media.path)),
                     "start": clip.start,

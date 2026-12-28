@@ -98,7 +98,7 @@ impl Receipt {
             || project
                 .clips
                 .iter()
-                .filter_map(video_media)
+                .filter_map(Clip::video_id)
                 .any(|id| ids.contains(id) && id != saved.media)
         {
             return None;

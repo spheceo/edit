@@ -20,7 +20,7 @@ use futures_util::StreamExt;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
-use super::view::{float, opacity_of, source_of, two, View};
+use super::view::{float, opacity_of, two, View};
 use crate::store::Live;
 use crate::App;
 
@@ -561,7 +561,7 @@ fn source_at<'a>(view: &View<'a>, frame: i64) -> Option<(&'a Clip, &'a Media, f6
             })
         })
         .max_by_key(|clip| view.level(clip))?;
-    let (source_in, speed) = source_of(clip)?;
+    let (source_in, speed) = clip.source_timing()?;
     let time = source_in + view.seconds(frame - clip.start) * speed.max(0.05);
     Some((clip, view.media(clip)?, time))
 }

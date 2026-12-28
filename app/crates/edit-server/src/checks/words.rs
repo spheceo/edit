@@ -11,8 +11,7 @@ use edit_core::{Clip, ClipContent, TextPreset, TextStyle};
 use serde_json::{json, Value};
 
 use super::view::{
-    float, head, is_subtitle, name, one, opacity_of, pattern, shared, source_of, text_of, whole,
-    View,
+    float, head, is_subtitle, name, one, opacity_of, pattern, shared, text_of, whole, View,
 };
 use crate::subtitles::{is_form_of, suggestions, tokens, TimedWord, HOUSE_TERMS, NEGLECT_TERMS};
 
@@ -95,7 +94,8 @@ fn past_cut(view: &View) -> Vec<Value> {
             .iter()
             .find(|own| own.start <= clip.start && clip.start < own.end());
         let over_cut = under.is_some_and(|own| {
-            let Some((source_in, speed)) = source_of(own).filter(|_| clip.end() > own.end()) else {
+            let Some((source_in, speed)) = own.source_timing().filter(|_| clip.end() > own.end())
+            else {
                 return false;
             };
             // Carrying on in the same moment (a split, not a cut) is fine.
@@ -103,7 +103,8 @@ fn past_cut(view: &View) -> Vec<Value> {
             !cut.iter().any(|next| {
                 next.start == own.end()
                     && next.media_id() == own.media_id()
-                    && source_of(next)
+                    && next
+                        .source_timing()
                         .is_some_and(|(from, _)| (from - next_in).abs() * view.fps < 2.0)
             })
         });
@@ -435,7 +436,8 @@ fn word_list(view: &View) -> Vec<Value> {
     // Where a word was kept heard: its term and when (frames).
     let mut kept: Vec<(String, f64)> = Vec::new();
     for clip in view.clips().filter(|clip| view.heard(clip)) {
-        let (Some((source_in, speed)), Some(media)) = (source_of(clip), view.source(clip)) else {
+        let (Some((source_in, speed)), Some(media)) = (clip.source_timing(), view.source(clip))
+        else {
             continue;
         };
         for marker in &media.markers {

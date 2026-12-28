@@ -54,19 +54,6 @@ pub fn is_narration(clip: &Clip) -> bool {
     clip.is_audio() && clip.name.as_deref() == Some("Voice-over")
 }
 
-/// Where a footage or sound clip starts in its source, and how fast it plays.
-pub fn source_of(clip: &Clip) -> Option<(f64, f64)> {
-    match &clip.content {
-        ClipContent::Video {
-            source_in, speed, ..
-        }
-        | ClipContent::Audio {
-            source_in, speed, ..
-        } => Some((*source_in, *speed)),
-        _ => None,
-    }
-}
-
 /// The text of a text clip.
 pub fn text_of(clip: &Clip) -> &str {
     match &clip.content {
@@ -287,9 +274,8 @@ impl<'a> View<'a> {
     /// Narration cut-ins in the script.
     pub fn cut_ins(&self) -> usize {
         self.project
-            .script
+            .script_blocks()
             .iter()
-            .flat_map(|script| &script.blocks)
             .filter(|block| matches!(block, edit_core::ScriptBlock::Narration { .. }))
             .count()
     }

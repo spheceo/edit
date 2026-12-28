@@ -11,8 +11,8 @@ use edit_core::{Clip, ClipContent, MediaKind, ScriptBlock};
 use serde_json::{json, Value};
 
 use super::view::{
-    float, head, is_narration, is_subtitle, joined, name, one, pattern, shared, source_of, text_of,
-    two, whole, View,
+    float, head, is_narration, is_subtitle, joined, name, one, pattern, shared, text_of, two,
+    whole, View,
 };
 use crate::subtitles::{role_of, tokens};
 use crate::transcribe::{Transcript, Word};
@@ -177,7 +177,7 @@ fn middle(word: &Word) -> f64 {
 
 /// The source seconds a clip plays.
 fn span(view: &View, clip: &Clip) -> (f64, f64, f64) {
-    let (from, speed) = source_of(clip).unwrap_or((0.0, 1.0));
+    let (from, speed) = clip.source_timing().unwrap_or((0.0, 1.0));
     (from, from + view.seconds(clip.duration) * speed, speed)
 }
 
@@ -929,9 +929,8 @@ struct Range<'a> {
 
 fn ranges<'a>(view: &View<'a>) -> Vec<Range<'a>> {
     view.project
-        .script
+        .script_blocks()
         .iter()
-        .flat_map(|script| &script.blocks)
         .filter_map(|block| match block {
             ScriptBlock::Footage {
                 label,
@@ -1374,9 +1373,8 @@ fn dead_air(view: &View, heard: &Heard, teasers: &[(i64, i64)]) -> Vec<Value> {
 /// Whether a script's footage ranges decide the teasers.
 pub fn scripted(view: &View) -> bool {
     view.project
-        .script
+        .script_blocks()
         .iter()
-        .flat_map(|script| &script.blocks)
         .any(|block| matches!(block, ScriptBlock::Footage { .. }))
 }
 

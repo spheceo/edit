@@ -2,7 +2,7 @@
 // need the actual midpoint, and for a punch-in at most five seconds away.
 use super::{
     onscreen::Files,
-    view::{is_subtitle, name, source_of, View},
+    view::{is_subtitle, name, View},
 };
 use crate::faces::{self, Face};
 use edit_core::{Clip, ClipContent, MediaKind, SectionKind};
@@ -20,7 +20,7 @@ fn samples(view: &View, files: &Files, clip: &Clip, at: i64, seconds: i64) -> Op
         return None;
     }
     let found = files.get(&media.id)?.faces.as_ref()?;
-    let (from, speed) = source_of(clip)?;
+    let (from, speed) = clip.source_timing()?;
     let time = from + view.seconds(at - clip.start) * speed;
     let index = super::view::whole(time * faces::RATE);
     let radius = super::view::whole(seconds as f64 * faces::RATE);

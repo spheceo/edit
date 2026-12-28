@@ -485,7 +485,7 @@ async fn import(
                 )
             })
             .collect();
-        let rest = project.script.iter().flat_map(|script| &script.blocks).any(|block| {
+        let rest = project.script_blocks().iter().any(|block| {
             matches!(block, ScriptBlock::Footage { file, .. } if !lost.contains_key(file) && !crate::project_script::gone_without(block))
         });
         if rest {
@@ -494,7 +494,8 @@ async fn import(
                     return Err("The script changed while its footage was downloading. Try the import again.".into());
                 }
                 let available: HashSet<_> = edited.media.iter().map(|item| item.id.as_str()).collect();
-                for block in edited.script.iter_mut().flat_map(|script| &mut script.blocks) {
+                let Some(script) = &mut edited.script else { return Ok(()) };
+                for block in &mut script.blocks {
                     if crate::project_script::gone_without(block) { continue; }
                     if let ScriptBlock::Footage { file, notes, media, media_start, .. } = block {
                         if media.as_deref().is_some_and(|key| available.contains(key)) {continue;}
@@ -717,9 +718,8 @@ fn relative_escapes(dir: &Path, path: &Path) -> bool {
 /// The shared original's key a block's notes name ("Shared original: <key>").
 fn shared_key(project: &Project, file: &str) -> Option<String> {
     project
-        .script
+        .script_blocks()
         .iter()
-        .flat_map(|script| &script.blocks)
         .filter_map(|block| match block {
             ScriptBlock::Footage {
                 file: own, notes, ..
@@ -1405,31 +1405,27 @@ async fn words_for(
 
 /// Whether one of the script's ranges in `excerpt` is cut by the words said in it.
 fn timed_by_words(project: &Project, file: &str, excerpt: &Excerpt) -> bool {
-    project
-        .script
-        .iter()
-        .flat_map(|script| &script.blocks)
-        .any(|block| {
-            let ScriptBlock::Footage {
-                file: from,
-                start,
-                end,
-                label,
-                notes,
-                words,
-                ..
-            } = block
-            else {
-                return false;
-            };
-            from == file
-                && excerpt.from <= *start + 1e-6
-                && *end <= excerpt.to + 1e-6
-                && (words.is_some()
-                    || preview::reuse_case_of(label).is_some()
-                    || preview::cue_words(notes).is_some())
-                && !(pending_case(project) && placed(project, block))
-        })
+    project.script_blocks().iter().any(|block| {
+        let ScriptBlock::Footage {
+            file: from,
+            start,
+            end,
+            label,
+            notes,
+            words,
+            ..
+        } = block
+        else {
+            return false;
+        };
+        from == file
+            && excerpt.from <= *start + 1e-6
+            && *end <= excerpt.to + 1e-6
+            && (words.is_some()
+                || preview::reuse_case_of(label).is_some()
+                || preview::cue_words(notes).is_some())
+            && !(pending_case(project) && placed(project, block))
+    })
 }
 
 /// Imports the excerpts, finds each range's media and exact cut, and lays out every block it can.
@@ -1499,9 +1495,8 @@ async fn place(
             .collect();
         let inserting = pending_case(project);
         let placed_before: Vec<bool> = project
-            .script
+            .script_blocks()
             .iter()
-            .flat_map(|script| &script.blocks)
             .map(|block| placed(project, block))
             .collect();
         let Some(script) = project.script.as_mut() else {
@@ -1568,9 +1563,8 @@ async fn place(
     let mut waveforms = HashMap::new();
     let wanted: HashSet<String> = live
         .project
-        .script
+        .script_blocks()
         .iter()
-        .flat_map(|script| &script.blocks)
         .filter(|block| !pending_case(&live.project) || !placed(&live.project, block))
         .filter_map(|block| match block {
             ScriptBlock::Footage {
@@ -1627,7 +1621,7 @@ async fn place(
     // Find the requested case before taking the store lock. A block may have moved while we waited.
     let mut cases = HashMap::new();
     let mut problems = Vec::new();
-    for block in live.project.script.iter().flat_map(|script| &script.blocks) {
+    for block in live.project.script_blocks() {
         let ScriptBlock::Footage {
             file,
             label,
@@ -1677,9 +1671,7 @@ async fn place(
         let inserting = pending_case(project);
         let previous: HashSet<String> = project.clips.iter().map(|clip| clip.id.clone()).collect();
         let placed_before: Vec<bool> = project
-            .script
-            .iter()
-            .flat_map(|script| &script.blocks)
+            .script_blocks().iter()
             .map(|block| placed(project, block))
             .collect();
         let Some(script) = project.script.as_mut() else { return Ok(()) };
@@ -1778,7 +1770,7 @@ pub(crate) async fn hear(
     let mut heard = Heard::default();
     let began = Instant::now();
     let mut checked = HashSet::new();
-    for block in project.script.iter().flat_map(|script| &script.blocks) {
+    for block in project.script_blocks() {
         let ScriptBlock::Footage {
             media: Some(media),
             words,
@@ -2056,19 +2048,15 @@ async fn place_recording(app: &Arc<App>, id: &str, project: &Project, from_doc: 
                 .any(|clip| clip.media_id() == Some(media.id.as_str()))
     });
     let linked = if from_doc && !has_audio {
-        project
-            .script
-            .iter()
-            .flat_map(|script| &script.blocks)
-            .find_map(|block| {
-                let ScriptBlock::Narration { notes, .. } = block else {
-                    return None;
-                };
-                notes.iter().find_map(|note| {
-                    note.strip_prefix(preview::RECORDING_NOTE)
-                        .and_then(preview::drive_file_id)
-                })
+        project.script_blocks().iter().find_map(|block| {
+            let ScriptBlock::Narration { notes, .. } = block else {
+                return None;
+            };
+            notes.iter().find_map(|note| {
+                note.strip_prefix(preview::RECORDING_NOTE)
+                    .and_then(preview::drive_file_id)
             })
+        })
     } else {
         None
     };

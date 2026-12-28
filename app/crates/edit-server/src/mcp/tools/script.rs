@@ -393,9 +393,8 @@ async fn generate_voiceover(call: ToolCall) -> Answer {
     let home = call.app.store.home().to_path_buf();
     if let Some(hold) = crate::project_script::held_for(&home, &project) {
         let lines: Vec<String> = project
-            .script
+            .script_blocks()
             .iter()
-            .flat_map(|script| &script.blocks)
             .filter_map(|block| match block {
                 ScriptBlock::Narration { text, .. } if !text.trim().is_empty() => {
                     Some(text.trim().to_owned())
@@ -624,11 +623,7 @@ pub fn cleared(project: &mut Project) -> Result<(), String> {
     project.segments.clear();
     project.ranges.clear();
     project.people.clear();
-    for block in project
-        .script
-        .iter_mut()
-        .flat_map(|script| &mut script.blocks)
-    {
+    for block in project.script_blocks_mut() {
         match block {
             ScriptBlock::Footage { clip, .. } => *clip = None,
             ScriptBlock::Narration {

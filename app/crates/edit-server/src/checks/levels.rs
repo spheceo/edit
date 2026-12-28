@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 
 use super::sounds::{is_moment, is_typing, named};
-use super::view::{float, one, pattern, shared, source_of, whole, View};
+use super::view::{float, one, pattern, shared, whole, View};
 use crate::mcp::tools::footage::{is_voiceover, Footage, Stretch};
 
 pub const OFF: f64 = 6.0;
@@ -104,7 +104,7 @@ fn volume(clip: &Clip) -> f64 {
 
 /// The source `clip` plays over timeline frames [from, to).
 fn stretch(view: &View, clip: &Clip, media: &Media, (from, to): (i64, i64)) -> Stretch {
-    let (source_in, speed) = source_of(clip).unwrap_or((0.0, 1.0));
+    let (source_in, speed) = clip.source_timing().unwrap_or((0.0, 1.0));
     Stretch {
         path: PathBuf::from(&media.path),
         from: source_in + view.seconds(from - clip.start) * speed,

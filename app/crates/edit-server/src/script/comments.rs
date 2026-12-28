@@ -5,7 +5,7 @@ use crate::{
     transcribe::{Transcript, Word},
     App,
 };
-use edit_core::{Clip, ClipContent, Project};
+use edit_core::{Clip, Project};
 use std::collections::HashMap;
 
 fn normal(word: &str) -> String {
@@ -48,15 +48,9 @@ fn quote_start(words: &[&Word], quote: &str) -> Option<usize> {
 }
 
 fn heard_at(clip: &Clip, fps: f64, words: &[Word], on: &str) -> Option<i64> {
-    let (from, speed) = match clip.content {
-        ClipContent::Video {
-            source_in, speed, ..
-        }
-        | ClipContent::Audio {
-            source_in, speed, ..
-        } if speed > 0. && fps > 0. => (source_in, speed),
-        _ => return None,
-    };
+    let (from, speed) = clip
+        .source_timing()
+        .filter(|(_, speed)| *speed > 0. && fps > 0.)?;
     let to = from + clip.duration as f64 * speed / fps;
     let playing = words
         .iter()

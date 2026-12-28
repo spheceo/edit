@@ -7,9 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use edit_core::{Clip, ClipContent, Media, MediaKind, ScriptBlock};
 use serde_json::{json, Value};
 
-use super::view::{
-    is_narration, joined, name, one, pattern, shared, source_of, two, uncovered, whole, View,
-};
+use super::view::{is_narration, joined, name, one, pattern, shared, two, uncovered, whole, View};
 
 /// Seconds a B-roll shot may hold before the check asks for a new one.
 const LONGEST_BROLL_SHOT: f64 = 4.5;
@@ -48,7 +46,7 @@ pub fn basics(view: &View) -> Vec<Value> {
         issues.push(json!({ "kind": "picture_gap", "start": from, "end": to, "fix": fix }));
     }
     for clip in view.clips() {
-        let Some((source_in, speed)) = source_of(clip) else {
+        let Some((source_in, speed)) = clip.source_timing() else {
             continue;
         };
         let Some(media) = view.media(clip) else {
@@ -297,7 +295,7 @@ fn shots<'a>(view: &View<'a>, underlying: bool) -> Vec<Shot<'a>> {
 
 fn changed(view: &View, before: &Clip, after: &Clip, at: i64) -> bool {
     let moment = |clip: &Clip| {
-        let (source, speed) = source_of(clip)?;
+        let (source, speed) = clip.source_timing()?;
         Some(source + view.seconds(at - clip.start) * speed)
     };
     match (
@@ -382,7 +380,7 @@ fn repeated_broll(view: &View, issues: &mut Vec<Value>) {
             let media = view
                 .media(clip)
                 .filter(|media| media.kind == MediaKind::Video)?;
-            let (from, speed) = source_of(clip)?;
+            let (from, speed) = clip.source_timing()?;
             Some((
                 clip,
                 media.id.as_str(),
@@ -422,9 +420,8 @@ fn popups_together(view: &View, issues: &mut Vec<Value>) {
 fn bare_cards(view: &View, issues: &mut Vec<Value>) {
     let blocks = view
         .project
-        .script
+        .script_blocks()
         .iter()
-        .flat_map(|script| &script.blocks)
         .filter_map(|block| match block {
             ScriptBlock::Narration { clip, .. } => Some(clip),
             ScriptBlock::Footage { .. } => None,

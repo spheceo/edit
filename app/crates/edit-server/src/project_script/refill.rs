@@ -87,7 +87,7 @@ pub(crate) fn keep_black(app: &App, id: &str, file: &str) -> Result<(), String> 
             return Err(CHANGED.into());
         }
         let mut cleared = false;
-        for block in p.script.iter_mut().flat_map(|s| &mut s.blocks) {
+        for block in p.script_blocks_mut() {
             if !gone_without(block) {
                 continue;
             }
@@ -131,7 +131,7 @@ fn begin(app: &App, id: &str, file: &str, url: Option<&str>) -> Result<Attempt, 
             if edited.script != p.script {
                 return Err(CHANGED.into());
             }
-            for block in edited.script.iter_mut().flat_map(|s| &mut s.blocks) {
+            for block in edited.script_blocks_mut() {
                 if !belongs(block, file) {
                     continue;
                 }
@@ -224,7 +224,7 @@ impl Attempt {
                     if p.script != self.project.script || p.channel != self.project.channel {
                         return Err(CHANGED.into());
                     }
-                    for block in p.script.iter_mut().flat_map(|s| &mut s.blocks) {
+                    for block in p.script_blocks_mut() {
                         if !belongs(block, file) {
                             continue;
                         }

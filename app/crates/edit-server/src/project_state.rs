@@ -95,9 +95,8 @@ fn one_space(text: &str) -> String {
 /// What a footage file is called in the script: its case and source notes, else its link.
 pub fn footage_label(project: &Project, file: &str) -> String {
     let blocks: Vec<(&str, &[String])> = project
-        .script
+        .script_blocks()
         .iter()
-        .flat_map(|script| &script.blocks)
         .filter_map(|block| match block {
             ScriptBlock::Footage {
                 file: own,
@@ -133,9 +132,8 @@ pub fn footage_label(project: &Project, file: &str) -> String {
 /// The black cards standing in for footage file `file`, those still on the timeline.
 pub fn cards_of<'a>(project: &'a Project, file: &str) -> HashSet<&'a str> {
     project
-        .script
+        .script_blocks()
         .iter()
-        .flat_map(|script| &script.blocks)
         .filter_map(|block| match block {
             ScriptBlock::Footage {
                 file: own,
@@ -158,7 +156,7 @@ fn black_card<'a>(project: &'a Project, clip: &str) -> Option<&'a str> {
 /// all taken out or covered with something else is answered.
 pub fn unanswered_files(project: &Project) -> Vec<(String, String, String)> {
     let mut out: Vec<(String, String, String)> = Vec::new();
-    for block in project.script.iter().flat_map(|script| &script.blocks) {
+    for block in project.script_blocks() {
         let ScriptBlock::Footage {
             file, notes, clip, ..
         } = block

@@ -56,7 +56,7 @@ fn sources(app: &App, project: &Project) -> Vec<Source> {
         .filter(|source| !source.text.trim().is_empty())
         .collect();
     let mut narration: Vec<&str> = Vec::new();
-    for block in project.script.iter().flat_map(|script| &script.blocks) {
+    for block in project.script_blocks() {
         let notes = match block {
             ScriptBlock::Narration { text, notes, .. } => {
                 narration.push(text);

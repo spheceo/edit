@@ -127,7 +127,7 @@ pub fn cases_of(project: &Project) -> BTreeMap<String, String> {
         std::sync::LazyLock::new(|| super::pattern(r"^(Case [^:]+):"));
     let mut out: BTreeMap<String, String> = BTreeMap::new();
     let mut recordings: BTreeMap<String, String> = BTreeMap::new();
-    for block in project.script.iter().flat_map(|script| &script.blocks) {
+    for block in project.script_blocks() {
         let ScriptBlock::Footage {
             media: Some(media),
             notes,

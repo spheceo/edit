@@ -130,9 +130,8 @@ pub fn fill(project: &Project, media: &edit_core::Media) -> Value {
 /// The ranges (seconds) a project's script plays from one file: a reused video's whole length.
 pub fn file_ranges(project: &Project, file: &str) -> Vec<(f64, f64)> {
     project
-        .script
+        .script_blocks()
         .iter()
-        .flat_map(|script| &script.blocks)
         .filter_map(|block| match block {
             ScriptBlock::Footage {
                 file: own,
@@ -157,9 +156,8 @@ pub fn file_ranges(project: &Project, file: &str) -> Vec<(f64, f64)> {
 /// The script's narration as a voice-over's lines: its words and `Cut-in N`.
 pub fn narration_lines(project: &Project) -> Vec<(String, Option<String>)> {
     project
-        .script
+        .script_blocks()
         .iter()
-        .flat_map(|script| &script.blocks)
         .filter_map(|block| match block {
             ScriptBlock::Narration { text, .. } if !text.trim().is_empty() => {
                 Some(text.trim().to_owned())
@@ -249,9 +247,8 @@ pub fn lay_out(project: &mut Project) {
     let mut cut_ins = 0usize;
     // Cut-ins (numbered from 1) whose voice-over is on the timeline: placed.
     let voiced: HashSet<usize> = project
-        .script
+        .script_blocks()
         .iter()
-        .flat_map(|script| &script.blocks)
         .filter(|block| matches!(block, ScriptBlock::Narration { .. }))
         .enumerate()
         .filter_map(|(index, block)| match block {
@@ -359,7 +356,7 @@ pub fn lay_out(project: &mut Project) {
 /// Whether laying out now would put a range after blocks that follow it in the script.
 pub fn out_of_order(project: &Project) -> bool {
     let mut waiting = false;
-    for block in project.script.iter().flat_map(|script| &script.blocks) {
+    for block in project.script_blocks() {
         match block {
             ScriptBlock::Footage {
                 clip: None,
@@ -655,9 +652,8 @@ fn clip_of_block(block: &ScriptBlock) -> Option<&String> {
 
 fn pending(project: &Project) -> Result<Option<Insertion>, String> {
     let Some(note) = project
-        .script
+        .script_blocks()
         .iter()
-        .flat_map(|script| &script.blocks)
         .flat_map(notes_of)
         .find(|note| note.starts_with(PENDING))
     else {
@@ -686,9 +682,8 @@ fn valid_request(id: &str) -> bool {
 pub fn has_case(project: &Project, id: &str) -> bool {
     let tag = format!("{CASE}{id}");
     project
-        .script
+        .script_blocks()
         .iter()
-        .flat_map(|script| &script.blocks)
         .any(|block| notes_of(block).contains(&tag))
 }
 
@@ -762,9 +757,8 @@ pub fn queue_case(
     let before = match ask.before {
         Some(before) => before,
         None => project
-            .script
+            .script_blocks()
             .iter()
-            .flat_map(|script| &script.blocks)
             .position(|block| {
                 clip_of_block(block)
                     .and_then(|id| project.clip(id))

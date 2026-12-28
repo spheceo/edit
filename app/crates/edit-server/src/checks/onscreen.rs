@@ -22,7 +22,7 @@ use edit_engine::seats;
 use serde_json::{json, Value};
 
 use super::blurs::{area, box_at, covers_a_mark, purpose, share, Rect};
-use super::view::{float, head, name, one, pattern, source_of, whole, View};
+use super::view::{float, head, name, one, pattern, whole, View};
 use crate::clean::Looked;
 use crate::clean_view::{covers_of, pieces_of, seen_rect, Cover};
 use crate::speaker_captions::{in_frame, RATE};
@@ -88,7 +88,7 @@ pub type Files = HashMap<String, File>;
 
 /// The source seconds a clip plays.
 fn played(view: &View, clip: &Clip) -> (f64, f64) {
-    let (from, speed) = source_of(clip).unwrap_or((0.0, 1.0));
+    let (from, speed) = clip.source_timing().unwrap_or((0.0, 1.0));
     (from, from + view.seconds(clip.duration) * speed)
 }
 
@@ -727,7 +727,7 @@ fn leftover(
     if file.text.is_empty() {
         return None;
     }
-    let (_, speed) = source_of(clip)?;
+    let (_, speed) = clip.source_timing()?;
     if speed <= 0.0 {
         return None;
     }
@@ -826,7 +826,7 @@ pub fn issues(view: &View, files: &Files, held: bool) -> Vec<Value> {
             .into_iter()
             .find(|cut| *cut > span.0 + EDGE && *cut < span.1 - EDGE);
         if let Some(cut) = cut {
-            let speed = source_of(clip).map_or(1.0, |(_, speed)| speed);
+            let speed = clip.source_timing().map_or(1.0, |(_, speed)| speed);
             let at = clip.start + whole((cut - span.0) / speed * view.fps);
             issues.push(json!({
                 "kind": "broll_crosses_cut", "clip": clip.id, "at": at, "cut_seconds": cut,
@@ -851,7 +851,7 @@ pub fn issues(view: &View, files: &Files, held: bool) -> Vec<Value> {
 /// Each second of source a clip plays, with its timeline frame.
 fn each_second<'v>(view: &'v View, clip: &'v Clip) -> impl Iterator<Item = (i64, i64)> + 'v {
     let span = played(view, clip);
-    let speed = source_of(clip).map_or(1.0, |(_, speed)| speed);
+    let speed = clip.source_timing().map_or(1.0, |(_, speed)| speed);
     seconds_of(span)
         .map(move |second| {
             let frame = whole((float(second) - span.0) / speed * view.fps).max(0);
@@ -862,7 +862,7 @@ fn each_second<'v>(view: &'v View, clip: &'v Clip) -> impl Iterator<Item = (i64,
 
 /// The frame a second's stretch ends on.
 fn second_after(view: &View, clip: &Clip, frame: i64) -> i64 {
-    let speed = source_of(clip).map_or(1.0, |(_, speed)| speed);
+    let speed = clip.source_timing().map_or(1.0, |(_, speed)| speed);
     (frame + whole(view.fps / speed)).min(clip.end())
 }
 

@@ -17,7 +17,7 @@ use edit_core::{BlurPurpose, BlurShape, BlurStyle, Clip, ClipContent, MediaKind,
 use serde_json::{json, Value};
 
 use super::onscreen::Files;
-use super::view::{float, name, pattern, source_of, two, whole, View};
+use super::view::{float, name, pattern, two, whole, View};
 use crate::speaker_captions::RATE;
 
 pub const WIDE: f64 = 0.75;
@@ -292,7 +292,7 @@ fn over_face<'a>(
             if end <= start {
                 return None;
             }
-            let (source_in, speed) = source_of(clip)?;
+            let (source_in, speed) = clip.source_timing()?;
             let source = |frame: i64| source_in + view.seconds(frame - clip.start) * speed;
             #[allow(clippy::cast_possible_truncation)]
             let (first, last) = (

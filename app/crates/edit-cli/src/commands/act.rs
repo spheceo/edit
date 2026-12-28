@@ -229,11 +229,7 @@ pub async fn do_turn(client: &Client, args: &[String]) -> Res<()> {
             },
         )
         .await;
-        return if code == 0 {
-            Ok(())
-        } else {
-            Err(Fail::silent(code))
-        };
+        return wait::reported(code);
     }
     Ok(())
 }
@@ -363,28 +359,8 @@ pub async fn render(client: &Client, args: &[String]) -> Res<()> {
     if let Some(effect) = effect {
         query.push(("effect".to_owned(), effect));
     }
-    let notify = if given.has("notify") {
-        Notify::Yes
-    } else {
-        Notify::No
-    };
-    let code = wait_and_say(
-        client,
-        &query,
-        Say {
-            name: Some(&found.name),
-            timeout,
-            notify,
-            then: None,
-            json: given.json,
-        },
-    )
-    .await;
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(Fail::silent(code))
-    }
+    let code = wait_and_say(client, &query, Say::command(&found.name, &given, timeout)).await;
+    wait::reported(code)
 }
 
 #[cfg(test)]

@@ -13,7 +13,7 @@ use crate::commands::card::card_id;
 use crate::flags::Flags;
 use crate::json::J;
 use crate::short_id::{encode, short_id};
-use crate::wait::{wait_and_say, Notify, Say};
+use crate::wait::{self, wait_and_say, Say};
 use crate::words::now_ms;
 use crate::{err, obj, out, Fail, Res};
 use edit_formats::JoinText as _;
@@ -757,29 +757,16 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
     let notify = given.has("notify");
     if given.has("wait") {
         // Each import to its end, side by side (`edit wait import`): in, or what it asks (edit answer).
+        let given = &given;
         let waits = made.iter().map(|one| async move {
             let query = match &one.script {
                 None => vec![
                     ("what".to_owned(), "import".to_owned()),
                     ("project".to_owned(), one.id.clone()),
                 ],
-                Some(script) => vec![
-                    ("what".to_owned(), "script".to_owned()),
-                    ("script".to_owned(), script.clone()),
-                ],
+                Some(script) => wait::script_query(script),
             };
-            wait_and_say(
-                client,
-                &query,
-                Say {
-                    name: Some(&one.name),
-                    timeout: None,
-                    notify: if notify { Notify::Yes } else { Notify::No },
-                    then: None,
-                    json,
-                },
-            )
-            .await
+            wait_and_say(client, &query, Say::command(&one.name, given, None)).await
         });
         let codes = futures_util::future::join_all(waits).await;
         code = codes.into_iter().fold(code, i32::max);
@@ -829,11 +816,7 @@ pub async fn run(client: &Client, args: &[String]) -> Res<()> {
             ));
         }
     }
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(Fail::silent(code))
-    }
+    wait::reported(code)
 }
 
 #[cfg(test)]

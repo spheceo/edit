@@ -52,6 +52,10 @@ fn pair(name: &str, value: &str) -> (String, String) {
     (name.to_owned(), value.to_owned())
 }
 
+pub(crate) fn script_query(id: &str) -> Query {
+    vec![pair("what", "script"), pair("script", id)]
+}
+
 fn query_get<'a>(query: &'a Query, name: &str) -> Option<&'a str> {
     query
         .iter()
@@ -462,6 +466,31 @@ pub struct Say<'a> {
     pub json: bool,
 }
 
+impl<'a> Say<'a> {
+    pub(crate) fn command(name: &'a str, flags: &Flags, timeout: Option<Duration>) -> Self {
+        Self {
+            name: Some(name),
+            timeout,
+            notify: if flags.has("notify") {
+                Notify::Yes
+            } else {
+                Notify::No
+            },
+            json: flags.json,
+            then: None,
+        }
+    }
+}
+
+/// The wait printed its own result. Only its exit code remains to be returned.
+pub(crate) fn reported(code: i32) -> Res<()> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(Fail::silent(code))
+    }
+}
+
 /// Waits on `query` as a command does: progress on stderr, the outcome's line on stdout (or JSON), the desktop
 /// told with `notify`, `then` run once it's done. Its exit code.
 pub async fn wait_and_say(client: &Client, query: &Query, how: Say<'_>) -> i32 {
@@ -562,7 +591,7 @@ async fn query_of(client: &Client, what: &str, reference: Option<&str>, opts: &O
     if what == "script" {
         let found = client.resolve_script(reference).await?;
         return Ok(Asked {
-            query: vec![pair("what", what), pair("script", found.text_at("id"))],
+            query: script_query(found.text_at("id")),
             name: Some(found.text_at("title").to_owned()),
         });
     }
@@ -761,11 +790,7 @@ async fn run_given(client: &Client, command: &str, given: &Flags) -> Res<()> {
         });
         let codes = futures_util::future::join_all(waits).await;
         let code = codes.into_iter().find(|code| *code != 0).unwrap_or(0);
-        return if code == 0 {
-            Ok(())
-        } else {
-            Err(Fail::silent(code))
-        };
+        return reported(code);
     }
     let asked = query_of(client, &what, refs.first().map(String::as_str), &opts).await?;
     if given.has("detach") {
@@ -808,11 +833,7 @@ async fn run_given(client: &Client, command: &str, given: &Flags) -> Res<()> {
         },
     )
     .await;
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(Fail::silent(code))
-    }
+    reported(code)
 }
 
 async fn watches(client: &Client, given: &Flags) -> Res<()> {

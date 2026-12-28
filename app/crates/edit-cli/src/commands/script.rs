@@ -23,7 +23,7 @@ use crate::flags::Flags;
 use crate::json::J;
 use crate::short_id::{encode, short_id};
 use crate::table::{clip, table_fit, width, Fit};
-use crate::wait::{timeout_of, wait_and_say, Notify, Say};
+use crate::wait::{self, timeout_of, wait_and_say, Say};
 use crate::words::{ago_of, channel_words, spaced, to_fixed};
 use crate::{obj, out, Fail, Res};
 use edit_formats::{one_line, JoinText as _};
@@ -433,31 +433,9 @@ async fn channel_for_new(
 /// Follows a script's work to its end, as `--wait` does: its exit code as the command's.
 async fn follow(client: &Client, given: &Flags, found_id: &str, title: &str) -> Res<()> {
     let timeout = timeout_of(given.get("timeout").as_deref())?;
-    let query = vec![
-        ("what".to_owned(), "script".to_owned()),
-        ("script".to_owned(), found_id.to_owned()),
-    ];
-    let code = wait_and_say(
-        client,
-        &query,
-        Say {
-            name: Some(title),
-            timeout,
-            notify: if given.has("notify") {
-                Notify::Yes
-            } else {
-                Notify::No
-            },
-            then: None,
-            json: given.json,
-        },
-    )
-    .await;
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(Fail::silent(code))
-    }
+    let query = wait::script_query(found_id);
+    let code = wait_and_say(client, &query, Say::command(title, given, timeout)).await;
+    wait::reported(code)
 }
 
 fn script_identity(found: &J) -> (&str, &str, &str) {

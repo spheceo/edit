@@ -325,12 +325,17 @@ fn parsed(bytes: &[u8]) -> Option<Value> {
 }
 
 /// A footage file on its way up: the key it goes to, the file it is, and whether it's all there.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Serialize, Clone, Debug, PartialEq)]
 struct Sending {
-    key: String,
-    size: u64,
-    mtime: u64,
+    #[serde(flatten)]
+    file: Kept,
     done: bool,
+}
+
+impl Kept {
+    fn matches(&self, size: u64, mtime: u64) -> bool {
+        self.size == size && self.mtime == mtime
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -595,48 +600,66 @@ impl Sync {
 
     fn footage_of<T>(&self, data: &Path, work: impl FnOnce(&mut Vec<(String, Sending)>) -> T) -> T {
         let mut held = self.footage.lock();
-        if held.as_ref().is_none_or(|(at, _)| at != data) {
-            let slots = read_json(&footage_path(data))
-                .and_then(|value| value.as_object().cloned())
-                .map(|all| {
-                    all.into_iter()
-                        .map(|(slot, entry)| {
-                            (
-                                slot,
-                                Sending {
-                                    key: entry.text("key").to_owned(),
-                                    size: entry.number_or_zero("size") as u64,
-                                    mtime: entry.number_or_zero("mtime") as u64,
-                                    done: entry.boolean("done") == Some(true),
-                                },
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            *held = Some((data.to_path_buf(), slots));
-        }
-        match held.as_mut() {
-            Some((_, slots)) => work(slots),
-            None => work(&mut Vec::new()),
-        }
+        let (_, slots) = match &mut *held {
+            Some(loaded) if loaded.0 == data => loaded,
+            empty => {
+                let mut slots = Vec::new();
+                if let Some(Value::Object(all)) = read_json(&footage_path(data)) {
+                    for (slot, entry) in all {
+                        slots.push((
+                            slot,
+                            Sending {
+                                file: kept_of(&entry),
+                                done: entry.boolean("done") == Some(true),
+                            },
+                        ));
+                    }
+                }
+                empty.insert((data.to_path_buf(), slots))
+            }
+        };
+        work(slots)
     }
 
     fn save_footage(&self, data: &Path) {
-        let value = self.footage_of(data, |slots| {
-            Value::Object(
-                slots
-                    .iter()
-                    .map(|(slot, entry)| {
-                        (
-                            slot.clone(),
-                            json!({"key": entry.key, "size": entry.size, "mtime": entry.mtime, "done": entry.done}),
-                        )
-                    })
-                    .collect(),
-            )
+        self.footage_of(data, |slots| {
+            let current: BTreeMap<_, _> = slots.iter().map(|(slot, entry)| (slot, entry)).collect();
+            save_queue(&footage_path(data), &current);
         });
-        save_queue(&footage_path(data), &value);
+    }
+
+    // A round and an immediate preview request can both notice a new file.
+    // Give it one place in the queue, keeping the order it arrived in.
+    fn enqueue(&self, data: &Path, id: &str, name: &str, size: u64, mtime: u64) -> bool {
+        let slot = slot_of(id, name);
+        self.footage_of(data, |slots| {
+            if slots.iter().any(|(key, _)| *key == slot) {
+                return false;
+            }
+            let key = format!("{SCRIPT_KEYS}scripts/{id}/files/u-{}/{name}", new_id());
+            slots.push((
+                slot,
+                Sending {
+                    file: Kept { key, size, mtime },
+                    done: false,
+                },
+            ));
+            true
+        })
+    }
+
+    fn finish_upload(&self, data: &Path, slot: &str, sent: &Sending) -> bool {
+        self.footage_of(data, |slots| {
+            // The path may have been reused while the previous upload was in flight.
+            let Some((_, entry)) = slots
+                .iter_mut()
+                .find(|(name, current)| name == slot && current == sent)
+            else {
+                return false;
+            };
+            entry.done = true;
+            true
+        })
     }
 
     fn slot_entry(&self, data: &Path, slot: &str) -> Option<Sending> {
@@ -660,11 +683,11 @@ impl Sync {
             return json!({"state": "none"});
         };
         if entry.done {
-            return json!({"state": "up", "total": entry.size});
+            return json!({"state": "up", "total": entry.file.size});
         }
         let now_slot = self.footage_now.lock().clone();
         if now_slot.as_deref() == Some(slot.as_str()) {
-            let (done, total) = self.footage_sent.lock().unwrap_or((0, entry.size));
+            let (done, total) = self.footage_sent.lock().unwrap_or((0, entry.file.size));
             return json!({"state": "sending", "done": done, "total": total});
         }
         let now = now_ms();
@@ -674,7 +697,7 @@ impl Sync {
             .get(&slot)
             .filter(|wait| wait.until > now)
         {
-            return json!({"state": "retrying", "total": entry.size, "at": waiting.until, "why": waiting.why.clone().unwrap_or_else(|| "it didn't get through".to_owned())});
+            return json!({"state": "retrying", "total": entry.file.size, "at": waiting.until, "why": waiting.why.clone().unwrap_or_else(|| "it didn't get through".to_owned())});
         }
         let keys: Vec<String> = self.footage_of(data, |slots| {
             slots
@@ -691,7 +714,7 @@ impl Sync {
             .filter(|one| Some(one.as_str()) != now_slot.as_deref())
             .filter(|one| waits.get(*one).is_none_or(|wait| wait.until <= now))
             .count();
-        json!({"state": "queued", "total": entry.size, "ahead": before + usize::from(now_slot.is_some())})
+        json!({"state": "queued", "total": entry.file.size, "ahead": before + usize::from(now_slot.is_some())})
     }
 }
 
@@ -1660,7 +1683,7 @@ fn changed_here(app: &Arc<App>, data: &Path) -> (Vec<Changed>, usize) {
             .collect()
     });
     for slot in stale {
-        retire(app, data, &slot);
+        retire(app, data, &slot, None);
     }
     let cleared = read_json(&storage_path(data))
         .and_then(|value| value.as_object().cloned())
@@ -1749,7 +1772,7 @@ fn same_files(known: &BTreeMap<String, Kept>, here: &BTreeMap<String, Kept>) -> 
         && here.iter().all(|(name, file)| {
             known
                 .get(name)
-                .is_some_and(|had| had.size == file.size && had.mtime == file.mtime)
+                .is_some_and(|had| had.matches(file.size, file.mtime))
         })
 }
 
@@ -1893,10 +1916,12 @@ fn committed(sync: &Sync, data: &Path, id: &str, key: &str) -> bool {
 }
 
 /// Lets go of a slot: its parts or its object in the cloud too, unless a commit names it.
-fn retire(app: &Arc<App>, data: &Path, slot: &str) {
+fn retire(app: &Arc<App>, data: &Path, slot: &str, expected: Option<&Sending>) {
     let sync = &app.script.sync;
     let entry = sync.footage_of(data, |slots| {
-        let at = slots.iter().position(|(one, _)| one == slot)?;
+        let at = slots
+            .iter()
+            .position(|(one, current)| one == slot && expected.is_none_or(|was| was == current))?;
         Some(slots.remove(at).1)
     });
     let Some(entry) = entry else {
@@ -1905,14 +1930,14 @@ fn retire(app: &Arc<App>, data: &Path, slot: &str) {
     sync.save_footage(data);
     sync.footage_wait.lock().remove(slot);
     let (id, _) = name_of(slot);
-    if committed(sync, data, &id, &entry.key) {
+    if committed(sync, data, &id, &entry.file.key) {
         return;
     }
     if entry.done {
         let app = Arc::clone(app);
         tokio::runtime::Handle::try_current()
             .map(|handle| {
-                handle.spawn(async move { remove(&app, &[entry.key]).await });
+                handle.spawn(async move { remove(&app, &[entry.file.key]).await });
             })
             .ok();
     }
@@ -1931,71 +1956,42 @@ fn footage_first(
     let now_slot = sync.footage_now.lock().clone();
     let mut changed = false;
     let mut here: HashSet<String> = HashSet::new();
-    let names: Vec<(String, Kept)> = files
-        .iter()
-        .map(|(name, kept)| (name.clone(), kept.clone()))
-        .collect();
-    for (name, local) in names {
-        if !local.key.is_empty() || !goes_beside(app, &name, local.size) {
-            continue;
+    files.retain(|name, local| {
+        if !local.key.is_empty() || !goes_beside(app, name, local.size) {
+            return true;
         }
-        let slot = slot_of(id, &name);
+        let slot = slot_of(id, name);
         here.insert(slot.clone());
-        let previous = known.and_then(|known| known.files.get(&name)).cloned();
-        let mut entry = sync.slot_entry(data, &slot);
-        let is_now = now_slot.as_deref() == Some(slot.as_str());
-        // Unchanged since the cloud's revision: nothing to send.
-        if let Some(previous) = previous.as_ref().filter(|previous| {
-            !previous.key.is_empty() && previous.size == local.size && previous.mtime == local.mtime
-        }) {
-            let _ = previous;
-            if entry.is_some() && !is_now {
-                retire(app, data, &slot);
+        let previous = known
+            .and_then(|known| known.files.get(name))
+            .filter(|file| !file.key.is_empty());
+        let current = sync.slot_entry(data, &slot);
+        let active = now_slot.as_deref() == Some(&slot);
+        if previous.is_some_and(|file| file.matches(local.size, local.mtime)) {
+            if let Some(old) = current.filter(|_| !active) {
+                retire(app, data, &slot, Some(&old));
             }
-            continue;
+            return true;
         }
-        let same = entry
-            .as_ref()
-            .is_some_and(|entry| entry.size == local.size && entry.mtime == local.mtime);
-        if entry.is_some() && !same && !is_now {
-            retire(app, data, &slot);
-            entry = None;
-        }
-        if let Some(entry) = entry.as_ref().filter(|entry| same && entry.done) {
-            files.insert(
-                name.clone(),
-                Kept {
-                    key: entry.key.clone(),
-                    size: local.size,
-                    mtime: local.mtime,
-                },
-            );
-            continue;
-        }
-        if entry.is_none() {
-            let key = format!("{SCRIPT_KEYS}scripts/{id}/files/u-{}/{name}", new_id());
-            sync.footage_of(data, |slots| {
-                slots.push((
-                    slot.clone(),
-                    Sending {
-                        key,
-                        size: local.size,
-                        mtime: local.mtime,
-                        done: false,
-                    },
-                ));
-            });
-            changed = true;
-        }
-        match previous.filter(|previous| !previous.key.is_empty()) {
-            Some(previous) => {
-                files.insert(name, previous);
-            }
-            None => {
-                files.remove(&name);
+        if let Some(entry) = current {
+            if entry.file.matches(local.size, local.mtime) {
+                if entry.done {
+                    *local = entry.file;
+                    return true;
+                }
+            } else if !active {
+                retire(app, data, &slot, Some(&entry));
             }
         }
-    }
+        changed |= sync.enqueue(data, id, name, local.size, local.mtime);
+        // Until upload finishes the prior cloud object must remain in the manifest.
+        if let Some(file) = previous {
+            local.clone_from(file);
+            true
+        } else {
+            false
+        }
+    });
     // A file no longer here (deleted, or replaced by a pull) has nothing to go up.
     let gone: Vec<String> = sync.footage_of(data, |slots| {
         slots
@@ -2009,7 +2005,7 @@ fn footage_first(
             .collect()
     });
     for slot in gone {
-        retire(app, data, &slot);
+        retire(app, data, &slot, None);
     }
     if changed {
         sync.save_footage(data);
@@ -2081,13 +2077,11 @@ async fn footage_run(app: &Arc<App>, data: &Path) {
 async fn footage_one(app: &Arc<App>, data: &Path, slot: &str, entry: &Sending) {
     let sync = &app.script.sync;
     let (id, name) = name_of(slot);
-    let file = file_now(data, slot);
-    let Some((path, _, _)) = file
-        .clone()
-        .filter(|(_, size, mtime)| *size == entry.size && *mtime == entry.mtime)
+    let Some((path, _, _)) = file_now(data, slot)
+        .filter(|(_, size, mtime)| entry.file.matches(*size, *mtime))
         .filter(|_| store::id_ok(&id) && !archive::archived(data, &id))
     else {
-        retire(app, data, slot);
+        retire(app, data, slot, Some(entry));
         return;
     };
     // Someone else's (another computer holds its lock): its footage waits with its words.
@@ -2103,7 +2097,7 @@ async fn footage_one(app: &Arc<App>, data: &Path, slot: &str, entry: &Sending) {
         return;
     }
     *sync.footage_now.lock() = Some(slot.to_owned());
-    *sync.footage_sent.lock() = Some((0, entry.size));
+    *sync.footage_sent.lock() = Some((0, entry.file.size));
     let began = now_ms();
     let report: crate::cloud::Report = {
         let app = Arc::clone(app);
@@ -2111,7 +2105,7 @@ async fn footage_one(app: &Arc<App>, data: &Path, slot: &str, entry: &Sending) {
             *app.script.sync.footage_sent.lock() = Some((done, total));
         })
     };
-    let sent = upload(app, &id, &name, &path, &entry.key, Some(report)).await;
+    let sent = upload(app, &id, &name, &path, &entry.file.key, Some(report)).await;
     *sync.footage_now.lock() = None;
     *sync.footage_sent.lock() = None;
     if let Err(problem) = sent {
@@ -2149,28 +2143,22 @@ async fn footage_one(app: &Arc<App>, data: &Path, slot: &str, entry: &Sending) {
         }
         return;
     }
-    let after = file_now(data, slot);
-    let still = sync.slot_entry(data, slot).as_ref() == Some(entry);
-    if !still || after.is_none_or(|(_, size, mtime)| size != entry.size || mtime != entry.mtime) {
-        if still {
-            retire(app, data, slot);
-        } else if !committed(sync, data, &id, &entry.key) {
-            remove(app, std::slice::from_ref(&entry.key)).await;
+    let unchanged =
+        file_now(data, slot).is_some_and(|(_, size, mtime)| entry.file.matches(size, mtime));
+    if !unchanged || !sync.finish_upload(data, slot, entry) {
+        retire(app, data, slot, Some(entry));
+        if !committed(sync, data, &id, &entry.file.key) {
+            remove(app, std::slice::from_ref(&entry.file.key)).await;
         }
         return;
     }
-    sync.footage_of(data, |slots| {
-        if let Some((_, one)) = slots.iter_mut().find(|(one, _)| one == slot) {
-            one.done = true;
-        }
-    });
     sync.footage_wait.lock().remove(slot);
     sync.save_footage(data);
     diag::info!(
         "script",
         "{}: {name} ({} MB) is in the cloud in {} s; its next save names it",
         named(&id, ""),
-        entry.size / 1_000_000,
+        entry.file.size / 1_000_000,
         now_ms().saturating_sub(began) / 1000
     );
     sync.sync_soon();
@@ -2182,7 +2170,11 @@ fn footage_committed(sync: &Sync, data: &Path, id: &str, files: &BTreeMap<String
         let before = slots.len();
         slots.retain(|(slot, entry)| {
             let (of, name) = name_of(slot);
-            !(of == id && entry.done && files.get(&name).is_some_and(|file| file.key == entry.key))
+            !(of == id
+                && entry.done
+                && files
+                    .get(&name)
+                    .is_some_and(|file| file.key == entry.file.key))
         });
         slots.len() != before
     });
@@ -2202,30 +2194,18 @@ pub fn send_now(app: &Arc<App>, data: &Path, id: &str, name: &str) -> bool {
     let Some((_, size, mtime)) = file_now(data, &slot) else {
         return false;
     };
-    if sync.file_key(data, id, name).is_some_and(|previous| {
-        !previous.key.is_empty() && previous.size == size && previous.mtime == mtime
-    }) {
+    if sync
+        .file_key(data, id, name)
+        .is_some_and(|file| !file.key.is_empty() && file.matches(size, mtime))
+    {
         return false;
     }
-    let is_now = sync.footage_now.lock().as_deref() == Some(slot.as_str());
     if let Some(entry) = sync.slot_entry(data, &slot) {
-        if (entry.size != size || entry.mtime != mtime) && !is_now {
-            retire(app, data, &slot);
+        if !entry.file.matches(size, mtime) && sync.footage_now.lock().as_deref() != Some(&slot) {
+            retire(app, data, &slot, Some(&entry));
         }
     }
-    if sync.slot_entry(data, &slot).is_none() {
-        let key = format!("{SCRIPT_KEYS}scripts/{id}/files/u-{}/{name}", new_id());
-        sync.footage_of(data, |slots| {
-            slots.push((
-                slot.clone(),
-                Sending {
-                    key,
-                    size,
-                    mtime,
-                    done: false,
-                },
-            ));
-        });
+    if sync.enqueue(data, id, name, size, mtime) {
         sync.save_footage(data);
     }
     send_footage(app, data);
@@ -2913,7 +2893,7 @@ async fn push(app: &Arc<App>, data: &Path, one: &Changed) -> Result<Pushed, Prob
             .cloned();
         if let Some(previous) = previous
             .clone()
-            .filter(|previous| previous.size == local.size && previous.mtime == local.mtime)
+            .filter(|previous| previous.matches(local.size, local.mtime))
         {
             kept.insert(name.clone(), previous);
             continue;
@@ -3058,6 +3038,29 @@ async fn push(app: &Arc<App>, data: &Path, one: &Changed) -> Result<Pushed, Prob
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn replacing_a_queued_file_does_not_let_a_late_upload_finish_the_new_one() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path();
+        let sync = Sync::default();
+        let slot = slot_of("s", "preview");
+        assert!(sync.enqueue(data, "s", "preview", 5, 1));
+        let old = sync.slot_entry(data, &slot).unwrap();
+        assert!(!sync.enqueue(data, "s", "preview", 5, 1));
+        sync.footage_of(data, |slots| slots.clear());
+        assert!(sync.enqueue(data, "s", "preview", 5, 1));
+        let new = sync.slot_entry(data, &slot).unwrap();
+        assert_ne!(old.file.key, new.file.key);
+        assert!(!sync.finish_upload(data, &slot, &old));
+        assert!(!sync.slot_entry(data, &slot).unwrap().done);
+        assert!(sync.finish_upload(data, &slot, &new));
+        sync.save_footage(data);
+        let read = Sync::default().slot_entry(data, &slot).unwrap();
+        assert!(read.done);
+        assert_eq!(read.file, new.file);
+    }
 
     #[test]
     #[allow(clippy::unwrap_used)]

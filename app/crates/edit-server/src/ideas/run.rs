@@ -1206,7 +1206,7 @@ async fn attached_pictures(app: &Arc<App>, idea: &Idea, folder: &Path) -> Vec<At
                     .and_then(|at| key.get(at..))
                     .unwrap_or(".jpg");
                 let path = folder.join(format!("picture-{}{extension}", out.len() + 1));
-                if let Err(error) = std::fs::write(&path, bytes) {
+                if let Err(error) = tokio::fs::write(&path, bytes).await {
                     diag::warn!(
                         "ideas",
                         "an attached picture ({name}) for {}: {error}",

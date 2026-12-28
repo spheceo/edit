@@ -36,15 +36,29 @@ pub fn with_stops(mut thumb: Thumbnail) -> Thumbnail {
     thumb
 }
 
-/// Where bytes go on R2 under `folder`: named by their hash.
-pub fn key_of(folder: &str, bytes: &[u8], extension: &str) -> String {
-    team_pictures::key_of(&format!("edit/thumbnails/{folder}"), bytes, extension)
+/// A paid picture goes to disk first, in case delivery is interrupted.
+pub(super) async fn put_paid(
+    app: &App,
+    folder: &str,
+    bytes: Vec<u8>,
+    kind: &str,
+    extension: &str,
+) -> Result<String, String> {
+    let (key, data) = team_pictures::keyed(
+        &format!("edit/thumbnails/{folder}"),
+        bytes.into(),
+        extension,
+    )
+    .await?;
+    let data = super::assets::keep(app, &key, data).await?;
+    app.cloud.put_document(&key, data, kind).await?;
+    Ok(key)
 }
 
 pub async fn put(
     app: &App,
     folder: &str,
-    bytes: Vec<u8>,
+    bytes: impl Into<axum::body::Bytes>,
     content_type: &str,
     extension: &str,
 ) -> Result<String, String> {

@@ -147,6 +147,28 @@ pub struct ThumbImage {
     pub by: String,
 }
 
+impl ThumbImage {
+    pub(crate) fn new(
+        from: &str,
+        name: String,
+        key: String,
+        (width, height): (f64, f64),
+        by: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: crate::ideas::types::short_id(),
+            name,
+            key,
+            from: from.to_owned(),
+            width,
+            height,
+            at: now(),
+            by: by.into(),
+            ..Self::default()
+        }
+    }
+}
+
 /// The thumbnail as it's drawn: the layers bottom first, each as the page and the drawing read it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Design {

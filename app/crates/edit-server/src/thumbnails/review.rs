@@ -286,12 +286,9 @@ async fn bring(app: &Arc<App>, thumb: &Thumbnail, given: Value) -> Result<(), Fa
     }
     app.thumbnails
         .docs
-        .change(
-            &thumb.id,
-            &crate::ideas::by(app),
-            Arc::new(move |thumb: &mut Thumbnail| Ok(take_in(thumb, &given))),
-            None,
-        )
+        .edit(&thumb.id, &crate::ideas::by(app), move |thumb| {
+            Ok(take_in(thumb, &given))
+        })
         .await
         .map(|_| ())
 }
@@ -555,27 +552,22 @@ pub async fn share(app: &Arc<App>, id: &str) -> Result<String, Failure> {
     let (thumb, _) = app
         .thumbnails
         .docs
-        .change(
-            id,
-            &crate::ideas::by(app),
-            Arc::new(move |thumb: &mut Thumbnail| {
-                let mut review = review_of(thumb).unwrap_or_default();
-                let before = review.clone();
-                review.url.clone_from(&link);
-                review.pictures.clone_from(&pictures);
-                for share in &shares {
-                    if !review.shares.iter().any(|one| one.n == share.n) {
-                        review.shares.push(share.clone());
-                    }
+        .edit(id, &crate::ideas::by(app), move |thumb| {
+            let mut review = review_of(thumb).unwrap_or_default();
+            let before = review.clone();
+            review.url.clone_from(&link);
+            review.pictures.clone_from(&pictures);
+            for share in &shares {
+                if !review.shares.iter().any(|one| one.n == share.n) {
+                    review.shares.push(share.clone());
                 }
-                if review == before {
-                    return Ok(false);
-                }
-                keep(thumb, &review);
-                Ok(true)
-            }),
-            None,
-        )
+            }
+            if review == before {
+                return Ok(false);
+            }
+            keep(thumb, &review);
+            Ok(true)
+        })
         .await?;
     // It's up: what follows failing only leaves the notes as they were, for the next share.
     let (app, id) = (Arc::clone(app), id.to_owned());

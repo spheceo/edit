@@ -32,7 +32,7 @@ use super::{assets, cloud, graphics, openart, review, size};
 use crate::export_capacity::THIS_MACHINE;
 use crate::ideas::frames;
 use crate::ideas::sources::clock;
-use crate::ideas::types::{hex_token, short_id};
+use crate::ideas::types::hex_token;
 use crate::lanes;
 use crate::mcp::scoped::{self, tool, Server, ToolFuture, ToolResult};
 use crate::run_lease::Ending;
@@ -433,15 +433,17 @@ async fn file_of(app: &Arc<App>, working: &Working, image: &ThumbImage) -> Resul
     let path = working
         .folder
         .join(format!("{}.{}", image.id, extension_of(&image.key)));
-    if !path.exists() {
-        let from = assets::local_path(app, &image.key).await?;
-        std::fs::copy(from, &path).or_message()?;
+    if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+        return Ok(path);
     }
-    Ok(path)
+    assets::copy_to(app, &image.key, path).await
 }
 
-fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    std::fs::write(path, bytes).map_err(|error| format!("{}: {error}", path.display()))
+async fn write(path: &Path, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    let file = path.to_owned();
+    crate::blocking(move || crate::files::write_cache(&file, &bytes).map(|()| bytes))
+        .await?
+        .map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// The design drawn into the turn's folder (and, without the grid, kept as the thumbnail's render).
@@ -466,7 +468,7 @@ async fn drawn(
         now(),
         if grid { "-grid" } else { "" }
     ));
-    write(&path, &bytes)?;
+    let bytes = write(&path, bytes).await?;
     if !grid {
         let key = cloud::put(app, &working.id, bytes, "image/png", "png").await?;
         let design = design.clone();
@@ -530,7 +532,7 @@ async fn marked(app: &Arc<App>, working: &Working, thumb: &Thumbnail) -> Result<
     )
     .await?;
     let path = working.folder.join(format!("comments-{}.png", now()));
-    write(&path, &bytes)?;
+    write(&path, bytes).await?;
     Ok(path)
 }
 
@@ -854,7 +856,7 @@ async fn call(
                     let path = working
                         .folder
                         .join(format!("look-{}-{}.png", version.name, now()));
-                    write(&path, &bytes)?;
+                    write(&path, bytes).await?;
                     let showing = thumb
                         .versions
                         .iter()
@@ -943,7 +945,7 @@ async fn call(
             };
             let (bytes, missing) = render::compare(app, &working.id, &panels, area).await?;
             let path = working.folder.join(format!("compare-{}.png", now()));
-            write(&path, &bytes)?;
+            write(&path, bytes).await?;
             let labels: Vec<&str> = panels.iter().map(|(_, label)| label.as_str()).collect();
             Ok(format!(
                 "{}, the area from ({}, {}) to ({}, {}).{} Read it: {}",
@@ -1012,7 +1014,7 @@ async fn call(
             let path = working
                 .folder
                 .join(format!("comment-{}-{}.png", comment.n, now()));
-            write(&path, &bytes)?;
+            write(&path, bytes).await?;
             Ok(format!(
                 "#{} ({}): {}\nThe area from ({}, {}) to ({}, {}), twice its size, the pin at ({}, {}). Read it: {}",
                 comment.n,
@@ -1157,20 +1159,13 @@ async fn call(
                 return Err(format!("Not drawn, missing: {}.", missing.join(", ")));
             }
             let key = cloud::put(app, &working.id, bytes, "image/png", "png").await?;
-            let image = ThumbImage {
-                id: short_id(),
-                name: args.trimmed("name").map_or_else(
-                    || "the layout flattened".to_owned(),
-                    |one| one.chars().take(80).collect(),
-                ),
+            let image = ThumbImage::new(
+                "render",
+                image_name(args, || "the layout flattened".to_owned()),
                 key,
-                from: "render".to_owned(),
-                width: WIDTH,
-                height: HEIGHT,
-                at: now(),
-                by: working.by.clone(),
-                ..ThumbImage::default()
-            };
+                (WIDTH, HEIGHT),
+                &working.by,
+            );
             add_images(app, working, std::slice::from_ref(&image)).await?;
             Ok(format!(
                 "Flattened {} into {} ({WIDTH}×{HEIGHT}). Read it: {}",
@@ -1200,6 +1195,15 @@ async fn call(
         }
         _ => Err(format!("There's no tool called {name}.")),
     }
+}
+
+fn image_name(args: &Value, fallback: impl FnOnce() -> String) -> String {
+    args.trimmed("name")
+        .map_or_else(fallback, |name| name.chars().take(80).collect())
+}
+
+fn dimensions(bytes: &[u8]) -> (f64, f64) {
+    size::size_of(bytes).map_or((WIDTH, HEIGHT), |(w, h)| (f64::from(w), f64::from(h)))
 }
 
 async fn make_picture(app: &Arc<App>, working: &Working, args: &Value) -> Result<String, String> {
@@ -1273,30 +1277,10 @@ async fn make_picture(app: &Arc<App>, working: &Working, args: &Value) -> Result
     };
     // Paid for: on this computer first (read from there as the cloud's copy is), then up with retries; delivered
     // only once it's up.
-    let key = cloud::key_of(&working.id, &made.bytes, extension);
-    if let Err(error) = assets::keep(&app.store.cache_dir(), &key, &made.bytes) {
-        diag::warn!("thumbnails", "keeping {key} here: {error}");
-    }
-    cloud::put(
-        app,
-        &working.id,
-        made.bytes.clone(),
-        &made.content_type,
-        extension,
-    )
-    .await?;
-    let (width, height) =
-        size::size_of(&made.bytes).map_or((WIDTH, HEIGHT), |(w, h)| (f64::from(w), f64::from(h)));
+    let (width, height) = dimensions(&made.bytes);
+    let key = cloud::put_paid(app, &working.id, made.bytes, &made.content_type, extension).await?;
+    let name = image_name(args, || prompt.chars().take(60).collect());
     let image = ThumbImage {
-        id: short_id(),
-        name: args.trimmed("name").map_or_else(
-            || prompt.chars().take(60).collect(),
-            |one| one.chars().take(80).collect(),
-        ),
-        key,
-        from: "openart".to_owned(),
-        width,
-        height,
         prompt: Some(prompt),
         model: Some(model.clone()),
         references: (!asked.is_empty()).then(|| asked.clone()),
@@ -1304,9 +1288,7 @@ async fn make_picture(app: &Arc<App>, working: &Working, args: &Value) -> Result
             .then(|| working.asked.trim().chars().take(4000).collect()),
         credits: made.credits,
         account: Some(made.account.clone()),
-        at: now(),
-        by: working.by.clone(),
-        ..ThumbImage::default()
+        ..ThumbImage::new("openart", name, key, (width, height), &working.by)
     };
     add_images(app, working, std::slice::from_ref(&image)).await?;
     // Only the durable document link completes delivery. Uploading the
@@ -1373,7 +1355,7 @@ async fn grab_frames(app: &Arc<App>, working: &Working, args: &Value) -> Result<
             .await
             .ok_or("YouTube has no thumbnail to give of that video just now.")?;
         let path = working.folder.join(format!("thumbnail-{id}.jpg"));
-        std::fs::copy(&found.path, &path).or_message()?;
+        tokio::fs::copy(&found.path, &path).await.or_message()?;
         got.push((
             format!("YouTube thumbnail of {id}"),
             "the video's thumbnail".to_owned(),
@@ -1393,20 +1375,15 @@ async fn grab_frames(app: &Arc<App>, working: &Working, args: &Value) -> Result<
     let mut added = Vec::new();
     for (name, _, path) in &got {
         let bytes = tokio::fs::read(path).await.or_message()?;
-        let (width, height) =
-            size::size_of(&bytes).map_or((WIDTH, HEIGHT), |(w, h)| (f64::from(w), f64::from(h)));
+        let (width, height) = dimensions(&bytes);
         let key = cloud::put(app, &working.id, bytes, "image/jpeg", "jpg").await?;
-        added.push(ThumbImage {
-            id: short_id(),
-            name: name.clone(),
+        added.push(ThumbImage::new(
+            "frame",
+            name.clone(),
             key,
-            from: "frame".to_owned(),
-            width,
-            height,
-            at: now(),
-            by: working.by.clone(),
-            ..ThumbImage::default()
-        });
+            (width, height),
+            &working.by,
+        ));
     }
     add_images(app, working, &added).await?;
     let mut lines = vec!["Added to the thumbnail's images. Read each:".to_owned()];
@@ -1471,27 +1448,23 @@ async fn cut_out(app: &Arc<App>, working: &Working, args: &Value) -> Result<Stri
         let (app, input, output) = (Arc::clone(app), input.clone(), output.clone());
         crate::blocking(move || subject_cutout(&app, &input, &output, point)).await??
     };
-    let bytes = std::fs::read(&output).or_message()?;
+    let bytes = tokio::fs::read(&output).await.or_message()?;
     let key = cloud::put(app, &working.id, bytes, "image/png", "png").await?;
+    let name = image_name(args, || {
+        format!(
+            "{}, subject cut out",
+            source.name.chars().take(50).collect::<String>()
+        )
+    });
     let image = ThumbImage {
-        id: short_id(),
-        name: args.trimmed("name").map_or_else(
-            || {
-                format!(
-                    "{}, subject cut out",
-                    source.name.chars().take(50).collect::<String>()
-                )
-            },
-            |one| one.chars().take(80).collect(),
-        ),
-        key,
-        from: "cutout".to_owned(),
         cut_from: Some(source.id.clone()),
-        width: source.width,
-        height: source.height,
-        at: now(),
-        by: working.by.clone(),
-        ..ThumbImage::default()
+        ..ThumbImage::new(
+            "cutout",
+            name,
+            key,
+            (source.width, source.height),
+            &working.by,
+        )
     };
     add_images(app, working, std::slice::from_ref(&image)).await?;
     let spans: Vec<String> = lifted.iter().map(|one| format!("{one:.2}")).collect();
@@ -1638,21 +1611,19 @@ async fn prompt(
     }
     let current = match &thumb.render {
         None => None,
-        Some(render) => match assets::local_path(app, &render.key).await {
-            Ok(path) => {
-                let copy = working.folder.join("current.png");
-                tokio::fs::copy(path, &copy).await.ok().map(|_| copy)
+        Some(render) => {
+            match assets::copy_to(app, &render.key, working.folder.join("current.png")).await {
+                Ok(path) => Some(path),
+                Err(error) => {
+                    diag::warn!(
+                        "thumbnails",
+                        "{}: its current drawing for the prompt: {error}",
+                        thumb.id
+                    );
+                    None
+                }
             }
-            Err(error) => {
-                diag::warn!(
-                    "thumbnails",
-                    "{}: its current drawing for the prompt: {}",
-                    thumb.id,
-                    error.message()
-                );
-                None
-            }
-        },
+        }
     };
     let before = thumb.chat.len().saturating_sub(1);
     let recent: Vec<String> = thumb

@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 
 use super::cloud;
 use crate::team_docs::Failure;
-use crate::App;
+use crate::{App, ResultMessage};
 
 /// The house's fonts, by the name the page asks for.
 pub const FONT_FILES: [(&str, &[u8]); 3] = [
@@ -82,12 +82,9 @@ pub async fn add(
     let Some((width, height)) = super::size::size_of(&bytes) else {
         return Err(Failure::Said("That picture can't be read.".to_owned()));
     };
-    let key = cloud::put(app, "assets", bytes.clone(), content_type, extension)
+    let key = upload(app, "assets", bytes, content_type, extension)
         .await
         .map_err(Failure::Said)?;
-    if let Err(error) = keep(&app.store.cache_dir(), &key, &bytes) {
-        crate::diag::warn!("thumbnails", "keeping {key} here: {error}");
-    }
     let note: String = new.note.trim().chars().take(NOTE_MOST).collect();
     let body = json!({ "key": key, "name": new.name, "note": note, "kind": new.kind, "width": width, "height": height });
     cloud::put_asset(app, new.id, &body, &crate::ideas::by(app)).await?;
@@ -104,10 +101,38 @@ pub fn cache_path(cache_dir: &Path, key: &str) -> PathBuf {
     cache_dir.join("thumbnails").join(name)
 }
 
-/// Keeps `bytes` on this computer as `key`'s copy (a picture just made, before it goes up).
-pub fn keep(cache_dir: &Path, key: &str, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::create_dir_all(cache_dir.join("thumbnails"))?;
-    crate::files::write_atomic(&cache_path(cache_dir, key), bytes)
+/// Keep a successful upload on this computer for the chat and the agent.
+pub(crate) async fn upload(
+    app: &App,
+    folder: &str,
+    bytes: Vec<u8>,
+    kind: &str,
+    extension: &str,
+) -> Result<String, String> {
+    let data = axum::body::Bytes::from(bytes);
+    let key = cloud::put(app, folder, data.clone(), kind, extension).await?;
+    keep(app, &key, data).await?;
+    Ok(key)
+}
+
+/// A disk error shouldn't make a team picture unreadable. Pass its buffer
+/// back to the caller even if the local cache is full.
+pub(super) async fn keep<T: AsRef<[u8]> + Send + 'static>(
+    app: &App,
+    key: &str,
+    bytes: T,
+) -> Result<T, String> {
+    let cache = app.store.cache_dir();
+    let key = key.to_owned();
+    crate::blocking(move || {
+        let result = std::fs::create_dir_all(cache.join("thumbnails"))
+            .and_then(|()| crate::files::write_atomic(&cache_path(&cache, &key), bytes.as_ref()));
+        if let Err(error) = result {
+            crate::diag::warn!("thumbnails", "keeping {key} here: {error}");
+        }
+        bytes
+    })
+    .await
 }
 
 /// A picture's bytes from R2, kept on this computer after the first time.
@@ -117,22 +142,36 @@ pub async fn cached(app: &App, key: &str) -> Result<Vec<u8>, Failure> {
         return Ok(bytes);
     }
     let bytes = cloud::bytes_of(app, key).await?;
-    if let Err(error) = keep(&app.store.cache_dir(), key, &bytes) {
-        crate::diag::warn!("thumbnails", "keeping {key} here: {error}");
-    }
-    Ok(bytes)
+    keep(app, key, bytes).await.map_err(Failure::Said)
 }
 
-/// Where a picture is on this computer (fetched once), for Claude to read.
-pub async fn local_path(app: &App, key: &str) -> Result<PathBuf, Failure> {
-    cached(app, key).await?;
-    Ok(cache_path(&app.store.cache_dir(), key))
+/// A turn needs a file, not a second copy in memory. If the cache was
+/// evicted, the downloaded bytes can still be used when its disk is full.
+pub(super) async fn copy_to(app: &App, key: &str, path: PathBuf) -> Result<PathBuf, String> {
+    let cached_file = cache_path(&app.store.cache_dir(), key);
+    if tokio::fs::copy(cached_file, &path).await.is_err() {
+        let bytes = cached(app, key).await?;
+        tokio::fs::write(&path, bytes).await.or_message()?;
+    }
+    Ok(path)
 }
 
 /// A picture as tall as a chat's tile on a sharp screen (lib/tiles.ts), and its type: tens of KB where the picture is
 /// megabytes, which on the website go up this computer's own connection. Made once and kept beside it; a picture
 /// ffmpeg can't read is given whole.
 pub async fn small(app: &App, key: &str) -> Result<(Vec<u8>, &'static str), Failure> {
+    // Keys include a hash of the original, so a cached tile is still valid
+    // after eviction of that original. Only a PNG can have an alpha tile.
+    let cache = app.store.cache_dir();
+    for ext in ["jpg", "png"] {
+        if ext == "png" && !key.ends_with(".png") {
+            continue;
+        }
+        let tile = format!("{key}.small.{ext}");
+        if let Ok(kept) = tokio::fs::read(cache_path(&cache, &tile)).await {
+            return Ok((kept, type_of(&tile)));
+        }
+    }
     let bytes = cached(app, key).await?;
     // A PNG that can be see-through (its colour type: grey or colour with alpha) stays one.
     let clear = key.ends_with(".png") && matches!(bytes.get(25), Some(4 | 6));
@@ -142,10 +181,6 @@ pub async fn small(app: &App, key: &str) -> Result<(Vec<u8>, &'static str), Fail
         ("jpg", "mjpeg")
     };
     let shrunk = format!("{key}.small.{extension}");
-    let cache = app.store.cache_dir();
-    if let Ok(kept) = tokio::fs::read(cache_path(&cache, &shrunk)).await {
-        return Ok((kept, type_of(&shrunk)));
-    }
     let mut argv = crate::process::quiet_argv(&["-i"]);
     argv.push(cache_path(&cache, key).to_string_lossy().into_owned());
     let options =
@@ -153,10 +188,10 @@ pub async fn small(app: &App, key: &str) -> Result<(Vec<u8>, &'static str), Fail
     argv.extend(options.split(' ').map(str::to_owned));
     match crate::process::run_async(argv, Duration::from_secs(20)).await {
         Ok(done) if done.status.success() && !done.stdout.is_empty() => {
-            if let Err(error) = keep(&cache, &shrunk, &done.stdout) {
-                crate::diag::warn!("thumbnails", "keeping {shrunk} here: {error}");
-            }
-            Ok((done.stdout, type_of(&shrunk)))
+            let tile = keep(app, &shrunk, done.stdout)
+                .await
+                .map_err(Failure::Said)?;
+            Ok((tile, type_of(&shrunk)))
         }
         _ => Ok((bytes, type_of(key))),
     }

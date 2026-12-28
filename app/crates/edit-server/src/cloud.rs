@@ -1098,10 +1098,10 @@ impl Cloud {
     pub(crate) async fn put_document(
         &self,
         key: &str,
-        data: Vec<u8>,
+        data: impl Into<axum::body::Bytes>,
         kind: &str,
     ) -> Result<(), CloudError> {
-        let data = axum::body::Bytes::from(data);
+        let data = data.into();
         let (waits, timeout, what): (&[u32], _, _) = if key.starts_with(SCRIPT_KEYS) {
             (
                 &[],

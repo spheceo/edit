@@ -41,7 +41,6 @@ use serde_json::{json, Value};
 use crate::http::body::{bounded, read_json};
 use crate::http::error::{bad, bad_if, not_found, ApiError, ApiResult};
 use crate::http::host::query_param;
-use crate::ideas::types::short_id;
 use crate::ideas::{by, may_ideas, workspaces_of};
 use crate::team_docs::{now, Failure};
 use crate::thumbnails::design::{
@@ -133,13 +132,13 @@ async fn change(
         .map_err(failed)
 }
 
-fn picture(bytes: Vec<u8>, kind: &str, cache: &str) -> Response {
+fn picture(bytes: impl Into<axum::body::Bytes>, kind: &str, cache: &str) -> Response {
     (
         [
             (header::CONTENT_TYPE, kind.to_owned()),
             (header::CACHE_CONTROL, cache.to_owned()),
         ],
-        bytes,
+        bytes.into(),
     )
         .into_response()
 }
@@ -566,25 +565,17 @@ async fn add_image(Target(app, id): Target, RawQuery(query): RawQuery, request: 
         return Err(bad("That picture can't be read."));
     };
     let who = by(&app);
-    let key = cloud::put(&app, &id, bytes.clone(), &kind, extension)
+    let key = assets::upload(&app, &id, bytes, &kind, extension)
         .await
         .map_err(ApiError::gateway)?;
-    // The chat shows it, and Claude reads it, a moment from now: neither waits to download it again.
-    if let Err(error) = assets::keep(&app.store.cache_dir(), &key, &bytes) {
-        crate::diag::warn!("thumbnails", "keeping {key} here: {error}");
-    }
     let name = query_param(query.as_deref().unwrap_or(""), "name").unwrap_or_default();
-    let image = ThumbImage {
-        id: short_id(),
-        name: clean_name(&name, "picture"),
+    let image = ThumbImage::new(
+        "upload",
+        clean_name(&name, "picture"),
         key,
-        from: "upload".to_owned(),
-        width: f64::from(width),
-        height: f64::from(height),
-        at: now(),
-        by: who,
-        ..ThumbImage::default()
-    };
+        (f64::from(width), f64::from(height)),
+        who,
+    );
     let added = image.clone();
     let (thumb, _) = change(&app, &id, move |thumb| {
         thumb.add_images([added.clone()]);
@@ -643,6 +634,7 @@ async fn drawing(Target(app, id): Target) -> Reply {
     let (bytes, _) = render::draw(&app, &thumb.id, &thumb.design, render::Options::default())
         .await
         .map_err(ApiError::gateway)?;
+    let bytes = axum::body::Bytes::from(bytes);
     let key = cloud::put(&app, &thumb.id, bytes.clone(), "image/png", "png")
         .await
         .map_err(ApiError::gateway)?;

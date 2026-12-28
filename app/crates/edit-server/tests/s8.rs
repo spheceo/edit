@@ -1475,39 +1475,76 @@ async fn thumbnails_are_made_listed_changed_commented_and_removed() {
         .await;
     assert_eq!((status, bytes), (200, picture));
     // The same as small as a chat shows it: far fewer bytes, 192 px high.
-    let photo = std::process::Command::new("ffmpeg")
-        .args("-loglevel error -f lavfi -i testsrc2=s=1600x900 -frames:v 1 -pix_fmt rgb24 -c:v png -f image2pipe -".split(' '))
+    for (format, mime) in [("rgb24", "image/jpeg"), ("rgba", "image/png")] {
+        let photo = std::process::Command::new("ffmpeg")
+        .args(format!("-loglevel error -f lavfi -i testsrc2=s=1600x900 -frames:v 1 -pix_fmt {format} -c:v png -f image2pipe -").split(' '))
         .output()
         .unwrap()
         .stdout;
-    let added: Value = edit
-        .http
-        .post(format!("{}/api/thumbnails/{first}/images", edit.base))
-        .header("x-edit-token", &edit.token)
-        .header("content-type", "image/png")
-        .body(photo.clone())
-        .send()
-        .await
-        .unwrap()
-        .bytes()
-        .await
-        .map(|bytes| serde_json::from_slice::<Value>(&bytes).unwrap())
-        .unwrap();
-    let small = format!(
-        "/api/thumbnails/{first}/images/{}?small",
-        added["image"]["id"].as_str().unwrap()
-    );
-    for _ in 0..2 {
+        let added: Value = edit
+            .http
+            .post(format!("{}/api/thumbnails/{first}/images", edit.base))
+            .header("x-edit-token", &edit.token)
+            .header("content-type", "image/png")
+            .body(photo.clone())
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .map(|bytes| serde_json::from_slice::<Value>(&bytes).unwrap())
+            .unwrap();
+        let small = format!(
+            "/api/thumbnails/{first}/images/{}?small",
+            added["image"]["id"].as_str().unwrap()
+        );
+        let original = added["image"]["key"].as_str().unwrap();
+        let cache =
+            edit_server::thumbnails::assets::cache_path(&edit.app.store.cache_dir(), original);
+        let mut preview = None;
+        for _ in 0..2 {
+            let (status, headers, bytes) = edit.bytes(&small, true).await;
+            assert_eq!(
+                (status, &headers["content-type"]),
+                (200, &mime.parse().unwrap())
+            );
+            if format == "rgba" {
+                assert_eq!(bytes[25], 6, "alpha channel");
+                assert!(bytes.len() < photo.len());
+            } else {
+                assert!(bytes.len() * 4 < photo.len(), "{} bytes", bytes.len());
+            }
+            assert_eq!(
+                edit_server::thumbnails::size::size_of(&bytes),
+                Some((342, 192))
+            );
+            if let Some(kept) = &preview {
+                assert_eq!(kept, &bytes);
+            }
+            preview = Some(bytes);
+        }
+        // Evicting the large original mustn't force a download for a cached tile.
+        std::fs::remove_file(&cache).unwrap();
+        let reads = || {
+            world
+                .lock()
+                .unwrap()
+                .asked
+                .iter()
+                .filter(|s| s.starts_with("r2 ") && s.contains(original))
+                .count()
+        };
+        let before = reads();
         let (status, headers, bytes) = edit.bytes(&small, true).await;
-        assert_eq!(
-            (status, &headers["content-type"]),
-            (200, &"image/jpeg".parse().unwrap())
-        );
-        assert!(bytes.len() * 4 < photo.len(), "{} bytes", bytes.len());
-        assert_eq!(
-            edit_server::thumbnails::size::size_of(&bytes),
-            Some((342, 192))
-        );
+        assert_eq!(&headers["content-type"], mime);
+        assert_eq!(status, 200);
+        assert_eq!(Some(bytes), preview);
+        assert_eq!(reads(), before);
+        assert!(!cache.exists());
+        let (status, _, full) = edit.bytes(small.trim_end_matches("?small"), true).await;
+        assert_eq!((status, full), (200, photo));
+        assert!(cache.is_file());
+        assert!(reads() > before);
     }
     let refused = edit
         .http

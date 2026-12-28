@@ -18,8 +18,7 @@ use serde_json::{json, Value};
 use super::types::{ThumbImage, Thumbnail};
 use super::{cloud, render};
 use crate::agent_library::{self, Item, Saving};
-use crate::ideas::types::short_id;
-use crate::team_docs::{now, Failure};
+use crate::team_docs::Failure;
 use crate::{App, ResultMessage};
 
 /// What a graphic's tool needs of the turn.
@@ -176,7 +175,7 @@ async fn keep(
     replaces: Option<&ThumbImage>,
     library: Option<(String, u64)>,
 ) -> Result<(ThumbImage, PathBuf, usize), String> {
-    let bytes = render::graphic(app, code, width, height).await?;
+    let bytes = axum::body::Bytes::from(render::graphic(app, code, width, height).await?);
     let (key, code_key) = futures_util::future::try_join(
         cloud::put(app, &turn.id, bytes.clone(), "image/png", "png"),
         cloud::put(app, &turn.id, code.as_bytes().to_vec(), "text/html", "html"),
@@ -187,41 +186,28 @@ async fn keep(
         object.insert("library".into(), json!({ "key": key, "n": n }));
     }
     let image = ThumbImage {
-        id: short_id(),
-        name: name.chars().take(80).collect(),
-        key,
-        from: "graphic".to_owned(),
-        width: width.round(),
-        height: height.round(),
         graphic: Some(graphic),
-        at: now(),
-        by: turn.by.clone(),
-        ..ThumbImage::default()
-    };
-    let moved = Arc::new(parking_lot::Mutex::new(0));
-    let (made, counted, from) = (
-        image.clone(),
-        Arc::clone(&moved),
-        replaces.map(|one| one.id.clone()),
-    );
-    app.thumbnails
-        .docs
-        .change(
-            &turn.id,
+        ..ThumbImage::new(
+            "graphic",
+            name.chars().take(80).collect(),
+            key,
+            (width.round(), height.round()),
             &turn.by,
-            Arc::new(move |thumb: &mut Thumbnail| {
-                thumb.add_images([made.clone()]);
-                if let Some(from) = &from {
-                    *counted.lock() = repoint(thumb, from, &made.id);
-                }
-                Ok(true)
-            }),
-            None,
         )
+    };
+    let made = image.clone();
+    let from = replaces.map(|one| one.id.clone());
+    let (_, moved) = app
+        .thumbnails
+        .docs
+        .edit_with(&turn.id, &turn.by, move |thumb| {
+            thumb.add_images([made.clone()]);
+            let moved = from.as_ref().map_or(0, |id| repoint(thumb, id, &made.id));
+            Ok((true, moved))
+        })
         .await?;
     let path = turn.folder.join(format!("{}.png", image.id));
-    std::fs::write(&path, &bytes).or_message()?;
-    let moved = *moved.lock();
+    tokio::fs::write(&path, bytes).await.or_message()?;
     Ok((image, path, moved))
 }
 
@@ -415,7 +401,9 @@ pub async fn call(
             let Some(version) = version else {
                 return Err(format!("There's no graphic {wanted}: graphics lists them."));
             };
-            let code = std::fs::read_to_string(dir.join(CODE)).or_message()?;
+            let code = tokio::fs::read_to_string(dir.join(CODE))
+                .await
+                .or_message()?;
             let kept: Value = crate::files::optional_json(dir.join(SIZE)).unwrap_or(Value::Null);
             let width = size(kept.get("width"), "its width", most_w)?;
             let height = size(kept.get("height"), "its height", most_h)?;
@@ -458,14 +446,17 @@ pub async fn call(
             }
             let work = crate::files::Scratch::new(&turn.folder, "teach-").or_message()?;
             let dir = work.path();
-            std::fs::write(dir.join(CODE), code_of(app, &found).await?).or_message()?;
-            std::fs::write(
+            tokio::fs::write(dir.join(CODE), code_of(app, &found).await?)
+                .await
+                .or_message()?;
+            tokio::fs::write(
                 dir.join(SIZE),
                 format!(
                     "{}\n",
                     json!({ "width": found.width, "height": found.height })
                 ),
             )
+            .await
             .or_message()?;
             let (place, words) = match turn.channel.as_deref() {
                 None => ("thumbnails".to_owned(), String::new()),

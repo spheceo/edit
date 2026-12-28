@@ -40,10 +40,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::diag;
 use crate::files::now_ms;
 use crate::relay::Relay;
 use crate::service::{self, Kind, ServiceError};
+use crate::{diag, ResultMessage};
 
 /// Where script mode's files sit in the team's R2 bucket. The prefix is the one they were first stored under; the
 /// review site and Repack read the same keys, so it stays until they move with it (TODO.md).
@@ -1794,6 +1794,34 @@ impl Cloud {
     }
 
     // ── Downloads ──
+
+    /// Small documents use an exclusive scratch folder. Concurrent reads of
+    /// the same key never share a partial file, and cancellation cleans up
+    /// both its bytes and its version marker.
+    pub(crate) async fn download_text(
+        &self,
+        key: &str,
+        dir: &Path,
+    ) -> Result<Option<String>, String> {
+        let Some(object) = self.head(key).await? else {
+            return Ok(None);
+        };
+        let parent = dir.to_owned();
+        let scratch = crate::blocking(move || crate::files::Scratch::new(&parent, ".read-"))
+            .await?
+            .or_message()?;
+        let path = scratch.path().join("document");
+        let result = self.download_object(key, &path, object, None).await;
+        crate::blocking(move || {
+            let _scratch = scratch;
+            match result {
+                Ok(()) => std::fs::read_to_string(path).map(Some).or_message(),
+                Err(error) if error.not_there() => Ok(None),
+                Err(error) => Err(error.into()),
+            }
+        })
+        .await?
+    }
 
     /// Downloads `key` to `dest`, through `dest.partial` (a later call carries on from it while the object is
     /// unchanged). `report(received, total)`.

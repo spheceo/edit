@@ -519,27 +519,9 @@ async fn project_row(app: &Arc<App>, id: &str) -> ApiResult<Value> {
 
 /// A small file of the cloud's as text: `None` when it isn't there. Fetched into this Edit's cache, then let go.
 pub(crate) async fn cloud_text(app: &App, key: &str) -> Result<Option<String>, String> {
-    let dir = app.store.cache_dir().join("reads");
-    std::fs::create_dir_all(&dir).or_message()?;
-    let safe: String = key
-        .chars()
-        .map(|char| {
-            if char.is_ascii_alphanumeric() || ".-".contains(char) {
-                char
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let temp = dir.join(format!("{safe}-{}-{}", std::process::id(), now_ms()));
-    let got = app.cloud.download(key, &temp, None).await;
-    let read = std::fs::read_to_string(&temp);
-    let _ = std::fs::remove_file(&temp);
-    match got {
-        Ok(()) => read.map(Some).or_message(),
-        Err(error) if error.not_there() => Ok(None),
-        Err(error) => Err(error.message().to_owned()),
-    }
+    app.cloud
+        .download_text(key, &app.store.cache_dir().join("reads"))
+        .await
 }
 
 /// This machine's copy and the cloud's, the newer one by `saved_at`: `None` when neither has it.

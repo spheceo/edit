@@ -3940,22 +3940,7 @@ pub(crate) async fn shared_words(
     scratch: &Path,
 ) -> Option<(String, &'static str)> {
     async fn one(app: &App, key: String, scratch: &Path) -> Option<(String, Value)> {
-        if !app.cloud.has(&key).await.ok()? {
-            return None;
-        }
-        std::fs::create_dir_all(scratch).ok()?;
-        let copy = scratch.join(format!(
-            ".shared-{}-{}.json",
-            std::process::id(),
-            next_file_id()
-        ));
-        let fetched = app.cloud.download(&key, &copy, None).await;
-        let text = fetched
-            .ok()
-            .and_then(|()| std::fs::read_to_string(&copy).ok());
-        let _ = std::fs::remove_file(&copy);
-        let _ = std::fs::remove_file(crate::cloud::partial_path(&copy));
-        let text = text?;
+        let text = app.cloud.download_text(&key, scratch).await.ok()??;
         let value: Value = serde_json::from_str(&text).ok()?;
         (value.get("model").is_some_and(Value::is_string)
             && value.get("words").is_some_and(Value::is_array))
@@ -3970,38 +3955,25 @@ pub(crate) async fn shared_words(
         })
     };
     let whole = one(app, format!("{prefix}{WHOLE}"), scratch).await;
-    if let Some((text, value)) = &whole {
-        let scribe = value
-            .string("model")
-            .is_some_and(|model| model.starts_with("scribe"));
-        if value.get("heard").is_none() && scribe {
-            return Some((text.clone(), WHOLE));
-        }
+    if whole.as_ref().is_some_and(|(_, v)| {
+        v.get("heard").is_none()
+            && v.string("model")
+                .is_some_and(|model| model.starts_with("scribe"))
+    }) {
+        return whole.map(|(text, _)| (text, WHOLE));
     }
     let kept = one(app, format!("{prefix}{KEPT}"), scratch).await;
-    let name_of = |value: &Value| {
-        if value.get("heard").is_some_and(Value::is_array) {
-            KEPT
-        } else {
-            WHOLE
-        }
+    let (text, value) = match (whole, kept) {
+        (Some(whole), Some(kept)) if heard(&kept.1) >= heard(&whole.1) => kept,
+        (Some(whole), _) => whole,
+        (None, kept) => kept?,
     };
-    match (whole, kept) {
-        (None, None) => None,
-        (Some((text, value)), None) | (None, Some((text, value))) => {
-            let name = name_of(&value);
-            Some((text, name))
-        }
-        (Some(whole), Some(kept)) => {
-            let best = if heard(&kept.1) >= heard(&whole.1) {
-                kept
-            } else {
-                whole
-            };
-            let name = name_of(&best.1);
-            Some((best.0, name))
-        }
-    }
+    let name = if value.get("heard").is_some_and(Value::is_array) {
+        KEPT
+    } else {
+        WHOLE
+    };
+    Some((text, name))
 }
 
 // ---------------------------------------------------------------------------

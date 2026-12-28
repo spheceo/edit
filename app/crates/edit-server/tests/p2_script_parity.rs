@@ -2030,6 +2030,119 @@ async fn research_audit_speakers_reuses_and_transcription_answer_as_the_bun_serv
     );
 }
 
+fn preview_in_cloud(client: &Client, world: &Shared, id: &str) {
+    // Its preview already in the cloud, as this computer last synced it: the review page plays it from there.
+    let proxy_key = format!("{SCRIPT_KEYS}scripts/{id}/proxy.mp4");
+    world
+        .lock()
+        .unwrap()
+        .objects
+        .insert(proxy_key.clone(), vec![0; 64]);
+    let mut ledger = json!({ "scripts": {} });
+    ledger["scripts"][id] = json!({ "rev": 0, "body": "", "files": { "proxy.mp4": { "key": proxy_key, "size": 64, "mtime": 0 } } });
+    let ledger_path = data_of(client).join("cloud").join("ledger.json");
+    std::fs::create_dir_all(ledger_path.parent().unwrap()).unwrap();
+    std::fs::write(&ledger_path, ledger.to_string()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_when_ready_follows_only_the_requested_successful_draft() {
+    use edit_server::script::jobs::Work;
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let id = "7c3d4e5f-4c5d-4e6f-8a9b-0c1d2e3f4a5b";
+    let share = format!("/api/script/scripts/{id}/share");
+    let when = format!("{share}?when_ready=true");
+    let jobs = &client.app.script.jobs;
+    let data = data_of(&client);
+    put_script(
+        &client,
+        id,
+        json!({"clips":[{"id":"c1","kind":"cut-in","startMs":0,"endMs":1000,"narration":"Before"}]}),
+    );
+    let begin = |result: Result<&'static str, &'static str>| {
+        let (send, receive) = tokio::sync::oneshot::channel::<()>();
+        jobs.start(
+            &data,
+            id,
+            "Words",
+            Work {
+                kind: "revise",
+                what: "revising".into(),
+            },
+            move |_| async move {
+                receive.await.unwrap();
+                result
+                    .map(|said| (said.to_owned(), 0.0))
+                    .map_err(str::to_owned)
+            },
+        )
+        .unwrap();
+        send
+    };
+    for (why, result) in [
+        ("cancel", Ok("Done.")),
+        ("stop", Ok("Done.")),
+        ("error", Err("No footage.")),
+        ("question", Ok("Which scene should I keep?")),
+    ] {
+        let end = begin(result);
+        let plain = client.post(&share, json!({})).await;
+        assert!(error_of(&plain).contains("still working"));
+        let asked = client.post(&when, json!({})).await;
+        assert_eq!(asked.status, StatusCode::OK, "{}", asked.text());
+        assert_eq!(asked.json()["sharing"]["stage"], "waiting for the script");
+        assert!(client.post(&when, json!({})).await.status.is_client_error());
+        if why == "cancel" {
+            assert_eq!(
+                client
+                    .post(&format!("{share}/cancel"), json!({}))
+                    .await
+                    .json()["cancelled"],
+                true
+            );
+            until("cancel the share while the agent is still running", || {
+                client.app.script.share_state(id)["shareFailed"]["why"] == "cancelled"
+            })
+            .await;
+            assert!(jobs.running(id));
+        }
+        if why == "stop" {
+            jobs.stop(id).unwrap();
+        }
+        end.send(()).unwrap();
+        until("the writing job and share both end", || {
+            !jobs.running(id) && client.app.script.share_state(id)["shareFailed"].is_object()
+        })
+        .await;
+        assert!(on_disk(&client, id)["review"].is_null());
+    }
+    let end = begin(Ok("All done."));
+    let asked = client.post(&when, json!({})).await;
+    assert_eq!(asked.status, StatusCode::OK, "{}", asked.text());
+    preview_in_cloud(&client, &world, id);
+
+    put_script(
+        &client,
+        id,
+        json!({"clips":[{"id":"c1","kind":"cut-in","startMs":0,"endMs":1000,"narration":"After"}]}),
+    );
+    end.send(()).unwrap();
+    until("the requested share is published", || {
+        client.app.script.share_state(id)["shared"]["version"] == 1
+    })
+    .await;
+    assert_eq!(on_disk(&client, id)["review"]["version"], 1);
+    assert!(on_disk(&client, id)["review"]["url"].is_string());
+    let world = world.lock().unwrap();
+    assert_eq!(world.version, 1);
+    let uploaded = &world.objects[&format!("{SCRIPT_KEYS}reviews/{id}/v1/script.json")];
+    let body: Value = serde_json::from_slice(uploaded).unwrap();
+    assert_eq!(body["clips"][0]["narration"], "After");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
     let _turn = SERIAL.lock().await;
@@ -2047,18 +2160,7 @@ async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
             ]
         }),
     );
-    // Its preview already in the cloud, as this computer last synced it: the review page plays it from there.
-    let proxy_key = format!("{SCRIPT_KEYS}scripts/{id}/proxy.mp4");
-    world
-        .lock()
-        .unwrap()
-        .objects
-        .insert(proxy_key.clone(), vec![0; 64]);
-    let mut ledger = json!({ "scripts": {} });
-    ledger["scripts"][id] = json!({ "rev": 0, "body": "", "files": { "proxy.mp4": { "key": proxy_key, "size": 64, "mtime": 0 } } });
-    let ledger_path = data_of(&client).join("cloud").join("ledger.json");
-    std::fs::create_dir_all(ledger_path.parent().unwrap()).unwrap();
-    std::fs::write(&ledger_path, ledger.to_string()).unwrap();
+    preview_in_cloud(&client, &world, id);
     // Nothing to review yet.
     let none = client
         .post(
@@ -2224,7 +2326,7 @@ async fn a_script_is_shared_for_review_and_its_notes_answered_from_edit() {
         let data = data_of(&client);
         let mut deleting = Box::pin(remove_link(&client.app, &data, id));
         assert!(deleting.as_mut().now_or_never().is_none());
-        assert!(start_share(&client.app, &data, id).is_err());
+        assert!(start_share(&client.app, &data, id, false).is_err());
         let concurrent = compress(&client.app, &data, id).now_or_never();
         assert!(matches!(concurrent,Some(Err(message)) if message.contains("review link")));
         drop(deleting);

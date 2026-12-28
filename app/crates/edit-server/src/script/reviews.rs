@@ -1405,10 +1405,14 @@ fn words_file(meta: &mut Value, id: &str) -> Result<Option<(String, Value)>, Sto
 }
 
 /// Publishes the script as it stands: its first version, or the next under the same link.
-async fn share_next(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, Stopped> {
+async fn share_next(
+    app: &Arc<App>,
+    data: &Path,
+    id: &str,
+    script: Value,
+) -> Result<Value, Stopped> {
     let reviews = &app.script.reviews;
     let dir = store::script_dir(data, id)?;
-    let script = store::read(&dir)?;
     let found = shareable(&script)?;
     reviews.halt(id)?;
     let next = script.child("review").signed("version").unwrap_or(0) + 1;
@@ -1482,28 +1486,39 @@ async fn share_next(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, Stop
     Ok(now)
 }
 
-/// Starts sharing a script on its own: refused at once when it's already being shared, its link is being deleted or
-/// Claude is on it. Ends with the share, answered on `done`.
+/// The ordinary Share button refuses a busy script. A bot may ask once to
+/// share after the current writing job succeeds. It uses the same progress,
+/// cancellation, access checks and completion event as an immediate share.
 pub fn start_share(
     app: &Arc<App>,
     data: &Path,
     id: &str,
+    when_ready: bool,
 ) -> Result<tokio::sync::oneshot::Receiver<Result<Value, Stopped>>, String> {
     let reviews = &app.script.reviews;
     let _changing = reviews.change_link(
         id,
         "This script is already being shared: it carries on if you close this.",
     )?;
-    if app.script.jobs.running(id) {
+    let writing = app.script.jobs.writing(id);
+    if writing.is_some() && !when_ready {
         return Err(
             "Claude is still working on this script. Share it when that's done.".to_owned(),
         );
     }
+    let owner = app.accounts.who();
+    let stop = crate::stop::Stop::default();
     reviews.shares.lock().insert(
         id.to_owned(),
         Share::Running(Running {
             started_at: now_ms(),
-            stage: stage_of("check").to_owned(),
+            stop: stop.clone(),
+            stage: if writing.is_some() {
+                "waiting for the script"
+            } else {
+                stage_of("check")
+            }
+            .to_owned(),
             ..Running::default()
         }),
     );
@@ -1511,7 +1526,32 @@ pub fn start_share(
     let (app, data, id) = (Arc::clone(app), data.to_path_buf(), id.to_owned());
     tokio::spawn(async move {
         use futures_util::FutureExt;
-        let mut shared = std::panic::AssertUnwindSafe(share_next(&app, &data, &id))
+        let publish = async {
+            let mut writing = writing;
+            if let Some(ended) = &mut writing {
+                tokio::select! {
+                    biased;
+                    ()= stop.wait()=>return Err(Stopped::Cancelled),
+                    result=ended.wait_for(|done| *done)=>result.map_err(|_|Stopped::Cancelled)?,
+                };
+            }
+            let script = {
+                let (worker, root, which) = (Arc::clone(&app), data.clone(), id.clone());
+                crate::blocking(move || worker.script.read_for(&worker, &root, &which)).await??
+            };
+            if let Some(ended) = writing {
+                if !app.script.jobs.ready_to_share(&id, &ended)
+                    || store::writing_state(&script, false, false) != "ready"
+                {
+                    return Err(Stopped::Refused("The requested draft stopped, changed or needs an answer. Check the script before sharing.".into()));
+                }
+            }
+            if app.accounts.who() != owner {
+                return Err(Stopped::Cancelled);
+            }
+            share_next(&app, &data, &id, script).await
+        };
+        let mut shared = std::panic::AssertUnwindSafe(publish)
             .catch_unwind()
             .await
             .unwrap_or_else(|error| {

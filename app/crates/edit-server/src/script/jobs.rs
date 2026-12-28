@@ -339,6 +339,27 @@ impl Jobs {
             .is_some_and(|job| job.status.is_true("running"))
     }
 
+    /// Bind a requested review to this run. A later revision, even one that
+    /// also succeeded, needs its own request.
+    pub(super) fn writing(&self, id: &str) -> Option<watch::Receiver<bool>> {
+        self.jobs
+            .lock()
+            .get(id)
+            .filter(|j| j.status.is_true("running"))
+            .map(|j| j.ended.clone())
+    }
+
+    pub(super) fn ready_to_share(&self, id: &str, ended: &watch::Receiver<bool>) -> bool {
+        self.jobs.lock().get(id).is_some_and(|job| {
+            job.ended.same_channel(ended)
+                && !job.stop.stopped()
+                && job
+                    .status
+                    .string("report")
+                    .is_some_and(|report| crate::window::notices::question(report).is_none())
+        })
+    }
+
     /// The jobs running now: each script's id, title and status.
     pub fn running_list(&self) -> Vec<(String, String, Value)> {
         self.jobs

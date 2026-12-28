@@ -978,9 +978,10 @@ async fn audit(Target(app, id): Target) -> Reply {
 }
 
 /// Shares the script for review: it runs on its own; refused at once says so, else the script says it's sharing.
-async fn share(Target(app, id): Target) -> Reply {
+async fn share(Target(app, id): Target, uri: axum::http::Uri) -> Reply {
     let data = checked(&app, &id).await?;
-    let done = script::reviews::start_share(&app, &data, &id).map_err(bad)?;
+    let when_ready = uri.param("when_ready").as_deref() == Some("true");
+    let done = script::reviews::start_share(&app, &data, &id, when_ready).map_err(bad)?;
     let first = tokio::time::timeout(std::time::Duration::from_millis(300), done).await;
     let script = match first {
         Ok(Ok(Ok(script))) => Ok(script),

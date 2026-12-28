@@ -11,13 +11,65 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use edit_core::{Clip, Media, Project, Rgba, TextStyle};
+use edit_core::{
+    Clip, ClipColor, ClipContent, Media, Project, Rgba, TextAnimation, TextPreset, TextStyle,
+    Transform,
+};
 
 use crate::calls::Calls;
 use crate::media::Stage;
 use crate::subtitles::TimedWord;
 use crate::transcribe::{Transcript, Word};
 use crate::{diag, hearing, App};
+
+/// A laid-out line. Placement assigns the clip id and track. Only speaker
+/// captions animate each word, even when the line has no timing cues.
+pub(crate) fn spoken_line(
+    frames: std::ops::Range<i64>,
+    name: String,
+    text: String,
+    style: TextStyle,
+    transform: Transform,
+    words: Option<Vec<f32>>,
+) -> Clip {
+    let preset = if words.is_some() {
+        TextPreset::Words
+    } else {
+        TextPreset::None
+    };
+    Clip {
+        id: String::new(),
+        track: String::new(),
+        start: frames.start,
+        duration: frames.end - frames.start,
+        color: ClipColor::Cyan,
+        name: Some(name),
+        link: None,
+        fade_in: 0,
+        fade_out: 0,
+        keyframes: Default::default(),
+        person: None,
+        parent: None,
+        track_lost: None,
+        content: ClipContent::Text {
+            text,
+            style,
+            transform,
+            opacity: 1.0,
+            animation: TextAnimation {
+                preset,
+                ..Default::default()
+            },
+            word_times: words.unwrap_or_default(),
+        },
+    }
+}
+
+pub(crate) fn place_subtitle(project: &mut Project, track: &str, mut clip: Clip) {
+    clip.id = project.fresh_id("c");
+    track.clone_into(&mut clip.track);
+    project.clips.push(clip);
+}
 
 /// How long `transcript_of` waits for a transcription before giving up.
 const TRANSCRIBE_LIMIT: Duration = Duration::from_secs(20 * 60);

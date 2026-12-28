@@ -26,8 +26,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use edit_core::{
-    Clip, ClipColor, ClipContent, Glow, MediaKind, Mute, Project, Rgba, TextAnimation, TextBox,
-    TextShadow, TextStyle, TrackKind, Transform,
+    Clip, ClipContent, MediaKind, Mute, Project, Rgba, TextBox, TextShadow, TextStyle, TrackKind,
+    Transform,
 };
 use serde_json::{json, Value};
 
@@ -1004,35 +1004,25 @@ fn voice_role(transcript: &crate::transcribe::Transcript, voice: &str) -> String
 /// 46), as wide as 80% of the frame, bottom middle (y 90%).
 pub fn house_style(width: u32, height: u32, color: Rgba) -> TextStyle {
     let k = height as f32 / 1080.0;
-    TextStyle {
+    let mut style = TextStyle {
         font: "Montserrat".into(),
         weight: 600,
         size: (48.0 * k).round(),
         color,
-        glow: Glow {
-            enabled: true,
-            color: None,
-            radius: 46.0 * k,
-            strength: 0.5,
-        },
         max_width: Some((width as f32 * 0.8 - 24.0 * k).round()),
-        background: Some(TextBox {
-            color: Rgba::BLACK,
-            opacity: 0.75,
-            pad_x: 12.0 * k,
-            pad_y: 8.0 * k,
-            ..TextBox::default()
-        }),
-        shadow: Some(TextShadow {
-            color: Rgba::BLACK,
-            opacity: 0.65,
-            distance: 3.0 * k,
-            angle: 112.0,
-            size: 6.0 * k,
-            blur: 8.0 * k,
-        }),
         ..TextStyle::default()
-    }
+    };
+    style.glow.radius *= k;
+    let mut background = TextBox::default();
+    background.pad_x *= k;
+    background.pad_y *= k;
+    style.background = Some(background);
+    let mut shadow = TextShadow::default();
+    shadow.distance *= k;
+    shadow.size *= k;
+    shadow.blur *= k;
+    style.shadow = Some(shadow);
+    style
 }
 
 /// Whether each speaker's lines sit under their face (else every line is bottom middle).
@@ -1965,34 +1955,19 @@ pub async fn repack_subtitles(
             if let Some(asked) = asked {
                 style = with_look(style, asked);
             }
-            let id = project.fresh_id("c");
-            project.clips.push(Clip {
-                id,
-                track: track.clone(),
-                start,
-                duration: end - start,
-                color: ClipColor::Cyan,
-                name: Some(format!("{NAME} · {who}")),
-                link: None,
-                fade_in: 0,
-                fade_out: 0,
-                keyframes: Default::default(),
-                person: None,
-                parent: None,
-                track_lost: None,
-                content: ClipContent::Text {
-                    text: line.text.clone(),
-                    style,
-                    transform: Transform {
-                        x,
-                        y,
-                        ..Transform::default()
-                    },
-                    animation: TextAnimation::default(),
-                    opacity: 1.0,
-                    word_times: Vec::new(),
+            let clip = crate::captions_core::spoken_line(
+                start..end,
+                format!("{NAME} · {who}"),
+                line.text.clone(),
+                style,
+                Transform {
+                    x,
+                    y,
+                    ..Default::default()
                 },
-            });
+                None,
+            );
+            crate::captions_core::place_subtitle(project, &track, clip);
             done.placed += 1;
         }
         // Every other text on screen too (captions, callouts, charges), all of the video.

@@ -21,8 +21,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use edit_core::{
-    Clip, ClipColor, ClipContent, Glow, Keyframe, Project, Rgba, TextAnimation, TextLabel,
-    TextShadow, TextStyle, Transform,
+    Clip, ClipContent, Glow, Keyframe, Project, Rgba, TextLabel, TextShadow, TextStyle, Transform,
 };
 use serde_json::{json, Value};
 
@@ -933,30 +932,11 @@ pub async fn subtitles(
                         }
                         kept += 1;
                     }
-                    let id = project.fresh_id("c");
-                    project.clips.push(Clip {
-                        id,
-                        track: track.clone(),
-                        start,
-                        duration: end - start,
-                        color: ClipColor::Cyan,
-                        name: Some(format!("{SUBTITLE} · {who}")),
-                        link: None,
-                        fade_in: 0,
-                        fade_out: 0,
-                        keyframes,
-                        person: None,
-                        parent: None,
-                        track_lost: None,
-                        content: ClipContent::Text {
-                            text: slot.text,
-                            style: line_style,
-                            transform: line_transform,
-                            animation: TextAnimation::default(),
-                            opacity: 1.0,
-                            word_times: Vec::new(),
-                        },
-                    });
+                    let mut clip = crate::captions_core::spoken_line(
+                        start..end, format!("{SUBTITLE} · {who}"), slot.text, line_style, line_transform, None,
+                    );
+                    clip.keyframes = keyframes;
+                    crate::captions_core::place_subtitle(project, &track, clip);
                     done.placed += 1;
                 }
                 // One colour per person across the video (their captions and quotes too).

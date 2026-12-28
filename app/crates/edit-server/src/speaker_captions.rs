@@ -29,7 +29,7 @@ use axum::routing::post;
 use axum::Router;
 use edit_core::{
     BlurPurpose, Clip, ClipColor, ClipContent, Ease, Keyframe, Media, MediaKind, Project,
-    TextAnimation, TextPreset, TextStyle, TrackKind, Transform,
+    TextStyle, TrackKind, Transform,
 };
 use serde_json::{json, Value};
 
@@ -958,42 +958,24 @@ pub async fn caption_speakers(
             .as_deref()
             .and_then(hex)
             .unwrap_or(edit_core::Rgba::WHITE);
-        let clip = Clip {
-            id: String::new(),
-            track: String::new(),
-            start,
-            duration: end - start,
-            color: colors
-                .get(position % colors.len())
-                .copied()
-                .unwrap_or(ClipColor::Cyan),
-            name: Some(format!("{NAME} · {}", plan.who)),
-            link: None,
-            fade_in: 0,
-            fade_out: 0,
-            keyframes,
-            person: None,
-            parent: None,
-            track_lost: None,
-            content: ClipContent::Text {
-                text: shown_text,
-                style: caption_style,
-                transform: Transform {
-                    x: laid.x,
-                    y: laid.y,
-                    scale: 1.0,
-                    rotation: 0.0,
-                    shake: SHAKE * k,
-                },
-                animation: TextAnimation {
-                    preset: TextPreset::Words,
-                    duration: 12.0,
-                    stagger: 1.5,
-                },
-                opacity: 1.0,
-                word_times,
+        let mut clip = crate::captions_core::spoken_line(
+            start..end,
+            format!("{NAME} · {}", plan.who),
+            shown_text,
+            caption_style,
+            Transform {
+                x: laid.x,
+                y: laid.y,
+                shake: SHAKE * k,
+                ..Default::default()
             },
-        };
+            Some(word_times),
+        );
+        clip.color = colors
+            .get(position % colors.len())
+            .copied()
+            .unwrap_or(ClipColor::Cyan);
+        clip.keyframes = keyframes;
         made.push((clip, laid.under_face));
     }
     let line_count = lines.len();

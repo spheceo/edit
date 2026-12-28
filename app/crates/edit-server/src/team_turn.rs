@@ -98,13 +98,19 @@ impl Live {
                 let Some(call) = self.call(id, true) else {
                     return;
                 };
-                call.state = "running";
+                // A provider reconnect can replay the start after its result.
+                // Keep the terminal state and description, filling in a missing name.
+                if call.state != "running" && !call.tool.is_empty() {
+                    return;
+                }
                 let name = block.text("name");
                 if !name.is_empty() {
                     call.tool = tool_name(name);
                 }
-                if let Some(detail) = input_detail(block.child("input")) {
-                    call.detail = Some(detail);
+                if call.state == "running" || call.detail.is_none() {
+                    if let Some(detail) = input_detail(block.child("input")) {
+                        call.detail = Some(detail);
+                    }
                 }
             }
             _ => {}
@@ -124,7 +130,7 @@ impl Live {
             let Some(call) = self.call(id, keep_unmatched) else {
                 continue;
             };
-            call.state = if block.boolean("is_error") == Some(true) {
+            call.state = if block.is_true("is_error") {
                 "error"
             } else {
                 "done"
@@ -438,6 +444,22 @@ mod tests {
         );
         assert_eq!(detail_of("{\"a\":1}"), None);
         assert_eq!(detail_of("Read each:\n- x").as_deref(), Some("Read each"));
+    }
+
+    #[test]
+    fn replaying_a_start_does_not_reopen_a_finished_tool() {
+        let started = json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__script__read","id":"a","input":{"text":"Get notes"}}]}});
+        let result = json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"Refused.","is_error":true}]}});
+        for messages in [[&started, &result, &started], [&result, &started, &started]] {
+            let mut live = Live::new();
+            for msg in messages {
+                live.note(msg);
+            }
+            assert_eq!(
+                live.tools(),
+                [json!({"name":"read","state":"error","detail":"Refused."})]
+            );
+        }
     }
 
     #[test]

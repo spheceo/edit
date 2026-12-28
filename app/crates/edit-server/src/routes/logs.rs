@@ -126,24 +126,7 @@ fn show_in_files(path: &std::path::Path) -> bool {
     }
     let uri: String = shown
         .split('/')
-        .map(|part| {
-            part.bytes()
-                .map(|byte| match byte {
-                    b'A'..=b'Z'
-                    | b'a'..=b'z'
-                    | b'0'..=b'9'
-                    | b'-'
-                    | b'_'
-                    | b'.'
-                    | b'!'
-                    | b'~'
-                    | b'*'
-                    | b'('
-                    | b')' => char::from(byte).to_string(),
-                    other => format!("%{other:02X}"),
-                })
-                .collect::<String>()
-        })
+        .map(crate::http::uri::component)
         .collect::<Vec<_>>()
         .join("/");
     let item = format!("['file://{}']", uri.replace('\'', "%27"));

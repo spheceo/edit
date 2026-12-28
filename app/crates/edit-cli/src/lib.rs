@@ -17,11 +17,9 @@
 //! which links the engine). The render farm is retired: `tasks`/`task`, and `--on`/`--anywhere` on frames, clip and
 //! thumb, are gone (`clean`'s are the server's to take or refuse).
 
-// Shared with the server without linking its runtime into the CLI.
 pub mod client;
 pub mod commands;
-#[path = "../../calendar.rs"]
-mod dates;
+use edit_formats::dates;
 pub mod dispatch;
 pub mod events;
 pub mod flags;

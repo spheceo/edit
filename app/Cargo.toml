@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/edit-core",
+    "crates/edit-formats",
     "crates/edit-effect-spec",
     "crates/edit-clean",
     "crates/edit-render",
@@ -20,6 +21,7 @@ license = "LicenseRef-MAMAGI-Proprietary"
 publish = false
 
 [workspace.dependencies]
+edit-formats = { path = "crates/edit-formats" }
 edit-core = { path = "crates/edit-core" }
 edit-effect-spec = { path = "crates/edit-effect-spec" }
 edit-clean = { path = "crates/edit-clean" }

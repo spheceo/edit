@@ -32,7 +32,7 @@ const SERVER = join(RUN_DIR, "edit-server");
 
 /** What the server is made of: a change in any of these rebuilds and starts a fresh one. */
 const WATCHED: { dir: string; recursive: boolean; matches: (file: string) => boolean }[] = [
-  ...["edit-server", "edit-core", "edit-engine", "edit-render", "edit-clean"].map((crate) => ({
+  ...["edit-server", "edit-core", "edit-formats", "edit-engine", "edit-render", "edit-clean"].map((crate) => ({
     dir: join(ROOT, "crates", crate, "src"),
     recursive: true,
     matches: (file: string) => /\.(rs|wgsl|html|js|json|txt)$/.test(file),

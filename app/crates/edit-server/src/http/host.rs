@@ -5,6 +5,7 @@
 //! (an HttpOnly cookie) and the `edit` command (`X-Edit-Token`) carry, so
 //! direct HTTP callers are turned away with guidance to use `edit`.
 
+use crate::http::uri::decode_query as decode;
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
@@ -400,32 +401,6 @@ pub fn query_param(query: &str, name: &str) -> Option<String> {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         (decode(key) == name).then(|| decode(value))
     })
-}
-
-fn decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while let Some(&byte) = bytes.get(at) {
-        match byte {
-            b'+' => out.push(b' '),
-            b'%' => {
-                let hex = bytes
-                    .get(at + 1..at + 3)
-                    .and_then(|hex| std::str::from_utf8(hex).ok())
-                    .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-                if let Some(value) = hex {
-                    out.push(value);
-                    at += 2;
-                } else {
-                    out.push(b'%');
-                }
-            }
-            other => out.push(other),
-        }
-        at += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The Set-Cookie value granting Edit's own pages access to `/api/*` for this home.

@@ -6,6 +6,7 @@
 //! JPEGs this side of its size limit.
 
 use crate::http::uri::component as encode_component;
+use crate::http::uri::decode_picture as decode;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -100,31 +101,6 @@ fn split_code(text: &str) -> Vec<&str> {
     }
     parts.push(text.get(at..).unwrap_or(""));
     parts
-}
-
-/// `%20` and the like read back (decodeURI); the text as it is when it isn't encoded right.
-fn decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while let Some(&byte) = bytes.get(at) {
-        if byte == b'%' {
-            let hex = bytes
-                .get(at + 1..at + 3)
-                .and_then(|hex| std::str::from_utf8(hex).ok());
-            match hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
-                Some(value) => {
-                    out.push(value);
-                    at += 3;
-                    continue;
-                }
-                None => return text.to_owned(),
-            }
-        }
-        out.push(byte);
-        at += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
 }
 
 /// The answer with each picture's address one the page can load: `place` answers it for what the agent wrote.

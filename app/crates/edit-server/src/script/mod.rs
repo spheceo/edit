@@ -14,6 +14,7 @@
 //! - `write`, `update` and `assign_channel` save a body as the routes do (the lock checked, listeners told).
 
 use crate::fields::{Fields as _, OptionalFields as _};
+pub use crate::http::uri::decode_form as decode;
 use crate::keyed_locks::KeyedLocks;
 pub mod archive;
 pub mod asking;
@@ -412,34 +413,6 @@ fn thousands(value: u64) -> String {
         out.push(char);
     }
     out
-}
-
-/// A URL's `%XX`-encoded value read back (`+` as a space); one that isn't UTF-8 is kept as it was.
-pub fn decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while let Some(&byte) = bytes.get(at) {
-        let hex = bytes
-            .get(at + 1..at + 3)
-            .and_then(|pair| std::str::from_utf8(pair).ok())
-            .and_then(|pair| u8::from_str_radix(pair, 16).ok());
-        match (byte, hex) {
-            (b'%', Some(decoded)) => {
-                out.push(decoded);
-                at += 3;
-            }
-            (b'+', _) => {
-                out.push(b' ');
-                at += 1;
-            }
-            _ => {
-                out.push(byte);
-                at += 1;
-            }
-        }
-    }
-    String::from_utf8(out).unwrap_or_else(|_| value.to_owned())
 }
 
 /// The scripts' data folder of this app.

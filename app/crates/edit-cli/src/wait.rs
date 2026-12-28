@@ -10,6 +10,7 @@
 //! stops and comes back is said, and so is whether the work carried on. --notify tells the desktop how it ended,
 //! --then runs a command once it's done with EDIT_* set, --detach leaves the wait to the server (a watch).
 
+use edit_formats::uri::form_part;
 use std::cell::RefCell;
 use std::time::Duration;
 
@@ -106,20 +107,6 @@ pub fn form(pairs: &[(String, String)]) -> String {
         .map(|(name, value)| format!("{}={}", form_part(name), form_part(value)))
         .collect::<Vec<_>>()
         .join("&")
-}
-
-fn form_part(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"*-._".contains(&byte) {
-            out.push(char::from(byte));
-        } else if byte == b' ' {
-            out.push('+');
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
 }
 
 /// How a stream read ended.

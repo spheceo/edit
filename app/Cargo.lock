@@ -1138,6 +1138,7 @@ name = "edit-cli"
 version = "0.0.0"
 dependencies = [
  "edit-clean",
+ "edit-formats",
  "edit-shared-features",
  "futures-util",
  "libc",
@@ -1179,6 +1180,7 @@ dependencies = [
  "ebur128",
  "edit-clean",
  "edit-core",
+ "edit-formats",
  "edit-render",
  "edit-shared-features",
  "fontdue",
@@ -1194,6 +1196,10 @@ dependencies = [
  "tract-onnx",
  "ts-rs",
 ]
+
+[[package]]
+name = "edit-formats"
+version = "0.0.0"
 
 [[package]]
 name = "edit-render"
@@ -1220,6 +1226,7 @@ dependencies = [
  "edit-core",
  "edit-effect-spec",
  "edit-engine",
+ "edit-formats",
  "edit-render",
  "edit-shared-features",
  "flate2",

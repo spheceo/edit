@@ -8,6 +8,7 @@
 //! `use_web` points the search at a test's own server.
 
 use crate::fields::Fields as _;
+use crate::http::uri::decode_segment as percent_decode;
 mod reader;
 
 use std::path::Path;
@@ -86,10 +87,6 @@ pub fn text_of(markup: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-fn percent_decode(text: &str) -> String {
-    crate::script::preview::percent_decode(text)
 }
 
 /// DuckDuckGo's HTML results page, read.

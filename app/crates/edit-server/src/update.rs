@@ -431,15 +431,7 @@ pub async fn newest(channel: &str) -> Result<Option<Release>, String> {
 /// The build tagged `tag` (`edit update --to nightly-110`), older ones too.
 pub async fn tagged(tag: &str) -> Result<Release, String> {
     let api = Sources::default().api;
-    let encoded: String = tag
-        .bytes()
-        .map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                char::from(byte).to_string()
-            }
-            other => format!("%{other:02X}"),
-        })
-        .collect();
+    let encoded = crate::http::uri::query_value(tag);
     let (code, body) = fetch_text(&format!("{api}/tags/{encoded}")).await?;
     if code == 404 {
         return Err(format!("there's no release {tag}"));

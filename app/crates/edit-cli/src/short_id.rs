@@ -2,6 +2,7 @@
 //! every machine, so `edit project k3x` works anywhere. Anything that takes a project accepts its full id, its short
 //! id, a unique prefix of either of three letters or more, or a link to it (`…/p/<id>`).
 
+pub use edit_formats::uri::{component as encode, decode_id as percent_decode};
 use sha2::{Digest, Sha256};
 
 const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
@@ -42,42 +43,6 @@ pub fn id_of_link(text: &str) -> Option<String> {
         search = at + 2;
     }
     None
-}
-
-/// `decodeURIComponent`, keeping what isn't a valid escape as it is.
-pub fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while let Some(&byte) = bytes.get(at) {
-        if byte == b'%' {
-            let hex = bytes
-                .get(at + 1..at + 3)
-                .and_then(|pair| std::str::from_utf8(pair).ok())
-                .and_then(|pair| u8::from_str_radix(pair, 16).ok());
-            if let Some(value) = hex {
-                out.push(value);
-                at += 3;
-                continue;
-            }
-        }
-        out.push(byte);
-        at += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
-}
-
-/// `encodeURIComponent`.
-pub fn encode(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
 }
 
 /// The ids `query` names among `ids`: the one whose full id or short id it is (or a link's), else every one whose id

@@ -63,6 +63,7 @@ fn main() {
         "src/render.rs",
         "src/export.rs",
         "src/util.rs",
+        "../edit-formats/src/uri.rs",
         "src/mac_media.rs",
         "src/mac_media.m",
     ] {

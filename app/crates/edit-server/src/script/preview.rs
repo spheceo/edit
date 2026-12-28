@@ -12,6 +12,7 @@
 //! ranges, cut-ins and seconds.
 
 use crate::fields::{Fields as _, OptionalFields as _};
+pub use crate::http::uri::decode_segment as percent_decode;
 use crate::patterns::PatternExt as _;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -202,32 +203,6 @@ pub fn query(url: &str, key: &str) -> Option<String> {
         }
         from = at + 1;
     }
-}
-
-/// `%xx` escapes decoded byte by byte (a `%` not followed by two hex digits stays).
-pub fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while let Some(&byte) = bytes.get(at) {
-        let decoded = (byte == b'%')
-            .then(|| bytes.get(at + 1..at + 3))
-            .flatten()
-            .and_then(|pair| std::str::from_utf8(pair).ok())
-            .and_then(|pair| u8::from_str_radix(pair, 16).ok())
-            .filter(|_| bytes.len() > at + 2);
-        match decoded {
-            Some(decoded) => {
-                out.push(decoded);
-                at += 3;
-            }
-            None => {
-                out.push(byte);
-                at += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn parsed_url(url: &str) -> Option<reqwest::Url> {

@@ -50,7 +50,7 @@ pub mod codex;
 pub mod coming;
 pub mod commands;
 pub mod config;
-mod dates;
+use edit_formats::dates;
 pub mod diag;
 pub mod drive;
 pub mod drive_import;

@@ -2,7 +2,7 @@
 //! Howard Hinnant's Gregorian calendar algorithms for signed days from the Unix epoch.
 //! Date components are one-based. Callers validate dates before accepting outside input.
 
-pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = year.div_euclid(400);
     let yoe = year - era * 400;
@@ -11,7 +11,7 @@ pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-pub(crate) fn civil_from_days(days: i64) -> (i64, i64, i64) {
+pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -25,7 +25,7 @@ pub(crate) fn civil_from_days(days: i64) -> (i64, i64, i64) {
 
 /// A local stamp begins with 2026-10-22 21:23:05.123 and a space.
 /// The log supplies its own offset, in minutes east of UTC.
-pub(crate) fn log_millis(line: &str, tz: i64) -> Option<i64> {
+pub fn log_millis(line: &str, tz: i64) -> Option<i64> {
     let stamp = line.get(..24)?;
     let bytes = stamp.as_bytes();
     let shape = "dddd-dd-dd dd:dd:dd.ddd ";
@@ -48,6 +48,35 @@ pub(crate) fn log_millis(line: &str, tz: i64) -> Option<i64> {
         + part(20, 23)?;
     ms.checked_sub(tz.checked_mul(60_000)?)
 }
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+pub fn month_name(month: i64) -> &'static str {
+    usize::try_from(month.saturating_sub(1))
+        .ok()
+        .and_then(|index| MONTHS.get(index))
+        .copied()
+        .unwrap_or("?")
+}
+pub fn month_number(name: &str) -> Option<i64> {
+    let index = MONTHS.iter().position(|m| m.eq_ignore_ascii_case(name))?;
+    i64::try_from(index + 1).ok()
+}
+
+/// A moment as an ISO 8601 UTC time, to the millisecond.
+pub fn iso(ms: u64) -> String {
+    let days = ms / 86_400_000;
+    let rest = ms % 86_400_000;
+    let (year, month, day) = civil_from_days(i64::try_from(days).unwrap_or(0));
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rest / 3_600_000,
+        rest / 60_000 % 60,
+        rest / 1000 % 60,
+        rest % 1000
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

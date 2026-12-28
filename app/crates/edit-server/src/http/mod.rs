@@ -9,7 +9,7 @@ pub mod error;
 pub mod files;
 pub mod host;
 pub(crate) mod immutable;
-pub mod uri;
+pub use edit_formats::uri;
 
 use std::any::Any;
 use std::sync::Arc;

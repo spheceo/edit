@@ -176,19 +176,25 @@ impl Fields for Map<String, Value> {
     }
 }
 
-/// Omit a missing property, preserving an explicit null, false or zero.
-/// A value already encoded by the caller can be moved without serializing it again.
-pub(crate) trait OptionalFields {
-    fn put_value(&mut self, key: &str, value: Option<Value>);
+/// Insert JSON fields by name. Optional writes keep an existing value when
+/// omitted. An explicit null, false or zero always replaces it.
+pub(crate) trait WriteFields {
+    fn put(&mut self, key: &str, value: impl Into<Value>);
+
+    fn put_value(&mut self, key: &str, value: Option<Value>) {
+        if let Some(value) = value {
+            self.put(key, value);
+        }
+    }
+
     fn put_some(&mut self, key: &str, value: Option<impl serde::Serialize>) {
         self.put_value(key, value.map(|v| serde_json::json!(v)));
     }
 }
-impl OptionalFields for Map<String, Value> {
-    fn put_value(&mut self, key: &str, value: Option<Value>) {
-        if let Some(v) = value {
-            self.insert(key.to_owned(), v);
-        }
+
+impl WriteFields for Map<String, Value> {
+    fn put(&mut self, key: &str, value: impl Into<Value>) {
+        self.insert(key.to_owned(), value.into());
     }
 }
 
@@ -344,6 +350,27 @@ mod tests {
         let mut scalar = json!("hello");
         scalar.put_if_object("id", json!("ignored"));
         assert_eq!(scalar, "hello");
+    }
+
+    #[test]
+    fn explicit_and_optional_updates_use_the_same_saved_json() {
+        let mut fields = Map::new();
+        fields.put("retries", 0_u64);
+        fields.put("name", "first");
+        fields.put("name", format!("retry {}", 2));
+        fields.put("more", false);
+        let mut inner = Map::new();
+        inner.put("plan", json!({"ranges": [0, 2], "end":null}));
+        fields.put("details", inner);
+        fields.put_some("name", None::<String>);
+        fields.put_value("more", Some(Value::Null));
+        assert_eq!(
+            Value::Object(fields),
+            json!({
+                "name":"retry 2","retries":0,"more":null,
+                "details":{"plan":{"ranges":[0,2],"end":null}}
+            })
+        );
     }
 
     #[test]

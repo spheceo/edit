@@ -40,7 +40,7 @@
 //! wait keeps the request in jobs.json until the rendered timeline replaces it. `begin` itself refuses an edit with a graphic
 //! never rendered (`undrawn`), so none goes out with a clear picture in its place whoever starts it.
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 pub use crate::http::uri::component as encode;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -1499,7 +1499,7 @@ fn publish(app: &App, id: &str, state: &'static str, progress: f64, extra: Map<S
         json!({ "type": "export", "id": id, "state": state, "progress": progress, "path": output });
     if let Some(map) = event.as_object_mut() {
         if by_agent {
-            map.insert("by_agent".to_owned(), json!(true));
+            map.put("by_agent", true);
         }
         for (key, value) in extra {
             map.insert(key, value);
@@ -1514,8 +1514,8 @@ fn publish(app: &App, id: &str, state: &'static str, progress: f64, extra: Map<S
                 activity.queue_length,
             )
         }) {
-            map.insert("queue_position".to_owned(), Value::from(position));
-            map.insert("queue_length".to_owned(), json!(length));
+            map.put("queue_position", position);
+            map.put("queue_length", json!(length));
             map.put_some("queue_behind", behind.map(Value::String));
         }
     }
@@ -1526,10 +1526,10 @@ fn publish(app: &App, id: &str, state: &'static str, progress: f64, extra: Map<S
 fn publish_ended(app: &App, activity: Activity) {
     let mut event = shown(&activity);
     if let Some(event) = event.as_object_mut() {
-        event.insert("type".to_owned(), json!("export"));
-        event.insert("id".to_owned(), json!(activity.id));
+        event.put("type", "export");
+        event.put("id", json!(activity.id));
         if activity.by_agent {
-            event.insert("by_agent".to_owned(), json!(true));
+            event.put("by_agent", true);
         }
     }
     app.exports
@@ -1751,10 +1751,10 @@ async fn prepare(
         },
     );
     let mut args = Map::new();
-    args.insert("graphics".into(), json!(true));
-    args.insert("options".into(), json!(options));
-    args.insert("output".into(), json!(expected));
-    args.insert("extra".into(), json!(extra));
+    args.put("graphics", true);
+    args.put("options", json!(options));
+    args.put("output", json!(expected));
+    args.put("extra", json!(extra));
     args.put_some("note", extra.note.as_ref());
     app.jobs.begin("export", id, args, "", Some(&first));
     say_unstarted(app, id, &expected, "queued", Some(first));
@@ -2418,7 +2418,7 @@ fn begin(
         return Err(undrawn);
     }
     let mut attrs = Map::new();
-    attrs.insert("frames".to_owned(), json!((plan.end - plan.start).max(0)));
+    attrs.put("frames", json!((plan.end - plan.start).max(0)));
     span.set(attrs);
     // The edit as it is, before a watermark goes over it: what this export is of (its hash and clip map).
     let edit = project.clone();
@@ -2540,13 +2540,10 @@ fn begin(
         "options".to_owned(),
         serde_json::to_value(&options).unwrap_or(Value::Null),
     );
-    args.insert("output".to_owned(), Value::String(shown_path.clone()));
+    args.put("output", shown_path.clone());
     args.put_some("drive", extra.drive.map(Value::Bool));
     if let Some(snapshot) = &snapshot {
-        args.insert(
-            "snapshot".to_owned(),
-            Value::String(snapshot.to_string_lossy().into_owned()),
-        );
+        args.put("snapshot", snapshot.to_string_lossy().into_owned());
     }
     for (name, on) in [
         ("keepLocal", extra.keep_local),
@@ -2576,7 +2573,7 @@ fn begin(
     app.exports.ahead.stop(&project.id);
     let frames = (plan.end - plan.start).max(0);
     let mut bytes = Map::new();
-    bytes.insert("bytes_expected".to_owned(), json!(sizes.bytes));
+    bytes.put("bytes_expected", json!(sizes.bytes));
     span.set(bytes);
     let stop = Arc::new(AtomicBool::new(false));
     let id = project.id.clone();
@@ -2768,7 +2765,7 @@ fn run(app: &Arc<App>, job: Render) {
     };
     let phase = |phase: &str| {
         let mut extra = Map::new();
-        extra.insert("phase".to_owned(), Value::String(phase.to_owned()));
+        extra.put("phase", phase.to_owned());
         extra
     };
     // Chunks left by a run cut short count as done from its first line.
@@ -2865,23 +2862,23 @@ fn run(app: &Arc<App>, job: Render) {
                 reg.held.remove(&id);
             }
             let mut done = Map::new();
-            done.insert("seconds".to_owned(), json!(took));
-            done.insert("bytes".to_owned(), json!(bytes));
+            done.put("seconds", json!(took));
+            done.put("bytes", json!(bytes));
             // Up to Drive behind it (drive.rs), signed in: its `drive` events say how it goes.
             let drive = drive && app.cloud.enabled();
-            done.insert("drive".to_owned(), Value::Bool(drive));
+            done.put("drive", drive);
             if drive {
                 crate::drive::start(app, &project, &shown_path);
             }
             ended = Some(("done", 1.0, done));
             let mut attrs = Map::new();
             attrs.put_some("bytes", bytes);
-            attrs.insert(
-                "fps".to_owned(),
+            attrs.put(
+                "fps",
                 json!((frames as f64 / took.max(1e-3) * 10.0).round() / 10.0),
             );
             if let Some(made) = made {
-                attrs.insert("reused".to_owned(), json!((made * 100.0).round() / 100.0));
+                attrs.put("reused", json!((made * 100.0).round() / 100.0));
             }
             span.set(attrs);
             let listing = span.child("list the file", crate::trace::Options::default());
@@ -2977,7 +2974,7 @@ fn run(app: &Arc<App>, job: Render) {
                     app.jobs.wait(&key, &failed, None);
                 } else {
                     let mut args = Map::new();
-                    args.insert("name".to_owned(), Value::String(project.name.clone()));
+                    args.put("name", project.name.clone());
                     app.jobs.settle_with(
                         &key,
                         State::Failed,
@@ -3018,7 +3015,7 @@ fn run(app: &Arc<App>, job: Render) {
                 );
             } else {
                 let mut extra = Map::new();
-                extra.insert("error".to_owned(), Value::String(said.clone()));
+                extra.put("error", said.clone());
                 ended = Some(("failed", 0.0, extra));
                 span.end("failed", Some(&said));
             }
@@ -3113,7 +3110,7 @@ fn render_all(
     let home = app.store.home().to_path_buf();
     let phase = |phase: &str| {
         let mut extra = Map::new();
-        extra.insert("phase".to_owned(), Value::String(phase.to_owned()));
+        extra.put("phase", phase.to_owned());
         extra
     };
     // Room for it now, as it starts (it may have waited in line a long while), only the rest of a run cut short.
@@ -3155,7 +3152,7 @@ fn render_all(
         None => Ok(()),
         Some(why) => {
             let mut attrs = Map::new();
-            attrs.insert("waits_for".to_owned(), json!("the connection"));
+            attrs.put("waits_for", "the connection");
             span.set(attrs);
             Err(Failure::of(Kind::Passing, why))
         }
@@ -3196,7 +3193,7 @@ fn render_all(
         );
         if let Some(why) = signed_out_for(app, &reading, plan.start, plan.end) {
             let mut attrs = Map::new();
-            attrs.insert("waits_for".to_owned(), json!("a sign-in"));
+            attrs.put("waits_for", "a sign-in");
             span.set(attrs);
             return Err(Failure::of(Kind::Signin, why));
         }
@@ -3434,7 +3431,7 @@ fn watch_engine(
     emit: &dyn Fn(&'static str, f64, Map<String, Value>),
 ) -> Ended {
     let mut attrs = Map::new();
-    attrs.insert("attempt".to_owned(), json!(attempt + 1));
+    attrs.put("attempt", json!(attempt + 1));
     let rendering = span.child(
         "render",
         crate::trace::Options {
@@ -3561,7 +3558,7 @@ fn watch_engine(
         }
         let mut extra = Map::new();
         if let Some(phase) = phase {
-            extra.insert("phase".to_owned(), Value::String(phase.to_owned()));
+            extra.put("phase", phase.to_owned());
         }
         emit(
             "running",
@@ -3957,20 +3954,17 @@ pub fn exports_of(app: &App, id: &str) -> Vec<Value> {
             let revision = record.rev;
             let mut row = serde_json::to_value(&record).unwrap_or_else(|_| json!({}));
             if let Some(map) = row.as_object_mut() {
-                map.insert("missing".to_owned(), Value::Bool(missing));
-                map.insert("on_disk".to_owned(), Value::Bool(on_disk));
-                map.insert("place".to_owned(), Value::String(place.to_owned()));
-                map.insert("file_url".to_owned(), Value::String(file_url));
-                map.insert("version".to_owned(), Value::Null);
-                map.insert(
-                    "upload".to_owned(),
-                    Value::String("not uploaded".to_owned()),
-                );
+                map.put("missing", missing);
+                map.put("on_disk", on_disk);
+                map.put("place", place.to_owned());
+                map.put("file_url", file_url);
+                map.put("version", Value::Null);
+                map.put("upload", "not uploaded".to_owned());
                 map.insert(
                     "revision".to_owned(),
                     revision.map_or(Value::Null, Value::from),
                 );
-                map.insert("stale".to_owned(), Value::Bool(stale));
+                map.put("stale", stale);
             }
             row
         })

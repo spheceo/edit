@@ -9,7 +9,7 @@
 //! The other edits' names are read in the background, kept a quarter of an hour by channel; until then none is known
 //! and nothing waits.
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use crate::patterns::PatternExt as _;
 use edit_formats::{one_line, JoinText as _};
 use std::collections::{HashMap, HashSet};
@@ -537,7 +537,7 @@ fn foreign(
             "fix": format!("this graphic names {}, which this video's cast, script and evidence never name; replace them with this case's people and places or rebuild the graphic, never reuse another project's graphic with its case content still in it", found.join(", ")),
         });
         if let Some(fields) = fields.as_object_mut().filter(|_| more > 0) {
-            fields.insert("more".to_owned(), json!(more));
+            fields.put("more", json!(more));
         }
         issues.push(item.issue("graphic_foreign_names", fields));
     }

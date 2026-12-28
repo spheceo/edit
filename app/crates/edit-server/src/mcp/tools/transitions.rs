@@ -2,7 +2,7 @@
 //! shot's lead-in, leaving the cut and both sounds exactly where they were.
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 use super::common::{clip_from, clip_json};
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use crate::mcp::registry::int_of;
 use edit_core::{ClipContent, Project, TrackKind};
 use serde_json::{json, Map, Value};
@@ -119,12 +119,12 @@ pub(super) fn place(project: &mut Project, args: &Map<String, Value>) -> Result<
                         "type" | "media" | "speed" | "transform" | "opacity" | "crop" | "frame"
                     )
                 });
-                map.insert(
-                    "source_in".into(),
+                map.put(
+                    "source_in",
                     json!((source_in - n as f64 / project.fps() * speed).max(0.)),
                 );
-                map.insert("fade_in".into(), json!(n));
-                map.insert("name".into(), json!(format!("Dissolve · {}", clip.id)));
+                map.put("fade_in", json!(n));
+                map.put("name", format!("Dissolve · {}", clip.id));
             }
             ("", at - n, n, value)
         }
@@ -134,12 +134,12 @@ pub(super) fn place(project: &mut Project, args: &Map<String, Value>) -> Result<
     let track = project.add_track(TrackKind::Video);
     let map = fields.as_object_mut().ok_or("missing transition fields")?;
     if !name.is_empty() {
-        map.insert("name".into(), json!(name));
+        map.put("name", json!(name));
     }
-    map.insert("track".into(), json!(track));
-    map.insert("id".into(), json!(id));
-    map.insert("start".into(), json!(start.max(0)));
-    map.insert("duration".into(), json!(length + start.min(0)));
+    map.put("track", json!(track));
+    map.put("id", json!(id));
+    map.put("start", json!(start.max(0)));
+    map.put("duration", json!(length + start.min(0)));
     project.clips.push(clip_from(fields, "transition: ")?);
     Ok(json!(id))
 }

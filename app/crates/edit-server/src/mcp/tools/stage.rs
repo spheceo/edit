@@ -9,7 +9,7 @@
 //! base_rev may be behind what the others saved since, and it's reviewed for what's in it alone.
 //! A stage whose operations were refused is kept whole: the next call gives `fixes` (plan.rs) and the rest runs as given.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use edit_formats::JoinText as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
@@ -166,8 +166,8 @@ pub fn compact_report(text: &str) -> String {
         .collect();
     if let Some(audit) = report.get_mut("audit").and_then(Value::as_object_mut) {
         audit.remove("issues");
-        audit.insert("issue_count".into(), json!(issues.len()));
-        audit.insert("issue_tables".into(), Value::Array(tables));
+        audit.put("issue_count", issues.len());
+        audit.put("issue_tables", Value::Array(tables));
     }
     let compact = serde_json::to_string(&report).unwrap_or_default();
     if !compact.is_empty() && compact.len() < text.len() {
@@ -360,12 +360,12 @@ pub async fn build_edit_stage(mut call: ToolCall) -> Answer {
     }
     if let Some(subtitles) = call.args.get("subtitles") {
         let mut subtitles = object(subtitles, "subtitles")?;
-        subtitles.insert("missing_only".into(), Value::Bool(true));
+        subtitles.put("missing_only", true);
         steps.push(("add_subtitles", Value::Object(subtitles)));
     }
     if let Some(levels) = call.args.get("levels") {
         let mut levels = object(levels, "levels")?;
-        levels.insert("only_untouched".into(), Value::Bool(true));
+        levels.put("only_untouched", true);
         steps.push(("level_footage", Value::Object(levels)));
     }
     for sound in sounds {

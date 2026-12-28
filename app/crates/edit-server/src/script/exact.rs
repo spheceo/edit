@@ -2,7 +2,7 @@
 //! request. Clock conversion uses actual sample counts, not requested lengths.
 //! Keep saved word and clip IDs so corrections and notes remain attached.
 use super::{scripting, store, tidy, turns};
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use crate::{transcribe, App};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -123,9 +123,9 @@ fn retime(
                 spoken.push((a, heard));
             }
             let fields = store::object(word);
-            fields.insert("text".into(), json!(h.text));
-            fields.insert("startMs".into(), json!((h.start * 1000.).round().max(lo)));
-            fields.insert("endMs".into(), json!((h.end * 1000.).round().min(hi)));
+            fields.put("text", json!(h.text));
+            fields.put("startMs", json!((h.start * 1000.).round().max(lo)));
+            fields.put("endMs", json!((h.end * 1000.).round().min(hi)));
         }
         previous = Some((i + 1, j + 1));
     }
@@ -138,7 +138,7 @@ fn retime(
         };
         if count >= 2 && count * 2 > counts.values().sum::<usize>() {
             if let Some(w) = words.get_mut(index) {
-                store::object(w).insert("speaker".into(), json!(voice));
+                store::object(w).put("speaker", json!(voice));
             }
         }
     }
@@ -170,13 +170,13 @@ fn retime(
             _ => old,
         };
         let fields = store::object(word);
-        fields.insert("startMs".into(), json!(at));
-        fields.insert("endMs".into(), json!(at + length));
+        fields.put("startMs", json!(at));
+        fields.put("endMs", json!(at + length));
     }
     let mut start = lo;
     for word in &mut words {
         start = start.max(word.number_or_zero("startMs")).min(hi - 1.);
-        store::object(word).insert("startMs".into(), json!(start));
+        store::object(word).put("startMs", json!(start));
     }
     words.extend(extra);
     words.sort_by(|a, b| {
@@ -187,7 +187,7 @@ fn retime(
     for word in words.iter_mut().rev() {
         let at = word.number_or_zero("startMs");
         let end = word.number_or_zero("endMs").min(next).max(at + 1.);
-        store::object(word).insert("endMs".into(), json!(end));
+        store::object(word).put("endMs", json!(end));
         next = at;
     }
     Ok(words)
@@ -258,8 +258,8 @@ impl<'a> Mapping<'a> {
             let pos = |key: &str| super::plan::word_at(self.old.len(), item.get(key)?.as_str());
             let (a, b) = self.grown(pos("firstWordId")?, pos("lastWordId")?)?;
             let fields = store::object(item);
-            fields.insert("firstWordId".into(), json!(format!("w{a}")));
-            fields.insert("lastWordId".into(), json!(format!("w{b}")));
+            fields.put("firstWordId", format!("w{a}"));
+            fields.put("lastWordId", format!("w{b}"));
         }
         Some(plan)
     }
@@ -362,7 +362,7 @@ fn inherit(before: &[tidy::Clip], after: &mut [tidy::Clip], map: &Mapping<'_>) -
             });
             kept.push(note.clone());
         }
-        target.body.insert("notes".into(), Value::Array(kept));
+        target.body.put("notes", Value::Array(kept));
     }
     true
 }
@@ -527,7 +527,7 @@ fn apply(
         cursor = end + 1.;
     }
     updated.extend_from_slice(raw.get(previous..).unwrap_or_default());
-    store::object(&mut script).insert("words".into(), Value::Array(updated));
+    store::object(&mut script).put("words", Value::Array(updated));
     let words = tidy::words_of(&script);
     let parts = store::parts(&script);
     let map = Mapping::new(&old, &words, parts);
@@ -591,7 +591,7 @@ fn apply(
             .filter_map(|(clip, dropped)| (!dropped).then_some(clip))
             .collect();
     }
-    store::object(&mut script).insert("clips".into(), json!(tidy::values_of(&clips)));
+    store::object(&mut script).put("clips", json!(tidy::values_of(&clips)));
     Ok(script)
 }
 
@@ -655,7 +655,7 @@ pub(super) async fn refine_with(
     }
     // Like a credit wait, a pass interrupted by an update must resume.
     let mut args = serde_json::Map::new();
-    args.insert("waiting_on".into(), json!("exact"));
+    args.put("waiting_on", "exact");
     let key = app
         .jobs
         .begin(super::imports::KIND, id, args, "exact", Some("hearing"));
@@ -862,10 +862,10 @@ async fn run(
         .filter(Value::is_array)
         .unwrap_or_else(|| Value::Array(Vec::new()));
     let fields = store::object(&mut fresh);
-    fields.insert("exact".into(), Value::Array(exact));
-    fields.insert("exactKeyterms".into(), json!(shared));
+    fields.put("exact", Value::Array(exact));
+    fields.put("exactKeyterms", json!(shared));
     let original = fields.insert("words".into(), words).unwrap_or_default();
-    fields.insert("clips".into(), Value::Array(clips));
+    fields.put("clips", Value::Array(clips));
     if let Some(labels) = changed.object("speakers") {
         let saved = fields.entry("speakers").or_insert_with(|| json!({}));
         for (id, label) in labels {

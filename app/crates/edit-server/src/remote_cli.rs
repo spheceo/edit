@@ -6,7 +6,7 @@
 //! owner lets admins in ("Let admins access my computers", support.rs): the relay gives no address for the others, so
 //! a request to one says why, and each request made is in its owner's history.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use crate::ResultMessage;
 use edit_formats::JoinText as _;
 use std::path::{Path, PathBuf};
@@ -572,27 +572,24 @@ async fn run(asked: Asked) -> Result<(), String> {
             if let Some(fields) = payload.as_object_mut() {
                 match asked.command.as_str() {
                     "resume" => {
-                        fields.insert("project".to_owned(), json!(words.first()));
+                        fields.put("project", json!(words.first()));
                     }
                     "hold" => {
-                        fields.insert("what".to_owned(), json!(words));
+                        fields.put("what", json!(words));
                     }
                     "say" => {
-                        fields.insert("message".to_owned(), json!(words.join(" ")));
+                        fields.put("message", words.join(" "));
                     }
                     "sh" => {
-                        fields.insert("command".to_owned(), json!(words.join(" ")));
-                        fields.insert("seconds".to_owned(), json!(asked.seconds));
+                        fields.put("command", words.join(" "));
+                        fields.put("seconds", json!(asked.seconds));
                     }
                     "restart" | "update" => {
                         if asked.now {
-                            fields.insert("now".to_owned(), json!(true));
+                            fields.put("now", true);
                         }
                         if let Some(hold) = &asked.hold {
-                            fields.insert(
-                                "hold".to_owned(),
-                                json!(hold.split(',').collect::<Vec<_>>()),
-                            );
+                            fields.put("hold", json!(hold.split(',').collect::<Vec<_>>()));
                         }
                     }
                     _ => {}

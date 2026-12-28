@@ -5,7 +5,7 @@
 //! the script's `research.json` (the producer's own notes stay first), and shown with the case folder's documents
 //! (`documents.json`) ahead of what the web gave.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use edit_formats::JoinText as _;
 use std::path::Path;
 
@@ -71,7 +71,7 @@ pub fn with_documents(dir: &Path, mut research: Value) -> Value {
         })
         .collect();
     articles.extend(research.items("articles").to_vec());
-    store::object(&mut research).insert("articles".to_owned(), json!(articles));
+    store::object(&mut research).put("articles", json!(articles));
     research
 }
 
@@ -237,7 +237,7 @@ async fn find_case(
             "facts": facts,
         });
         if let Some(video) = video {
-            store::object(&mut article).insert("video".to_owned(), json!(video));
+            store::object(&mut article).put("video", json!(video));
         }
         articles.push(article);
     }
@@ -271,10 +271,8 @@ async fn find(app: &App, script: &Value) -> Result<Value, String> {
         .await?;
         let mut research = json!({"articles": articles, "queries": queries, "at": now_ms()});
         if research.array("articles").is_some_and(Vec::is_empty) {
-            store::object(&mut research).insert(
-                "problem".to_owned(),
-                json!("Reports were found, but none matched this case."),
-            );
+            store::object(&mut research)
+                .put("problem", "Reports were found, but none matched this case.");
         }
         return Ok(research);
     }
@@ -320,9 +318,9 @@ async fn find(app: &App, script: &Value) -> Result<Value, String> {
     }
     let mut research = json!({"articles": articles, "queries": queries, "at": now_ms()});
     if research.array("articles").is_some_and(Vec::is_empty) {
-        store::object(&mut research).insert(
-            "problem".to_owned(),
-            json!("Reports were found, but none matched these cases."),
+        store::object(&mut research).put(
+            "problem",
+            "Reports were found, but none matched these cases.",
         );
     }
     Ok(research)
@@ -359,7 +357,7 @@ pub fn kept_for_build(dir: &Path) -> Option<Value> {
 fn add(research: &mut Value, articles: Vec<Value>) {
     let mut all = research.items("articles").to_vec();
     all.extend(articles);
-    store::object(research).insert("articles".to_owned(), json!(all));
+    store::object(research).put("articles", json!(all));
 }
 
 /// How the writer is given what the producer's note points at (a Doc, another project), before its name.
@@ -522,7 +520,7 @@ pub async fn again(app: &App, data: &Path, id: &str) -> Result<Value, String> {
         fields.remove("problem");
         let mut articles = given;
         articles.extend(fields.items("articles").to_vec());
-        fields.insert("articles".to_owned(), json!(articles));
+        fields.put("articles", json!(articles));
     }
     keep(&dir, &research);
     Ok(with_documents(&dir, research))

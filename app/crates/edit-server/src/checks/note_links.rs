@@ -1,6 +1,6 @@
 //! Match the sources requested by directing notes with research already
 //! brought in and media actually used on the timeline (note_links.ts).
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use std::collections::HashSet;
 
 use edit_core::{Project, ScriptBlock};
@@ -214,12 +214,10 @@ pub(super) fn issues(project: &Project, research: impl FnOnce() -> Value) -> Vec
                 };
                 let mut issue = json!({"kind":"note_link_unused","block":block,"link":url,"note":short(note,260),"state":if brought {"brought in, not on the timeline"} else {"not brought in"},"fix":fix});
                 if let Some(clip) = clip.and_then(|id| project.clip(id)) {
-                    crate::script::store::object(&mut issue)
-                        .insert("start".into(), json!(clip.start));
+                    crate::script::store::object(&mut issue).put("start", json!(clip.start));
                 }
                 if let Some(text) = words {
-                    crate::script::store::object(&mut issue)
-                        .insert("words".into(), json!(short(text, 120)));
+                    crate::script::store::object(&mut issue).put("words", json!(short(text, 120)));
                 }
                 out.push(issue);
             }

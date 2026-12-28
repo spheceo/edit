@@ -11,7 +11,7 @@
 //!   GET  /api/memory                 {low: false} or {low: true, critical, app}; app is null through the tunnel
 //!   GET  /api/memory/record          the memory record: now, peak, snapshot, isolation, estimates
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use crate::http::Reply;
 use std::sync::Arc;
 use std::time::Duration;
@@ -142,10 +142,7 @@ async fn window_next(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> 
     };
     let mut value = serde_json::to_value(answer).unwrap_or_else(|_| json!({}));
     if let Value::Object(map) = &mut value {
-        map.insert(
-            "build".to_owned(),
-            Value::String(current_build().to_owned()),
-        );
+        map.put("build", current_build().to_owned());
     }
     Json(value).into_response()
 }

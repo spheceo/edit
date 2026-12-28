@@ -6,7 +6,7 @@
 //!
 //! Loudness targets use the part that plays and take precedence over manual gain.
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use edit_formats::JoinText as _;
 use std::path::PathBuf;
 use std::sync::Arc;

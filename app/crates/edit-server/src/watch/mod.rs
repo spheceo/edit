@@ -16,7 +16,7 @@
 //! The tool (`watch_footage`) and `POST /api/projects/{id}/watch` `{force?, segments?}` answer the same report.
 //! One watch of a project at a time: a second waits for it, then answers from its cache.
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use crate::http::Reply;
 use crate::keyed_locks::KeyedLocks;
 pub mod bridges;
@@ -1444,9 +1444,9 @@ pub fn completed_key(
                     .iter()
                     .map(|word| {
                         let mut out = Map::new();
-                        out.insert("text".to_owned(), json!(word.text));
-                        out.insert("start".to_owned(), json!(word.start));
-                        out.insert("end".to_owned(), json!(word.end));
+                        out.put("text", json!(word.text));
+                        out.put("start", json!(word.start));
+                        out.put("end", json!(word.end));
                         out.put_some("speaker", word.speaker.as_ref());
                         Value::Object(out)
                     })
@@ -1461,11 +1461,11 @@ pub fn completed_key(
                 .iter()
                 .map(|segment| {
                     let mut out = Map::new();
-                    out.insert("start".to_owned(), json!(segment.start));
-                    out.insert("end".to_owned(), json!(segment.end));
-                    out.insert("kind".to_owned(), json!(kind_name(segment.kind)));
+                    out.put("start", json!(segment.start));
+                    out.put("end", json!(segment.end));
+                    out.put("kind", json!(kind_name(segment.kind)));
                     if !segment.note.is_empty() {
-                        out.insert("note".to_owned(), json!(segment.note));
+                        out.put("note", json!(segment.note));
                     }
                     Value::Object(out)
                 })
@@ -1490,9 +1490,9 @@ pub fn completed_key(
 fn names(app: &App, project: &Project) -> Map<String, Value> {
     let known = crate::names::known(app, &project.id);
     let mut out = Map::new();
-    out.insert("names_heard".to_owned(), json!(known.len()));
+    out.put("names_heard", known.len());
     if known.is_empty() {
-        out.insert("no_case_names".to_owned(), json!("no articles or script saved for this case, so the transcriber guessed at its names: research the case (search_web, then add_article for each article about it), then run watch_footage again: the footage is heard again listening for the names before subtitling"));
+        out.put("no_case_names", "no articles or script saved for this case, so the transcriber guessed at its names: research the case (search_web, then add_article for each article about it), then run watch_footage again: the footage is heard again listening for the names before subtitling");
     }
     out
 }
@@ -1670,10 +1670,10 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
                 let now = app.store.require(project_id).await?;
                 let windows = fields.get("windows").cloned().unwrap_or_else(|| json!(0));
                 fields.insert("cached".to_owned(), windows);
-                fields.insert("rev".to_owned(), json!(now.rev));
-                fields.insert("cost".to_owned(), json!(0));
-                fields.insert("lines_changed".to_owned(), json!(0));
-                fields.insert("examples".to_owned(), json!([]));
+                fields.put("rev", json!(now.rev));
+                fields.put("cost", 0);
+                fields.put("lines_changed", 0);
+                fields.put("examples", json!([]));
             }
             return Ok(report);
         }
@@ -2078,14 +2078,14 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
                 "time".to_owned(),
                 js(rounded(on_timeline(part, disputed.edge, fps), 2)),
             );
-            entry.insert("voice".to_owned(), json!(disputed.voice));
-            entry.insert(
-                "windows_said".to_owned(),
+            entry.put("voice", json!(disputed.voice));
+            entry.put(
+                "windows_said",
                 json!([label(disputed.before), label(disputed.after)]),
             );
             match result {
                 None => {
-                    entry.insert("decided".to_owned(), Value::Null);
+                    entry.put("decided", Value::Null);
                 }
                 Some(result) => {
                     let list = bridged.entry(part.media.clone()).or_default();
@@ -2101,7 +2101,7 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
                         .into_iter()
                         .map(|(person, lines)| (label(person), json!(lines)))
                         .collect();
-                    entry.insert("decided".to_owned(), Value::Object(decided));
+                    entry.put("decided", decided);
                 }
             }
             second_looks.push(Value::Object(entry));
@@ -2386,14 +2386,14 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
         diag::warn!("watch", "{project_id}: {} windows failed", failed.len());
     }
     let mut report = Map::new();
-    report.insert("rev".to_owned(), json!(rev));
-    report.insert("windows".to_owned(), json!(answers.len() + failed.len()));
-    report.insert("cached".to_owned(), json!(cached));
-    report.insert("failed".to_owned(), json!(failed));
+    report.put("rev", json!(rev));
+    report.put("windows", json!(answers.len() + failed.len()));
+    report.put("cached", json!(cached));
+    report.put("failed", json!(failed));
     report.insert("cost".to_owned(), js(rounded(cost, 4)));
-    report.insert("lines_changed".to_owned(), json!(changed));
-    report.insert("examples".to_owned(), json!(examples));
-    report.insert("voices_renamed".to_owned(), json!(renamed));
+    report.put("lines_changed", json!(changed));
+    report.put("examples", json!(examples));
+    report.put("voices_renamed", json!(renamed));
     report.insert(
         "cast".to_owned(),
         match &cast_people {
@@ -2413,20 +2413,17 @@ async fn watch_now(app: &Arc<App>, project_id: &str, options: Options) -> Result
             ),
         },
     );
-    report.insert("second_looks".to_owned(), json!(second_looks));
+    report.put("second_looks", json!(second_looks));
     if let Some(why) = &cast_failed {
-        report.insert("cast_failed".to_owned(), json!(format!("the people weren't joined across the windows ({why}): one person may be under several names and colours; run watch_footage again before subtitling")));
+        report.put("cast_failed", format!("the people weren't joined across the windows ({why}): one person may be under several names and colours; run watch_footage again before subtitling"));
     }
     report.extend(names(app, &project));
-    report.insert("words_moved".to_owned(), json!(moved));
-    report.insert("doubtful".to_owned(), json!(doubtful));
-    report.insert("people".to_owned(), json!(people));
-    report.insert(
-        "segments_set".to_owned(),
-        json!(set_segments && segments_written),
-    );
-    report.insert(
-        "segments".to_owned(),
+    report.put("words_moved", json!(moved));
+    report.put("doubtful", json!(doubtful));
+    report.put("people", json!(people));
+    report.put("segments_set", json!(set_segments && segments_written));
+    report.put(
+        "segments",
         Value::Array(
             segments
                 .iter()

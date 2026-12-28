@@ -10,7 +10,7 @@
 //! tool use + result, token usage → summed tokens, and `turn/completed` → a result. A stored chat's thread is Codex's
 //! thread id, resumed with `thread/resume`. Stopping interrupts the turn (`turn/interrupt`) and kills the process group.
 
-use crate::fields::{Fields as _, ObjectField as _, OptionalFields as _};
+use crate::fields::{Fields as _, ObjectField as _, WriteFields as _};
 use edit_formats::JoinText as _;
 pub(crate) mod confine;
 pub(crate) mod media;
@@ -403,11 +403,11 @@ impl Session {
         let method = if let Some(fields) = params.as_object_mut() {
             fields.put_some("sandbox", sandbox);
             if let Some(resume) = &self.options.resume {
-                fields.insert("threadId".into(), json!(resume));
-                fields.insert("excludeTurns".into(), json!(true));
+                fields.put("threadId", json!(resume));
+                fields.put("excludeTurns", true);
                 "thread/resume"
             } else {
-                fields.insert("ephemeral".into(), json!(false));
+                fields.put("ephemeral", false);
                 "thread/start"
             }
         } else {
@@ -609,7 +609,7 @@ fn edit_only(inherited: &Value, edit: Value) -> Value {
             apps.insert(name.clone(), json!({ "enabled": false }));
         }
     }
-    apps.insert("_default".into(), json!({ "enabled": false }));
+    apps.put("_default", json!({ "enabled": false }));
     json!({ "mcp_servers": servers, "apps": apps })
 }
 

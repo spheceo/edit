@@ -21,7 +21,7 @@
 //! again, so a restart after it went in adds nothing twice; what's made on the way (`.added/segments/`, the hearing under
 //! `transcript/added-<key>/`) is kept until it's in, so a restart neither makes nor hears it again.
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -976,7 +976,7 @@ async fn join_on(
         let mut part = json!({"title": before.text("title"), "startMs": 0, "durationMs": base_ms, "audio": false});
         let own = before.text("sourceUrl");
         if !own.is_empty() && !own.contains('\n') {
-            store::object(&mut part).insert("url".to_owned(), json!(own));
+            store::object(&mut part).put("url", json!(own));
         }
         parts.push(part);
     }
@@ -997,8 +997,8 @@ async fn join_on(
             fields.put_some(field, value.as_ref());
         }
         if let Some((source, key)) = &one.shared {
-            fields.insert("mediaSource".to_owned(), json!(source));
-            fields.insert("originalKey".to_owned(), json!(key));
+            fields.put("mediaSource", json!(source));
+            fields.put("originalKey", json!(key));
         }
         // The case of the brief it's footage of (ready.rs); a reused one is none of them.
         if one.piece.reuse.is_none() {
@@ -1007,7 +1007,7 @@ async fn join_on(
                 .source
                 .or_else(|| super::ready::claim(&before, &parts, &part));
             if let Some(source) = source {
-                store::object(&mut part).insert("source".to_owned(), json!(source));
+                store::object(&mut part).put("source", json!(source));
             }
         }
         parts.push(part);
@@ -1050,8 +1050,8 @@ async fn join_on(
     let speakers = if words.len() > prior {
         let mut checked = before.clone();
         let fields = store::object(&mut checked);
-        fields.insert("words".into(), Value::Array(words));
-        fields.insert("parts".into(), json!(parts));
+        fields.put("words", Value::Array(words));
+        fields.put("parts", json!(parts));
         job.stage("Reading who speaks in the new footage");
         scripting::or_stopped(job, super::turns::read_new(app, dir, &mut checked, prior)).await?;
         words = store::words(&checked).to_vec();
@@ -1075,24 +1075,24 @@ async fn join_on(
     }
 
     let fields = store::object(&mut current);
-    fields.insert("parts".to_owned(), Value::Array(parts));
-    fields.insert("words".to_owned(), Value::Array(words));
-    fields.insert("durationMs".to_owned(), json!(duration));
-    fields.insert("originalPath".to_owned(), json!(original));
-    fields.insert("overview".to_owned(), json!(tidy::overview(&peaks, 800)));
+    fields.put("parts", Value::Array(parts));
+    fields.put("words", Value::Array(words));
+    fields.put("durationMs", json!(duration));
+    fields.put("originalPath", json!(original));
+    fields.put("overview", json!(tidy::overview(&peaks, 800)));
     fields.put_value("speakers", speakers.as_ref().cloned());
     if !exact.is_empty() {
         let mut spans = fields.items("exact").to_vec();
         if spans.is_empty() {
-            fields.insert("exactKeyterms".to_owned(), json!(names));
+            fields.put("exactKeyterms", json!(names));
         }
         spans.append(&mut exact);
-        fields.insert("exact".to_owned(), Value::Array(spans));
+        fields.put("exact", Value::Array(spans));
     }
     // Not written yet: its one clip still spans the whole footage, as the import laid it out.
     if !written {
-        fields.insert(
-            "clips".to_owned(),
+        fields.put(
+            "clips",
             json!([{"id": crate::ids::uuid(), "startMs": 0, "endMs": duration}]),
         );
     }

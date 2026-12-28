@@ -23,7 +23,7 @@
 //! One Edit per computer holds the tunnel of a relay: a lock in `~/.edit-tunnels` names the holder, and the default
 //! home's Edit (prod) comes before `~/.edit-dev`'s, which comes before any other (a trial's, a test's).
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};

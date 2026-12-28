@@ -6,7 +6,7 @@
 //!   POST   /api/watches                 {what, …, notify, until} → the watch + title (this machine's command only)
 //!   DELETE /api/watches/{id}            {removed} (this machine's command only)
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use crate::http::{Reply, Target};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;

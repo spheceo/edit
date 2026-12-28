@@ -3,7 +3,7 @@
 //! the page reads it with the job's status while it runs (`shown`), and the chat keeps the tools and how long it
 //! worked with the answer (`worked`).
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use serde_json::{json, Map, Value};
 
 use super::store;
@@ -82,7 +82,7 @@ impl Turn {
     fn tool(&mut self, id: &str, name: &str, detail: Option<String>) {
         let mut call = json!({ "id": id, "tool": name, "label": "", "state": "running" });
         if let Some(detail) = detail {
-            store::object(&mut call).insert("detail".to_owned(), json!(detail));
+            store::object(&mut call).put("detail", json!(detail));
         }
         let at = self.text.len();
         match self.trace.last_mut() {
@@ -99,10 +99,7 @@ impl Turn {
             .find(|call| call.text("id") == id);
         if let Some(call) = known {
             let fields = store::object(call);
-            fields.insert(
-                "state".to_owned(),
-                json!(if failed { "error" } else { "done" }),
-            );
+            fields.put("state", json!(if failed { "error" } else { "done" }));
             fields.put_some("detail", detail_of(said));
         }
     }
@@ -233,19 +230,16 @@ impl Turn {
         for call in &mut calls {
             if call.text("state") == "running" {
                 let state = if failed { "error" } else { "done" };
-                store::object(call).insert("state".to_owned(), json!(state));
+                store::object(call).put("state", json!(state));
             }
         }
         let mut out = Map::new();
         if !calls.is_empty() {
-            out.insert("trace".to_owned(), json!([{ "at": 0, "calls": calls }]));
+            out.put("trace", json!([{ "at": 0, "calls": calls }]));
         }
-        out.insert(
-            "workedMs".to_owned(),
-            json!(now_ms().saturating_sub(self.started)),
-        );
+        out.put("workedMs", json!(now_ms().saturating_sub(self.started)));
         if failed {
-            out.insert("partial".to_owned(), json!(true));
+            out.put("partial", true);
         }
         out
     }

@@ -4,7 +4,7 @@
 //! tells a crash apart (`remote_cli::crash_summary` reads it): the program and its version, the system's version, the
 //! exception, each thread's frames and the names of the code they're in. A field not named here never leaves.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 
 use serde_json::{json, Map, Value};
 
@@ -104,35 +104,32 @@ pub fn for_team(text: &str) -> Option<String> {
         ],
     );
     if let Some(system) = body.get("osVersion") {
-        out.insert(
-            "osVersion".to_owned(),
-            Value::Object(picked(system, &["train", "build"])),
-        );
+        out.put("osVersion", picked(system, &["train", "build"]));
     }
     if let Some(info) = body.get("bundleInfo") {
-        out.insert(
-            "bundleInfo".to_owned(),
-            Value::Object(picked(
+        out.put(
+            "bundleInfo",
+            picked(
                 info,
                 &[
                     "CFBundleShortVersionString",
                     "CFBundleVersion",
                     "CFBundleIdentifier",
                 ],
-            )),
+            ),
         );
     }
     if let Some(exception) = body.get("exception") {
-        out.insert(
-            "exception".to_owned(),
-            Value::Object(picked(exception, &["type", "signal", "subtype", "codes"])),
+        out.put(
+            "exception",
+            picked(exception, &["type", "signal", "subtype", "codes"]),
         );
     }
     // Not `byProc`: what stopped it may be another app.
     if let Some(termination) = body.get("termination") {
-        out.insert(
-            "termination".to_owned(),
-            Value::Object(picked(termination, &["namespace", "code", "indicator"])),
+        out.put(
+            "termination",
+            picked(termination, &["namespace", "code", "indicator"]),
         );
     }
     if let Some(threads) = body.array("threads") {
@@ -144,14 +141,14 @@ pub fn for_team(text: &str) -> Option<String> {
                 Value::Object(one)
             })
             .collect();
-        out.insert("threads".to_owned(), Value::Array(threads));
+        out.put("threads", Value::Array(threads));
     }
     if let Some(last) = body.get("lastExceptionBacktrace") {
         out.insert("lastExceptionBacktrace".to_owned(), frames(last));
     }
     if let Some(images) = body.array("usedImages") {
         let images: Vec<Value> = images.iter().map(image).collect();
-        out.insert("usedImages".to_owned(), Value::Array(images));
+        out.put("usedImages", Value::Array(images));
     }
     Some(format!(
         "{}\n{}",

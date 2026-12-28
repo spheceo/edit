@@ -7,7 +7,7 @@
 //! Worked on the project's JSON, as the TypeScript works on its object, so every field it doesn't touch is kept as
 //! it was.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use edit_core::Project;
 use serde_json::{Map, Value};
 
@@ -161,11 +161,11 @@ pub fn in_language(project: &Project, code: &str) -> Project {
                     (entry.string("label"), clip.get_mut("style"))
                 {
                     if let Some(Value::Object(said)) = style.get_mut("label") {
-                        said.insert("text".to_owned(), Value::String(label.to_owned()));
+                        said.put("text", label.to_owned());
                     }
                 }
                 if let Some(text) = text {
-                    clip.insert("text".to_owned(), Value::String(text.to_owned()));
+                    clip.put("text", text.to_owned());
                 }
                 // Word times belong to the words they were made for: new words keep theirs, else they show whole.
                 match entry.get("word_times") {
@@ -181,7 +181,7 @@ pub fn in_language(project: &Project, code: &str) -> Project {
                 if shift != 0.0 {
                     if let Some(Value::Object(transform)) = clip.get_mut("transform") {
                         let x = transform.number_or_zero("x");
-                        transform.insert("x".to_owned(), Value::from(x + shift));
+                        transform.put("x", x + shift);
                     }
                     if let Some(Value::Array(keys)) =
                         clip.get_mut("keyframes").and_then(|keys| keys.get_mut("x"))
@@ -190,7 +190,7 @@ pub fn in_language(project: &Project, code: &str) -> Project {
                             if let Some(Value::Number(at)) = key.get("value") {
                                 let moved = at.as_f64().unwrap_or(0.0) + shift;
                                 if let Some(key) = key.as_object_mut() {
-                                    key.insert("value".to_owned(), Value::from(moved));
+                                    key.put("value", moved);
                                 }
                             }
                         }
@@ -204,8 +204,8 @@ pub fn in_language(project: &Project, code: &str) -> Project {
                     clip.remove("mutes");
                     clip.remove("lowered");
                     clip.remove("room");
-                    clip.insert("media".to_owned(), Value::String(take.to_owned()));
-                    clip.insert("source_in".to_owned(), Value::from(0));
+                    clip.put("media", take.to_owned());
+                    clip.put("source_in", 0);
                     if let Some(speed) = entry.get("speed").filter(|speed| speed.is_number()) {
                         clip.insert("speed".to_owned(), speed.clone());
                     }
@@ -213,7 +213,7 @@ pub fn in_language(project: &Project, code: &str) -> Project {
             }
             "video" => {
                 if let Some(take) = take {
-                    clip.insert("media".to_owned(), Value::String(take.to_owned()));
+                    clip.put("media", take.to_owned());
                 }
             }
             _ => {}

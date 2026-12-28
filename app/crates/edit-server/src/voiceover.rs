@@ -16,7 +16,7 @@
 //!
 //! A take Edit spoke is laid by the line it was spoken for, never by hearing it again: its words are the line's.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use edit_formats::JoinText as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -436,11 +436,14 @@ pub fn narration_recovery(project: &Project) -> Vec<Value> {
                 .any(|note| note == crate::script_layout::ADDED_CUT_IN);
         let mut line = json!({"cut_in": number, "state": if untouched || added { "missing" } else { "review" }});
         if let (Some(card), Some(fields)) = (card, line.as_object_mut()) {
-            fields.insert("clip".to_owned(), json!(card.id));
+            fields.put("clip", json!(card.id));
         }
         if !untouched && !added {
             if let Some(fields) = line.as_object_mut() {
-                fields.insert("why".to_owned(), json!("Removed or edited cut-in/voice-over: preserve it and inspect before changing."));
+                fields.put(
+                    "why",
+                    "Removed or edited cut-in/voice-over: preserve it and inspect before changing.",
+                );
             }
         }
         out.push(line);
@@ -1300,10 +1303,10 @@ pub(crate) async fn revoice_for(
     })?;
     let mut report = report;
     if let Some(fields) = report.as_object_mut() {
-        fields.insert("rev".to_owned(), json!(saved.rev));
-        fields.insert(
-            "then".to_owned(),
-            json!("run mute_house_words over the whole timeline (its mutes were cleared)"),
+        fields.put("rev", json!(saved.rev));
+        fields.put(
+            "then",
+            "run mute_house_words over the whole timeline (its mutes were cleared)",
         );
     }
     Ok(report)

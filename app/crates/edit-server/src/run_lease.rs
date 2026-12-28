@@ -8,7 +8,7 @@
 //! until it lands: now, then a minute or more apart, and after a restart by its resumer. A failed save is never
 //! forgotten, so the page never shows the run "running" for good.
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -242,10 +242,10 @@ impl Runs {
         let mut note = Self::record(&job, ending);
         {
             let live = running.live.lock();
-            note.insert("workedMs".into(), json!(now() - live.started_at));
+            note.put("workedMs", json!(now() - live.started_at));
             let tools = live.tools();
             if !tools.is_empty() {
-                note.insert("tools".into(), json!(tools));
+                note.put("tools", json!(tools));
             }
         }
         ended(app, &key, Value::Object(note));
@@ -297,7 +297,7 @@ impl Runs {
                     ..Ending::stopped()
                 },
             );
-            note.insert("interrupted".into(), json!(true));
+            note.put("interrupted", true);
             ended(app, &job.key, Value::Object(note));
         }
         tokio::spawn(land(app, &job.key, save, self.area, 1));

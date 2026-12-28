@@ -8,7 +8,7 @@
 //! test.json changed (inode, size, mtime in ns), and keeps the rows in `scripts-index.json` (`{v: 1, entries}`, the
 //! Bun server's own) so a start skips parsing unchanged multi-MB scripts.
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -137,7 +137,7 @@ fn completed(dir: &Path, mut script: Value) -> Value {
                 for (part, link) in parts.iter_mut().zip(links) {
                     if let Some(fields) = part.as_object_mut() {
                         if fields.get("url").is_none_or(Value::is_null) {
-                            fields.insert("url".to_owned(), json!(link));
+                            fields.put("url", json!(link));
                         }
                     }
                 }
@@ -485,13 +485,13 @@ pub fn summary(script: &Value, dir: Option<&Path>) -> Value {
     // Kept short: the cloud refuses a summary over 64 KB.
     if let Some(error) = script.string("error") {
         if error.encode_utf16().count() > 2000 {
-            row.insert("error".to_owned(), json!(crate::diag::gist(error, 2000)));
+            row.put("error", json!(crate::diag::gist(error, 2000)));
         }
     }
-    row.insert("wordCount".to_owned(), json!(words(script).len()));
-    row.insert("clipCount".to_owned(), json!(all.len() - cut_ins));
-    row.insert("cutInCount".to_owned(), json!(cut_ins));
-    row.insert("building".to_owned(), json!(false));
+    row.put("wordCount", json!(words(script).len()));
+    row.put("clipCount", json!(all.len() - cut_ins));
+    row.put("cutInCount", json!(cut_ins));
+    row.put("building", false);
     if truthy(script.get("decision")) {
         row.insert("decision".to_owned(), script.value_or_null("decision"));
     }
@@ -508,18 +508,15 @@ pub fn summary(script: &Value, dir: Option<&Path>) -> Value {
         );
     }
     if truthy(script.get("firstBuild")) {
-        row.insert("firstBuild".to_owned(), json!(true));
+        row.put("firstBuild", true);
     }
     row.put_value("builtAt", script.get("builtAt").cloned());
     row.put_value("readiness", super::ready::of(script));
     if script.text("status") == "error" && script.text("stuckOn") == crate::config::current_build()
     {
-        row.insert("retryHelps".to_owned(), json!(false));
+        row.put("retryHelps", false);
     }
-    row.insert(
-        "compilation".to_owned(),
-        json!(script.is_true("compilation")),
-    );
+    row.put("compilation", json!(script.is_true("compilation")));
     if let Some(dir) = dir {
         row.insert(
             "runFailed".to_owned(),
@@ -534,7 +531,7 @@ pub fn summary(script: &Value, dir: Option<&Path>) -> Value {
     let behind = export.is_some_and(|one| {
         one.number("revision").unwrap_or(f64::NAN) < script.number("revision").unwrap_or(f64::NAN)
     });
-    row.insert("docBehind".to_owned(), json!(behind));
+    row.put("docBehind", json!(behind));
     row.insert(
         "kind".to_owned(),
         script
@@ -551,13 +548,13 @@ pub fn summary(script: &Value, dir: Option<&Path>) -> Value {
     if let Some(dir) = dir {
         let note = read_note(dir);
         if !note.is_empty() {
-            row.insert("note".to_owned(), json!(note));
+            row.put("note", json!(note));
         }
         let (test, shown) = read_test(dir);
         if test {
-            row.insert("test".to_owned(), json!(true));
+            row.put("test", true);
             if shown {
-                row.insert("shown".to_owned(), json!(true));
+                row.put("shown", true);
             }
         }
     }

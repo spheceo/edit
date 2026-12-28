@@ -15,7 +15,7 @@
 //!
 //! Confirm candidate cuts at frame precision before interpolating a slowed clip.
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use edit_formats::JoinText as _;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -536,7 +536,7 @@ pub fn clean_args(args: &Value) -> Result<crate::clean::Args, String> {
         }
     }
     if let Some(method) = string("method") {
-        out.insert("method".to_owned(), json!(clean_method(method)?));
+        out.put("method", json!(clean_method(method)?));
     }
     if let Some(overrides) = listed(args.get("overrides"), |item| match item {
         Value::String(spec) => override_spec(spec).map(Some),
@@ -555,13 +555,13 @@ pub fn clean_args(args: &Value) -> Result<crate::clean::Args, String> {
                 return Ok(None);
             };
             let mut one = Map::new();
-            one.insert("start".to_owned(), json!(start));
+            one.put("start", json!(start));
             one.insert(
                 "end".to_owned(),
                 rec.number("end").map_or(Value::Null, |end| json!(end)),
             );
             one.put_some("selector", rec.string("selector"));
-            one.insert("method".to_owned(), json!(clean_method(method)?));
+            one.put("method", json!(clean_method(method)?));
             Ok(Some(Value::Object(one)))
         }
         _ => Ok(None),
@@ -591,15 +591,15 @@ pub fn clean_args(args: &Value) -> Result<crate::clean::Args, String> {
                 || rec.get("subs") == Some(&Value::Bool(true))
                 || method.is_some_and(|method| method.eq_ignore_ascii_case("subs"));
             let mut one = Map::new();
-            one.insert("bbox".to_owned(), json!(bbox));
+            one.put("bbox", json!(bbox));
             one.put_some("start", time("from", "start"));
             one.put_some("end", time("to", "end"));
             if let Some(method) = method.filter(|method| !method.eq_ignore_ascii_case("subs")) {
-                one.insert("method".to_owned(), json!(clean_method(method)?));
+                one.put("method", json!(clean_method(method)?));
             }
             one.put_some("id", rec.string("id"));
             if subs {
-                one.insert("subs".to_owned(), json!(true));
+                one.put("subs", true);
             }
             Ok(Some(Value::Object(one)))
         }
@@ -624,11 +624,11 @@ pub fn clean_args(args: &Value) -> Result<crate::clean::Args, String> {
         })
         .collect();
         if !smooth.is_empty() {
-            out.insert("smooth".to_owned(), Value::Object(smooth));
+            out.put("smooth", smooth);
         }
     }
     if let Some(expand) = number("subs_expand").filter(|n| n.is_finite() && *n >= 0.0) {
-        out.insert("subsExpand".to_owned(), json!(js_round(expand)));
+        out.put("subsExpand", json!(js_round(expand)));
     }
     if args.get("model").is_some() {
         return Err("Footage cleaning is local. Omit the retired model option.".into());
@@ -646,10 +646,10 @@ pub fn clean_args(args: &Value) -> Result<crate::clean::Args, String> {
                 .ok_or("Name one media item for guides or a camera clock change")?;
         }
         if !options.guides.is_empty() {
-            out.insert("guides".into(), json!(options.guides));
+            out.put("guides", json!(options.guides));
         }
         if args.get("removeTimestamp").is_some() {
-            out.insert("removeTimestamp".into(), json!(options.remove_timestamp));
+            out.put("removeTimestamp", json!(options.remove_timestamp));
         }
     }
     out.put_value(
@@ -659,13 +659,13 @@ pub fn clean_args(args: &Value) -> Result<crate::clean::Args, String> {
             .cloned(),
     );
     if let Some(device) = string("device") {
-        out.insert("device".to_owned(), json!(clean_device(device)?));
+        out.put("device", json!(clean_device(device)?));
     }
     if let Some(encoder) = string("encoder") {
-        out.insert("encoder".to_owned(), json!(clean_encoder(encoder)?));
+        out.put("encoder", json!(clean_encoder(encoder)?));
     }
     if args.get("reset") == Some(&Value::Bool(true)) {
-        out.insert("reset".to_owned(), json!(true));
+        out.put("reset", true);
     }
     out.put_value(
         "chunkSeconds",
@@ -1314,7 +1314,7 @@ pub(crate) fn smooth_in_background(
         }
         started.push(clip.clone());
         let mut args = Map::new();
-        args.insert("clip".to_owned(), json!(clip));
+        args.put("clip", json!(clip));
         let job = app.jobs.begin("smooth", project_id, args, clip, None);
         let (app, project, clip, slot) = (
             Arc::clone(app),

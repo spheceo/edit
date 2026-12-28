@@ -53,11 +53,8 @@ pub(super) fn start(options: &Options, tools: &dyn Tools, inherited: &Value) -> 
         out
     };
     let mut apps = disabled("apps");
-    apps.insert("_default".into(), json!({"enabled":false}));
-    apps.insert(
-        "connector_openai_video_tool".into(),
-        json!({"enabled":true}),
-    );
+    apps.put("_default", json!({"enabled":false}));
+    apps.put("connector_openai_video_tool", json!({"enabled":true}));
     let features: serde_json::Map<_, _> = OFF
         .iter()
         .map(|key| ((*key).into(), Value::Bool(false)))

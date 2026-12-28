@@ -22,7 +22,7 @@
 //! in one pass. The script remains available if the hearing fails.
 //! The build log times evidence gathering and footage refinement alongside the model stages (asking.rs).
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -196,7 +196,7 @@ fn style_named(app: &App, dir: &Path, script: Value, note: &str) -> Result<Value
         .update(
             dir,
             |now| {
-                store::object(now).insert("style".to_owned(), json!(named.name));
+                store::object(now).put("style", json!(named.name));
             },
             true,
         )
@@ -313,7 +313,7 @@ async fn named_voices(app: &App, dir: &Path, script: Value, job: &Job) -> Result
                 return Err(CHANGED.into());
             }
             let fields = store::object(&mut current);
-            fields.insert("speakers".into(), Value::Object(speakers));
+            fields.put("speakers", speakers);
             fields.put_some("suspects", suspects);
             job.check()?;
             app.script
@@ -362,7 +362,7 @@ async fn evidence_of(
     job.stage("Reading the footage's date");
     let stamps = or_stopped(job, stamps_of(app, data, dir, script)).await?;
     if !stamps.is_empty() {
-        store::object(&mut found).insert("stamps".to_owned(), json!(stamps));
+        store::object(&mut found).put("stamps", json!(stamps));
     }
     Ok(found)
 }
@@ -386,7 +386,7 @@ async fn build_once(
         script = app.script.update(
             dir,
             |now| {
-                store::object(now).insert("kind".to_owned(), json!(kind));
+                store::object(now).put("kind", json!(kind));
             },
             true,
         )?;
@@ -427,11 +427,11 @@ async fn build_once(
     let (muted, saved) = save(app, job, dir, &brief.script, |script| {
         let clips = edits::check_clips(built.clips, script.number_or_zero("durationMs"))?;
         let fields = store::object(script);
-        fields.insert("clips".to_owned(), Value::Array(clips));
-        fields.insert("proposals".to_owned(), json!([]));
+        fields.put("clips", Value::Array(clips));
+        fields.put("proposals", json!([]));
         fields.remove("runFailed");
         if fields.get("builtAt").is_none_or(Value::is_null) {
-            fields.insert("builtAt".to_owned(), json!(crate::files::now_ms()));
+            fields.put("builtAt", json!(crate::files::now_ms()));
         }
         let muted = audit::with_mute_notes(script);
         ready::set(script, built.blockers, asked.review);
@@ -807,9 +807,9 @@ async fn turn(
             format!("Claude's edits left the timeline unusable ({}), so nothing was applied. Ask again.",error.message))?;
         let before=script.clone();
         let fields=store::object(script);
-        fields.insert("clips".to_owned(),Value::Array(clips));
-        fields.insert("corrections".to_owned(), Value::Object(done.corrections));
-        fields.insert("proposals".to_owned(), json!(done.proposals));
+        fields.put("clips", Value::Array(clips));
+        fields.put("corrections", done.corrections);
+        fields.put("proposals", json!(done.proposals));
         audit::with_mute_notes(script);
         // A script from before there were checks is left as it was.
         if let Some(blockers) = blockers.filter(|_| script.get("check").is_some()) {

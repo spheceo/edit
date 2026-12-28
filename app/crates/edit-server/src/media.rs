@@ -13,7 +13,7 @@
 //! Streamed previews are checked once per key. An upload wins over a missing
 //! answer that started before it landed. Ancillary work yields to playback.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -936,8 +936,8 @@ pub fn statuses_of(processor: &Processor, project: &Project) -> Value {
         let paths = processor.paths_for_key(&key);
         let mut row = serde_json::to_value(&status).unwrap_or_else(|_| json!({}));
         if let Some(map) = row.as_object_mut() {
-            map.insert(
-                "stamps".to_owned(),
+            map.put(
+                "stamps",
                 json!({
                     "light": file_stamp(&paths.light),
                     "preview": file_stamp(&paths.proxy_done),

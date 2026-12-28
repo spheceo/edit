@@ -22,7 +22,7 @@
 //! an id that's the same every time it's asked (its file's short id), so `edit answer <p> <id> <value>` finds it.
 //! `/api/host/agents` is the agent's (routes/agent.rs).
 
-use crate::fields::{Fields as _, ObjectField as _};
+use crate::fields::{Fields as _, ObjectField as _, WriteFields as _};
 use crate::http::{Reply, Target};
 use edit_formats::{one_line, JoinText as _};
 use std::collections::{HashMap, HashSet};
@@ -1645,9 +1645,9 @@ async fn script_mark(app: &Arc<App>, reference: &str, given: &Value) -> ApiResul
     let landed = reviews::resolve(app, &data, note_id, &mark).await;
     let mut answer = json!({ "note": note_id, "script": id, "status": if action == "done" { "done" } else { "answered" } });
     if !landed {
-        script_store::object(&mut answer).insert(
-            "warning".to_owned(),
-            json!("The review couldn't be told just now: Edit tries again by itself."),
+        script_store::object(&mut answer).put(
+            "warning",
+            "The review couldn't be told just now: Edit tries again by itself.",
         );
     }
     Ok(answer)

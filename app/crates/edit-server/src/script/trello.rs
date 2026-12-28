@@ -10,7 +10,7 @@
 //! A card says its channel: one remembered for its board/list on this machine (`<data>/trello-channels.json`), the
 //! channel whose Trello board it's on, or else the one channel a label of the card names.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use edit_formats::JoinText as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -164,13 +164,13 @@ impl Trello {
         }
         let mut kept = self.memory(data);
         let mut entry = Map::new();
-        entry.insert("channel".to_owned(), json!(channel));
+        entry.put("channel", json!(channel));
         for field in ["boardName", "listName"] {
             if let Some(name) = place.get(field).filter(|one| one.is_string()) {
                 entry.insert(field.to_owned(), name.clone());
             }
         }
-        entry.insert("at".to_owned(), json!(now_ms()));
+        entry.put("at", json!(now_ms()));
         let places = super::store::object(&mut kept)
             .entry("places")
             .or_insert_with(|| json!({}));
@@ -958,16 +958,10 @@ fn base_card(
             .trello
             .channel_of_card(&app.channels.known(), Some(data), given, &labels);
     let mut card = Map::new();
-    card.insert(
-        "id".to_owned(),
-        json!(given.string("id").unwrap_or(fallback_id)),
-    );
-    card.insert("name".to_owned(), json!(name));
-    card.insert(
-        "url".to_owned(),
-        json!(given.string("url").unwrap_or(fallback_url)),
-    );
-    card.insert("labels".to_owned(), json!(labels));
+    card.put("id", json!(given.string("id").unwrap_or(fallback_id)));
+    card.put("name", json!(name));
+    card.put("url", json!(given.string("url").unwrap_or(fallback_url)));
+    card.put("labels", json!(labels));
     card.insert(
         "activity".to_owned(),
         given
@@ -976,18 +970,15 @@ fn base_card(
             .cloned()
             .unwrap_or(Value::Null),
     );
-    card.insert("kind".to_owned(), json!(kind));
-    card.insert("footage".to_owned(), Value::Null);
-    card.insert("article".to_owned(), Value::Null);
-    card.insert("lines".to_owned(), json!([]));
-    card.insert("videos".to_owned(), json!(0));
-    card.insert("reuses".to_owned(), json!(0));
-    card.insert("problem".to_owned(), Value::Null);
-    card.insert(
-        "scripted".to_owned(),
-        json!(titles.contains(&name.to_lowercase())),
-    );
-    card.insert("channel".to_owned(), json!(channel));
+    card.put("kind", json!(kind));
+    card.put("footage", Value::Null);
+    card.put("article", Value::Null);
+    card.put("lines", json!([]));
+    card.put("videos", 0);
+    card.put("reuses", 0);
+    card.put("problem", Value::Null);
+    card.put("scripted", json!(titles.contains(&name.to_lowercase())));
+    card.put("channel", json!(channel));
     for field in ["board", "boardName", "list", "listName"] {
         card.insert(field.to_owned(), or_null(given.text(field).to_owned()));
     }
@@ -1028,33 +1019,21 @@ pub fn parse(
     if compilation {
         let links = card_links(&desc, &attachments);
         let videos = links.iter().filter(|one| !one.reuse).count();
-        card.insert("videos".to_owned(), json!(videos));
-        card.insert("reuses".to_owned(), json!(links.len() - videos));
-        card.insert(
-            "lines".to_owned(),
-            json!(links.iter().map(line).collect::<Vec<_>>()),
-        );
+        card.put("videos", json!(videos));
+        card.put("reuses", json!(links.len() - videos));
+        card.put("lines", json!(links.iter().map(line).collect::<Vec<_>>()));
         if videos == 0 {
-            card.insert(
-                "problem".to_owned(),
-                json!("No new footage links on the card."),
-            );
+            card.put("problem", "No new footage links on the card.");
         } else if links.len() < 2 {
-            card.insert(
-                "problem".to_owned(),
-                json!("A compilation needs at least two cases."),
-            );
+            card.put("problem", "A compilation needs at least two cases.");
         }
     } else {
         let (footage, article) = case_links(&desc, &attachments);
         if footage.is_none() {
-            card.insert(
-                "problem".to_owned(),
-                json!("No Google Drive footage on the card."),
-            );
+            card.put("problem", "No Google Drive footage on the card.");
         }
-        card.insert("footage".to_owned(), json!(footage));
-        card.insert("article".to_owned(), json!(article));
+        card.put("footage", json!(footage));
+        card.put("article", json!(article));
     }
     Some(Value::Object(card))
 }
@@ -1089,19 +1068,13 @@ pub fn pasted_card(
         },
         (link, id),
     );
-    card.insert(
-        "lines".to_owned(),
-        json!(links.iter().map(line).collect::<Vec<_>>()),
-    );
-    card.insert(
-        "unlinked".to_owned(),
-        json!(unlinked_cases(value.text("desc"), &more)),
-    );
-    card.insert("videos".to_owned(), json!(videos));
-    card.insert("reuses".to_owned(), json!(links.len() - videos));
+    card.put("lines", json!(links.iter().map(line).collect::<Vec<_>>()));
+    card.put("unlinked", json!(unlinked_cases(value.text("desc"), &more)));
+    card.put("videos", json!(videos));
+    card.put("reuses", json!(links.len() - videos));
     if videos == 1 {
-        card.insert(
-            "footage".to_owned(),
+        card.put(
+            "footage",
             json!(links
                 .iter()
                 .find(|one| !one.reuse)
@@ -1109,10 +1082,7 @@ pub fn pasted_card(
         );
     }
     if videos == 0 {
-        card.insert(
-            "problem".to_owned(),
-            json!("No YouTube or Drive video on the card."),
-        );
+        card.put("problem", "No YouTube or Drive video on the card.");
     }
     Value::Object(card)
 }

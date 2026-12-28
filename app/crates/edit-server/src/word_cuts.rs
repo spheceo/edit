@@ -8,7 +8,7 @@
 //! timeline moves on; given clips and `seconds`, it lengthens those anyway. Only transcripts already made are read:
 //! nothing is transcribed here.
 
-use crate::fields::{Fields as _, ObjectField as _};
+use crate::fields::{Fields as _, ObjectField as _, WriteFields as _};
 use edit_formats::JoinText as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -592,16 +592,16 @@ fn repair(
             };
         }
         let mut one = Map::new();
-        one.insert("clip".into(), json!(id));
-        one.insert("side".into(), json!(side.word()));
+        one.put("clip", json!(id));
+        one.put("side", json!(side.word()));
         if let Some(why) = skipped {
-            one.insert("skipped".into(), json!(why));
+            one.put("skipped", json!(why));
             done.push(one);
         } else if added > 0.0 {
-            one.insert("at".into(), json!(format!("{:.2}", at as f64 / fps)));
-            one.insert("added_seconds".into(), json!(format!("{added:.2}")));
-            one.insert("moved".into(), json!(moved));
-            one.insert("lengthened".into(), json!(lengthened));
+            one.put("at", format!("{:.2}", at as f64 / fps));
+            one.put("added_seconds", format!("{added:.2}"));
+            one.put("moved", json!(moved));
+            one.put("lengthened", json!(lengthened));
             done.push(one);
         }
     }

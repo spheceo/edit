@@ -26,7 +26,7 @@
 //! An agent turn or a script's import running here keeps the lock (`working_here`); a turn stops when someone else
 //! takes over (agent.rs). Preparing, queued and running effects keep a held lock through placement.
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use crate::http::uri::decode_segment as percent_decode;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -823,7 +823,7 @@ impl Entry {
             "sync": sync,
         });
         if let (Some(unrenewed), Some(map)) = (self.unrenewed_for(now), out.as_object_mut()) {
-            map.insert("unrenewed_s".to_owned(), json!((unrenewed + 500) / 1000));
+            map.put("unrenewed_s", json!((unrenewed + 500) / 1000));
         }
         out
     }
@@ -897,9 +897,9 @@ pub fn summary(project: &Project) -> Value {
     });
     if let Some(map) = out.as_object_mut() {
         if project.origin.as_deref() == Some("dev") {
-            map.insert("dev".to_owned(), Value::Bool(true));
+            map.put("dev", true);
             if project.shown {
-                map.insert("shown".to_owned(), Value::Bool(true));
+                map.put("shown", true);
             }
         }
         map.put_some(
@@ -1693,7 +1693,7 @@ async fn remote_push(
         "summary": summary(project),
     });
     if let (Some(token), Some(map)) = (token, args.as_object_mut()) {
-        map.insert("lockToken".to_owned(), json!(token));
+        map.put("lockToken", json!(token));
     }
     let committed = convex_call(app, "mutation", "edit:commitProject", args, quick).await?;
     committed
@@ -2505,7 +2505,7 @@ pub fn held_here(app: &App) -> Vec<Value> {
             "keeping": keeping,
         });
         if let (Some(unrenewed), Some(map)) = (entry.unrenewed_for(at), row.as_object_mut()) {
-            map.insert("unrenewed_s".to_owned(), json!((unrenewed + 500) / 1000));
+            map.put("unrenewed_s", json!((unrenewed + 500) / 1000));
         }
         out.push(row);
     }
@@ -2615,10 +2615,7 @@ pub async fn release_here(app: &Arc<App>, id: &str) -> Result<Value, Refused> {
     diag::info!("cloud", "{id}: its lock let go from the edit command");
     let mut out = json!({ "released": true, "held": false });
     if let (true, Some(map)) = (watched, out.as_object_mut()) {
-        map.insert(
-            "note".to_owned(),
-            json!("it was open in the editor here, which takes it back on its next look unless it's closed"),
-        );
+        map.put("note", "it was open in the editor here, which takes it back on its next look unless it's closed");
     }
     Ok(out)
 }

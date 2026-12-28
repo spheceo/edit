@@ -3,7 +3,7 @@
 //! already have a video, the titles the team approved, where a sent card is now, the cards waiting on changes, and an
 //! idea's card written as the board writes one (Titles, Thumbnail Guide, Case).
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 pub use crate::http::uri::component as encode;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -148,10 +148,7 @@ pub async fn duplicates(
         return Ok(Map::new());
     }
     let mut body = named(at);
-    body.insert(
-        "ids".to_owned(),
-        json!(ids.iter().take(50).collect::<Vec<_>>()),
-    );
+    body.put("ids", json!(ids.iter().take(50).collect::<Vec<_>>()));
     let found = app
         .relay
         .json(
@@ -263,10 +260,7 @@ pub async fn where_cards(
         return Ok(Map::new());
     }
     let mut body = named(at);
-    body.insert(
-        "cards".to_owned(),
-        json!(ids.iter().take(300).collect::<Vec<_>>()),
-    );
+    body.put("cards", json!(ids.iter().take(300).collect::<Vec<_>>()));
     let found = shared(
         app,
         format!("{}:where:{}", tag(at), ids.join(",")),
@@ -397,17 +391,17 @@ async fn write_card(app: &App, idea: &Idea, lane: Option<&str>) -> Result<(Value
     let at = where_of(app, idea);
     let mut body = named(&at);
     let route = if let Some(lane) = lane {
-        body.insert("lane".to_owned(), json!(lane));
+        body.put("lane", json!(lane));
         "/v1/ideas/trello/send"
     } else {
         "/v1/ideas/trello/update"
     };
     if let Some(card) = &idea.card {
-        body.insert("cardId".to_owned(), json!(card.card_id));
+        body.put("cardId", json!(card.card_id));
     }
-    body.insert("name".to_owned(), json!(name));
-    body.insert("desc".to_owned(), json!(card_text(idea)));
-    body.insert("images".to_owned(), json!(card_images(idea)));
+    body.put("name", json!(name));
+    body.put("desc", json!(card_text(idea)));
+    body.put("images", json!(card_images(idea)));
     let sent = app
         .relay
         .json(

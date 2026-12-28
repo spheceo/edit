@@ -4,7 +4,7 @@
 //! recorded on a live turn the page shows while it goes. Busy or overloaded, or the connection to Anthropic lost for
 //! a moment, it's asked twice more (20 s, then 60 s apart) before the run fails; stopped, it ends at once.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,7 +48,7 @@ impl Live {
             .map(|call| {
                 let mut tool = json!({ "name": call.tool, "state": call.state });
                 if let (Some(detail), Some(object)) = (&call.detail, tool.as_object_mut()) {
-                    object.insert("detail".to_owned(), Value::String(detail.clone()));
+                    object.put("detail", detail.clone());
                 }
                 tool
             })
@@ -340,10 +340,9 @@ pub async fn ask(
     }
     options.allowed_tools = allowed;
     options.permission_mode = Some("dontAsk".to_owned());
-    options.mcp_servers.insert(
-        "script".to_owned(),
-        json!({ "type": "http", "url": question.tools }),
-    );
+    options
+        .mcp_servers
+        .put("script", json!({ "type": "http", "url": question.tools }));
     let began = crate::team_docs::now();
     diag::info!(
         "script",

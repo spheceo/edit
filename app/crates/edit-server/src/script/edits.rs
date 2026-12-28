@@ -3,7 +3,7 @@
 //! and starting over. Each is refused with "This script changed. Reload it." when the script moved on since the
 //! revision the page saw.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -115,8 +115,8 @@ pub fn settle(clips: &[Value], proposals: &[Value]) -> Vec<Value> {
 pub fn bump(script: &mut Value) {
     let revision = script.signed("revision").unwrap_or(0) + 1;
     let fields = fields(script);
-    fields.insert("revision".to_owned(), json!(revision));
-    fields.insert("updatedAt".to_owned(), json!(now_ms()));
+    fields.put("revision", json!(revision));
+    fields.put("updatedAt", json!(now_ms()));
 }
 
 /// The change returns the restored timestamp for a restore, otherwise None.
@@ -158,8 +158,8 @@ pub fn save_clips(
         let clips = check_clips(clips, duration(script))?;
         let waiting = settle(&clips, script.items("proposals"));
         let fields = fields(script);
-        fields.insert("clips".to_owned(), Value::Array(clips));
-        fields.insert("proposals".to_owned(), Value::Array(waiting));
+        fields.put("clips", Value::Array(clips));
+        fields.put("proposals", Value::Array(waiting));
         Ok(None)
     })
 }
@@ -193,7 +193,7 @@ pub fn correct_word(
         } else {
             corrections.insert(word.to_owned(), json!(given));
         }
-        fields(script).insert("corrections".to_owned(), Value::Object(corrections));
+        fields(script).put("corrections", corrections);
         Ok(None)
     })
 }
@@ -216,7 +216,7 @@ pub fn set_heading(
         if given.is_empty() {
             fields.remove("heading");
         } else {
-            fields.insert("heading".to_owned(), json!(given));
+            fields.put("heading", json!(given));
         }
         Ok(None)
     })
@@ -231,7 +231,7 @@ pub fn rename(mode: &ScriptMode, data: &Path, id: &str, title: &str) -> ApiResul
     mode.update(
         &dir,
         |script| {
-            fields(script).insert("title".to_owned(), json!(given));
+            fields(script).put("title", json!(given));
         },
         false,
     )
@@ -271,17 +271,17 @@ pub fn restore_version(
             .unwrap_or_default();
         let waiting = settle(&clips, script.items("proposals"));
         let fields = fields(script);
-        fields.insert("clips".to_owned(), Value::Array(clips));
-        fields.insert("corrections".to_owned(), Value::Object(corrections));
+        fields.put("clips", Value::Array(clips));
+        fields.put("corrections", corrections);
         match snapshot.get("heading") {
             Some(Value::String(heading)) if !heading.is_empty() => {
-                fields.insert("heading".to_owned(), json!(heading));
+                fields.put("heading", json!(heading));
             }
             _ => {
                 fields.remove("heading");
             }
         }
-        fields.insert("proposals".to_owned(), Value::Array(waiting));
+        fields.put("proposals", Value::Array(waiting));
         Ok(Some(at))
     })
 }
@@ -339,14 +339,14 @@ pub fn resolve_proposals(
                 if let Some(notes) = proposal.array("notes").filter(|notes| !notes.is_empty()) {
                     let mut all = cue.items("notes").to_vec();
                     all.extend(notes.iter().cloned());
-                    cue.insert("notes".to_owned(), Value::Array(all));
+                    cue.put("notes", Value::Array(all));
                 }
             }
             let clips = check_clips(clips, duration(script))?;
-            fields(script).insert("clips".to_owned(), Value::Array(clips));
+            fields(script).put("clips", Value::Array(clips));
         }
         waiting.retain(|item| !chosen.contains(item.text("id")));
-        fields(script).insert("proposals".to_owned(), Value::Array(waiting));
+        fields(script).put("proposals", Value::Array(waiting));
         Ok(None)
     })
 }
@@ -362,8 +362,8 @@ pub fn reset_script(mode: &ScriptMode, data: &Path, id: &str, accept: bool) -> A
     }
     edit(mode, &dir, None, |script| {
         let fields = fields(script);
-        fields.insert("clips".to_owned(), json!([]));
-        fields.insert("proposals".to_owned(), json!([]));
+        fields.put("clips", json!([]));
+        fields.put("proposals", json!([]));
         fields.remove("check");
         Ok(None)
     })

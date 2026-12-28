@@ -41,7 +41,7 @@
 //! `DOWNLOADS` of them are here at a time; it's fetched again from its link when something needs it (storage.rs). With
 //! no room even for that, the import waits, saying how much it needs, and carries on by itself once there is.
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use edit_formats::JoinText as _;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -121,8 +121,8 @@ impl Imports {
                 continue;
             };
             let fields = store::object(&mut one);
-            fields.insert("place".to_owned(), json!(at + 1));
-            fields.insert("detail".to_owned(), json!(queued_line(at + 1)));
+            fields.put("place", json!(at + 1));
+            fields.put("detail", json!(queued_line(at + 1)));
             out.push(one);
         }
         out
@@ -173,9 +173,9 @@ impl Imports {
     fn stage(&self, id: &str, stage: &str, percent: u32) {
         if let Some(one) = self.progress.lock().get_mut(id) {
             let fields = store::object(one);
-            fields.insert("stage".to_owned(), json!(stage));
-            fields.insert("percent".to_owned(), json!(percent.min(100)));
-            fields.insert("movedAt".to_owned(), json!(now_ms()));
+            fields.put("stage", json!(stage));
+            fields.put("percent", json!(percent.min(100)));
+            fields.put("movedAt", json!(now_ms()));
         }
     }
 
@@ -183,7 +183,7 @@ impl Imports {
         let now = now_ms();
         let mut one = json!({"id": id, "title": title, "stage": if queued { "Queued" } else { "Starting" }, "percent": if queued { 0 } else { 5 }, "detail": "", "startedAt": now, "movedAt": now});
         if queued {
-            store::object(&mut one).insert("queued".to_owned(), json!(true));
+            store::object(&mut one).put("queued", true);
         }
         self.progress.lock().insert(id.to_owned(), one);
     }
@@ -351,7 +351,7 @@ fn parse(text: &str) -> Lines {
         if link.reuse {
             let mut reuse = json!({"url": link.url, "title": "", "after": urls.len()});
             if let Some(earlier) = &link.earlier {
-                store::object(&mut reuse).insert("earlier".to_owned(), json!(earlier));
+                store::object(&mut reuse).put("earlier", json!(earlier));
             }
             reuses.push(reuse);
         } else {
@@ -496,9 +496,9 @@ async fn start(app: &Arc<App>, mut script: Value, body: &Value, made: Made) -> A
     if let Some(channel) = &made.channel {
         // A channel's script has no kind, unless its add-on makes its scripts courtroom cases.
         let fields = store::object(&mut script);
-        fields.insert("channel".to_owned(), json!(channel));
+        fields.put("channel", json!(channel));
         if court_scripts(channel) {
-            fields.insert("kind".to_owned(), json!("courtroom"));
+            fields.put("kind", "courtroom");
         } else {
             fields.remove("kind");
         }
@@ -509,7 +509,7 @@ async fn start(app: &Arc<App>, mut script: Value, body: &Value, made: Made) -> A
                 "Videos of one Courtroom case must use the Courtroom format.",
             ));
         }
-        store::object(&mut script).insert("kind".to_owned(), json!("courtroom"));
+        store::object(&mut script).put("kind", "courtroom");
         can::require_kind(&script, "courtroom", &who).map_err(bad)?;
     } else {
         let kind = match body.string("kind") {
@@ -522,7 +522,7 @@ async fn start(app: &Arc<App>, mut script: Value, body: &Value, made: Made) -> A
                 .to_owned(),
         };
         can::require_kind(&script, &kind, &who).map_err(bad)?;
-        store::object(&mut script).insert("kind".to_owned(), json!(kind));
+        store::object(&mut script).put("kind", json!(kind));
     }
     let id = script.text("id").to_owned();
     let data = super::data_of(app);
@@ -548,9 +548,9 @@ async fn start(app: &Arc<App>, mut script: Value, body: &Value, made: Made) -> A
     );
     if !admit(app, &id)? {
         let fields = store::object(&mut script);
-        fields.insert("stage".to_owned(), json!("queued"));
-        fields.insert("progress".to_owned(), json!(0));
-        fields.insert("queued".to_owned(), json!(true));
+        fields.put("stage", "queued");
+        fields.put("progress", 0);
+        fields.put("queued", true);
         let place = app
             .script
             .imports
@@ -560,7 +560,7 @@ async fn start(app: &Arc<App>, mut script: Value, body: &Value, made: Made) -> A
             .iter()
             .position(|one| *one == id)
             .map_or(0, |at| at + 1);
-        fields.insert("place".to_owned(), json!(place));
+        fields.put("place", json!(place));
     }
     Ok(script)
 }
@@ -623,25 +623,25 @@ pub async fn from_compilation(app: &Arc<App>, body: &Value) -> ApiResult<Value> 
     let mut script = new_script(app, &title, "compilation", &lines.urls.join("\n"));
     {
         let fields = store::object(&mut script);
-        fields.insert("compilation".to_owned(), json!(!one_case));
+        fields.put("compilation", json!(!one_case));
         // What it's asked to cover, kept before anything downloads (ready.rs).
         fields.insert(
             "brief".to_owned(),
             super::ready::asked(&lines.urls, &unlinked),
         );
         if one_case {
-            fields.insert("kind".to_owned(), json!("courtroom"));
+            fields.put("kind", "courtroom");
         }
-        fields.insert("reuses".to_owned(), json!(lines.reuses));
-        fields.insert("labels".to_owned(), json!([]));
+        fields.put("reuses", json!(lines.reuses));
+        fields.put("labels", json!([]));
         if !lines.dropped.is_empty() {
             let said: Vec<String> = lines
                 .dropped
                 .iter()
                 .map(|one| format!("{} (the same as {})", one.url, one.kept))
                 .collect();
-            fields.insert(
-                "notes".to_owned(),
+            fields.put(
+                "notes",
                 json!([format!("Left out as already listed: {}.", said.join("; "))]),
             );
         }
@@ -660,8 +660,8 @@ pub async fn from_compilation(app: &Arc<App>, body: &Value) -> ApiResult<Value> 
                 .map(|one| one.url.as_str())
                 .join_text(", ")
         );
-        store::object(&mut made_script).insert(
-            "duplicatesDropped".to_owned(),
+        store::object(&mut made_script).put(
+            "duplicatesDropped",
             json!(lines
                 .dropped
                 .iter()
@@ -717,7 +717,7 @@ fn hold(app: &Arc<App>, id: &str) {
                 &dir,
                 |script| {
                     let fields = store::object(script);
-                    fields.insert("stage".to_owned(), json!("queued"));
+                    fields.put("stage", "queued");
                 },
                 true,
             );
@@ -728,8 +728,8 @@ fn hold(app: &Arc<App>, id: &str) {
     app.script.imports.follow(id, &title, true);
     let key = key_of(id);
     let mut args = Map::new();
-    args.insert("waiting_on".to_owned(), json!("import"));
-    args.insert("title".to_owned(), json!(title));
+    args.put("waiting_on", "import");
+    args.put("title", json!(title));
     if app.jobs.get(&key).is_none_or(|job| !job.live()) {
         app.jobs.begin(KIND, id, args.clone(), "", Some("queued"));
     }
@@ -796,8 +796,8 @@ fn launch(app: &Arc<App>, id: &str, stop: Arc<AtomicBool>) {
         .unwrap_or_default();
     app.script.imports.follow(id, &title, false);
     let mut args = Map::new();
-    args.insert("waiting_on".to_owned(), json!("import"));
-    args.insert("title".to_owned(), json!(title));
+    args.put("waiting_on", "import");
+    args.put("title", json!(title));
     app.jobs.begin(KIND, id, args, "", Some("importing"));
     let work = {
         let (app, id, stop) = (Arc::clone(app), id.to_owned(), Arc::clone(&stop));
@@ -909,8 +909,8 @@ fn failed(app: &Arc<App>, id: &str, failure: &Failure) {
                 &dir,
                 |script| {
                     let fields = store::object(script);
-                    fields.insert("status".to_owned(), json!("processing"));
-                    fields.insert("error".to_owned(), Value::Null);
+                    fields.put("status", "processing");
+                    fields.put("error", Value::Null);
                 },
                 true,
             );
@@ -930,11 +930,11 @@ fn failed(app: &Arc<App>, id: &str, failure: &Failure) {
         &dir,
         |script| {
             let fields = store::object(script);
-            fields.insert("status".to_owned(), json!("error"));
-            fields.insert("error".to_owned(), json!(message));
+            fields.put("status", "error");
+            fields.put("error", json!(message));
             fields.remove("stage");
             if kind == Kind::Broken {
-                fields.insert("stuckOn".to_owned(), json!(crate::config::current_build()));
+                fields.put("stuckOn", json!(crate::config::current_build()));
             }
         },
         true,
@@ -1010,13 +1010,13 @@ fn mark_stopped(app: &App, dir: &Path) {
         let importing = matches!(script.text("status"), "processing" | "needs_choice");
         let fields = store::object(script);
         if importing {
-            fields.insert("status".to_owned(), json!("error"));
-            fields.insert("error".to_owned(), json!(STOPPED));
+            fields.put("status", "error");
+            fields.put("error", json!(STOPPED));
         }
         // Where it stopped stays said (Home: "Stopped · Downloading"); nothing waits on a choice or a build.
         fields.remove("decision");
         fields.remove("firstBuild");
-        fields.insert("stoppedAt".to_owned(), json!(now_ms()));
+        fields.put("stoppedAt", json!(now_ms()));
     };
     if app.script.update(dir, change, true).is_ok() {
         return;
@@ -1024,7 +1024,7 @@ fn mark_stopped(app: &App, dir: &Path) {
     // Saved here even under another computer's lock: the import was this one's, and it must not be carried on.
     if let Ok(mut script) = store::read(dir) {
         change(&mut script);
-        store::object(&mut script).insert("updatedAt".to_owned(), json!(now_ms()));
+        store::object(&mut script).put("updatedAt", json!(now_ms()));
         let _ = write_atomic(
             &dir.join("script.json"),
             store::pretty(&store::body(std::borrow::Cow::Owned(script))).as_bytes(),
@@ -1253,7 +1253,7 @@ fn wait_for_lessons(app: &App, id: &str, title: &str) {
     let key = key_of(id);
     if !app.jobs.get(&key).is_some_and(|job| job.live()) {
         let mut args = Map::new();
-        args.insert("title".to_owned(), json!(title));
+        args.put("title", json!(title));
         app.jobs.begin(KIND, id, args, "", None);
     }
     app.jobs.wait(
@@ -1315,7 +1315,7 @@ pub async fn resume(app: &Arc<App>, id: &str, choice: &Value) -> ApiResult<Value
             let saved = app.script.update(
                 &dir,
                 |script| {
-                    store::object(script).insert("missing".to_owned(), json!(left));
+                    store::object(script).put("missing", json!(left));
                     super::missing::add_note(script, &super::missing::left_out_note(title));
                     if let Some(source) = gone.unsigned("source") {
                         super::ready::leave(script, source);
@@ -1349,7 +1349,7 @@ pub async fn resume(app: &Arc<App>, id: &str, choice: &Value) -> ApiResult<Value
             return app.script.update(
                 &dir,
                 |script| {
-                    store::object(script).insert("dismissedAt".to_owned(), json!(now_ms()));
+                    store::object(script).put("dismissedAt", json!(now_ms()));
                 },
                 true,
             );
@@ -1360,17 +1360,17 @@ pub async fn resume(app: &Arc<App>, id: &str, choice: &Value) -> ApiResult<Value
                 |script| {
                     let fields = store::object(script);
                     fields.remove("decision");
-                    fields.insert("status".to_owned(), json!("error"));
-                    fields.insert(
-                        "error".to_owned(),
-                        json!("Import cancelled. Retry starts it again from what it kept."),
+                    fields.put("status", "error");
+                    fields.put(
+                        "error",
+                        "Import cancelled. Retry starts it again from what it kept.",
                     );
                 },
                 true,
             );
         }
         "no_transcript" if decision.text("kind") == "no_speech" => {
-            store::object(&mut script).insert("noSpeech".to_owned(), json!(true));
+            store::object(&mut script).put("noSpeech", true);
         }
         "replace" => {
             let url = choice.text("url").trim().to_owned();
@@ -1386,16 +1386,16 @@ pub async fn resume(app: &Arc<App>, id: &str, choice: &Value) -> ApiResult<Value
         fields.remove("dismissedAt");
         fields.remove("stuckOn");
         fields.remove("stoppedAt");
-        fields.insert("status".to_owned(), json!("processing"));
-        fields.insert("stage".to_owned(), json!("reading"));
-        fields.insert("error".to_owned(), Value::Null);
-        fields.insert("updatedAt".to_owned(), json!(now_ms()));
+        fields.put("status", "processing");
+        fields.put("stage", "reading");
+        fields.put("error", Value::Null);
+        fields.put("updatedAt", json!(now_ms()));
     }
     app.script.write(&dir, &script)?;
     if !admit(app, id)? {
         let fields = store::object(&mut script);
-        fields.insert("stage".to_owned(), json!("queued"));
-        fields.insert("queued".to_owned(), json!(true));
+        fields.put("stage", "queued");
+        fields.put("queued", true);
     }
     Ok(script)
 }
@@ -1456,7 +1456,7 @@ fn replace_source(
                 title => title.to_owned(),
             };
             let fields = store::object(video);
-            fields.insert("url".to_owned(), json!(url));
+            fields.put("url", json!(url));
             // The old one's: this one's isn't known yet.
             fields.remove("size");
             named
@@ -1468,7 +1468,7 @@ fn replace_source(
             .into_iter()
             .filter(|one| one.as_str() != Some(&index.to_string()))
             .collect();
-        fields.insert("skipped".to_owned(), json!(skipped));
+        fields.put("skipped", json!(skipped));
         let _ = write_atomic(&path, store::pretty(&videos).as_bytes());
         // The old video's file goes, so the new one comes down in its place.
         let _ = std::fs::remove_file(dir.join("compilation").join(format!("{index:02}.mp4")));
@@ -1484,8 +1484,8 @@ fn replace_source(
     let before = script.text("sourceUrl").to_owned();
     note(script, format!("{before} replaced by {url}"));
     let fields = store::object(script);
-    fields.insert("sourceKind".to_owned(), json!(kind));
-    fields.insert("sourceUrl".to_owned(), json!(url));
+    fields.put("sourceKind", json!(kind));
+    fields.put("sourceUrl", json!(url));
     let _ = std::fs::remove_dir_all(dir.join("drive"));
     let _ = std::fs::remove_dir_all(dir.join("pieces"));
     let _ = std::fs::remove_file(store::proxy_path(dir));
@@ -1551,8 +1551,8 @@ async fn check_one(app: &App, url: &str, reuse: bool, earlier: Option<&str>) -> 
     if let Some(earlier) = earlier {
         let found = super::reuse::earlier_found(app, earlier, url).await;
         let fields = store::object(&mut check);
-        fields.insert("earlier".to_owned(), json!(earlier));
-        fields.insert("earlierFound".to_owned(), json!(found));
+        fields.put("earlier", json!(earlier));
+        fields.put("earlierFound", json!(found));
     }
     check
 }
@@ -1631,9 +1631,9 @@ fn stopped(stop: &AtomicBool) -> Result<(), Failure> {
 fn say(app: &App, id: &str, stage: &str, percent: u32) {
     app.script.imports.stage(id, stage, percent);
     let mut args = Map::new();
-    args.insert("stage".to_owned(), json!(stage));
-    args.insert("percent".to_owned(), json!(percent));
-    args.insert("moved_ms".to_owned(), json!(now_ms()));
+    args.put("stage", json!(stage));
+    args.put("percent", json!(percent));
+    args.put("moved_ms", json!(now_ms()));
     let key = key_of(id);
     app.jobs.patch(&key, args);
     app.jobs.beat(&key);
@@ -1712,7 +1712,7 @@ async fn drive_items(app: &Arc<App>, dir: &Path, script: &mut Value) -> Result<V
                 .await
                 .map_err(Failure::new)?;
             if script.text("title") == DRIVE_DEFAULT && !title.is_empty() {
-                store::object(script).insert("title".to_owned(), json!(title));
+                store::object(script).put("title", json!(title));
             }
             let manifest = json!({
                 "recordings": recordings.iter().map(|one| json!({"id": one.id, "name": one.name, "size": one.size})).collect::<Vec<_>>(),
@@ -2153,7 +2153,7 @@ async fn pipeline(
             let url = script.text("sourceUrl").to_owned();
             if script.text("title") == YOUTUBE_DEFAULT {
                 if let Ok(title) = super::sources::title(app, &url).await {
-                    store::object(&mut script).insert("title".to_owned(), json!(title));
+                    store::object(&mut script).put("title", json!(title));
                     save(app, dir, &script)?;
                 }
             }
@@ -2332,7 +2332,7 @@ async fn pipeline(
                     "A case across videos needs at least two of them. {first_error}"
                 )));
             }
-            store::object(&mut script).insert("missing".to_owned(), json!(missing));
+            store::object(&mut script).put("missing", json!(missing));
             came
         }
         "file" => {
@@ -2455,10 +2455,10 @@ async fn pipeline(
                 .map_or(one.found.duration_ms, |found| found.duration_ms);
             let mut part = json!({"title": one.item.title, "startMs": at, "durationMs": held, "audio": !one.found.video});
             if !one.item.url.is_empty() {
-                store::object(&mut part).insert("url".to_owned(), json!(one.item.url));
+                store::object(&mut part).put("url", json!(one.item.url));
             }
             if let Some(source) = one.item.source {
-                store::object(&mut part).insert("source".to_owned(), json!(source));
+                store::object(&mut part).put("source", json!(source));
             }
             parts.push(part);
             pieces.push(piece);
@@ -2509,7 +2509,7 @@ async fn pipeline(
     let mut exact = speech::Spans::default();
     if !no_speech {
         if joined {
-            store::object(&mut script).insert("parts".into(), json!(parts));
+            store::object(&mut script).put("parts", json!(parts));
         }
         say(app, id, "Transcribing", 75);
         let heard_from: Vec<(PathBuf, f64, f64, String)> = if joined {
@@ -2601,8 +2601,8 @@ async fn pipeline(
     let count = words.len();
     if count > 0 {
         let fields = store::object(&mut script);
-        fields.insert("words".into(), Value::Array(words));
-        fields.insert("parts".into(), json!(parts));
+        fields.put("words", Value::Array(words));
+        fields.put("parts", json!(parts));
         if rough {
             say(app, id, "Reading who says each line", 96);
             super::turns::read_turns(app, dir, &mut script, &|_, _| {}).await;
@@ -2617,14 +2617,14 @@ async fn pipeline(
             dir,
             |script| {
                 let fields = store::object(script);
-                fields.insert("title".to_owned(), json!(title));
-                fields.insert("status".to_owned(), json!("ready"));
+                fields.put("title", json!(title));
+                fields.put("status", "ready");
                 fields.remove("stage");
-                fields.insert("progress".to_owned(), json!(100));
-                fields.insert("error".to_owned(), Value::Null);
-                fields.insert("durationMs".to_owned(), json!(duration));
-                fields.insert("overview".to_owned(), json!(overview));
-                fields.insert("originalPath".to_owned(), json!(original_path));
+                fields.put("progress", 100);
+                fields.put("error", Value::Null);
+                fields.put("durationMs", json!(duration));
+                fields.put("overview", json!(overview));
+                fields.put("originalPath", json!(original_path));
                 fields.insert(
                     "words".into(),
                     if no_speech {
@@ -2636,12 +2636,12 @@ async fn pipeline(
                 for key in ["speakers", "suspects", "notes"] {
                     fields.put_value(key, checked.get(key).cloned());
                 }
-                fields.insert(
-                    "clips".to_owned(),
+                fields.put(
+                    "clips",
                     json!([{"id": crate::ids::uuid(), "startMs": 0, "endMs": duration}]),
                 );
                 if joined {
-                    fields.insert("parts".to_owned(), json!(parts));
+                    fields.put("parts", json!(parts));
                 }
                 if let Some(missing) =
                     missing.filter(|one| one.as_array().is_some_and(|all| !all.is_empty()))
@@ -2656,12 +2656,12 @@ async fn pipeline(
                     exact.save(fields);
                 }
                 if captioned {
-                    fields.insert("captions".to_owned(), json!(true));
+                    fields.put("captions", true);
                 } else {
                     fields.remove("captions");
                 }
                 if rough {
-                    fields.insert("rough".to_owned(), json!(true));
+                    fields.put("rough", true);
                 } else {
                     fields.remove("rough");
                 }
@@ -2701,7 +2701,7 @@ async fn read_reuses(app: &App, dir: &Path, script: &mut Value) -> Result<(), Fa
         .update(
             dir,
             |kept| {
-                store::object(kept).insert("reuses".to_owned(), json!(reuses));
+                store::object(kept).put("reuses", json!(reuses));
             },
             true,
         )
@@ -2716,7 +2716,7 @@ fn save(app: &App, dir: &Path, script: &Value) -> Result<(), Failure> {
         .update(
             dir,
             |kept| {
-                store::object(kept).insert("title".to_owned(), json!(title));
+                store::object(kept).put("title", json!(title));
             },
             true,
         )
@@ -2739,12 +2739,12 @@ fn pause(
             dir,
             |kept| {
                 let fields = store::object(kept);
-                fields.insert("title".to_owned(), json!(title));
-                fields.insert("status".to_owned(), json!("needs_choice"));
-                fields.insert("stage".to_owned(), json!("waiting"));
-                fields.insert("error".to_owned(), Value::Null);
-                fields.insert(
-                    "decision".to_owned(),
+                fields.put("title", json!(title));
+                fields.put("status", "needs_choice");
+                fields.put("stage", "waiting");
+                fields.put("error", Value::Null);
+                fields.put(
+                    "decision",
                     json!({"kind": "no_speech", "summary": summary, "reason": reason}),
                 );
             },

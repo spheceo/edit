@@ -11,6 +11,7 @@
 //! only when it did something. A file is gone over once, in the background as it's imported; one not done yet is
 //! waited on for `WAIT` at most, and left for the next turn after that.
 
+use crate::fields::WriteFields as _;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -520,8 +521,8 @@ pub async fn lower_gunfire(call: ToolCall) -> Answer {
         .filter(|(_, stretch)| !stretch.sure && !asked.pointed)
         .filter_map(|(one, stretch)| {
             let mut said = said(live.project.clip(&one.clip)?, fps, &stretch)?;
-            said.as_object_mut()?.insert(
-                "sounds_like_gunfire".to_owned(),
+            said.as_object_mut()?.put(
+                "sounds_like_gunfire",
                 json!(hundredths(f64::from(stretch.score))),
             );
             Some(said)
@@ -532,10 +533,10 @@ pub async fn lower_gunfire(call: ToolCall) -> Answer {
         let named = if loud { "kept_loud" } else { "lowered" };
         fields.insert(named.to_owned(), json!(done));
         if !may_be.is_empty() {
-            fields.insert("may_be_gunfire".to_owned(), json!(may_be));
+            fields.put("may_be_gunfire", json!(may_be));
         }
         if !waiting.is_empty() {
-            fields.insert("still_listening_to".to_owned(), json!(waiting));
+            fields.put("still_listening_to", json!(waiting));
         }
     }
     Ok(text(stable_stringify(&summary)))

@@ -9,7 +9,7 @@
 //!
 //! Issues are `{kind, clip?, start|at, …, fix}`, in the timeline's order, at most 25 of a kind with the rest counted.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 pub mod blurs;
 pub mod content;
 mod faces;
@@ -232,16 +232,16 @@ pub fn report(project: &Project, mut found: Found) -> Value {
     found.pictures.dedup();
     if let Some(fields) = out.as_object_mut() {
         if found.levels > 0 {
-            fields.insert("footage_level_pending".into(), json!(found.levels));
+            fields.put("footage_level_pending", json!(found.levels));
         }
         if !found.censors.is_empty() {
-            fields.insert("censor_check_pending".into(), json!(found.censors));
+            fields.put("censor_check_pending", json!(found.censors));
         }
         if !found.unread.is_empty() {
-            fields.insert("source_text_unchecked".into(), json!(found.unread));
+            fields.put("source_text_unchecked", json!(found.unread));
         }
         if !found.pictures.is_empty() {
-            fields.insert("picture_check_pending".into(), json!(found.pictures));
+            fields.put("picture_check_pending", json!(found.pictures));
         }
     }
     out
@@ -350,7 +350,7 @@ pub fn group_alike(issues: &[Value]) -> Vec<Value> {
             .map(|(field, value)| (field.clone(), value.clone()))
             .collect();
         let count = group.len() + extra;
-        row.insert("count".into(), json!(count));
+        row.put("count", json!(count));
         for (from, to) in [("clip", "clips"), ("start", "starts"), ("at", "at")] {
             let values = all(from);
             if !values.is_empty() && !(from == "at" && row.contains_key("starts")) {
@@ -362,9 +362,9 @@ pub fn group_alike(issues: &[Value]) -> Vec<Value> {
         } else {
             String::new()
         };
-        row.insert(
-            "note".into(),
-            json!(format!("{count} alike{listed}: the same fix for each")),
+        row.put(
+            "note",
+            format!("{count} alike{listed}: the same fix for each"),
         );
         out.push(Value::Object(row));
         said.push(key);

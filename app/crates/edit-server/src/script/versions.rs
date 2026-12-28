@@ -3,7 +3,7 @@
 //! saying what changed. Restoring one saves it as the script again, itself a new version. Kept beside the script
 //! (`versions/index.json` and `versions/<id>.json`, compact JSON), so they sync with it.
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -344,18 +344,18 @@ fn record(
         if let Some(last) = versions.last_mut().and_then(Value::as_object_mut) {
             let id = last.text("id").to_owned();
             put(&id, after)?;
-            last.insert("at".to_owned(), json!(now));
-            last.insert("summary".to_owned(), json!(line));
+            last.put("at", json!(now));
+            last.put("summary", json!(line));
         }
     } else {
         let id = uuid();
         put(&id, after)?;
         let mut version = Map::new();
-        version.insert("id".to_owned(), json!(id));
-        version.insert("at".to_owned(), json!(now));
-        version.insert("author".to_owned(), json!(author));
-        version.insert(
-            "summary".to_owned(),
+        version.put("id", json!(id));
+        version.put("at", json!(now));
+        version.put("author", json!(author));
+        version.put(
+            "summary",
             json!(if restored.is_none() {
                 summary(before, after)
             } else {

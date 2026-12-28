@@ -42,7 +42,7 @@
 //! or the review link's full-quality file. Each says whether the edit's agent is still at work (`agent_working`) and
 //! the edit's revision (`rev`).
 
-use crate::fields::{Fields as _, ObjectField as _};
+use crate::fields::{Fields as _, ObjectField as _, WriteFields as _};
 use crate::http::{Reply, Target};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -613,7 +613,7 @@ async fn free_space(State(app): State<Arc<App>>, request: Request) -> Reply {
             let mut said = crate::footage_map::evict(&app, &project);
             if let Some(said) = said.as_object_mut() {
                 let free = crate::cache_cleanup::free_bytes(&app.store.cache_dir());
-                said.insert("free".to_owned(), json!(free));
+                said.put("free", json!(free));
             }
             said
         });
@@ -1267,16 +1267,16 @@ pub fn attach(app: &Arc<App>) {
             };
             let Some(mut event) = event else { continue };
             if let Some(fields) = event.as_object_mut() {
-                fields.insert("at".to_owned(), json!(now_ms()));
+                fields.put("at", json!(now_ms()));
                 if let Some(project) = &project {
-                    fields.insert("agent_working".to_owned(), json!(working));
+                    fields.put("agent_working", json!(working));
                     if let Some(live) = app.store.cached(project) {
-                        fields.insert("rev".to_owned(), json!(live.rev));
+                        fields.put("rev", json!(live.rev));
                     }
                 }
                 if let Some((link, full)) = shared_link(&app, &one) {
-                    fields.insert("review_link".to_owned(), json!(link));
-                    fields.insert("full_quality".to_owned(), json!(full));
+                    fields.put("review_link", json!(link));
+                    fields.put("full_quality", json!(full));
                 }
             }
             send_on(&app, event);
@@ -1321,8 +1321,8 @@ pub fn became(app: &Arc<App>, script: &str, project: &str) {
 /// Tells the relay on its own time, with which computer this is: one that doesn't answer holds back nothing after it.
 fn send_on(app: &Arc<App>, mut event: Value) {
     if let Some(fields) = event.as_object_mut() {
-        fields.insert("machine".to_owned(), json!(crate::accounts::machine_id()));
-        fields.insert("computer".to_owned(), json!(app.machine));
+        fields.put("machine", json!(crate::accounts::machine_id()));
+        fields.put("computer", json!(app.machine));
         if let Some(Value::String(text)) = fields.get_mut("text") {
             *text = diag::for_team(text);
         }

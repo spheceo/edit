@@ -6,7 +6,7 @@
 //! sent 3 minutes after the start and every 10 minutes after; a project left 14 days has its images (in the cloud)
 //! removed here.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -150,10 +150,7 @@ pub async fn pull(app: &Arc<App>, project: &str) -> Result<(), String> {
                     .and_then(|name| name.to_str())
                     .map(str::to_owned);
                 if let (Some(base), Some(map)) = (base, item.as_object_mut()) {
-                    map.insert(
-                        "file".to_owned(),
-                        json!(folder.join(base).to_string_lossy()),
-                    );
+                    map.put("file", json!(folder.join(base).to_string_lossy()));
                 }
             }
             let text = serde_json::to_string_pretty(&items).unwrap_or_default();

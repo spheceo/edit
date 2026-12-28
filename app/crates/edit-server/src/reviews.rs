@@ -30,7 +30,7 @@
 //!
 //! Review copies reuse matching export chunks and carry chapters and timed speaker transcripts, and the edit's timeline
 //! for the page to draw (`timeline.rs`).
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use edit_formats::JoinText as _;
 mod ahead;
 mod copy;
@@ -752,7 +752,7 @@ fn start_share(
     project: &str,
     mut given: Map<String, Value>,
 ) -> tokio::task::JoinHandle<Result<Published, String>> {
-    given.insert("id".to_owned(), json!(crate::ids::uuid()));
+    given.put("id", json!(crate::ids::uuid()));
     let step = if given.contains_key("export") {
         "waiting"
     } else {
@@ -912,9 +912,9 @@ pub async fn share(
         Share::Existing(_) => {
             let chosen = chosen.ok_or("export is gone")?;
             let mut args = Map::new();
-            args.insert("path".into(), json!(chosen.path));
+            args.put("path", json!(chosen.path));
             if chosen.timeline.as_deref() == Some(exports::timeline_hash(&live.project).as_str()) {
-                args.insert("takenAt".into(), json!(now_ms()));
+                args.put("takenAt", json!(now_ms()));
             }
             args
         }
@@ -932,10 +932,10 @@ pub async fn share(
         );
     }
     if !args.contains_key("into") && next_share(app, project).1 {
-        args.insert("replace".into(), json!(true));
+        args.put("replace", true);
     }
-    args.insert(
-        "inspected".into(),
+    args.put(
+        "inspected",
         json!(crate::wyhash::hash(live.json.as_bytes())),
     );
     Ok(Sharing::Started(start_share(app, project, args)))
@@ -962,7 +962,7 @@ async fn fresh_share(
     for (name, value) in REVIEW_EXPORT {
         settings.insert(name.to_owned(), json!(value));
     }
-    settings.insert("loudness".to_owned(), json!(REVIEW_LOUDNESS));
+    settings.put("loudness", json!(REVIEW_LOUDNESS));
     update(app, |state| {
         let options = state.entry("shareOptions").or_insert_with(|| json!({}));
         if let Some(options) = options.as_object_mut() {
@@ -999,17 +999,17 @@ async fn fresh_share(
     });
     let mark = next_watermark(app, edit, &read(app)).await;
     let mut export = Map::new();
-    export.insert("options".to_owned(), Value::Object(options));
+    export.put("options", options);
     if let Some(mark) = mark {
-        export.insert("watermark".to_owned(), json!(mark));
+        export.put("watermark", json!(mark));
     }
     let mut args = Map::new();
-    args.insert("export".to_owned(), Value::Object(export));
+    args.put("export", export);
     if let Some(into) = into {
-        args.insert("into".to_owned(), json!(into));
+        args.put("into", json!(into));
     }
     if !languages.is_empty() && languages != [ORIGINAL] {
-        args.insert("languages".to_owned(), json!(languages));
+        args.put("languages", json!(languages));
     }
     args
 }
@@ -1377,7 +1377,7 @@ fn export_asked(
     for (name, value) in REVIEW_EXPORT {
         asked.insert(name.to_owned(), json!(value));
     }
-    asked.insert("loudness".to_owned(), json!(REVIEW_LOUDNESS));
+    asked.put("loudness", json!(REVIEW_LOUDNESS));
     let mut options = exports::options_of(Some(&Value::Object(asked)))?;
     options.range.get_or_insert([0, edit.duration()]);
     Ok((options, export.owned_string("watermark")))
@@ -1396,11 +1396,11 @@ pub(crate) async fn next_export(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    asked.insert("chapters".to_owned(), json!(crate::chapters::of(project)));
+    asked.put("chapters", json!(crate::chapters::of(project)));
     let mut export = Map::new();
-    export.insert("options".to_owned(), Value::Object(asked));
+    export.put("options", asked);
     if let Some(mark) = next_watermark(app, project, &state).await {
-        export.insert("watermark".to_owned(), json!(mark));
+        export.put("watermark", json!(mark));
     }
     let args = one("export", Value::Object(export));
     export_asked(&args, project)
@@ -1553,11 +1553,8 @@ async fn export_step(
             let text = serde_json::to_vec(&edit).or_message()?;
             write_atomic(&snapshot_path, &text).or_message()?;
             let mut taken = Map::new();
-            taken.insert(
-                "snapshot".to_owned(),
-                json!(snapshot_path.to_string_lossy()),
-            );
-            taken.insert("takenAt".to_owned(), json!(now_ms()));
+            taken.put("snapshot", json!(snapshot_path.to_string_lossy()));
+            taken.put("takenAt", json!(now_ms()));
             step(app, project, "exporting", taken);
             edit
         }
@@ -2117,8 +2114,8 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
     if !(args.get("checked") == Some(&Value::Bool(true)) && made) {
         app.reviews.say(project, "making the review copy");
         let mut reset = Map::new();
-        reset.insert("checked".to_owned(), json!(false));
-        reset.insert("uploaded".to_owned(), json!(false));
+        reset.put("checked", false);
+        reset.put("uploaded", false);
         step(app, project, "review copy", reset);
         if !exported.exists() {
             app.reviews
@@ -2143,7 +2140,7 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         let key = format!("{assets}/timeline.json");
         match app.cloud.upload_bytes(body, &key).await {
             Ok(()) => {
-                extra.insert("timelineKey".to_owned(), json!(key));
+                extra.put("timelineKey", json!(key));
             }
             // The page draws the footage's cuts without it.
             Err(error) => crate::diag::warn!("review", "the timeline: {error}"),
@@ -2257,13 +2254,13 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         ] {
             meta.entry(field).or_insert(Value::Null);
         }
-        meta.insert("downloadFolder".into(), json!(assets));
-        meta.insert("fps".to_owned(), json!(fps));
-        meta.insert("durationMs".to_owned(), json!(duration_ms));
-        meta.insert("timeline".to_owned(), json!(timeline));
-        meta.insert("share".to_owned(), json!(share_id));
-        meta.insert("replacedAt".to_owned(), json!(replaced_at));
-        meta.insert("languages".to_owned(), json!(entries));
+        meta.put("downloadFolder", json!(assets));
+        meta.put("fps", json!(fps));
+        meta.put("durationMs", json!(duration_ms));
+        meta.put("timeline", json!(timeline));
+        meta.put("share", json!(share_id));
+        meta.put("replacedAt", json!(replaced_at));
+        meta.put("languages", json!(entries));
         app.cloud
             .mutation(
                 "reviews:setMeta",
@@ -2290,12 +2287,12 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
                 .and_then(|versions| versions.iter_mut().find(|one| n_of(one) == n))
                 .and_then(Value::as_object_mut)
             {
-                version.insert("path".to_owned(), json!(chosen.path));
+                version.put("path", json!(chosen.path));
                 version.insert("clips".to_owned(), clips.clone());
-                version.insert("fps".to_owned(), json!(fps));
-                version.insert("durationMs".to_owned(), json!(duration_ms));
-                version.insert("made".to_owned(), json!(made_of));
-                version.insert("replacedAt".to_owned(), json!(replaced_at));
+                version.put("fps", json!(fps));
+                version.put("durationMs", json!(duration_ms));
+                version.put("made", json!(made_of));
+                version.put("replacedAt", json!(replaced_at));
             }
             url
         })
@@ -2328,13 +2325,13 @@ async fn publish_steps(app: &Arc<App>, project: &str) -> Result<Published, Strin
         }
         None => {
             let mut meta = extra;
-            meta.insert("downloadFolder".to_owned(), json!(assets));
-            meta.insert("fps".to_owned(), json!(fps));
-            meta.insert("durationMs".to_owned(), json!(duration_ms));
-            meta.insert("timeline".to_owned(), json!(timeline));
-            meta.insert("share".to_owned(), json!(share_id));
+            meta.put("downloadFolder", json!(assets));
+            meta.put("fps", json!(fps));
+            meta.put("durationMs", json!(duration_ms));
+            meta.put("timeline", json!(timeline));
+            meta.put("share", json!(share_id));
             if !entries.is_empty() {
-                meta.insert("languages".to_owned(), json!(entries));
+                meta.put("languages", json!(entries));
             }
             let answer = app
                 .cloud
@@ -2466,24 +2463,24 @@ fn own_copy(key: &str, project: &str, path: &str) -> bool {
 /// A full-quality file's row in the job table.
 fn full_args(file: &Full, version: Option<i64>, source: &str, project: &str) -> Map<String, Value> {
     let mut args = Map::new();
-    args.insert("name".to_owned(), json!(file.name));
-    args.insert("path".to_owned(), json!(file.path));
-    args.insert("key".to_owned(), json!(file.key));
+    args.put("name", json!(file.name));
+    args.put("path", json!(file.path));
+    args.put("key", json!(file.key));
     // Bind the asynchronous upload to this export, even across restarts.
     if crate::drives::answering(&file.path) {
         if let Some((bytes, stamp)) = full_identity(Path::new(&file.path)) {
-            args.insert("bytes".into(), json!(bytes));
-            args.insert("modifiedNs".into(), json!(stamp.to_string()));
+            args.put("bytes", json!(bytes));
+            args.put("modifiedNs", json!(stamp.to_string()));
         }
     }
     if let Some(version) = version {
-        args.insert("version".to_owned(), json!(version));
+        args.put("version", json!(version));
     }
     if source != project {
-        args.insert("sourceId".to_owned(), json!(source));
+        args.put("sourceId", json!(source));
     }
     if let Some(language) = &file.language {
-        args.insert("language".to_owned(), json!(language));
+        args.put("language", json!(language));
     }
     args
 }
@@ -2817,11 +2814,11 @@ async fn language_up(
     limit_review(&mut edit, &mut Value::Null, frames);
     let mut entry = describe(app, &edit, &exported, &copy, &beside, &Value::Null, stop).await?;
     entry.remove("clipMap");
-    entry.insert("code".to_owned(), json!(code));
-    entry.insert("key".to_owned(), json!(video_key));
-    entry.insert("posterKey".to_owned(), json!(poster_key));
+    entry.put("code", json!(code));
+    entry.put("key", json!(video_key));
+    entry.put("posterKey", json!(poster_key));
     let duration_ms = (seconds * 1000.0).round() as i64;
-    entry.insert("durationMs".to_owned(), json!(duration_ms));
+    entry.put("durationMs", json!(duration_ms));
     app.reviews.halted(project)?;
     let _ = std::fs::remove_file(&copy);
     let _ = std::fs::remove_file(&poster);
@@ -3098,8 +3095,8 @@ async fn probe_fields(path: &Path) -> Map<String, Value> {
             .map(|n| json!(n as u64))
     };
     if let Some(video) = stream_of(&probe, "video") {
-        out.insert(
-            "video".to_owned(),
+        out.put(
+            "video",
             json!({
                 "width": video.value_or_null("width"),
                 "height": video.value_or_null("height"),
@@ -3109,8 +3106,8 @@ async fn probe_fields(path: &Path) -> Map<String, Value> {
         );
     }
     if let Some(audio) = stream_of(&probe, "audio") {
-        out.insert(
-            "audio".to_owned(),
+        out.put(
+            "audio",
             json!({
                 "codec": audio.value_or_null("codec_name"),
                 "sampleRate": positive(audio.get("sample_rate")),
@@ -3220,11 +3217,11 @@ async fn describe(
     let ms = |frame: f64| (frame / fps * 1000.0).round() as i64;
     let mut out = Map::new();
     let mut export = until_cancelled(app, &project.id, probe_fields(exported)).await?;
-    export.insert("renderedAt".to_owned(), json!(now_ms()));
-    out.insert("export".to_owned(), Value::Object(export));
-    out.insert(
-        "review".to_owned(),
-        Value::Object(until_cancelled(app, &project.id, probe_fields(copy)).await?),
+    export.put("renderedAt", json!(now_ms()));
+    out.put("export", export);
+    out.put(
+        "review",
+        until_cancelled(app, &project.id, probe_fields(copy)).await?,
     );
     out.insert("clipMap".to_owned(), clips.clone());
     let sections = edit_core::sections(project)
@@ -3236,7 +3233,7 @@ async fn describe(
             })
         })
         .collect::<Vec<_>>();
-    out.insert("sections".into(), Value::Array(sections));
+    out.put("sections", Value::Array(sections));
     if out.child("review").get("audio").is_some() {
         let (reader, edit) = (Arc::clone(app), project.clone());
         let words = crate::spawn_blocking(move || {
@@ -3251,7 +3248,7 @@ async fn describe(
                 .upload_bytes(body, &key)
                 .await
                 .map_err(|error| format!("uploading the transcript: {error}"))?;
-            out.insert("transcriptKey".into(), json!(key));
+            out.put("transcriptKey", json!(key));
         }
     }
     // The censoring: muted words and blurs.
@@ -3287,8 +3284,8 @@ async fn describe(
     }
     marks.sort_by_key(|(from, _)| *from);
     marks.truncate(2000);
-    out.insert(
-        "marks".to_owned(),
+    out.put(
+        "marks",
         json!(marks.into_iter().map(|(_, mark)| mark).collect::<Vec<_>>()),
     );
     let ahead = exports::ahead::waveform_of(app, &project.id, exported);
@@ -3301,7 +3298,7 @@ async fn describe(
             let key = format!("{prefix}/waveform.json");
             match app.cloud.upload_bytes(body, &key).await {
                 Ok(()) => {
-                    out.insert("waveformKey".to_owned(), json!(key));
+                    out.put("waveformKey", json!(key));
                 }
                 Err(error) => crate::diag::warn!("review", "the waveform: {error}"),
             }
@@ -3825,10 +3822,10 @@ pub fn heard(
             }
         }
         if one.get("general") == Some(&Value::Bool(true)) {
-            asks.insert("general".to_owned(), json!(true));
+            asks.put("general", true);
         }
         if let Some(language) = one.nonempty("language") {
-            asks.insert("language".to_owned(), json!(language));
+            asks.put("language", json!(language));
         }
         note.extend([
             ("id".into(), id.into()),

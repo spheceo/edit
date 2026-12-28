@@ -23,7 +23,7 @@
 //!   POST /api/projects/{id}/footage/pull[?force=1]   its originals brought here
 //!   POST /api/projects/{id}/footage/evict     its footage here let go
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use crate::http::{Reply, Target};
 use std::collections::BTreeMap;
 use std::sync::Arc;

@@ -7,7 +7,7 @@
 //! `finish_edit` puts one-sided speech in both ears (ears.rs) and does the house words (house_pass.rs) and
 //! the gunfire (gunfire_pass.rs) first.
 
-use crate::fields::{Fields as _, ObjectField as _, OptionalFields as _};
+use crate::fields::{Fields as _, ObjectField as _, WriteFields as _};
 use std::collections::{BTreeMap, HashSet};
 
 use edit_core::{Clip, ClipContent, MediaKind, Project, ScriptBlock};
@@ -52,12 +52,12 @@ pub fn scoped_audit(audit: &Value, span: Option<(i64, i64)>, fps: f64) -> Value 
     }
     let mut out = audit.clone();
     if let Some(fields) = out.as_object_mut() {
-        fields.insert("issues".to_owned(), Value::Array(here));
+        fields.put("issues", Value::Array(here));
         if !elsewhere.is_empty() {
-            fields.insert("elsewhere".to_owned(), json!(elsewhere));
-            fields.insert(
-                "elsewhere_note".to_owned(),
-                json!("issues away from what this plan changed, counted by kind: review_edit lists each"),
+            fields.put("elsewhere", json!(elsewhere));
+            fields.put(
+                "elsewhere_note",
+                "issues away from what this plan changed, counted by kind: review_edit lists each",
             );
         }
     }
@@ -123,13 +123,13 @@ pub async fn build(
             ("scope".into(), json!(scope)),
         ]);
         if let Some(note) = skill.note {
-            row.insert("note".into(), json!(note));
+            row.put("note", json!(note));
             if include_skills {
-                row.insert("text".into(), json!(skill.text));
+                row.put("text", json!(skill.text));
             }
             skills.push(row);
         } else {
-            row.insert("text".into(), json!(skill.text));
+            row.put("text", json!(skill.text));
             memories.push(row);
         }
     }
@@ -455,9 +455,9 @@ fn context_for(
                                 ))
                             }),
                         );
-                        row.insert("cut_in".to_owned(), json!(number));
+                        row.put("cut_in", json!(number));
                         row.put_some("on", comment.on.as_ref());
-                        row.insert("text".to_owned(), json!(comment.text));
+                        row.put("text", json!(comment.text));
                         comments.push(Value::Object(row));
                     }
                     cut_ins.push(json!({
@@ -486,8 +486,8 @@ fn context_for(
                     }
                     for comment in said {
                         let mut row = Map::new();
-                        row.insert(
-                            "at".to_owned(),
+                        row.put(
+                            "at",
                             json!(comment_times.at(
                                 app,
                                 project,
@@ -496,9 +496,9 @@ fn context_for(
                                 comment.on.as_deref()
                             )),
                         );
-                        row.insert("footage_block".to_owned(), json!(index));
+                        row.put("footage_block", json!(index));
                         row.put_some("on", comment.on.as_ref());
-                        row.insert("text".to_owned(), json!(comment.text));
+                        row.put("text", json!(comment.text));
                         comments.push(Value::Object(row));
                     }
                     footage.push(json!({
@@ -582,11 +582,8 @@ fn context_for(
             })
             .collect();
         if let Some(fields) = narrowed_audit.as_object_mut() {
-            fields.insert("issues".to_owned(), Value::Array(issues));
-            fields.insert(
-                "span_only".to_owned(),
-                json!("issues in this span (and those with no time); get_edit_context with no span for all"),
-            );
+            fields.put("issues", Value::Array(issues));
+            fields.put("span_only", "issues in this span (and those with no time); get_edit_context with no span for all");
         }
         narrowed_audit
     } else {
@@ -617,7 +614,7 @@ fn context_for(
     let marked = marker_listing(project, marker_span);
     if let Some(fields) = context.as_object_mut() {
         if !sounds.is_empty() {
-            fields.insert("required_intro_sounds".into(), json!(sounds));
+            fields.put("required_intro_sounds", json!(sounds));
         }
         if let Some(app) = app {
             if args.get("include_transcript").is_some_and(|v| v == true) {
@@ -645,7 +642,7 @@ fn context_for(
                     }
                     selected.push_str(line);
                 }
-                fields.insert("transcript".into(), json!(selected));
+                fields.put("transcript", json!(selected));
             }
             let wanted = crate::take_voice::channel_voice(app, project);
             let voices = crate::take_voice::cut_in_voices(project, wanted.as_ref());
@@ -668,14 +665,14 @@ fn context_for(
                 crate::files::now_ms(),
             );
             if !uploads.is_empty() {
-                fields.insert("uploads".into(), json!(uploads));
+                fields.put("uploads", json!(uploads));
             }
         }
         if !comments.is_empty() {
-            fields.insert("script_comments".to_owned(), Value::Array(comments));
+            fields.put("script_comments", Value::Array(comments));
         }
         if let Some((start, end)) = project.in_out() {
-            fields.insert("in_out".to_owned(), json!([start, end]));
+            fields.put("in_out", json!([start, end]));
         }
         if !project.people.is_empty() {
             fields.insert(
@@ -689,7 +686,7 @@ fn context_for(
             crate::people::summary(project),
         );
         if !marked.is_empty() {
-            fields.insert("markers".to_owned(), json!(marked));
+            fields.put("markers", json!(marked));
         }
         if let Some(burned) =
             crate::burned_subtitles::context(project, from.unwrap_or(0), to.unwrap_or(i64::MAX))
@@ -712,18 +709,18 @@ fn context_for(
         return context;
     };
     if kept.len() < clips.len() {
-        fields.insert(
-            "clips_cut".to_owned(),
-            json!(format!(
+        fields.put(
+            "clips_cut",
+            format!(
                 "{} of {} clips shown; narrow with section, start/end or clip_ids",
                 kept.len(),
                 clips.len()
-            )),
+            ),
         );
     }
-    fields.insert("clips".to_owned(), Value::Array(kept));
+    fields.put("clips", Value::Array(kept));
     #[allow(clippy::cast_precision_loss)]
-    fields.insert("duration_seconds".to_owned(), json!(total as f64 / fps));
+    fields.put("duration_seconds", json!(total as f64 / fps));
     context
 }
 

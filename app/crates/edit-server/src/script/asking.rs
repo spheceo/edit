@@ -13,7 +13,7 @@
 //! - A long case's transcript is taken whole: past ~120k tokens the window Claude Code compacts at grows with it.
 //! - Each model attempt logs its script, stage, queue and run times, calls, cache usage and API price.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -391,10 +391,7 @@ async fn ask_now(
     if let Some((server, token)) = &turn.tools {
         options.allowed_tools = vec!["mcp__script".to_owned()];
         options.include_partial_messages = true;
-        options.mcp_servers.insert(
-            "script".to_owned(),
-            json!({"type": "http", "url": format!("http://127.0.0.1:{}/mcp/{}/{token}", app.port(), server.path())}),
-        );
+        options.mcp_servers.put("script", json!({"type": "http", "url": format!("http://127.0.0.1:{}/mcp/{}/{token}", app.port(), server.path())}));
     }
     // About 3.5 characters a token, 150k for the work past the prompt.
     let tokens = (turn.system.chars().count() + turn.prompt.chars().count()) as u64 * 2 / 7;

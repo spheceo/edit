@@ -11,7 +11,7 @@
 //! - `set_share_state` answers a script's review share (`{sharing?, shareFailed?, shared?}`; none: `{}`).
 //! - `write`, `update` and `assign_channel` save a body as the routes do (the lock checked, listeners told).
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 pub use crate::http::uri::decode_form as decode;
 use crate::keyed_locks::KeyedLocks;
 pub mod archive;
@@ -192,9 +192,9 @@ impl ScriptMode {
         let fields = store::object(&mut script);
         if !keep_revision {
             let revision = fields.number_or_zero("revision");
-            fields.insert("revision".to_owned(), json!(revision as i64 + 1));
+            fields.put("revision", json!(revision as i64 + 1));
         }
-        fields.insert("updatedAt".to_owned(), json!(now_ms()));
+        fields.put("updatedAt", json!(now_ms()));
         self.write(dir, &script)?;
         Ok(script)
     }
@@ -210,9 +210,9 @@ impl ScriptMode {
         self.locks.may_write(script.text("id"), &self.timing())?;
         let fields = store::object(&mut script);
         let revision = fields.number_or_zero("revision");
-        fields.insert("channel".to_owned(), json!(channel));
-        fields.insert("revision".to_owned(), json!(revision as i64 + 1));
-        fields.insert("updatedAt".to_owned(), json!(now_ms()));
+        fields.put("channel", json!(channel));
+        fields.put("revision", json!(revision as i64 + 1));
+        fields.put("updatedAt", json!(now_ms()));
         write_atomic(&dir.join("script.json"), store::pretty(&script).as_bytes())
             .map_err(|error| failed(error.to_string()))
     }
@@ -319,7 +319,7 @@ impl ScriptMode {
                 .then(|| preview_line(&self.sync.footage_state(data, &id, "proxy.mp4"), now_ms()));
         let share = self.share_state(&id);
         let fields = store::object(&mut script);
-        fields.insert("status".to_owned(), json!(state));
+        fields.put("status", json!(state));
         fields.insert("importStatus".to_owned(), import_status);
         fields.insert(
             "proxyPath".to_owned(),
@@ -332,7 +332,7 @@ impl ScriptMode {
         fields.put_value("speakerCheck", work::speaker_check(&dir));
         fields.put_value("archive", away);
         if coming {
-            fields.insert("footageComing".to_owned(), json!(true));
+            fields.put("footageComing", true);
         }
         fields.put_some("previewUp", preview_up);
         if let Some(share) = share.as_object() {

@@ -33,7 +33,7 @@
 //! original here. The upload queue sends the original and working copy after
 //! the project has accepted its new footage.
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use crate::keyed_locks::KeyedLocks;
 pub(crate) mod drive_copy;
 pub(crate) mod local_first;
@@ -1150,7 +1150,7 @@ async fn run_upload(app: &Arc<App>, upload: &Upload, job: &str) -> Result<(), St
             one.landed = true;
         }
         let mut patch = Map::new();
-        patch.insert("uploadOriginal".to_owned(), Value::Bool(false));
+        patch.put("uploadOriginal", false);
         app.jobs.patch(job, patch);
         app.media.uploaded(&upload.original_key);
         app.cloud.note_landed(&upload.original_key);

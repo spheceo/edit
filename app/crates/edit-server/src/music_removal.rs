@@ -9,7 +9,7 @@
 //! The cleaned file's marker (`music removed`, house_rules.rs) says which source it is, what's cleaned and the
 //! crossfade each seam had before a brought-back piece set its own.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use crate::keyed_locks::KeyedLocks;
 use edit_formats::JoinText as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -810,36 +810,29 @@ pub async fn remove_music(
         moved += changed;
     }
     let mut out = Map::new();
-    out.insert("sounds_cleaned".into(), json!(moved));
-    out.insert(
-        "seconds_sent".into(),
-        json!((paid_seconds * 10.0).round() / 10.0),
-    );
-    out.insert(
-        "cost_usd".into(),
+    out.put("sounds_cleaned", json!(moved));
+    out.put("seconds_sent", json!((paid_seconds * 10.0).round() / 10.0));
+    out.put(
+        "cost_usd",
         json!(((paid_seconds / 60.0) * 0.12 * 100.0).round() / 100.0),
     );
-    out.insert(
-        "then".into(),
-        json!(
-            "Listen back. Where the team hears a word lost, use bring_back_sound at that moment."
-        ),
+    out.put(
+        "then",
+        "Listen back. Where the team hears a word lost, use bring_back_sound at that moment.",
     );
     if !short.is_empty() {
-        out.insert(
-            "left_as_they_are".into(),
+        out.put(
+            "left_as_they_are",
             json!(short.iter().map(|one| one.name.clone()).collect::<Vec<_>>()),
         );
-        out.insert(
-            "too_short".into(),
-            json!(format!(
-                "under {LEAST_SECONDS} s, with no dialogue to clean"
-            )),
+        out.put(
+            "too_short",
+            format!("under {LEAST_SECONDS} s, with no dialogue to clean"),
         );
     }
     if sided > 0 {
-        out.insert("left_with_music".into(), json!(sided));
-        out.insert("why".into(), json!("they play one side of their source (left or right): cleaning makes one channel, which would bring back the side left out"));
+        out.put("left_with_music", json!(sided));
+        out.put("why", "they play one side of their source (left or right): cleaning makes one channel, which would bring back the side left out");
     }
     Ok(Value::Object(out))
 }

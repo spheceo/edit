@@ -7,6 +7,7 @@
 //! Only what's been heard already is read: a file not transcribed yet is never waited on here. The person reads one
 //! line of it, and only when it did something.
 
+use crate::fields::WriteFields as _;
 use edit_formats::JoinText as _;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -72,8 +73,8 @@ impl Passed {
             .collect();
         let mut out = json!({ "narration": self.narration, "sound": self.sound, "starred": self.starred, "line": self.line() });
         if let Some(fields) = out.as_object_mut().filter(|_| !lines.is_empty()) {
-            fields.insert(
-                "lines_changed".into(),
+            fields.put(
+                "lines_changed",
                 json!({ "count": self.lines.len(), "lines": lines }),
             );
         }

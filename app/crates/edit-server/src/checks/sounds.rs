@@ -6,7 +6,7 @@
 //! The silent check reads the waveform every file with sound has (`peaks.bin`: a byte per 1/`PEAKS_PER_SECOND` s, the
 //! peak as round(sqrt(peak) × 255)); a file whose waveform isn't made yet is passed over.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use crate::patterns::PatternExt as _;
 use std::collections::{BTreeMap, HashMap};
 
@@ -726,20 +726,20 @@ pub fn typing_off(view: &View) -> Vec<Value> {
                 .filter_map(|other| view.media(other).filter(|media| media.typing.is_empty()))
                 .find_map(|media| media.effect.as_deref());
             let mut issue = Map::new();
-            issue.insert("kind".to_owned(), json!("typing_sound_off"));
-            issue.insert("clip".to_owned(), json!(clip.id));
-            issue.insert("start".to_owned(), json!(clip.start));
+            issue.put("kind", "typing_sound_off");
+            issue.put("clip", json!(clip.id));
+            issue.put("start", json!(clip.start));
             match under {
                 Some(Line { from, to, .. }) => {
-                    issue.insert("line".to_owned(), json!([from, to]));
-                    issue.insert("fix".to_owned(), json!(format!("start {from}, duration {} (its line's first letter to its last), source_in where its file is heard: {HEARD_FIX}", to - from)));
+                    issue.put("line", json!([from, to]));
+                    issue.put("fix", format!("start {from}, duration {} (its line's first letter to its last), source_in where its file is heard: {HEARD_FIX}", to - from));
                 }
                 None => {
                     if let Some(effect) = coded {
-                        issue.insert("effect".to_owned(), json!(effect));
-                        issue.insert("fix".to_owned(), json!(format!("{effect} doesn't say when it types: give its page window.typing = [[from, to], …] (each line's first letter and its last, a new pair wherever the typing pauses, from the numbers seek types them by) and add_effect it again, and Edit cuts this sound to it. If nothing types there, delete the sound")));
+                        issue.put("effect", json!(effect));
+                        issue.put("fix", format!("{effect} doesn't say when it types: give its page window.typing = [[from, to], …] (each line's first letter and its last, a new pair wherever the typing pauses, from the numbers seek types them by) and add_effect it again, and Edit cuts this sound to it. If nothing types there, delete the sound"));
                     } else {
-                        issue.insert("fix".to_owned(), json!("no line types here: delete it, or place it on a line's \"desktop line\" marker"));
+                        issue.put("fix", "no line types here: delete it, or place it on a line's \"desktop line\" marker");
                     }
                 }
             }
@@ -885,7 +885,7 @@ pub fn tape(view: &View) -> Vec<Value> {
                 "fix": "one countdown, \"INTERROGATION STARTS IN\", from the date's first frame (the map coming on) to the tape's first frame",
             });
             if let (Some(date), Some(fields)) = (date, issue.as_object_mut()) {
-                fields.insert("date_at".to_owned(), json!(date));
+                fields.put("date_at", json!(date));
             }
             issues.push(issue);
         }

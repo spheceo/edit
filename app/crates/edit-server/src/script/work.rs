@@ -11,7 +11,7 @@
 //!
 //! Rough transcripts are split into speaking turns. Scribe turns are checked for words assigned to a neighbour.
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -157,8 +157,7 @@ fn fill_missing(script: &Value, recovered: Vec<Value>) -> Vec<Value> {
     let mut out = saved.to_vec();
     for (mut word, taken) in recovered.into_iter().zip(used) {
         if !taken {
-            store::object(&mut word)
-                .insert("id".into(), json!(format!("w-{}", crate::ids::uuid())));
+            store::object(&mut word).put("id", format!("w-{}", crate::ids::uuid()));
             out.push(word);
         }
     }
@@ -327,7 +326,7 @@ pub(super) async fn complete_now(
             for word in &mut recovered {
                 if let Some(speaker) = word.string("speaker").map(|s| format!("{}:{s}", index + 1))
                 {
-                    store::object(word).insert("speaker".into(), json!(speaker));
+                    store::object(word).put("speaker", json!(speaker));
                 }
             }
         }
@@ -341,11 +340,11 @@ pub(super) async fn complete_now(
     crate::reject_if(words.is_empty(), "No words were heard.")?;
     if before == 0 {
         for (i, word) in words.iter_mut().enumerate() {
-            store::object(word).insert("id".into(), json!(format!("w{i:05}")));
+            store::object(word).put("id", format!("w{i:05}"));
         }
     }
     let mut checked = script.clone();
-    store::object(&mut checked).insert("words".into(), Value::Array(words));
+    store::object(&mut checked).put("words", Value::Array(words));
     if before == 0 {
         super::turns::read_turns(app, dir, &mut checked, &|_, _| {}).await;
         super::turns::fix_spills(app, dir, &mut checked, None).await;
@@ -372,7 +371,7 @@ pub(super) fn speaker_check(dir: &Path) -> Option<Value> {
 
 fn applied(dir: &Path) {
     if let Some(mut status) = speaker_check(dir) {
-        store::object(&mut status).insert("needsApply".into(), Value::Bool(false));
+        store::object(&mut status).put("needsApply", false);
         let _ = crate::files::write_atomic(
             &dir.join("watch/status.json"),
             status.to_string().as_bytes(),
@@ -433,7 +432,7 @@ pub(super) async fn speakers_now(
         }
         let labels = crate::speakers::labels(&named);
         let count = labels.len();
-        store::object(&mut checked).insert("speakers".into(), json!(labels));
+        store::object(&mut checked).put("speakers", json!(labels));
         let moved = super::turns::fix_spills(app, dir, &mut checked, None).await;
         format!("Named {count} voices. Reassigned {moved} words.")
     };

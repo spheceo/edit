@@ -16,7 +16,7 @@
 //!
 //! Team feed notices and a 45-second fallback refresh notes while the page is closed.
 
-use crate::fields::{Fields as _, ObjectField as _};
+use crate::fields::{Fields as _, ObjectField as _, WriteFields as _};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -137,18 +137,18 @@ fn shown(step: &Step, now: u64) -> Value {
     let mut out = json!({"kind": step.kind, "state": step.state});
     let fields = store::object(&mut out);
     if let Some(total) = step.total {
-        fields.insert("total".to_owned(), json!(total));
+        fields.put("total", json!(total));
     }
     if step.state == "current" {
         if let Some(done) = step.done {
-            fields.insert("done".to_owned(), json!(done));
+            fields.put("done", json!(done));
         }
     }
     if step.skipped {
-        fields.insert("skipped".to_owned(), json!(true));
+        fields.put("skipped", true);
     }
     if step.waits && step.state == "current" {
-        fields.insert("waits".to_owned(), json!(true));
+        fields.put("waits", true);
     }
     if let (Some(started), false) = (step.started_at, step.state == "waiting") {
         let until = if step.state == "done" {
@@ -156,8 +156,8 @@ fn shown(step: &Step, now: u64) -> Value {
         } else {
             now
         };
-        fields.insert(
-            "seconds".to_owned(),
+        fields.put(
+            "seconds",
             json!(until.saturating_sub(started) as f64 / 1000.0),
         );
     }
@@ -166,8 +166,8 @@ fn shown(step: &Step, now: u64) -> Value {
     {
         if now.saturating_sub(at) >= RATE_AFTER_MS && done > first {
             let rate = (done - first) as f64 / now.saturating_sub(at).max(1) as f64;
-            fields.insert(
-                "leftS".to_owned(),
+            fields.put(
+                "leftS",
                 json!((total.saturating_sub(done) as f64 / rate / 1000.0).max(0.0)),
             );
         }
@@ -238,7 +238,7 @@ impl Running {
         };
         let mut sharing = json!({"startedAt": self.started_at, "stage": stage, "steps": steps, "progress": progress, "leftS": left});
         if let Some(version) = self.version {
-            store::object(&mut sharing).insert("version".to_owned(), json!(version));
+            store::object(&mut sharing).put("version", json!(version));
         }
         json!({"sharing":sharing})
     }
@@ -773,7 +773,7 @@ pub async fn poll(app: &App, data: &Path) -> Result<bool, String> {
                 changed = true;
             }
         }
-        known.insert("cursor".to_owned(), json!(at));
+        known.put("cursor", json!(at));
         changed
     })?;
     moved |= changed;
@@ -951,7 +951,7 @@ pub async fn add_note(
         store::object(&mut args).insert("anchor".to_owned(), named);
     }
     if let Some(intent) = intent.filter(|one| !one.is_empty()) {
-        store::object(&mut args).insert("intent".to_owned(), json!(intent));
+        store::object(&mut args).put("intent", json!(intent));
     }
     if let Some(replacement) = details.get("replacement").filter(|one| !one.is_null()) {
         store::object(&mut args).insert("replacement".to_owned(), replacement.clone());
@@ -959,7 +959,7 @@ pub async fn add_note(
     let who = author(app, "");
     if !who.is_empty() {
         let mut signed = args.clone();
-        store::object(&mut signed).insert("author".to_owned(), json!(who));
+        store::object(&mut signed).put("author", json!(who));
         match call(app, "mutation", "reviews:note", signed).await {
             Ok(_) => {
                 let _ = poll(app, data).await;
@@ -1003,7 +1003,7 @@ pub async fn check(
     let mut args = json!({"noteId": note, "author": author(app, "Edit"), "verdict": verdict});
     let text = given.unwrap_or("").trim();
     if !text.is_empty() {
-        store::object(&mut args).insert("text".to_owned(), json!(text));
+        store::object(&mut args).put("text", json!(text));
     }
     if let Err(error) = call(app, "mutation", "reviews:check", args).await {
         return Err(
@@ -1100,11 +1100,11 @@ pub async fn resolve(app: &App, data: &Path, id: &str, mark: &Mark) -> bool {
     change(data, |known| {
         if let Some(note) = field(known, "notes").get_mut(id) {
             let fields = store::object(note);
-            fields.insert("status".to_owned(), json!("done"));
-            fields.insert("doneInVersion".to_owned(), json!(mark.version));
-            fields.insert("changedRanges".to_owned(), json!(mark.ranges));
-            fields.insert("fixSummary".to_owned(), json!(mark.summary));
-            fields.insert("updatedAt".to_owned(), json!(now_ms()));
+            fields.put("status", "done");
+            fields.put("doneInVersion", json!(mark.version));
+            fields.put("changedRanges", json!(mark.ranges));
+            fields.put("fixSummary", json!(mark.summary));
+            fields.put("updatedAt", json!(now_ms()));
         }
         if landed.is_err() {
             field(known, "owed").insert(id.to_owned(), owed);
@@ -1301,8 +1301,8 @@ async fn meta_of(
     });
     if let Some([low, aim, high]) = blocks::target_ms(script) {
         let fields = store::object(&mut meta);
-        fields.insert("targetMs".to_owned(), json!(aim));
-        fields.insert("targetRangeMs".to_owned(), json!([low, high]));
+        fields.put("targetMs", json!(aim));
+        fields.put("targetRangeMs", json!([low, high]));
     }
     let reviews = &app.script.reviews;
     let dir = store::script_dir(data, id).map_err(|error| Stopped::Failed(error.message))?;
@@ -1337,11 +1337,8 @@ async fn meta_of(
             .await
             .map_err(|problem| Stopped::Failed(problem.message))?;
     }
-    store::object(&mut meta).insert(
-        "preview".to_owned(),
-        json!({"key": key, "durationMs": script.get("durationMs").cloned().unwrap_or(json!(0)), "sizeBytes": size}),
-    );
-    store::object(&mut meta).insert("blocks".to_owned(), json!(found));
+    store::object(&mut meta).put("preview", json!({"key": key, "durationMs": script.get("durationMs").cloned().unwrap_or(json!(0)), "sizeBytes": size}));
+    store::object(&mut meta).put("blocks", json!(found));
     if meta.to_string().len() > META_BYTES {
         let words: Map<String, Value> = found
             .iter()
@@ -1369,8 +1366,8 @@ async fn meta_of(
             })
             .collect();
         let fields = store::object(&mut meta);
-        fields.insert("blocks".to_owned(), json!(slim));
-        fields.insert("wordsKey".to_owned(), json!(key));
+        fields.put("blocks", json!(slim));
+        fields.put("wordsKey", json!(key));
         if meta.to_string().len() > META_BYTES {
             return Err(Stopped::Failed(
                 "This script is too long to share in one review page.".to_owned(),
@@ -1582,9 +1579,9 @@ pub async fn compress(app: &Arc<App>, data: &Path, id: &str) -> Result<Value, St
         |kept| {
             let mut review = link.clone();
             let fields = store::object(&mut review);
-            fields.insert("version".to_owned(), json!(1));
+            fields.put("version", 1);
             fields.insert("revision".to_owned(), revision);
-            fields.insert("sharedAt".to_owned(), json!(now_ms()));
+            fields.put("sharedAt", json!(now_ms()));
             store::object(kept).insert("review".to_owned(), review);
         },
         true,

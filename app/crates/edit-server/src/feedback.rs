@@ -19,7 +19,7 @@
 //!
 //! Translated shares start with a fresh export in each requested language.
 
-use crate::fields::{Fields as _, ObjectField as _};
+use crate::fields::{Fields as _, ObjectField as _, WriteFields as _};
 use edit_formats::{one_line, JoinText as _};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -612,7 +612,7 @@ pub async fn done_review(
         {
             own.insert("fix".to_owned(), fix.clone());
             own.remove("unfixed");
-            own.insert("pending".to_owned(), json!({ "version": null }));
+            own.put("pending", json!({ "version": null }));
         }
     });
     Ok((fix, changed))
@@ -708,7 +708,7 @@ pub async fn resolve_carried(app: &App, project: Option<&str>) -> Result<(), Str
                 if own.child("pending").get("version") != Some(&version) {
                     return;
                 }
-                own.insert("status".to_owned(), json!("done"));
+                own.put("status", "done");
                 own.remove("pending");
             }
         });
@@ -783,11 +783,11 @@ pub async fn unfixed(app: &App, project: &str, given: &str, reason: &str) -> Res
             .and_then(|notes| notes.get_mut(&id))
             .and_then(Value::as_object_mut)
         {
-            own.insert("unfixed".to_owned(), json!(reason));
+            own.put("unfixed", json!(reason));
             own.remove("fix");
             own.remove("pending");
             if left {
-                own.insert("status".to_owned(), json!("open"));
+                own.put("status", "open");
             }
         }
     });
@@ -1796,9 +1796,9 @@ pub async fn feedback_done(call: ToolCall) -> Answer {
     };
     keep_earlier(app, now.as_ref(), &fix_summary);
     let mut out = Map::new();
-    out.insert("note".to_owned(), json!(note));
-    out.insert(
-        "changed".to_owned(),
+    out.put("note", json!(note));
+    out.put(
+        "changed",
         json!(fix
             .ranges
             .iter()
@@ -1809,12 +1809,12 @@ pub async fn feedback_done(call: ToolCall) -> Answer {
             ))
             .collect::<Vec<_>>()),
     );
-    out.insert("clips".to_owned(), json!(fix.clips.len()));
+    out.put("clips", json!(fix.clips.len()));
     if let Some(teach) = teach_line(now.as_ref(), &call.caller) {
-        out.insert("teach".to_owned(), json!(teach));
+        out.put("teach", json!(teach));
     }
-    out.insert(
-        "status".to_owned(),
+    out.put(
+        "status",
         json!(if own.is_none() {
             REVIEW_NOTE_FIXED
         } else {
@@ -1822,17 +1822,14 @@ pub async fn feedback_done(call: ToolCall) -> Answer {
         }),
     );
     if fix.ranges.is_empty() {
-        out.insert("warning".to_owned(), json!("nothing you changed since you took this note is left that isn't another note's or another agent's: if its fix was earlier, or Edit's agent made it, say which with clips or ranges"));
+        out.put("warning", "nothing you changed since you took this note is left that isn't another note's or another agent's: if its fix was earlier, or Edit's agent made it, say which with clips or ranges");
     } else if !which.said() && fix.others > 0 {
-        out.insert(
-            "check".to_owned(),
-            json!(format!(
+        out.put("check", format!(
                 "{} other note{} you took {} still open, and this is everything you changed since you took it: if some of it was theirs, call feedback_done again with this note's clips or ranges",
                 fix.others,
                 if fix.others == 1 { "" } else { "s" },
                 if fix.others == 1 { "is" } else { "are" }
-            )),
-        );
+            ));
     }
     Ok(text(stable_stringify(&Value::Object(out))))
 }
@@ -1924,9 +1921,9 @@ pub async fn feedback_answer(call: ToolCall) -> Answer {
             .and_then(|notes| notes.get_mut(&note))
             .and_then(Value::as_object_mut)
         {
-            found.insert("status".to_owned(), json!("done"));
-            found.insert(
-                "fix".to_owned(),
+            found.put("status", "done");
+            found.put(
+                "fix",
                 json!({ "clips": [], "ranges": [], "summary": said, "at": now_ms() }),
             );
         }
@@ -2153,9 +2150,9 @@ pub async fn pull(
             };
             for id in &ids {
                 if let Some(one) = notes.get_mut(id).and_then(Value::as_object_mut) {
-                    one.insert("claimed".to_owned(), json!(at));
+                    one.put("claimed", json!(at));
                     let attempts = one.unsigned("attempts").unwrap_or(0);
-                    one.insert("attempts".to_owned(), json!(attempts + 1));
+                    one.put("attempts", json!(attempts + 1));
                     if again {
                         one.remove("unfixed");
                     }
@@ -2280,9 +2277,9 @@ fn note_fix(app: &App, project: &str, taken: Option<(&[String], &str, u64)>) {
         None => app.jobs.end(&key),
         Some((ids, before, at)) => {
             let mut args = Map::new();
-            args.insert("noteIds".to_owned(), json!(ids));
-            args.insert("before".to_owned(), json!(before));
-            args.insert("at".to_owned(), json!(at));
+            args.put("noteIds", json!(ids));
+            args.put("before", json!(before));
+            args.put("at", json!(at));
             app.jobs.begin("fix", project, args, "", Some("fixing"));
         }
     }

@@ -22,7 +22,7 @@
 //! Every plan is also held to what Edit sets by itself: zooms inside what their source holds, the vignettes it laid
 //! fading in and out, typing sounds exactly as long as their lines type.
 
-use crate::fields::{Fields as _, ObjectField as _};
+use crate::fields::{Fields as _, ObjectField as _, WriteFields as _};
 use crate::keyed_locks::KeyedLocks;
 use edit_formats::JoinText as _;
 #[path = "looks.rs"]
@@ -498,12 +498,12 @@ fn both_ears(
     }
     changed.sort();
     let mut out = Map::new();
-    out.insert("clips".into(), json!(changed));
+    out.put("clips", json!(changed));
     if !found.is_empty() {
-        out.insert("sound_on".into(), Value::Object(found));
+        out.put("sound_on", found);
     }
     if already > 0 {
-        out.insert("already_both".into(), json!(already));
+        out.put("already_both", json!(already));
     }
     Ok(Value::Object(out))
 }
@@ -579,7 +579,7 @@ fn operation_on(
                     "id {id} is already used by a track, media, link or person; pick another id"
                 ));
             }
-            fields.insert("id".to_owned(), json!(id));
+            fields.put("id", json!(id));
             let kind = if fields.string("type") == Some("audio") {
                 TrackKind::Audio
             } else {
@@ -597,7 +597,7 @@ fn operation_on(
             match fields.string("track") {
                 Some("new") => {
                     let track = project.add_track(kind);
-                    fields.insert("track".to_owned(), json!(track));
+                    fields.put("track", json!(track));
                 }
                 Some(_) => {}
                 None => {
@@ -605,7 +605,7 @@ fn operation_on(
                         Some(parent) => track_above(project, &parent, start, end),
                         None => free_track(project, kind, start, end),
                     };
-                    fields.insert("track".to_owned(), json!(track));
+                    fields.put("track", json!(track));
                 }
             }
             let asked = fields.remove("sound") == Some(Value::Bool(true));
@@ -635,7 +635,7 @@ fn operation_on(
                     .find(|clip| ids.contains(&clip.id))
                     .is_some_and(|clip| clip.is_audio());
                 let track = project.add_track(if audio { TrackKind::Audio } else { TrackKind::Video });
-                patch.insert("track".to_owned(), json!(track));
+                patch.put("track", json!(track));
             }
             let patch = Value::Object(patch);
             let mut moved: Vec<(String, i64, i64, i64)> = Vec::new();

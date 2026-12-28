@@ -4,7 +4,7 @@
 //! with the person's Edit sign-in. A full export is remembered as the script's Doc (`docExport`); a draft
 //! ("(DRAFT) …") is not.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
@@ -222,10 +222,7 @@ pub async fn export_doc(
                         &dir,
                         |now| {
                             let revision = now.get("revision").cloned().unwrap_or(json!(0));
-                            store::object(now).insert(
-                                "docExport".to_owned(),
-                                json!({"id": doc_id, "url": url, "revision": revision, "exportedAt": now_ms()}),
-                            );
+                            store::object(now).put("docExport", json!({"id": doc_id, "url": url, "revision": revision, "exportedAt": now_ms()}));
                         },
                         false,
                     )?;

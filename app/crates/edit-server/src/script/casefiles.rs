@@ -2,7 +2,7 @@
 //! as images. Keep facts, never the downloaded files. Repeated imports
 //! resume after the last document evaluated.
 use super::store;
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use crate::ResultMessage;
 use crate::{
     ask_claude::{self, Question},
@@ -49,11 +49,11 @@ async fn report(
     let mut found = ask_claude::ask_json(app, q).await?;
     crate::reject_if(found.text("summary").is_empty(), "No readable report.")?;
     let fields = store::object(&mut found);
-    fields.insert(
-        "url".into(),
-        json!(format!("https://drive.google.com/file/d/{}/view", file.id)),
+    fields.put(
+        "url",
+        format!("https://drive.google.com/file/d/{}/view", file.id),
     );
-    fields.insert("title".into(), json!(file.name));
+    fields.put("title", json!(file.name));
     Ok(found)
 }
 

@@ -40,8 +40,8 @@
 //! Keep the cache filename for cloud transfer. Refit both old OCR boxes and
 //! partial caption outlines while inheriting the user's cleanup settings.
 
-use crate::fields::number_text as js_text;
 use crate::fields::Fields as _;
+use crate::fields::{number_text as js_text, WriteFields as _};
 use crate::keyed_locks::KeyedLocks;
 use edit_formats::JoinText as _;
 pub(crate) mod prepare;
@@ -391,7 +391,7 @@ pub fn merge_options(prev: Option<&Options>, next: &Args) -> Options {
     let mut out = Map::new();
     let reset = next.is_true("reset");
     if !reset && prev.is_some_and(|p| p.is_true("reselect")) {
-        out.insert("reselect".into(), json!(true));
+        out.put("reselect", true);
     }
     match prev {
         Some(prev) if !reset => {
@@ -425,7 +425,7 @@ pub fn merge_options(prev: Option<&Options>, next: &Args) -> Options {
             if let Some(more) = next.object("smooth") {
                 smooth.extend(more.clone());
             }
-            out.insert("smooth".to_owned(), Value::Object(smooth));
+            out.put("smooth", smooth);
             if let Some(value) = next.get("subsExpand") {
                 out.insert("subs_expand".to_owned(), value.clone());
             } else if let Some(value) = prev.get("subs_expand") {
@@ -485,7 +485,7 @@ pub fn merge_options(prev: Option<&Options>, next: &Args) -> Options {
     let mut guides = prior.map_or_else(Vec::new, |p| p.items("guides").to_vec());
     crate::extend_unique(&mut guides, next.items("guides"));
     if !guides.is_empty() {
-        out.insert("guides".into(), Value::Array(guides));
+        out.put("guides", Value::Array(guides));
     }
     if let Some(v) = next
         .get("removeTimestamp")
@@ -568,7 +568,7 @@ fn migrate_selectors(options: &mut Options) {
             "boxes" | "logo" | "subs" | "text" | "moving_logo"
         )
     }) {
-        options.insert("reselect".into(), json!(true));
+        options.put("reselect", true);
     }
 }
 
@@ -929,13 +929,13 @@ pub fn clean_file(
         "chunk_seconds": extra.chunk_seconds,
     }));
     if let Some(encoder) = extra.encoder.as_ref().filter(|one| !one.is_empty()) {
-        request.insert("encoder".to_owned(), json!(encoder));
+        request.put("encoder", json!(encoder));
     }
     if let Some(used) = &extra.used {
-        request.insert("used".to_owned(), json!(used));
+        request.put("used", json!(used));
     }
     if let Some(source) = &extra.source_id {
-        request.insert("source_id".to_owned(), json!(source));
+        request.put("source_id", json!(source));
     }
     let request: CleanRequest = serde_json::from_value(Value::Object(request))
         .map_err(|error| format!("clean request: {error}"))?;
@@ -1956,8 +1956,8 @@ pub fn unshown(
     for one in keep.into_iter().chain(left) {
         crate::push_unique(&mut keep_all, one);
     }
-    out.insert("keep".to_owned(), json!(keep_all));
-    out.insert("custom_regions".to_owned(), Value::Array(kept_regions));
+    out.put("keep", json!(keep_all));
+    out.put("custom_regions", Value::Array(kept_regions));
     if let Some(Value::Array(guides)) = out.get_mut("guides") {
         guides.retain(|raw| {
             let Ok(g) = serde_json::from_value::<engine::overlays::Guide>(raw.clone()) else {
@@ -2989,7 +2989,7 @@ fn remember_selection(app: &App, src: &str, id: &str, merged: &Options, given: &
 /// A guide is saved only once it has matched: one that didn't isn't looked for in the next clean.
 fn forget_unmatched(settings: &mut Options, asked: &Options, unmatched: &[usize]) {
     if unmatched.contains(&0) {
-        settings.insert("remove_timestamp".to_owned(), json!(false));
+        settings.put("remove_timestamp", false);
     }
     let missed: Vec<Value> = unmatched
         .iter()
@@ -3243,16 +3243,16 @@ pub fn clean_project_media(
     let run_id = ticket.clone().unwrap_or_else(uuid);
     let mut begun = obj(json!({"files": targets.len(), "run": run_id}));
     if let Some(ticket) = &ticket {
-        begun.insert("ticket".to_owned(), json!(ticket));
-        begun.insert("request".to_owned(), Value::Object(args.clone()));
-        begun.insert("plan".to_owned(), Value::Object(plan.clone()));
-        begun.insert("items".to_owned(), json!(carried.items));
-        begun.insert("done".to_owned(), json!(done));
-        begun.insert("passes".to_owned(), json!(passes));
-        begun.insert("again".to_owned(), json!(again));
-        begun.insert("queue".to_owned(), Value::Array(queued.clone()));
+        begun.put("ticket", json!(ticket));
+        begun.put("request", args.clone());
+        begun.put("plan", plan.clone());
+        begun.put("items", json!(carried.items));
+        begun.put("done", json!(done));
+        begun.put("passes", json!(passes));
+        begun.put("again", json!(again));
+        begun.put("queue", Value::Array(queued.clone()));
         if let Some(last) = ended_before.last() {
-            begun.insert("ended".to_owned(), Value::Array(ended_before.clone()));
+            begun.put("ended", Value::Array(ended_before.clone()));
             // The newest only, all an `edit clean --wait` from before Dec 10 reads.
             begun.insert("previous".to_owned(), last.clone());
         }
@@ -3262,7 +3262,7 @@ pub fn clean_project_media(
     let asleep = app.jobs.get(&key_of("clean", project_id, ""));
     let behind = queued_cleans(asleep.filter(Job::asleep).as_ref());
     if queued.is_empty() && !behind.is_empty() {
-        begun.insert("queue".to_owned(), Value::Array(behind));
+        begun.put("queue", Value::Array(behind));
     }
     let key = app.jobs.begin(
         "clean",
@@ -3612,20 +3612,20 @@ pub fn clean_project_media(
                     let starting = !last.2;
                     last.2 = true;
                     if starting {
-                        fields.insert("chunks_since_ms".to_owned(), json!(now_ms()));
-                        fields.insert("chunks_from".to_owned(), json!(fraction));
+                        fields.put("chunks_since_ms", json!(now_ms()));
+                        fields.put("chunks_from", json!(fraction));
                     }
                     let chunk_moved = chunks.is_some_and(|(made, _)| made as i64 != last.1);
                     if percent as i64 != last.0 || chunk_moved || starting {
                         last.0 = percent as i64;
                         if let Some((made, of)) = chunks {
                             last.1 = made as i64;
-                            fields.insert("chunks_done".to_owned(), json!(made));
-                            fields.insert("chunks_total".to_owned(), json!(of));
+                            fields.put("chunks_done", json!(made));
+                            fields.put("chunks_total", json!(of));
                         }
                         turn.1.progress(percent as f64 / 100.);
-                        fields.insert("percent".to_owned(), json!(percent));
-                        fields.insert("fraction".to_owned(), json!(fraction));
+                        fields.put("percent", json!(percent));
+                        fields.put("fraction", json!(fraction));
                         run.note(fields);
                     }
                     drop(last);
@@ -3899,9 +3899,9 @@ pub fn drain_clean_queue(app: &Arc<App>, project_id: &str) {
                 one.insert("items".to_owned(), items.clone());
             }
             if job.state == State::Failed {
-                one.insert("state".to_owned(), json!("failed"));
-                one.insert(
-                    "error".to_owned(),
+                one.put("state", "failed");
+                one.put(
+                    "error",
                     json!(job
                         .error
                         .clone()

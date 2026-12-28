@@ -12,7 +12,7 @@
 //! - A lasting lesson: a channel's script keeps it with its lane's tools; one with no tools or no channel sends it
 //!   beside its edits (`keep_lesson`).
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use edit_formats::JoinText as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -124,16 +124,13 @@ const OPS: [&str; 13] = [
 /// The answer's shape. `checks`: a turn that must say what still keeps the script from being ready to edit.
 fn schema(checks: bool) -> Value {
     let mut edit = Map::new();
-    edit.insert("op".to_owned(), json!({ "type": "string", "enum": OPS }));
-    edit.insert(
-        "ids".to_owned(),
+    edit.put("op", json!({ "type": "string", "enum": OPS }));
+    edit.put(
+        "ids",
         json!({ "type": "array", "items": { "type": "string" } }),
     );
-    edit.insert(
-        "edge".to_owned(),
-        json!({ "type": "string", "enum": ["in", "out"] }),
-    );
-    edit.insert("note".to_owned(), json!({ "type": "integer" }));
+    edit.put("edge", json!({ "type": "string", "enum": ["in", "out"] }));
+    edit.put("note", json!({ "type": "integer" }));
     for name in [
         "id",
         "afterId",
@@ -456,7 +453,7 @@ fn notes_in(clip: &Clip) -> Vec<Value> {
 }
 
 fn set_notes(clip: &mut Clip, notes: Vec<Value>) {
-    clip.body.insert("notes".to_owned(), Value::Array(notes));
+    clip.body.put("notes", Value::Array(notes));
 }
 
 fn narration_of(clip: &Clip) -> &str {
@@ -615,7 +612,7 @@ impl<'a> Work<'a> {
     ) -> Option<Value> {
         let mut value = clip.value();
         if let Some(narration) = narration {
-            store::object(&mut value).insert("narration".to_owned(), json!(narration));
+            store::object(&mut value).put("narration", json!(narration));
         }
         note_anchor(&self.script, &value, on, near)
     }
@@ -1072,7 +1069,7 @@ impl<'a> Work<'a> {
             if notes.is_empty() {
                 fields.remove("notes");
             } else {
-                fields.insert("notes".to_owned(), json!(notes));
+                fields.put("notes", json!(notes));
             }
             out.push(proposal);
         }
@@ -1144,7 +1141,7 @@ pub fn apply(
             .find(|one| one.id() == id)
             .map_or("", |one| narration_of(one).trim());
         if saved.is_empty() || direct {
-            clip.body.insert("narration".to_owned(), json!(text));
+            clip.body.put("narration", json!(text));
         } else if saved != text {
             proposals.retain(|one| one.text("cutIn") != id);
             proposals.push(json!({ "id": uuid(), "cutIn": id, "before": saved, "after": text, "at": crate::files::now_ms() }));
@@ -1384,7 +1381,7 @@ pub async fn keep_lesson(app: &Arc<App>, script: &Value, lesson: Option<&Value>)
     };
     let mut args = json!({ "skill": slug(&named), "text": words, "reason": quote });
     if lesson.text("for") == "channel" {
-        store::object(&mut args).insert("for".to_owned(), json!("channel"));
+        store::object(&mut args).put("for", "channel");
     }
     match lanes::remember(app, &place, &args).await {
         Ok(kept) => {

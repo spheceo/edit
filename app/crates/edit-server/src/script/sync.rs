@@ -2,7 +2,7 @@
 //! Keep the comparison point for both clocks. A re-cut replacing most of
 //! either side disconnects the link instead of wiping the other side.
 use super::{store, tidy::whole, versions};
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use crate::{script_handoff, script_layout, App};
 use edit_core::{Clip, ClipContent, Project, ScriptBlock, TrackKind};
 use serde_json::{json, Value};
@@ -359,7 +359,7 @@ fn from_edit(p: &Project, script: &Value, link: &Value) -> Result<Vec<Value>, St
                             store::object(note).remove("anchor");
                         }
                     }
-                    store::object(c).insert("notes".into(), Value::Array(notes));
+                    store::object(c).put("notes", Value::Array(notes));
                 }
             }
         } else {
@@ -513,7 +513,7 @@ fn add(p: &mut Project, script: &Value, clip: &Value, after: Option<&str>) -> Re
     }
     let mut given = script.clone();
     let fields = store::object(&mut given);
-    fields.insert("clips".into(), json!([clip]));
+    fields.put("clips", json!([clip]));
     fields.remove("reuses");
     let mut parsed = script_handoff::to_parsed(&given, &HashMap::new())?;
     if parsed.blocks.len() != 1 {
@@ -755,14 +755,14 @@ fn reconcile(app: &App, id: &str) -> Result<Option<Narration>, String> {
     } else {
         match from_edit(&live.project, &script, link) {
             Ok(clips) => {
-                store::object(&mut next).insert("clips".into(), Value::Array(clips));
+                store::object(&mut next).put("clips", Value::Array(clips));
                 None
             }
             Err(error) => Some(error),
         }
     };
     if let Some(reason) = block {
-        store::object(&mut agreed).insert("outOfStep".into(), json!(reason));
+        store::object(&mut agreed).put("outOfStep", json!(reason));
     } else {
         let mut current = live.project.clone();
         let mut probe = (*current).clone();
@@ -801,7 +801,7 @@ fn reconcile(app: &App, id: &str) -> Result<Option<Narration>, String> {
                 let fields = store::object(s);
                 fields.insert("edit".into(), agreed);
                 if moved {
-                    fields.insert("clips".into(), json!(store::clips(&next)));
+                    fields.put("clips", json!(store::clips(&next)));
                 }
             },
             !moved,

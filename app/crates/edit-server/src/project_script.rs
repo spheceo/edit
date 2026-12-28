@@ -12,7 +12,7 @@
 //! A narration hold (`<home>/narration-holds.json`): while it's on, Edit doesn't pay to voice the project's
 //! narration; a channel's `narration-approval` add-on holds every project it hasn't been told yes for.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -460,11 +460,11 @@ pub fn drafted(home: &Path, project: &str, turn: usize, lines: &[String]) -> Res
         .cloned()
         .unwrap_or_else(|| {
             let mut fresh = Map::new();
-            fresh.insert("since_ms".to_owned(), json!(now_ms()));
+            fresh.put("since_ms", json!(now_ms()));
             fresh
         });
-    hold.insert("drafted_turn".to_owned(), json!(turn));
-    hold.insert("lines".to_owned(), json!(lines));
+    hold.put("drafted_turn", json!(turn));
+    hold.put("lines", json!(lines));
     holds.insert(project.to_owned(), Value::Object(hold));
     write_holds(home, &holds)
 }
@@ -671,8 +671,7 @@ pub fn compare(project: &Project, now: &[ScriptBlock]) -> Value {
                 let mut range =
                     json!({"clip": a.clip_id(), "was": was_label, "now": label, "words": words});
                 if let Some(past) = beyond(project, a, *start, *end) {
-                    crate::script::store::object(&mut range)
-                        .insert("beyond".to_owned(), json!(past));
+                    crate::script::store::object(&mut range).put("beyond", json!(past));
                 }
                 ranges.push(range);
             }
@@ -919,11 +918,11 @@ async fn apply_doc(
         }
         let (mut report, touched, footage) = revise(project);
         if !footage.is_empty() {
-            crate::script::store::object(&mut report).insert("footage".into(), json!(footage));
+            crate::script::store::object(&mut report).put("footage", json!(footage));
         }
         if !touched.is_empty() {
             let recut = crate::script_import::recut(project, &heard, Some(&touched));
-            crate::script::store::object(&mut report).insert("recut".into(), json!(recut));
+            crate::script::store::object(&mut report).put("recut", json!(recut));
         }
         Ok(report)
     })?;

@@ -13,7 +13,7 @@
 //! minute" (503). Signed out, every route says notes need the cloud (400). Sending notes to the agent and settling
 //! them (`take`, `done`, `left`, `reopen`) are the agent's (Slice 6).
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use crate::http::{Reply, Target};
 use std::sync::Arc;
 
@@ -71,13 +71,13 @@ pub fn pin_at(project: &Project, frame: i64) -> Map<String, Value> {
         return pin;
     };
     let seconds = source_in + ((frame - clip.start) as f64 / project.fps()) * speed;
-    pin.insert("clipId".to_owned(), json!(clip.id));
-    pin.insert(
-        "source".to_owned(),
+    pin.put("clipId", json!(clip.id));
+    pin.put(
+        "source",
         json!(project.media(media).map_or(media, |one| one.name.as_str())),
     );
-    pin.insert(
-        "sourceMs".to_owned(),
+    pin.put(
+        "sourceMs",
         json!((seconds * 1000.0).round().max(0.0) as i64),
     );
     pin
@@ -124,7 +124,7 @@ fn placed(project: Option<&Project>, note: Value) -> Value {
             note.number("sourceMs"),
         )
     });
-    note.insert("now".to_owned(), json!(now));
+    note.put("now", json!(now));
     note.insert(
         "nowEnd".to_owned(),
         end.map_or(Value::Null, |end| json!(now + (end - frame))),
@@ -196,15 +196,15 @@ pub async fn add(app: &Arc<App>, project: &str, given: Given) -> ApiResult<Value
     bad_if(text.is_empty(), "a note needs words")?;
     let frame = given.frame.round().max(0.0) as i64;
     let mut args = Map::new();
-    args.insert("projectId".to_owned(), json!(project));
-    args.insert("text".to_owned(), json!(text));
-    args.insert("frame".to_owned(), json!(frame));
+    args.put("projectId", json!(project));
+    args.put("text", json!(text));
+    args.put("frame", json!(frame));
     if let Some(end) = given.end_frame.map(|end| end.round() as i64) {
         if end > frame {
-            args.insert("endFrame".to_owned(), json!(end));
+            args.put("endFrame", json!(end));
         }
     }
-    args.insert("fps".to_owned(), json!(live.fps()));
+    args.put("fps", json!(live.fps()));
     args.extend(pin_at(&live, frame));
     args.put_value("box", given.box_);
     let row = app

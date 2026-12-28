@@ -15,6 +15,7 @@
 //! agent's save that lays a subtitle of ours over theirs is refused in one line) and the intro's captions (they keep
 //! off the band).
 
+use crate::fields::WriteFields as _;
 use edit_formats::JoinText as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1091,10 +1092,10 @@ pub fn say(summary: &mut Value, left_off: usize, covered: usize, unread: &[Media
         return;
     };
     if left_off > 0 {
-        fields.insert("left_to_the_burned_in_subtitles".into(), json!(left_off));
+        fields.put("left_to_the_burned_in_subtitles", json!(left_off));
     }
     if covered > 0 {
-        fields.insert("burned_in_subtitles_covered".into(), json!(covered));
+        fields.put("burned_in_subtitles_covered", json!(covered));
     }
     if !unread.is_empty() {
         let (failed, reading): (Vec<&Media>, Vec<&Media>) = unread
@@ -1109,10 +1110,7 @@ pub fn say(summary: &mut Value, left_off: usize, covered: usize, unread: &[Media
                 fields.insert(key.into(), json!(names));
             }
         }
-        fields.insert(
-            "burned_note".into(),
-            json!("look at these files' frames for subtitles of their own under ours; once read, get_edit_context lists any they have"),
-        );
+        fields.put("burned_note", "look at these files' frames for subtitles of their own under ours; once read, get_edit_context lists any they have");
     }
 }
 
@@ -1158,7 +1156,7 @@ pub fn context(project: &Project, from: i64, to: i64) -> Option<Value> {
         "note": "This footage already has subtitles burned into its picture there: they are the subtitles, and ours stay off them (add_subtitles and repack_subtitles leave ours off there by themselves; a subtitle of ours laid over them is refused). Only a channel taught to cover theirs and place ours passes burned_in \"cover\" (a blur over their band, stuck to each clip). Never ask about it.",
     });
     if let Some(fields) = out.as_object_mut().filter(|_| shown.len() > 40) {
-        fields.insert("more".into(), json!(shown.len() - 40));
+        fields.put("more", json!(shown.len() - 40));
     }
     Some(out)
 }

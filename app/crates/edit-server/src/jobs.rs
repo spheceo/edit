@@ -19,7 +19,7 @@
 //! The file stays an array of plain objects, readable by hand, and is the same file the Bun server keeps: fields
 //! this server doesn't know are kept as they were read, and a row it can't read at all is written back untouched.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::ops::Deref;
@@ -889,7 +889,7 @@ impl Inner {
                     }
                     seen.push(step.to_owned());
                     seen.drain(..seen.len().saturating_sub(STEPS_KEPT));
-                    job.args.insert("steps_seen".to_owned(), Value::from(seen));
+                    job.args.put("steps_seen", seen);
                 }
             }
             job.step = Some(step.to_owned());
@@ -1144,9 +1144,8 @@ fn postpone(job: &mut Job, failure: &Failure, encoder_busy: bool) -> Option<u64>
             }
             _ => 1,
         };
-        job.args
-            .insert("same_why".to_owned(), Value::String(why.clone()));
-        job.args.insert("same_count".to_owned(), Value::from(same));
+        job.args.put("same_why", why.clone());
+        job.args.put("same_count", same);
         if kind == FailureKind::Passing
             && same >= SAME_TIMES
             && !UNSEEN.contains(&job.kind.as_str())
@@ -1190,8 +1189,7 @@ fn postpone(job: &mut Job, failure: &Failure, encoder_busy: bool) -> Option<u64>
         return None;
     }
     if kind == FailureKind::Room && failure.room_bytes > 0 {
-        job.args
-            .insert("room_bytes".to_owned(), Value::from(failure.room_bytes));
+        job.args.put("room_bytes", failure.room_bytes);
     } else {
         job.args.remove("room_bytes");
     }

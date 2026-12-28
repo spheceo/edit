@@ -5,7 +5,7 @@
 //! what a clip says are UTF-16 units, as the page counts them.
 
 pub use crate::fields::json_number as whole;
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use edit_formats::JoinText as _;
 use std::collections::HashSet;
 use std::path::Path;
@@ -54,7 +54,7 @@ impl Clip {
     /// A new footage clip of this range.
     pub fn footage(start: f64, end: f64) -> Self {
         let mut body = Map::new();
-        body.insert("id".to_owned(), json!(new_id()));
+        body.put("id", json!(new_id()));
         Self {
             start,
             end,
@@ -87,8 +87,8 @@ impl Clip {
         let mut next = self.clone();
         next.start = start;
         next.end = end;
-        next.body.insert("id".to_owned(), json!(new_id()));
-        next.body.insert("notes".to_owned(), json!([]));
+        next.body.put("id", json!(new_id()));
+        next.body.put("notes", json!([]));
         next
     }
 }
@@ -284,9 +284,9 @@ pub fn share_notes(source: &Clip, mut pieces: Vec<Clip>, words: &[Word]) -> Vec<
             let shift = to as i64 - *at as i64;
             let mut anchor = note.get("anchor").cloned().unwrap_or(json!({}));
             let fields = store::object(&mut anchor);
-            fields.insert("start".to_owned(), json!(start as i64 + shift));
-            fields.insert("end".to_owned(), json!(end as i64 + shift));
-            fields.insert("quote".to_owned(), json!(quote));
+            fields.put("start", json!(start as i64 + shift));
+            fields.put("end", json!(end as i64 + shift));
+            fields.put("quote", json!(quote));
             let mut moved = note.clone();
             store::object(&mut moved).insert("anchor".to_owned(), anchor);
             Some((piece, moved))
@@ -297,7 +297,7 @@ pub fn share_notes(source: &Clip, mut pieces: Vec<Clip>, words: &[Word]) -> Vec<
         }
     }
     for (piece, notes) in pieces.iter_mut().zip(kept) {
-        piece.body.insert("notes".to_owned(), json!(notes));
+        piece.body.put("notes", json!(notes));
     }
     pieces
 }
@@ -332,7 +332,7 @@ fn join_notes(last: &mut Clip, clip: &Clip, words: &[Word]) {
         }
         note
     }));
-    last.body.insert("notes".to_owned(), json!(all));
+    last.body.put("notes", json!(all));
 }
 
 // ── Breathing room ──
@@ -1128,7 +1128,7 @@ pub fn tighten(
             .collect();
         // The timestamp keeps its id on its first piece.
         if let Some(first) = pieces.first_mut() {
-            first.body.insert("id".to_owned(), json!(clip.id()));
+            first.body.put("id", json!(clip.id()));
         }
         out.extend(share_notes(&clip, pieces, words));
     }

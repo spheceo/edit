@@ -15,7 +15,7 @@
 //! transition, its ranges and words as written (`read_cases`: the text its import kept, else the Doc read again); one
 //! given as its finished video plays whole. Research comes with the script and a channel grant is checked before creating a project.
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use crate::http::Target;
 use edit_formats::JoinText as _;
 use std::collections::{HashMap, HashSet};
@@ -609,8 +609,8 @@ async fn folder_masters(app: &Arc<App>, dir: &Path, script: &mut Value) -> Resul
             );
         }
         let body = store::object(part);
-        body.insert("mediaSource".into(), json!(source));
-        body.insert("originalKey".into(), json!(key));
+        body.put("mediaSource", json!(source));
+        body.put("originalKey", json!(key));
         let (weak, dir) = (Arc::downgrade(app), dir.to_owned());
         let path = file.to_string_lossy().into_owned();
         tokio::spawn(async move {

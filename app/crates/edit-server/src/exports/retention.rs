@@ -2,7 +2,7 @@
 //! An old filename and byte count alone cannot establish that Edit still owns it.
 use super::{now_ms, write_records, App, ExportRecord};
 use crate::export_folder::suggestion;
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use serde_json::{json, Map, Value};
 use std::{
     collections::BTreeMap,
@@ -222,10 +222,9 @@ fn apply(
         crate::diag::info!("export", "would delete {line}");
         return true;
     }
-    record.rest.insert(
-        "removed".into(),
-        json!({"at":now,"reason":"archived in Edit"}),
-    );
+    record
+        .rest
+        .put("removed", json!({"at":now,"reason":"archived in Edit"}));
     // Persist recovery information before deleting the local copy.
     if write_records(home, &all).is_err() {
         return false;

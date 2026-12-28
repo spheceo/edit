@@ -23,7 +23,7 @@
 //!
 //! Script placeholders are filled in place by project_script::refill.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -493,8 +493,8 @@ fn wait_to_try(app: &App, id: &str, tries: u64) -> Option<u64> {
     }
     let at = failure::next_try(Kind::Passing, tries, now_ms(), None, false);
     let mut args = Map::new();
-    args.insert("waiting_on".to_owned(), json!("passing"));
-    args.insert("tries".to_owned(), json!(tries));
+    args.put("waiting_on", "passing");
+    args.put("tries", json!(tries));
     app.jobs.settle_with(
         &key,
         State::Waiting,
@@ -584,7 +584,7 @@ pub fn state(app: &App, id: &str, follow: bool) -> Option<Value> {
         let (clips, at) = covers(&live.project, |clip| cards.contains(clip.id.as_str()));
         let mut row = json!({"id":ref_id,"name":name,"path":file,"clips":clips,"at":at,"asked":true,"link":true,"why":why});
         if let (true, Some(fields)) = (broken(&why), row.as_object_mut()) {
-            fields.insert("same".into(), json!(true));
+            fields.put("same", true);
         }
         rows.push(row);
     }
@@ -593,7 +593,7 @@ pub fn state(app: &App, id: &str, follow: bool) -> Option<Value> {
     }
     let mut answer = json!({ "used": used, "missing": rows });
     if let Some(fields) = answer.as_object_mut().filter(|_| !unavailable.is_empty()) {
-        fields.insert("unavailable".to_owned(), json!(unavailable));
+        fields.put("unavailable", json!(unavailable));
     }
     Some(answer)
 }
@@ -630,13 +630,13 @@ fn lost_rows(app: &App, id: &str, project: &Project) -> Vec<Value> {
                 });
             let fields = row.as_object_mut()?;
             if coming {
-                fields.insert("coming".to_owned(), json!(true));
+                fields.put("coming", true);
             }
             if lost
                 .iter()
                 .any(|(media, _)| crate::refetch::fetchable(media))
             {
-                fields.insert("asked".to_owned(), json!(true));
+                fields.put("asked", true);
             }
             Some(row)
         })

@@ -4,6 +4,7 @@
 //! script ranges not played whole or out of order, footage shown before the video gets to it, dead air in a teaser,
 //! an intro that doesn't end on the arrest.
 
+use crate::fields::WriteFields as _;
 use crate::patterns::PatternExt as _;
 use edit_formats::JoinText as _;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -603,11 +604,11 @@ fn unsubtitled(view: &View, heard: &Heard, times: &Times) -> Vec<Value> {
         });
         if let Some(fields) = issue.as_object_mut() {
             if low > 0 {
-                fields.insert("low_confidence_words".to_owned(), json!(low));
+                fields.put("low_confidence_words", json!(low));
             }
             if mostly_sound {
-                fields.insert("sound_event".to_owned(), json!(labels.join(", ")));
-                fields.insert("sound_event_coverage".to_owned(), json!(two(share)));
+                fields.put("sound_event", labels.join(", "));
+                fields.put("sound_event_coverage", json!(two(share)));
             }
         }
         issues.push(issue);
@@ -862,14 +863,14 @@ fn off_script(view: &View, heard: &Heard) -> Vec<Value> {
         });
         if let Some(fields) = issue.as_object_mut() {
             if gone {
-                fields.insert("clip_gone".to_owned(), json!(true));
+                fields.put("clip_gone", true);
             } else {
-                fields.insert("clip".to_owned(), json!(range.clip));
+                fields.put("clip", json!(range.clip));
                 let start = range
                     .clip
                     .and_then(|id| view.project.clip(id))
                     .map(|clip| clip.start);
-                fields.insert("start".to_owned(), json!(start));
+                fields.put("start", json!(start));
             }
         }
         issues.push(issue);

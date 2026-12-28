@@ -2,7 +2,7 @@
 //! cut-in in one save (or one plan operation), then start optical flow only after it saves.
 //! A replacement keeps the breath either side of the voice and one continuous push across shots.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use crate::ResultMessage;
 use edit_core::{ClipColor, Media, MediaKind, Project, ScriptBlock, SectionKind, TrackKind};
 use serde::Deserialize;
@@ -652,15 +652,15 @@ pub async fn cover(call: ToolCall) -> Answer {
         };
         let capped = crate::sharpness::cap_zooms(project);
         if !capped.is_empty() {
-            report.insert(
-                "zoom_capped".into(),
+            report.put(
+                "zoom_capped",
                 json!(capped.iter().map(|one| one.said()).collect::<Vec<_>>()),
             );
         }
         Ok(report)
     })?;
-    report.insert(
-        "smoothing_started".into(),
+    report.put(
+        "smoothing_started",
         json!(footage::smooth_in_background(
             &call.app,
             &call.project,
@@ -669,8 +669,8 @@ pub async fn cover(call: ToolCall) -> Answer {
     );
     let count = footage::smoothing_count(&call.app, &call.project);
     if count > 0 {
-        report.insert(
-            "background".into(),
+        report.put(
+            "background",
             json!(if count == 1 {
                 "Still running: a clip smoothing. Go on with other work.".to_owned()
             } else {

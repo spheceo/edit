@@ -9,7 +9,7 @@
 //! group's (`for_place`, `nearness`): an edit made without a channel knows the global skill alone. A version read is
 //! held for an hour (`current`): a saved version never changes, so the cloud is asked only for what isn't held.
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};

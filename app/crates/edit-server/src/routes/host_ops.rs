@@ -8,6 +8,7 @@
 //!   GET  /api/storage/space     {bytes, free}: about what Settings > Storage's Free up space would free
 //!   POST /api/storage/space     {bytes, free}: frees it (cache_cleanup/by_hand.rs)
 
+use crate::fields::WriteFields as _;
 use crate::http::Reply;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -173,8 +174,8 @@ async fn cache(State(app): State<Arc<App>>) -> Reply {
 fn with_scripts(app: &App, mut view: Value, done: &HashSet<String>) -> Value {
     let data = crate::script::data_of(app);
     if let Some(view) = view.as_object_mut() {
-        view.insert(
-            "scripts".to_owned(),
+        view.put(
+            "scripts",
             json!(storage::held_here(app, &data, done, now_ms())),
         );
     }
@@ -254,8 +255,8 @@ async fn cache_clean(State(app): State<Arc<App>>, request: Request) -> Reply {
                 let files = number(&answer, "/files").unwrap_or(0) + cleaned.files;
                 let bytes = number(&answer, "/bytes").unwrap_or(0) + cleaned.bytes;
                 if let Some(fields) = answer.as_object_mut() {
-                    fields.insert("files".into(), json!(files));
-                    fields.insert("bytes".into(), json!(bytes));
+                    fields.put("files", json!(files));
+                    fields.put("bytes", json!(bytes));
                 }
                 if let Some(free) = answer.pointer_mut("/view/free") {
                     if cleaned.bytes > 0 {

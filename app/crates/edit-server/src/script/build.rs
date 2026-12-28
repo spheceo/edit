@@ -17,7 +17,7 @@
 //!   carries on from there; it goes once the build ends well.
 //! - The case's names keep narration to one spelling of each person (`names::one_spelling`).
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use edit_formats::JoinText as _;
 use std::path::Path;
 use std::sync::Arc;
@@ -455,7 +455,7 @@ impl Draft {
                 continue;
             }
             let one = names::one_spelling(item.text("narration"), &self.shared.names);
-            store::object(item).insert("narration".to_owned(), json!(one.text));
+            store::object(item).put("narration", json!(one.text));
             for (found, all) in [
                 (one.fixed, &mut state.name_fixes),
                 (one.variants, &mut state.name_variants),
@@ -690,7 +690,7 @@ fn plan_value(state: &State) -> Value {
     let fields = store::object(&mut plan);
     fields.put_some("opening", state.opening.as_ref());
     if state.undated_finishes >= 2 {
-        fields.insert("undated".to_owned(), json!(true));
+        fields.put("undated", true);
     }
     plan
 }
@@ -750,7 +750,7 @@ impl scoped::Session for Draft {
         let items = json!({ "type": "array", "minItems": 1, "maxItems": MAX_ITEMS_PER_CALL, "items": plan::item_schema() });
         let opening = json!({ "type": "string", "enum": ["one-run", "two-split"] });
         let mut blockers = ready::schema();
-        store::object(&mut blockers).insert("description".to_owned(), json!(ready::RULE));
+        store::object(&mut blockers).put("description", json!(ready::RULE));
         let mut tools = vec![
             tool("add_section", "Adds items to the plan in timeline order: a footage block and its cut-in, or two. Each item is checked as it arrives; if one is refused, nothing is added. Answers with the id each item got.", &json!({ "items": items, "after": { "type": "string", "description": "The item ID the new items go after, or \"start\". Left out: after the last item." } }), &["items"]),
             tool("replace_items", "Replaces the items from one ID to another, both included, with new ones. If one is refused, nothing changes.", &json!({ "from": { "type": "string" }, "to": { "type": "string" }, "items": items }), &["from", "to", "items"]),
@@ -1082,7 +1082,7 @@ fn keep_progress(path: &Path, key: &str, cost: f64, outline: &Outline, sections:
                 json!({ "items": items, "note": state.section_note })
             })
             .collect();
-        store::object(&mut kept).insert("sections".to_owned(), json!(written));
+        store::object(&mut kept).put("sections", json!(written));
     }
     if let Err(error) = crate::files::write_atomic(path, kept.to_string().as_bytes()) {
         diag::warn!("script", "a build's progress wasn't kept: {error}");

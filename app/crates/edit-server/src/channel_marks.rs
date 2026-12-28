@@ -23,8 +23,8 @@
 //!   POST /api/channels/{key}/watermark         a picture's bytes → {channel}: uploaded as its watermark
 
 use crate::checked_work as blocking;
-use crate::fields::number_text as js_number;
 use crate::fields::Fields as _;
+use crate::fields::{number_text as js_number, WriteFields as _};
 use crate::http::uri::query_value as encode;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -451,23 +451,14 @@ pub fn with_watermark(
             });
             if let Some(fields) = clip.as_object_mut() {
                 if still {
-                    fields.insert(
-                        "transform".to_owned(),
-                        json!({ "x": first(&x), "y": first(&y), "scale": scale, "rotation": 0 }),
-                    );
+                    fields.put("transform", json!({ "x": first(&x), "y": first(&y), "scale": scale, "rotation": 0 }));
                 } else {
                     let (kx, ky) = (slice(&x, a, b), slice(&y, a, b));
-                    fields.insert(
-                        "transform".to_owned(),
-                        json!({ "x": first(&kx), "y": first(&ky), "scale": scale, "rotation": 0 }),
-                    );
-                    fields.insert(
-                        "keyframes".to_owned(),
-                        json!({
+                    fields.put("transform", json!({ "x": first(&kx), "y": first(&ky), "scale": scale, "rotation": 0 }));
+                    fields.put("keyframes", json!({
                             "x": kx.iter().map(|(frame, value)| key(*frame, *value)).collect::<Vec<_>>(),
                             "y": ky.iter().map(|(frame, value)| key(*frame, *value)).collect::<Vec<_>>(),
-                        }),
-                    );
+                        }));
                 }
             }
             clip
@@ -780,7 +771,7 @@ pub async fn upload_watermark(app: &Arc<App>, key: &str, bytes: Vec<u8>) -> ApiR
 pub async fn set_watermark(app: &App, key: &str, change: Value) -> ApiResult<Value> {
     channels::need_teacher(app)?;
     let mut args = Map::new();
-    args.insert("key".to_owned(), Value::String(key.to_owned()));
+    args.put("key", key.to_owned());
     if let Value::Object(change) = change {
         args.extend(change);
     }

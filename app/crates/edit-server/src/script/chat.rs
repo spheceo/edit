@@ -3,7 +3,7 @@
 //! with the script and goes back to Claude as context on the next request. A turn's live work (the tools Claude ran,
 //! how long it worked) is added by the job that writes it (Slice 7b).
 
-use crate::fields::{Fields as _, ObjectField as _, OptionalFields as _};
+use crate::fields::{Fields as _, ObjectField as _, WriteFields as _};
 use edit_formats::JoinText as _;
 use std::path::Path;
 
@@ -67,15 +67,15 @@ pub fn turn(
     files: &[String],
 ) -> Value {
     let mut turn = Map::new();
-    turn.insert("role".to_owned(), json!(role));
-    turn.insert("text".to_owned(), json!(text.trim()));
-    turn.insert("at".to_owned(), json!(now_ms()));
+    turn.put("role", json!(role));
+    turn.put("text", json!(text.trim()));
+    turn.put("at", json!(now_ms()));
     turn.put_some("costUsd", cost_usd);
     if failed {
-        turn.insert("failed".to_owned(), json!(true));
+        turn.put("failed", true);
     }
     if !files.is_empty() {
-        turn.insert("files".to_owned(), json!(files));
+        turn.put("files", json!(files));
     }
     Value::Object(turn)
 }

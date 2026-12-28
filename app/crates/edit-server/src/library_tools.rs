@@ -17,7 +17,7 @@
 //! The teaching draft holds lessons for any of the channel's lanes, and effects: an edit lesson is kept as `remember`
 //! keeps one, another lane's (script, ideas, thumbnails) as that lane's own agent does (lanes.rs).
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use crate::keyed_locks::KeyedLocks;
 use crate::tool_work as blocking;
 use edit_formats::JoinText as _;
@@ -200,8 +200,8 @@ fn shareable(path: &str, said: &Value) -> Value {
         if let (Some(width), Some(height), Some(fields)) =
             (number("width"), number("height"), out.as_object_mut())
         {
-            fields.insert("width".into(), json!(width));
-            fields.insert("height".into(), json!(height));
+            fields.put("width", json!(width));
+            fields.put("height", json!(height));
         }
     }
     out

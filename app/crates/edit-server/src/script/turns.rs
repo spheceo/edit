@@ -16,7 +16,7 @@
 //! were, and one the Claude plan would hold is passed over at once and said, never waited hours for. Retry unfinished
 //! speaker checks reads them again.
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use edit_formats::JoinText as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -378,11 +378,11 @@ fn place_exact(script: &mut Value, lines: &[Line], start: usize, answer: &Value)
         }
         if let Some(span) = words.get_mut(line.first..=line.last) {
             for word in span {
-                store::object(word).insert("speaker".into(), json!(id));
+                store::object(word).put("speaker", json!(id));
             }
         }
     }
-    store::object(script).insert("speakers".into(), Value::Object(known));
+    store::object(script).put("speakers", known);
 }
 
 /// Reuse the conversation reader's existing instructions and schema. Never
@@ -577,7 +577,7 @@ async fn read(
                 .any(|word| word.speaker.is_some())
         });
         if !voiced {
-            store::object(prompt).insert("words".to_owned(), json!(UNVOICED));
+            store::object(prompt).put("words", json!(UNVOICED));
         }
     };
 
@@ -747,7 +747,7 @@ async fn read(
             match &current {
                 Some(id) => {
                     used.insert(id.clone());
-                    fields.insert("speaker".to_owned(), json!(id));
+                    fields.put("speaker", json!(id));
                 }
                 None => {
                     fields.remove("speaker");
@@ -784,10 +784,10 @@ async fn read(
         .filter(|name| name.chars().count() > 1)
         .collect();
     let fields = store::object(script);
-    fields.insert("words".to_owned(), json!(raw));
-    fields.insert("speakers".to_owned(), Value::Object(labels));
+    fields.put("words", json!(raw));
+    fields.put("speakers", labels);
     if !suspects.is_empty() {
-        fields.insert("suspects".to_owned(), json!(suspects));
+        fields.put("suspects", json!(suspects));
     }
     Ok(report)
 }
@@ -830,7 +830,7 @@ fn note(script: &mut Value, said: Option<String>) {
         .cloned()
         .collect();
     notes.extend(said.map(|said| json!(said)));
-    store::object(script).insert("notes".to_owned(), json!(notes));
+    store::object(script).put("notes", json!(notes));
 }
 
 /// The case's names, as its research and title give them.
@@ -945,11 +945,11 @@ pub async fn read_new(app: &App, dir: &Path, script: &mut Value, prior: usize) {
         if let Some(label) = labels.get(&id) {
             speakers.entry(own.clone()).or_insert_with(|| label.clone());
         }
-        store::object(word).insert("speaker".to_owned(), json!(own));
+        store::object(word).put("speaker", json!(own));
     }
     let fields = store::object(script);
-    fields.insert("words".to_owned(), json!(words));
-    fields.insert("speakers".to_owned(), Value::Object(speakers));
+    fields.put("words", json!(words));
+    fields.put("speakers", speakers);
     fields.put_value("suspects", saved.get("suspects").cloned());
 }
 
@@ -1017,7 +1017,7 @@ pub async fn fix_spills(
         count += moved;
         for (word, now) in all.iter_mut().skip(from).zip(own) {
             if let Some(speaker) = now.speaker {
-                store::object(word).insert("speaker".to_owned(), json!(speaker));
+                store::object(word).put("speaker", json!(speaker));
             }
         }
     }

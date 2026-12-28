@@ -6,7 +6,7 @@
 //! distinct string ids, the items put (added or changed), the ids removed,
 //! and the new order when it moved.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
@@ -141,11 +141,11 @@ fn list_diff(before: &[Value], after: &[Value]) -> Option<Value> {
         return None;
     }
     let mut list = Map::new();
-    list.insert("put".to_owned(), Value::Array(put));
-    list.insert("remove".to_owned(), Value::Array(remove));
+    list.put("put", Value::Array(put));
+    list.put("remove", Value::Array(remove));
     if moved {
-        list.insert(
-            "order".to_owned(),
+        list.put(
+            "order",
             Value::Array(
                 order
                     .into_iter()

@@ -18,7 +18,7 @@
 //!
 //! A script written before this has no `check` and is left as it was: ready once written.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use std::path::Path;
 
 use serde_json::{json, Map, Value};
@@ -176,7 +176,7 @@ pub fn name(script: &mut Value, named: &[(Option<u64>, String)]) {
     for (input, source) in inputs.iter_mut().zip(1_u64..) {
         if input.text("title").is_empty() {
             if let Some((_, title)) = named.iter().find(|(of, _)| *of == Some(source)) {
-                store::object(input).insert("title".to_owned(), json!(title));
+                store::object(input).put("title", json!(title));
             }
         }
     }
@@ -198,7 +198,7 @@ pub fn leave(script: &mut Value, source: u64) {
         .and_then(Value::as_array_mut)
         .and_then(|all| all.get_mut((source as usize).saturating_sub(1)))
     {
-        store::object(input).insert("left".to_owned(), json!(true));
+        store::object(input).put("left", true);
     }
 }
 
@@ -448,8 +448,8 @@ pub fn set(script: &mut Value, blockers: Vec<Value>, pending: bool) {
             one
         })
         .collect();
-    store::object(script).insert(
-        "check".to_owned(),
+    store::object(script).put(
+        "check",
         json!({ "at": now_ms(), "pending": pending, "blockers": blockers }),
     );
 }
@@ -517,9 +517,9 @@ pub fn of(script: &Value) -> Option<Value> {
     } else {
         "attention"
     };
-    row.insert("state".to_owned(), json!(state));
+    row.put("state", json!(state));
     row.insert("at".to_owned(), check.value_or_null("at"));
-    row.insert("reasons".to_owned(), json!(why(&open)));
+    row.put("reasons", json!(why(&open)));
     Some(Value::Object(row))
 }
 
@@ -534,8 +534,8 @@ pub fn shown(row: &Value, now: u64) -> Value {
         let mut why = state.items("reasons").to_vec();
         why.push(json!(CUT_OFF));
         let fields = store::object(&mut state);
-        fields.insert("state".to_owned(), json!("attention"));
-        fields.insert("reasons".to_owned(), json!(why));
+        fields.put("state", "attention");
+        fields.put("reasons", json!(why));
     }
     state
 }

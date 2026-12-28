@@ -34,7 +34,7 @@ pub mod prints;
 mod replace;
 mod turns;
 
-use crate::fields::{ObjectField as _, OptionalFields as _};
+use crate::fields::{ObjectField as _, WriteFields as _};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -214,16 +214,16 @@ impl Running {
         };
         if state != "paused" {
             if pace.drawn > done {
-                fields.insert("in_progress".to_owned(), json!(pace.drawn - done));
+                fields.put("in_progress", json!(pace.drawn - done));
             }
             if let Some(fps) = pace.fps {
-                fields.insert("per_second".to_owned(), json!(round(fps)));
+                fields.put("per_second", json!(round(fps)));
             }
             fields.put_some("eta_seconds", pace.left_s);
         }
         let (times, why) = self.started_over();
         if times > 0 {
-            fields.insert("started_over".to_owned(), json!({"times":times,"why":why}));
+            fields.put("started_over", json!({"times":times,"why":why}));
         }
         row
     }
@@ -1404,9 +1404,9 @@ fn fast_effect(scene: &str, frame: Frame) -> Result<edit_engine::fast_effect::Fa
         serde_json::from_str(scene).map_err(|error| format!("its {FAST_ENTRY}: {error}"))?;
     if let Some(object) = value.as_object_mut() {
         // Drawn at the project's size and rate, whatever it says: what its render's key is of.
-        object.insert("width".into(), json!(frame.width));
-        object.insert("height".into(), json!(frame.height));
-        object.insert("fps".into(), json!(frame.fps));
+        object.put("width", json!(frame.width));
+        object.put("height", json!(frame.height));
+        object.put("fps", json!(frame.fps));
     }
     edit_engine::fast_effect::FastEffect::parse(&value.to_string())
         .map_err(|error| format!("its {FAST_ENTRY}: {error}"))

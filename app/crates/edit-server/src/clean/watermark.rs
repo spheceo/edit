@@ -2,7 +2,7 @@
 //! detections and clean settings alone. Optional logo calibration samples local keyframes.
 //! The two playable copies live in the preview cache, outside project sync.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 mod astra;
 
 use crate::{App, ResultMessage};
@@ -139,14 +139,14 @@ pub(crate) async fn preview(
             .iter()
             .any(|r| r.method == "motion-fill" || r.method == "opaque-plate")
         {
-            fields.insert("reviewWarning".into(), json!("An opaque overlay hid the scene. Check movement and edges in the filled area before using this footage."));
+            fields.put("reviewWarning", "An opaque overlay hid the scene. Check movement and edges in the filled area before using this footage.");
         }
-        fields.insert("regions".into(), json!(regions));
-        fields.insert("guides".into(), json!(result.guides));
+        fields.put("regions", json!(regions));
+        fields.put("guides", json!(result.guides));
     } else {
-        fields.insert("bbox".into(), json!(result.bbox));
-        fields.insert("corner".into(), json!(result.corner));
-        fields.insert("pixels".into(), json!(result.pixels));
+        fields.put("bbox", json!(result.bbox));
+        fields.put("corner", json!(result.corner));
+        fields.put("pixels", json!(result.pixels));
     }
     Ok(report)
 }

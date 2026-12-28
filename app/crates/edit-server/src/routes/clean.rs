@@ -9,7 +9,7 @@
 //!   POST /api/projects/{id}/clean/detect   {media?, force?} → {items}
 //!   POST /api/projects/{id}/clean/remove   {…args} → {items}: the clean, held by the request (cancelled with it)
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use crate::http::{Reply, Target};
 use std::sync::Arc;
 
@@ -104,7 +104,7 @@ async fn status(Target(app, id): Target) -> Reply {
     let mut row = serde_json::to_value(&job).map_err(|error| failed(error.to_string()))?;
     if let (Some(now), Value::Object(row)) = (now, &mut row) {
         if let Some((done, total)) = now.chunks {
-            row.insert("chunks".to_owned(), json!({"done": done, "total": total}));
+            row.put("chunks", json!({"done": done, "total": total}));
         }
         row.put_some("eta_s", now.eta_s);
     }

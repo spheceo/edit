@@ -17,7 +17,7 @@
 //! The Bun server's commentary and horror parts (the brand kit, `youtube_reference`, `tweet_reference`, the
 //! competitor rule) went with those styles and aren't here.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -391,15 +391,9 @@ pub async fn read_broll_source(call: ToolCall) -> Answer {
         .unwrap_or_default();
     let omitted = lines.len().saturating_sub(140);
     if let Some(fields) = read.as_object_mut() {
-        fields.insert(
-            "lines".to_owned(),
-            Value::Array(lines.into_iter().take(140).collect()),
-        );
-        fields.insert("omitted".to_owned(), json!(omitted));
-        fields.insert(
-            "note".to_owned(),
-            json!("Automatic captions guide the search; they do not prove what is visible. Narrow by phrase/start/end, then inspect an imported range."),
-        );
+        fields.put("lines", Value::Array(lines.into_iter().take(140).collect()));
+        fields.put("omitted", json!(omitted));
+        fields.put("note", "Automatic captions guide the search; they do not prove what is visible. Narrow by phrase/start/end, then inspect an imported range.");
     }
     Ok(text(stable_stringify(&read)))
 }
@@ -488,10 +482,10 @@ fn number(value: f64) -> Value {
 
 fn range_json(pick: &Range) -> Fields {
     let mut out = Fields::new();
-    out.insert("url".to_owned(), json!(pick.url));
+    out.put("url", json!(pick.url));
     out.insert("start".to_owned(), number(pick.start));
     out.insert("end".to_owned(), number(pick.end));
-    out.insert("purpose".to_owned(), json!(pick.purpose));
+    out.put("purpose", json!(pick.purpose));
     out
 }
 
@@ -510,11 +504,11 @@ async fn import_post(app: &Arc<App>, project: &str, pick: &Range) -> Value {
             let end = pick.end.min(if seconds > 0.0 { seconds } else { pick.end });
             let mut found = range_json(pick);
             found.insert("end".to_owned(), number(end));
-            found.insert("media".to_owned(), json!(media));
+            found.put("media", json!(media));
             found.insert("source_in".to_owned(), number(pick.start));
-            found.insert("source_offset".to_owned(), json!(0));
+            found.put("source_offset", 0);
             found.insert("duration".to_owned(), number((end - pick.start).max(0.0)));
-            found.insert("verified".to_owned(), json!(false));
+            found.put("verified", false);
             Value::Object(found)
         };
         keep_off(app, project, format!("post:{}:{}", pick.url, pick.start), found.clone()).await?;
@@ -545,13 +539,13 @@ async fn import_video(app: &Arc<App>, project: &str, id: &str, picks: &[Range]) 
             let from = pick.start.max(excerpt.from);
             let mut found = range_json(pick);
             found.insert("end".to_owned(), number(end));
-            found.insert("media".to_owned(), json!(media));
+            found.put("media", json!(media));
             found.insert("source_in".to_owned(), number(from - excerpt.from));
             found.insert("source_offset".to_owned(), number(excerpt.from));
             found.insert("duration".to_owned(), number(end - from));
-            found.insert("verified".to_owned(), json!(false));
+            found.put("verified", false);
             if end < pick.end - 0.05 {
-                found.insert("short".to_owned(), json!(format!("it ends at {end:.2} s, not {} s", pick.end)));
+                found.put("short", format!("it ends at {end:.2} s, not {} s", pick.end));
             }
             let found = Value::Object(found);
             keep_off(app, project, format!("range:{id}:{}:{}", pick.start, pick.end), found.clone()).await?;
@@ -648,7 +642,7 @@ pub async fn record_broll_observations(call: ToolCall) -> Answer {
         for one in observations {
             let media = one.text("media").to_owned();
             let mut kept = one.as_object().cloned().unwrap_or_default();
-            kept.insert("at".to_owned(), json!(crate::files::now_ms()));
+            kept.put("at", json!(crate::files::now_ms()));
             keep(
                 &app,
                 &project,
@@ -684,9 +678,9 @@ pub async fn capture_evidence(call: ToolCall) -> Answer {
     let media = import_one(app, project, path, None).await?;
     let mut kept = serde_json::to_value(&result).unwrap_or_default();
     if let Some(fields) = kept.as_object_mut() {
-        fields.insert("asked".to_owned(), json!(url));
-        fields.insert("media".to_owned(), json!(media));
-        fields.insert("captured".to_owned(), json!(crate::files::now_ms()));
+        fields.put("asked", json!(url));
+        fields.put("media", json!(media));
+        fields.put("captured", json!(crate::files::now_ms()));
     }
     keep_off(app, project, format!("capture:{media}"), kept).await?;
     let lines = result.lines.clone().unwrap_or_default();
@@ -702,7 +696,7 @@ pub async fn capture_evidence(call: ToolCall) -> Answer {
         ),
     });
     if let Some(fields) = out.as_object_mut().filter(|_| !lines.is_empty()) {
-        fields.insert("phrase_rects".to_owned(), json!(lines));
+        fields.put("phrase_rects", json!(lines));
     }
     Ok(text(stable_stringify(&out)))
 }

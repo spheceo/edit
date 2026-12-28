@@ -19,7 +19,7 @@
 //! its file beside the project and the cloud's copy (chat_sync.rs mirrors every save); a project neither here nor in
 //! the cloud is said to be on the machine that edits it. Nothing here opens a project, takes its lock or starts work.
 
-use crate::fields::{Fields as _, ObjectField as _, OptionalFields as _};
+use crate::fields::{Fields as _, ObjectField as _, WriteFields as _};
 use crate::http::{Reply, Target};
 use edit_formats::JoinText as _;
 use std::collections::HashSet;
@@ -150,8 +150,8 @@ pub fn entries_of(text: &str) -> Result<Vec<Value>, String> {
             let mut entry = Map::new();
             entry.insert("id".to_owned(), one["id"].clone());
             entry.insert("kind".to_owned(), one["kind"].clone());
-            entry.insert("text".to_owned(), json!(text_of_entry(one)));
-            entry.insert("at".to_owned(), json!(one.number_or_zero("at")));
+            entry.put("text", json!(text_of_entry(one)));
+            entry.put("at", json!(one.number_or_zero("at")));
             for key in ["tool", "status", "detail", "result", "by"] {
                 entry.put_value(key, one.get(key).filter(|value| value.is_string()).cloned());
             }
@@ -1631,19 +1631,16 @@ async fn chat_route(Target(app, id): Target, RawQuery(query): RawQuery) -> Reply
         .as_object_mut()
         .ok_or_else(|| failed("the answer isn't an object"))?;
     if views.contains("talk") {
-        fields.insert("messages".to_owned(), json!(talk(&entries, since)));
+        fields.put("messages", json!(talk(&entries, since)));
     } else if views.contains("user") {
-        fields.insert(
-            "messages".to_owned(),
-            json!(messages(&entries, true, since)),
-        );
+        fields.put("messages", json!(messages(&entries, true, since)));
     }
     if views.contains("teaching") {
-        fields.insert("calls".to_owned(), json!(teaching_calls(&entries, since)));
+        fields.put("calls", json!(teaching_calls(&entries, since)));
     }
     if views.contains("entries") {
-        fields.insert(
-            "entries".to_owned(),
+        fields.put(
+            "entries",
             json!(entries
                 .iter()
                 .filter(|one| at_of(one) >= since)

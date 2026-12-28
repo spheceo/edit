@@ -2,7 +2,7 @@
 //! belong to each document type. Only a complete listing proves deletion.
 use super::{now, number, Doc, Failure, Fetched, TeamDocs};
 use crate::{
-    fields::{Fields as _, OptionalFields as _},
+    fields::{Fields as _, WriteFields as _},
     App,
 };
 use axum::http::Method;
@@ -134,11 +134,11 @@ impl<D: Doc> TeamDocs<D> {
         } else {
             by
         };
-        row.insert("updatedBy".into(), json!(updated_by));
-        row.insert("id".into(), json!(doc.id()));
-        row.insert("rev".into(), json!(rev));
+        row.put("updatedBy", json!(updated_by));
+        row.put("id", json!(doc.id()));
+        row.put("rev", json!(rev));
         row.insert("summary".into(), doc.summary());
-        row.insert("updatedAt".into(), json!(doc.updated_at()));
+        row.put("updatedAt", json!(doc.updated_at()));
         row.put_some("workspace", doc.workspace());
         Value::Object(row)
     }

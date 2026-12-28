@@ -11,7 +11,7 @@
 //! - **Its moments** (`pick_missing`): Opus picks its five to eight strongest short ones once, kept as the part's
 //!   `highlights` (plan.rs lists them for the writer). A pick that fails is tried again before the next build.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -468,7 +468,7 @@ pub async fn read_all(app: &App, script: &mut Value) -> Result<bool, String> {
         }
     }
     if read {
-        store::object(script).insert("reuses".to_owned(), json!(reuses));
+        store::object(script).put("reuses", json!(reuses));
     }
     Ok(read)
 }
@@ -703,7 +703,7 @@ async fn pick_missing(app: &Arc<App>, job: &Job, dir: &Path) -> Result<Picked, S
             known.get("reuse") == part.get("reuse") && known.get("startMs") == part.get("startMs")
         });
         if let Some((_, moments)) = moments {
-            store::object(part).insert("highlights".to_owned(), json!(moments));
+            store::object(part).put("highlights", json!(moments));
         }
     }
 
@@ -838,12 +838,12 @@ fn placed(numbered: &[Vec<&Word>], moment: &Value) -> Option<Value> {
     };
     let cut = |text: &str, most: usize| text.trim().chars().take(most).collect::<String>();
     let mut out = Map::new();
-    out.insert("firstWordId".to_owned(), json!(a.id));
-    out.insert("lastWordId".to_owned(), json!(b.id));
+    out.put("firstWordId", json!(a.id));
+    out.put("lastWordId", json!(b.id));
     out.insert("startMs".to_owned(), tidy::whole(a.start));
     out.insert("endMs".to_owned(), tidy::whole(b.end));
-    out.insert("quote".to_owned(), json!(cut(quote, 300)));
-    out.insert("why".to_owned(), json!(cut(moment.text("why"), 200)));
+    out.put("quote", json!(cut(quote, 300)));
+    out.put("why", json!(cut(moment.text("why"), 200)));
     Some(Value::Object(out))
 }
 

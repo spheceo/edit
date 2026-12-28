@@ -13,7 +13,7 @@
 //!   page's events are said on it as they happen (`attach`, waits.ts
 //!   `fromStore`): exports, agent turns, locks, the sign-in.
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -305,10 +305,7 @@ impl Feed {
             Some(Value::Object(map)) => map,
             _ => serde_json::Map::new(),
         };
-        data.insert(
-            "progress".to_owned(),
-            json!((fraction * 1000.0).round() / 1000.0),
-        );
+        data.put("progress", json!((fraction * 1000.0).round() / 1000.0));
         self.publish_about(
             kind,
             text,

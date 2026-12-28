@@ -12,7 +12,7 @@
 //! ranges, cut-ins and seconds.
 
 pub use crate::fields::json_number as number;
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 pub use crate::http::uri::decode_segment as percent_decode;
 use crate::patterns::PatternExt as _;
 use edit_formats::JoinText as _;
@@ -1497,12 +1497,12 @@ pub fn join_cases<'a>(
             .into_iter()
             .find(|one| !one.is_empty());
             let mut entry = Map::new();
-            entry.insert("doc".to_owned(), json!(doc));
+            entry.put("doc", json!(doc));
             entry.put_some("title", title.as_ref());
             if !inner.blocks.iter().any(is_footage) {
-                entry.insert(
-                    "why".to_owned(),
-                    json!("it has no footage ranges, so it isn't a script to reuse"),
+                entry.put(
+                    "why",
+                    "it has no footage ranges, so it isn't a script to reuse",
                 );
                 skipped.insert(0, Value::Object(entry));
                 continue;
@@ -1523,8 +1523,8 @@ pub fn join_cases<'a>(
                     *cut = None;
                 }
             }
-            entry.insert(
-                "footage".to_owned(),
+            entry.put(
+                "footage",
                 json!(blocks.iter().filter(|block| is_footage(block)).count()),
             );
             let at = after.min(parsed.blocks.len());
@@ -2467,21 +2467,21 @@ pub fn summary(parsed: &Parsed) -> Value {
     });
     let fields = super::store::object(&mut out);
     if whole > 0 {
-        fields.insert("whole".to_owned(), json!(whole));
+        fields.put("whole", json!(whole));
     }
     if !parsed.reused.is_empty() {
-        fields.insert("reused".to_owned(), json!(parsed.reused));
+        fields.put("reused", json!(parsed.reused));
     }
     if !parsed.skipped.is_empty() {
-        fields.insert("skipped".to_owned(), json!(parsed.skipped));
+        fields.put("skipped", json!(parsed.skipped));
     }
     fields.put_some("style", parsed.style);
     if !finished.is_empty() {
-        fields.insert("finished".to_owned(), json!(finished));
+        fields.put("finished", json!(finished));
     }
     fields.put_value("cardScript", parsed.card_script.as_ref().cloned());
     if !parsed.dropped.is_empty() {
-        fields.insert("duplicatesDropped".to_owned(), json!(parsed.dropped));
+        fields.put("duplicatesDropped", json!(parsed.dropped));
     }
     out
 }

@@ -12,7 +12,7 @@
 //!   targets a count can find (`off_target`). A channel's script is held to its shape alone: no em-dash rule, no
 //!   replayed-intro rule, no house flags, except `court-script`'s relaxed second half.
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use std::sync::OnceLock;
 
 use crate::fields::required_object;
@@ -444,7 +444,7 @@ fn with_notes(
         }
         notes.push(note);
     }
-    clip.body.insert("notes".to_owned(), json!(notes));
+    clip.body.put("notes", json!(notes));
     Ok(clip)
 }
 
@@ -489,10 +489,10 @@ pub fn item_clip(
                 return Err(refused.to_owned());
             }
             let mut body = Map::new();
-            body.insert("id".to_owned(), json!(crate::ids::uuid()));
-            body.insert("kind".to_owned(), json!("cut-in"));
+            body.put("id", json!(crate::ids::uuid()));
+            body.put("kind", "cut-in");
             if !narration.is_empty() {
-                body.insert("narration".to_owned(), json!(narration));
+                body.put("narration", json!(narration));
             }
             body.put_some("reuse", reuse);
             let clip = Clip {
@@ -621,7 +621,7 @@ pub fn compile(
             "conclusion" | "outro" => "conclusion",
             _ => "bridge",
         };
-        clip.body.insert("narrationRole".to_owned(), json!(part));
+        clip.body.put("narrationRole", json!(part));
     }
     let narration = |at: usize| {
         clips

@@ -13,7 +13,7 @@
 //! `EDIT_CLAUDE` names the binary outright (a dev setup, the trials); tests give each server its own
 //! (`agent::Agents::use_claude`), so the whole stdin/stdout loop runs against a stand-in script.
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use edit_formats::JoinText as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -161,28 +161,26 @@ fn read_status(binary: &Path, fresh: Option<String>) -> Value {
     let said: Map<String, Value> = serde_json::from_str(&status.1).unwrap_or_default();
     let version = version.filter(|v| !v.is_empty());
     let mut out = Map::new();
-    out.insert("provider".into(), json!("claude"));
-    out.insert("path".into(), json!(binary.to_string_lossy()));
-    out.insert("version".into(), json!(version));
+    out.put("provider", "claude");
+    out.put("path", json!(binary.to_string_lossy()));
+    out.put("version", json!(version));
     out.put_some("email", said.string("email"));
     if let Some(subscription) = said.string("subscriptionType") {
-        out.insert("plan".into(), json!(plan_name(subscription)));
+        out.put("plan", json!(plan_name(subscription)));
     } else if matches!(said.string("authMethod"), Some("api_key" | "apiKey")) {
-        out.insert("plan".into(), json!("API key"));
+        out.put("plan", "API key");
     }
     if said.boolean("loggedIn") != Some(true) {
-        out.insert("ready".into(), json!(false));
-        out.insert("state".into(), json!("logged_out"));
-        out.insert(
-            "error".into(),
-            json!(
-                "Claude Code isn't signed in. Run `claude auth login` on the machine running Edit."
-            ),
+        out.put("ready", false);
+        out.put("state", "logged_out");
+        out.put(
+            "error",
+            "Claude Code isn't signed in. Run `claude auth login` on the machine running Edit.",
         );
         return Value::Object(out);
     }
-    out.insert("ready".into(), json!(true));
-    out.insert("state".into(), json!("ready"));
+    out.put("ready", true);
+    out.put("state", "ready");
     Value::Object(out)
 }
 

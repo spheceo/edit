@@ -21,7 +21,7 @@
 //!
 //! Claude's tools are served at /mcp/ideas/<token> (mcp/scoped.rs), for the runs on this Mac only.
 
-use crate::fields::{Fields as _, ObjectField as _, OptionalFields as _};
+use crate::fields::{Fields as _, ObjectField as _, WriteFields as _};
 use crate::http::{Reply, Target};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -262,7 +262,7 @@ async fn home(State(app): State<Arc<App>>) -> Reply {
                 .into_iter()
                 .map(|mut lane| {
                     if let Some(object) = lane.as_object_mut() {
-                        object.insert("workspace".to_owned(), json!(at.workspace));
+                        object.put("workspace", json!(at.workspace));
                         object.put_some("channel", at.channel.as_ref());
                     }
                     lane

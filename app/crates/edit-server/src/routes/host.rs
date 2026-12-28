@@ -8,7 +8,7 @@
 //!   GET  /api/host/jobs          {jobs: [job + short]}
 //!   POST /api/host/jobs/cancel   {key} → {cancelled, ended, kept?}: the work stopped, not only its row crossed off
 
-use crate::fields::{Fields as _, ObjectField as _, OptionalFields as _};
+use crate::fields::{Fields as _, ObjectField as _, WriteFields as _};
 use crate::http::Reply;
 use std::sync::Arc;
 
@@ -239,7 +239,7 @@ async fn projects(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Rep
                 });
                 // Where each project's footage is, machine by machine, comes with cloud media (Slice 5).
                 if let (true, Some(row)) = (machines, row.as_object_mut()) {
-                    row.insert("machines".to_owned(), json!([]));
+                    row.put("machines", json!([]));
                 }
                 row
             })
@@ -298,7 +298,7 @@ async fn projects(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Rep
                 row.insert("script_source".to_owned(), source);
             }
             if let (true, Some(row)) = (machines, row.as_object_mut()) {
-                row.insert("machines".to_owned(), json!([]));
+                row.put("machines", json!([]));
             }
             match at.and_then(|at| rows.get_mut(at)) {
                 Some(slot) => *slot = row,
@@ -325,7 +325,7 @@ async fn jobs(State(app): State<Arc<App>>) -> Reply {
                 let mut row = serde_json::to_value(&job).unwrap_or_else(|_| json!({}));
                 if let Some(row) = row.as_object_mut() {
                     row.put_some("progress", progress);
-                    row.insert("short".to_owned(), Value::String(short));
+                    row.put("short", short);
                 }
                 row
             })

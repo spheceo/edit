@@ -1,7 +1,7 @@
 //! Read the public Frame.io print page in a temporary Chrome profile. Translate
 //! timecodes at the asset's own frame rate before finding timeline clips.
 use super::common::blocking;
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use crate::mcp::registry::{text, Answer, ToolCall};
 use crate::ResultMessage;
 use edit_core::Project;
@@ -57,10 +57,10 @@ fn placed(page: &str, project: &Project) -> Result<Vec<Value>, String> {
             None
         };
         let mut line = serde_json::Map::new();
-        line.insert("author".into(), json!(at(author)));
+        line.put("author", json!(at(author)));
         if let Some(n) = number {
             pos += 2;
-            line.insert("number".into(), json!(n));
+            line.put("number", json!(n));
             if let Some(m) = tc.captures(at(pos)) {
                 let (_, parts) = m.extract::<4>();
                 let [h, min, s, f] = parts.map(|v| v.parse::<f64>().unwrap_or_default());
@@ -94,15 +94,15 @@ fn placed(page: &str, project: &Project) -> Result<Vec<Value>, String> {
                         )
                     })
                     .collect::<Vec<_>>();
-                line.insert("timecode".into(), json!(at(pos)));
-                line.insert("time".into(), json!((seconds * 100.).round() / 100.));
-                line.insert("frame".into(), json!(frame));
-                line.insert("on_timeline".into(), json!(descriptions));
+                line.put("timecode", json!(at(pos)));
+                line.put("time", json!((seconds * 100.).round() / 100.));
+                line.put("frame", json!(frame));
+                line.put("on_timeline", json!(descriptions));
                 pos += 1;
             }
         }
-        line.insert(
-            "text".into(),
+        line.put(
+            "text",
             json!(lines.get(pos..end).unwrap_or_default().join("\n")),
         );
         if number.is_none() {

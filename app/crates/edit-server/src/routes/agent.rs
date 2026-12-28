@@ -16,7 +16,7 @@
 //! A message sent again with the same `send_id` (its answer lost on the way) gets the first one's answer, not a
 //! second message.
 
-use crate::fields::OptionalFields as _;
+use crate::fields::WriteFields as _;
 use crate::http::{Reply, Target};
 use std::sync::Arc;
 

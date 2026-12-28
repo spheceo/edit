@@ -11,7 +11,7 @@
 //!
 //! Dec 18. The port lost public Drive downloads when the signed-in API could not see a shared file.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use crate::keyed_locks::KeyedLocks;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -723,9 +723,9 @@ pub async fn import(
     let key = import_key(id, url);
     let _held = GOING.lock(&key).await;
     let mut args = Map::new();
-    args.insert("url".to_owned(), json!(url));
-    args.insert("place".to_owned(), json!(place));
-    args.insert("origin".to_owned(), json!(origin));
+    args.put("url", json!(url));
+    args.put("place", json!(place));
+    args.put("origin", json!(origin));
     app.jobs
         .begin("footage", id, args, &part(url), Some("downloading"));
     run(app, &key, id, url, place, origin, false).await
@@ -805,7 +805,7 @@ async fn import_now(
     }
     app.jobs.step(key, "importing", {
         let mut args = Map::new();
-        args.insert("paths".to_owned(), json!(paths));
+        args.put("paths", json!(paths));
         args
     });
     // Carried on after a restart: what the cut import put on the timeline stays, and only the rest is placed.

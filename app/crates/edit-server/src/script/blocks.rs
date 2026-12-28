@@ -5,7 +5,7 @@
 //! words it's about when it names them. `outline` is the review page's rail (opening, each case or recording, ending)
 //! and `target_ms` the format's length. Offsets are UTF-16 units, as the review page counts them.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use edit_formats::JoinText as _;
 use serde_json::{json, Map, Value};
 
@@ -193,7 +193,7 @@ pub fn blocks_of(script: &Value) -> Vec<Value> {
                         fields.insert(name.to_owned(), json!(spoken(script, &found)));
                     }
                 }
-                fields.insert("previewMs".to_owned(), json!([start, end]));
+                fields.put("previewMs", json!([start, end]));
                 if !inside.is_empty() {
                     let words = store::words(script);
                     let times: Vec<Value> = inside
@@ -201,9 +201,9 @@ pub fn blocks_of(script: &Value) -> Vec<Value> {
                         .filter_map(|at| words.get(*at))
                         .map(|word| json!([word.get("startMs").cloned().unwrap_or(json!(0)), word.get("endMs").cloned().unwrap_or(json!(0))]))
                         .collect();
-                    fields.insert("words".to_owned(), json!(times));
+                    fields.put("words", json!(times));
                 }
-                fields.insert("durationMs".to_owned(), json!((end - start).max(0.0)));
+                fields.put("durationMs", json!((end - start).max(0.0)));
                 block
             };
             let mut notes = Map::new();
@@ -231,10 +231,10 @@ pub fn blocks_of(script: &Value) -> Vec<Value> {
                 }
             }
             if !edit_notes.is_empty() {
-                notes.insert("editNotes".to_owned(), json!(edit_notes));
+                notes.put("editNotes", json!(edit_notes));
             }
             if !marks.is_empty() {
-                notes.insert("editMarks".to_owned(), json!(marks));
+                notes.put("editMarks", json!(marks));
             }
             store::object(&mut block).extend(notes);
             block

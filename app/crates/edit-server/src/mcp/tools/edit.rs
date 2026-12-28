@@ -6,7 +6,7 @@
 //! source's resolution holds (sharpness.rs), a box blur over a moving picture moving with it (checks/blurs.rs), and a
 //! sound that plays only a silent stretch of its file named (checks/sounds.rs).
 
-use crate::fields::{Fields as _, ObjectField as _};
+use crate::fields::{Fields as _, ObjectField as _, WriteFields as _};
 use edit_formats::JoinText as _;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -143,7 +143,7 @@ pub async fn add_clip(call: ToolCall) -> Answer {
     let (after, (id, sound, bound, capped)) = save(&call, |project| {
         let mut fields = given;
         let id = project.fresh_id("c");
-        fields.insert("id".to_owned(), Value::String(id.clone()));
+        fields.put("id", id.clone());
         let kind = kind_of_fields(&fields);
         let number = |fields: &Map<String, Value>, key: &str, fallback: i64| {
             fields
@@ -166,12 +166,12 @@ pub async fn add_clip(call: ToolCall) -> Answer {
             if frames < 1 {
                 return Err("duration is required here: the clip's length in frames at the edit's fps (only a clip of footage or sound can leave it out, to run to its media's end)".to_owned());
             }
-            fields.insert("duration".to_owned(), json!(frames));
+            fields.put("duration", json!(frames));
         }
         match fields.string("track") {
             Some("new") => {
                 let track = project.add_track(kind);
-                fields.insert("track".to_owned(), Value::String(track));
+                fields.put("track", track);
             }
             Some(_) => {}
             None => {
@@ -187,7 +187,7 @@ pub async fn add_clip(call: ToolCall) -> Answer {
                     Some(parent) => track_above(project, &parent, start, end),
                     None => free_track(project, kind, start, end),
                 };
-                fields.insert("track".to_owned(), Value::String(track));
+                fields.put("track", track);
             }
         }
         let asked = fields.remove("sound") == Some(Value::Bool(true));

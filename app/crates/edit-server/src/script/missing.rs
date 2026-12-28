@@ -10,7 +10,7 @@
 //! A recording that arrives too late is left out with a note. The missing job
 //! belongs only to the computer that imported it and survives restarts.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
@@ -108,7 +108,7 @@ pub fn add_note(script: &mut Value, said: &str) {
     if !notes.iter().any(|one| one == said) {
         notes.push(json!(said));
     }
-    fields.insert("notes".to_owned(), json!(notes));
+    fields.put("notes", json!(notes));
 }
 
 /// What the writer is told of footage not in the case: what's still missing, and what the producer went on without, so
@@ -183,8 +183,8 @@ pub fn carried(before: &[Value], now: Vec<Value>, at: u64) -> Vec<Value> {
                 .filter(|next| *next > at)
                 .unwrap_or_else(|| next_try(&error, tried, at));
             let fields = store::object(&mut one);
-            fields.insert("tries".to_owned(), json!(tried));
-            fields.insert("nextAt".to_owned(), json!(next));
+            fields.put("tries", json!(tried));
+            fields.put("nextAt", json!(next));
             one
         })
         .collect()
@@ -203,13 +203,13 @@ pub fn schedule(app: &App, id: &str, script: &Value) {
     };
     if app.jobs.get(&key).is_none_or(|job| !job.live()) {
         let mut args = Map::new();
-        args.insert("title".to_owned(), json!(script.text("title")));
+        args.put("title", json!(script.text("title")));
         app.jobs
             .begin(KIND, id, args, "", Some("trying again by itself"));
     }
     let mut args = Map::new();
     // Said as passing, so the connection coming back wakes it at once (jobs.rs `wake_passing`).
-    args.insert("waiting_on".to_owned(), json!("passing"));
+    args.put("waiting_on", "passing");
     app.jobs.settle_with(
         &key,
         State::Waiting,
@@ -266,7 +266,7 @@ async fn try_again(app: &Arc<App>, id: &str) -> Result<(), Resume> {
                 .into_iter()
                 .flatten()
             {
-                store::object(one).insert("nextAt".to_owned(), json!(now + BUSY_MS));
+                store::object(one).put("nextAt", json!(now + BUSY_MS));
             }
             schedule(&app, &id, &later);
         })
@@ -365,9 +365,9 @@ async fn try_again(app: &Arc<App>, id: &str) -> Result<(), Resume> {
                     };
                     let count = tries(one) + 1;
                     let fields = store::object(one);
-                    fields.insert("tries".to_owned(), json!(count));
-                    fields.insert("error".to_owned(), json!(error));
-                    fields.insert("nextAt".to_owned(), json!(next_try(error, count, now_ms())));
+                    fields.put("tries", json!(count));
+                    fields.put("error", json!(error));
+                    fields.put("nextAt", json!(next_try(error, count, now_ms())));
                 }
             },
             true,

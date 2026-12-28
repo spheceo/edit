@@ -6,7 +6,7 @@
 //! Script jobs save their restart data alongside the running status. Only the public
 //! status is returned to clients. Stopping or finishing a job removes the restart data.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -92,12 +92,12 @@ impl Running {
         }
         // A restart before the task has unwound must not revive a cancelled job.
         let mut stopped = interrupted(&self.status);
-        store::object(&mut stopped).insert("error".into(), json!(STOPPED));
+        store::object(&mut stopped).put("error", json!(STOPPED));
         if self.kept {
             keep(&self.data, id, &stopped);
         }
         self.stopped.notify_waiters();
-        store::object(&mut self.status).insert("stage".into(), json!("Stopping…"));
+        store::object(&mut self.status).put("stage", "Stopping…");
         Ok(())
     }
 
@@ -246,9 +246,9 @@ fn interrupted(status: &Value) -> Value {
         .unwrap_or_else(|| json!(now_ms()));
     let fields = store::object(&mut out);
     fields.remove("resume");
-    fields.insert("running".to_owned(), json!(false));
+    fields.put("running", false);
     fields.insert("finishedAt".to_owned(), finished);
-    fields.insert("error".to_owned(), json!(INTERRUPTED));
+    fields.put("error", json!(INTERRUPTED));
     out
 }
 
@@ -261,7 +261,7 @@ fn stage_in(jobs: &Mutex<HashMap<String, Running>>, id: &str, text: &str) {
         return;
     }
     let fresh = job.status.string("stage") != Some(text) && !text.contains('%');
-    store::object(&mut job.status).insert("stage".to_owned(), json!(text));
+    store::object(&mut job.status).put("stage", json!(text));
     if fresh {
         diag::info!("script", "{}: {text}", super::cloud::named(id, &job.title));
     }
@@ -534,15 +534,15 @@ impl Jobs {
                     let fields = store::object(&mut job.status);
                     match &outcome {
                         Ok((report, cost)) => {
-                            fields.insert("report".to_owned(), json!(report));
-                            fields.insert("costUsd".to_owned(), json!(cost));
+                            fields.put("report", json!(report));
+                            fields.put("costUsd", json!(cost));
                         }
                         Err(error) => {
-                            fields.insert("error".to_owned(), json!(error));
+                            fields.put("error", json!(error));
                         }
                     }
-                    fields.insert("running".to_owned(), json!(false));
-                    fields.insert("finishedAt".to_owned(), json!(now_ms()));
+                    fields.put("running", false);
+                    fields.put("finishedAt", json!(now_ms()));
                     // Commit the end before a queued job can replace its start record.
                     if job.kept {
                         keep(&data, &id, &job.status);

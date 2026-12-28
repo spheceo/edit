@@ -17,7 +17,7 @@
 //! Turn scopes carry the source project through an async tool call. The
 //! lessons and add-ons read for a turn are held in skills.rs.
 
-use crate::fields::{Fields as _, ObjectField as _, OptionalFields as _};
+use crate::fields::{Fields as _, ObjectField as _, WriteFields as _};
 use crate::keyed_locks::KeyedLocks;
 use std::path::{Component, Path};
 use std::sync::Arc;
@@ -68,7 +68,7 @@ pub(crate) fn note_project(args: &mut Value) {
     if let (Some(fields), Ok(Some(project))) =
         (args.as_object_mut(), KEPT_FROM.try_with(Clone::clone))
     {
-        fields.insert("project".into(), json!(project));
+        fields.put("project", json!(project));
     }
 }
 

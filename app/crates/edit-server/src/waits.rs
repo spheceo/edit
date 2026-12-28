@@ -15,7 +15,7 @@
 //! turn waited on is that message's own, queued behind another or not.
 //! Waits read the same live state as the project, script and review routes from the moment the app opens.
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 use edit_formats::{one_line, JoinText as _};
 mod live;
 
@@ -708,7 +708,7 @@ fn render_project(
             .collect();
         let mut data = json!({ "effects": names(&mine) });
         if let (false, Some(map)) = (notes.is_empty(), data.as_object_mut()) {
-            map.insert("notes".to_owned(), json!(notes));
+            map.put("notes", json!(notes));
         }
         return Outcome::done(format!(
             "{} rendered: what plays and exports is current{}",
@@ -885,7 +885,7 @@ fn check_export(app: &App, spec: &Spec, project: &str) -> Outcome {
                 Value::Object(map) => map,
                 _ => Map::new(),
             };
-            data.insert("progress".to_owned(), json!(0));
+            data.put("progress", 0);
             return Outcome::pending(format!("queued: {line}")).with(Value::Object(data));
         }
     }
@@ -945,7 +945,7 @@ fn check_review(app: &App, spec: &Spec, project: &str) -> Outcome {
         let said = share_said(flag("replaced"), flag("unchanged"));
         let mut data = json!({ "url": shared.url, "version": version, "said": said });
         if let (true, Some(map)) = (flag("replaced"), data.as_object_mut()) {
-            map.insert("replaced".to_owned(), Value::Bool(true));
+            map.put("replaced", true);
         }
         return Outcome::done(format!(
             "{}{}",
@@ -1564,10 +1564,7 @@ pub fn watch_title(app: &App, spec: &Spec) -> String {
 pub fn titled(app: &App, watch: &Watch) -> Value {
     let mut value = serde_json::to_value(watch).unwrap_or(Value::Null);
     if let Some(map) = value.as_object_mut() {
-        map.insert(
-            "title".to_owned(),
-            Value::String(watch_title(app, &watch.spec)),
-        );
+        map.put("title", watch_title(app, &watch.spec));
     }
     value
 }

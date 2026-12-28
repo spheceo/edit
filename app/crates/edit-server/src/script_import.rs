@@ -21,7 +21,7 @@
 //! Preparing local copies can take longer than fetching them. Show the queue and the current encode separately
 //! from layout. If space runs out, keep the media already prepared and resume the missing work on the room timer.
 
-use crate::fields::{Fields as _, OptionalFields as _};
+use crate::fields::{Fields as _, WriteFields as _};
 mod reuse_cases;
 mod streamed;
 
@@ -95,8 +95,8 @@ pub fn register(app: &Arc<App>) {
             continue;
         };
         if let Some(fields) = shown.as_object_mut() {
-            fields.insert(
-                "state".into(),
+            fields.put(
+                "state",
                 json!(if listed.state == State::Waiting {
                     "waiting"
                 } else {
@@ -133,7 +133,7 @@ fn change(app: &App, id: &str, edit: impl FnOnce(&mut Map<String, Value>)) {
         }
         if let Some(fields) = job.as_object_mut() {
             edit(fields);
-            fields.insert("moved_ms".into(), json!(now_ms()));
+            fields.put("moved_ms", json!(now_ms()));
         }
         app.store
             .events
@@ -143,7 +143,7 @@ fn change(app: &App, id: &str, edit: impl FnOnce(&mut Map<String, Value>)) {
 
 fn set_state(app: &App, id: &str, state: &str) {
     change(app, id, |job| {
-        job.insert("state".to_owned(), json!(state));
+        job.put("state", json!(state));
         job.remove("preparing");
     });
 }
@@ -158,10 +158,10 @@ fn preparing(app: &App, id: &str, key: &str, current: usize, total: usize, stage
         ("queued".into(), json!(queued)),
     ]);
     if let Preparation::Encoding(percent) = stage {
-        part.insert("percent".into(), json!(percent));
+        part.put("percent", json!(percent));
     }
     change(app, id, |job| {
-        job.insert("preparing".into(), Value::Object(part));
+        job.put("preparing", part);
     });
     match stage {
         Preparation::Queued => app
@@ -208,7 +208,7 @@ pub fn after_line(app: &App, id: &str, step: &str, state: &str, note: Option<&st
         lines.retain(|line| line.string("step") != Some(step));
         let mut line = json!({"step": step, "state": state});
         if let (Some(note), Some(fields)) = (note, line.as_object_mut()) {
-            fields.insert("note".to_owned(), json!(note));
+            fields.put("note", json!(note));
         }
         lines.push(line);
         let order = ["words", "reuse", "recording", "voiceover", "research"];
@@ -217,14 +217,14 @@ pub fn after_line(app: &App, id: &str, step: &str, state: &str, note: Option<&st
                 .and_then(|step| order.iter().position(|one| *one == step))
                 .unwrap_or(order.len())
         });
-        job.insert("after".to_owned(), json!(lines));
+        job.put("after", json!(lines));
     });
 }
 
 fn finish(app: &App, id: &str) {
     change(app, id, |job| {
-        job.insert("state".to_owned(), json!("done"));
-        job.insert("done_at".to_owned(), json!(now_ms()));
+        job.put("state", "done");
+        job.put("done_at", json!(now_ms()));
         job.remove("error");
         job.remove("retry_at");
     });
@@ -233,8 +233,8 @@ fn finish(app: &App, id: &str) {
 
 fn fail(app: &App, id: &str, error: &str) {
     change(app, id, |job| {
-        job.insert("state".to_owned(), json!("failed"));
-        job.insert("error".to_owned(), json!(error));
+        job.put("state", "failed");
+        job.put("error", json!(error));
         job.remove("preparing");
     });
 }
@@ -293,7 +293,7 @@ async fn run(app: Arc<App>, id: String, recut: bool) {
         args.extend(voice_args(case, tries));
     } else if let Some(request) = case {
         // The pending receipt is removed when placement commits, before speech starts.
-        args.insert("voice_case".into(), json!(request));
+        args.put("voice_case", json!(request));
     }
     let key = app.jobs.begin(KIND, &id, args, "", Some("downloading"));
     let result = if voice_only {
@@ -322,7 +322,7 @@ async fn run(app: Arc<App>, id: String, recut: bool) {
             let at = wait.retry_at;
             change(&app, &id, |job| {
                 if let Some(at) = at {
-                    job.insert("retry_at".to_owned(), json!(at));
+                    job.put("retry_at", json!(at));
                 } else {
                     job.remove("retry_at");
                 }
@@ -450,17 +450,14 @@ async fn import(
                 );
                 file_row(app, id, &file, |row| {
                     if let Some(at) = next {
-                        row.insert("retry_at".into(), json!(at));
+                        row.put("retry_at", json!(at));
                     } else {
                         row.remove("retry_at");
                     }
-                    row.insert("tries".into(), json!(tries));
-                    row.insert(
-                        "state".into(),
-                        json!(if automatic { "waiting" } else { "failed" }),
-                    );
-                    row.insert("error".into(), json!(failure.message));
-                    row.insert("why".into(), json!(kind.name()));
+                    row.put("tries", json!(tries));
+                    row.put("state", json!(if automatic { "waiting" } else { "failed" }));
+                    row.put("error", json!(failure.message));
+                    row.put("why", json!(kind.name()));
                 });
                 failed.push((file, failure));
             }
@@ -526,8 +523,8 @@ async fn import(
                 first.message
             );
             change(app, id, |job| {
-                job.insert("state".into(), json!("waiting"));
-                job.insert("error".into(), json!(line));
+                job.put("state", "waiting");
+                job.put("error", json!(line));
             });
             return Ok(Some(Settled {
                 retry_at,
@@ -558,9 +555,9 @@ async fn import(
             diag::warn!("script", "{id}: {line}");
             change(app, id, |job| {
                 job.remove("preparing");
-                job.insert("state".into(), json!("waiting"));
-                job.insert("waiting_on".into(), json!(kind));
-                job.insert("error".into(), json!(line));
+                job.put("state", "waiting");
+                job.put("waiting_on", json!(kind));
+                job.put("error", json!(line));
             });
             Ok(Some(Settled {
                 retry_at,
@@ -571,8 +568,8 @@ async fn import(
         }
         Err(error) if crate::failure::CREDIT.is_match(&error) => {
             change(app, id, |job| {
-                job.insert("state".into(), json!("waiting"));
-                job.insert("error".into(), json!(error));
+                job.put("state", "waiting");
+                job.put("error", json!(error));
             });
             Ok(Some(Settled {
                 retry_at: crate::failure::next_try(
@@ -629,7 +626,7 @@ async fn download_file(
     ranges: &[(f64, f64)],
 ) -> Result<(PathBuf, Vec<Excerpt>), String> {
     file_row(app, id, file, |row| {
-        row.insert("state".to_owned(), json!("downloading"));
+        row.put("state", "downloading");
         row.remove("error");
         row.remove("why");
         row.remove("retry_at");
@@ -641,13 +638,13 @@ async fn download_file(
             .map(|m| m.len())
             .sum();
         file_row(app, id, file, |row| {
-            row.insert("state".into(), json!("done"));
-            row.insert(
-                "name".into(),
+            row.put("state", "done");
+            row.put(
+                "name",
                 json!(source.file_name().unwrap_or_default().to_string_lossy()),
             );
-            row.insert("bytes".into(), json!(bytes));
-            row.insert("total".into(), json!(bytes));
+            row.put("bytes", json!(bytes));
+            row.put("total", json!(bytes));
         });
         return Ok((source, cut));
     }
@@ -658,15 +655,15 @@ async fn download_file(
         .unwrap_or_default();
     let bytes = std::fs::metadata(&path).map_or(0, |meta| meta.len());
     file_row(app, id, file, |row| {
-        row.insert("state".to_owned(), json!("cutting"));
-        row.insert("name".to_owned(), json!(name));
-        row.insert("bytes".to_owned(), json!(bytes));
-        row.insert("total".to_owned(), json!(bytes));
+        row.put("state", "cutting");
+        row.put("name", json!(name));
+        row.put("bytes", json!(bytes));
+        row.put("total", json!(bytes));
     });
     let cut = excerpts(&path, ranges).await?;
     share_for_excerpts(app, file, &path, drive_name.as_deref(), &cut);
     file_row(app, id, file, |row| {
-        row.insert("state".into(), json!("done"));
+        row.put("state", "done");
     });
     Ok((path, cut))
 }
@@ -2118,11 +2115,11 @@ async fn follow_on(
                 {
                     after_line(app, id, "voiceover", "waiting", Some(&line));
                     change(app, id, |job| {
-                        job.insert("state".into(), json!("waiting"));
-                        job.insert("error".into(), json!(line));
+                        job.put("state", "waiting");
+                        job.put("error", json!(line));
                     });
                     let mut args = voice_args(case, tries.saturating_add(1));
-                    args.insert("waiting_on".into(), json!(on));
+                    args.put("waiting_on", json!(on));
                     wait = Some(Settled {
                         args,
                         retry_at: Some(at),

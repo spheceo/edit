@@ -47,7 +47,7 @@
 //! Downloads go where a script's import keeps them (`<home>/media/drive/`: `<file id>/`, `youtube/<id>/`,
 //! `posts/<hash>/`), so a file already here is used as it is and a Drive download carries on from what it kept.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use crate::keyed_locks::KeyedLocks;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -635,8 +635,8 @@ async fn still_there(
 async fn mark_ready(app: &App, cloud: &edit_core::CloudMedia) -> Result<(), String> {
     let mut fields = json!({ "source": cloud.source, "originalReady": true });
     if let (Some(proxy), Some(map)) = (cloud.proxy.as_deref(), fields.as_object_mut()) {
-        map.insert("proxyKey".to_owned(), json!(proxy));
-        map.insert("proxyReady".to_owned(), json!(true));
+        map.put("proxyKey", json!(proxy));
+        map.put("proxyReady", true);
     }
     cloud_media::put_record(app, fields).await
 }
@@ -918,8 +918,8 @@ pub fn heal(app: &Arc<App>, id: &str, media_id: &str, source: &str) {
         }
     }
     let mut args = Map::new();
-    args.insert("media".to_owned(), json!(media_id));
-    args.insert("source".to_owned(), json!(source));
+    args.put("media", json!(media_id));
+    args.put("source", json!(source));
     app.jobs
         .begin(HEAL, id, args, &short_hash(source), Some("fetching again"));
     diag::info!(

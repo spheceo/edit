@@ -13,7 +13,7 @@
 //! only around its answer. One ask reads 600 frames at most, over every file. Reads run off the async workers; tests
 //! stand in for the engine's reads (`stand_in`).
 
-use crate::fields::OptionalFields as _;
+use crate::fields::WriteFields as _;
 use crate::keyed_locks::KeyedLocks;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -1347,19 +1347,16 @@ pub async fn find(media: &[Media], times: &[String]) -> Result<Value, String> {
             spans.extend(near);
         }
         let mut result = Map::new();
-        result.insert("time".to_owned(), json!(said));
-        result.insert(
-            "found".to_owned(),
-            Value::Array(found.iter().map(Hit::json).collect()),
-        );
+        result.put("time", json!(said));
+        result.put("found", Value::Array(found.iter().map(Hit::json).collect()));
         let mut note: Option<String> = None;
         if found.is_empty() && files.is_empty() {
             note = Some("none of the footage searched shows a clock Edit can read".to_owned());
         }
         if found.is_empty() && !files.is_empty() {
             spans.sort_by_key(|span| span.away.abs());
-            result.insert(
-                "nearest".to_owned(),
+            result.put(
+                "nearest",
                 Value::Array(spans.iter().take(3).map(Span::json).collect()),
             );
             note = Some(format!("{said} isn't on the clock of the footage read: the nearest stretches it shows are in nearest (source seconds from–to, the clock there)"));
@@ -1375,10 +1372,10 @@ pub async fn find(media: &[Media], times: &[String]) -> Result<Value, String> {
         results.push(Value::Object(result));
     }
     let mut answer = Map::new();
-    answer.insert("results".to_owned(), Value::Array(results));
-    answer.insert("no_clock".to_owned(), json!(no_clock));
+    answer.put("results", Value::Array(results));
+    answer.put("no_clock", json!(no_clock));
     if !not_searched.is_empty() {
-        answer.insert("not_searched".to_owned(), json!(not_searched));
+        answer.put("not_searched", json!(not_searched));
     }
     Ok(Value::Object(answer))
 }

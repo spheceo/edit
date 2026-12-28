@@ -29,7 +29,7 @@
 //! which no push names again. A `restoredFor` without `back` (nightly-139 or before) doesn't end the footage sweep's
 //! archive here, and the relay keeps that archive too.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use edit_formats::JoinText as _;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -340,7 +340,7 @@ fn free_here(app: &App, data: &Path, id: &str, dir: &Path) {
         freed / 1_000_000
     );
     change_local(data, id, |one| {
-        one.insert("purgedFor".to_owned(), json!(at));
+        one.put("purgedFor", json!(at));
     });
 }
 
@@ -443,10 +443,10 @@ fn lift(app: &Arc<App>, data: &Path, id: &str) -> Result<(), String> {
         .map(|(name, kept)| (name, json!(kept.key)))
         .collect();
     change_local(data, id, |local| {
-        local.insert("restoredFor".to_owned(), json!(at));
-        local.insert("back".to_owned(), json!(true));
-        local.insert("purgedFor".to_owned(), Value::Null);
-        local.insert("gone".to_owned(), Value::Object(dead));
+        local.put("restoredFor", json!(at));
+        local.put("back", true);
+        local.put("purgedFor", Value::Null);
+        local.put("gone", dead);
         for old in ["restoring", "missing"] {
             local.remove(old);
         }
@@ -597,10 +597,10 @@ fn keep_result(
     result: Result<Vec<Gone>, String>,
 ) -> Result<Kept, String> {
     let failed = |local: &mut Map<String, Value>, why: &str, wait: u64, settled: bool| {
-        local.insert("failure".to_owned(), json!(why));
-        local.insert("failedAt".to_owned(), json!(now_ms()));
-        local.insert("wait".to_owned(), json!(wait));
-        local.insert("settled".to_owned(), json!(settled));
+        local.put("failure", json!(why));
+        local.put("failedAt", json!(now_ms()));
+        local.put("wait", json!(wait));
+        local.put("settled", json!(settled));
     };
     let name = cloud::named(id, "");
     match result {
@@ -609,7 +609,7 @@ fn keep_result(
             change_local(data, id, |local| {
                 failed(local, &why, AGAIN_MS, false);
                 let tries = local.unsigned("tries").unwrap_or(0);
-                local.insert("tries".to_owned(), json!(tries + 1));
+                local.put("tries", json!(tries + 1));
             });
             Ok(Kept::Done(why))
         }
@@ -789,7 +789,7 @@ async fn clear_restore(app: &Arc<App>, data: &Path, id: &str) {
         let _ = crate::spawn_blocking(move || {
             let at = archived_at(read(&states_path(&data)).get(&id));
             change_local(&data, &id, |local| {
-                local.insert("told".to_owned(), json!(at));
+                local.put("told", json!(at));
             });
         })
         .await;

@@ -25,7 +25,7 @@
 //! Every file is read and written off the async workers. A presigned URL is
 //! a secret: no error or log line ever carries one.
 
-use crate::fields::Fields as _;
+use crate::fields::{Fields as _, WriteFields as _};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -941,16 +941,16 @@ impl Cloud {
             check_key(key)?;
         }
         let mut body = Map::new();
-        body.insert("key".to_owned(), json!(key));
-        body.insert("method".to_owned(), json!(verb.as_str()));
+        body.put("key", json!(key));
+        body.put("method", verb.as_str());
         if verb == Verb::Put && import_master_key(key) {
-            body.insert("createOnly".to_owned(), Value::Bool(true));
+            body.put("createOnly", true);
         }
         if edge {
-            body.insert("edge".to_owned(), Value::Bool(true));
+            body.put("edge", true);
         }
         if let Some(expires) = expires {
-            body.insert("expires".to_owned(), json!(expires.max(1)));
+            body.put("expires", json!(expires.max(1)));
         }
         let body = Value::Object(body);
         let answer = self.relay_json("r2/url", &body).await?;

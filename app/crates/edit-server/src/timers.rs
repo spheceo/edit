@@ -182,7 +182,8 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            home.path()
+            // As the store names it: a Mac's temporary folder is behind a link (/var is /private/var).
+            home.path().canonicalize().unwrap()
         );
         drop(app);
         assert!(weak.upgrade().is_none());

@@ -77,6 +77,7 @@ pub mod exports;
 pub mod faces;
 pub mod failure;
 pub mod feedback;
+mod fft;
 mod fields;
 pub mod file_pins;
 pub mod files;

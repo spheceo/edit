@@ -19,6 +19,7 @@
 //!   only its closest point at the cap) and says so (`zoom_capped`); the audit's `zoom_past_source` names footage
 //!   resting or punched in past it, a soft source's issue saying what it really is (`effective`).
 
+use crate::fft::{IMAGE, IMAGE_SIZE as SPAN};
 use crate::fields::ObjectField as _;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -163,56 +164,6 @@ pub fn detail(image: &Luma) -> f64 {
     sum / count
 }
 
-/// The side of the stretches whose spectrum is read (rows and columns of the window's middle).
-const SPAN: usize = 512;
-
-/// An in-place radix-2 FFT of `re` + i·`im` (their length a power of two).
-fn fft(re: &mut [f64], im: &mut [f64]) {
-    let n = re.len();
-    let mut j = 0;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j |= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-    let mut len = 2;
-    while len <= n {
-        #[allow(clippy::cast_precision_loss)]
-        let angle = -2.0 * std::f64::consts::PI / len as f64;
-        let (wr, wi) = (angle.cos(), angle.sin());
-        for start in (0..n).step_by(len) {
-            let (mut cr, mut ci) = (1.0, 0.0);
-            for k in 0..len / 2 {
-                let (a, b) = (start + k, start + k + len / 2);
-                let (Some(&br), Some(&bi)) = (re.get(b), im.get(b)) else {
-                    return;
-                };
-                let (tr, ti) = (br * cr - bi * ci, br * ci + bi * cr);
-                let (Some(&ar), Some(&ai)) = (re.get(a), im.get(a)) else {
-                    return;
-                };
-                if let (Some(x), Some(y)) = (re.get_mut(b), im.get_mut(b)) {
-                    *x = ar - tr;
-                    *y = ai - ti;
-                }
-                if let (Some(x), Some(y)) = (re.get_mut(a), im.get_mut(a)) {
-                    *x = ar + tr;
-                    *y = ai + ti;
-                }
-                (cr, ci) = (cr * wr - ci * wi, cr * wi + ci * wr);
-            }
-        }
-        len <<= 1;
-    }
-}
-
 /// The picture's power at each frequency (`SPAN / 2` bins, bin k at k / (SPAN/2) of the Nyquist frequency), averaged
 /// over the window's middle rows and columns, each stretch windowed (Hann) and its mean taken out. `None` when the
 /// picture is smaller than a stretch.
@@ -223,39 +174,23 @@ pub fn spectrum(image: &Luma) -> Option<Vec<f64>> {
     }
     let mut power = vec![0.0_f64; SPAN / 2];
     let mut lines = 0_u32;
-    #[allow(clippy::cast_precision_loss)]
-    let hann: Vec<f64> = (0..SPAN)
-        .map(|i| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (SPAN - 1) as f64).cos())
-        .collect();
-    let mut take = |values: Vec<f64>| {
-        #[allow(clippy::cast_precision_loss)]
-        let mean = values.iter().sum::<f64>() / values.len() as f64;
-        let mut re: Vec<f64> = values
-            .iter()
-            .zip(&hann)
-            .map(|(value, weight)| (value - mean) * weight)
-            .collect();
-        let mut im = vec![0.0; SPAN];
-        fft(&mut re, &mut im);
-        for (k, slot) in power.iter_mut().enumerate() {
-            let (r, i) = (
-                re.get(k + 1).copied().unwrap_or(0.0),
-                im.get(k + 1).copied().unwrap_or(0.0),
-            );
-            *slot += r * r + i * i;
+    let mut take = |values| {
+        let bins = IMAGE.power(values);
+        for (slot, power) in power.iter_mut().zip(bins.into_iter().skip(1)) {
+            *slot += power;
         }
         lines += 1;
     };
     if w >= SPAN {
         let x0 = (w - SPAN) / 2;
         for y in (0..h).step_by(2) {
-            take((x0..x0 + SPAN).map(|x| f64::from(image.at(x, y))).collect());
+            take(std::array::from_fn(|i| f64::from(image.at(x0 + i, y))));
         }
     }
     if h >= SPAN {
         let y0 = (h - SPAN) / 2;
         for x in (0..w).step_by(2) {
-            take((y0..y0 + SPAN).map(|y| f64::from(image.at(x, y))).collect());
+            take(std::array::from_fn(|i| f64::from(image.at(x, y0 + i))));
         }
     }
     if lines == 0 {

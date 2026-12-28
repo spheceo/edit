@@ -12,6 +12,7 @@
 //! The picture beneath an effect (`effect_beneath`) is effect_beneath.rs's, and a sound made from code (`make_sound`)
 //! effect_sound.rs's.
 
+use crate::fft::{AUDIO, AUDIO_SIZE as SIZE};
 use crate::fields::Fields as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -120,56 +121,10 @@ pub(crate) fn mask_filter(media: &Media, start: f64, end: f64, out_width: f64) -
     Some(parts.join(";"))
 }
 
-fn set(values: &mut [f64], index: usize, value: f64) {
-    if let Some(slot) = values.get_mut(index) {
-        *slot = value;
-    }
-}
-
-/// In-place radix-2 FFT (`re.len()` a power of two).
-fn fft(re: &mut [f64], im: &mut [f64]) {
-    let n = re.len();
-    let mut j = 0;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-    let mut length = 2;
-    while length <= n {
-        let angle = -2.0 * std::f64::consts::PI / length as f64;
-        for start in (0..n).step_by(length) {
-            for k in 0..length / 2 {
-                let (wr, wi) = ((angle * k as f64).cos(), (angle * k as f64).sin());
-                let (low, high) = (start + k, start + k + length / 2);
-                let (Some(&ar), Some(&ai), Some(&br), Some(&bi)) =
-                    (re.get(high), im.get(high), re.get(low), im.get(low))
-                else {
-                    continue;
-                };
-                let (tr, ti) = (ar * wr - ai * wi, ar * wi + ai * wr);
-                set(re, high, br - tr);
-                set(re, low, br + tr);
-                set(im, high, bi - ti);
-                set(im, low, bi + ti);
-            }
-        }
-        length <<= 1;
-    }
-}
-
 /// A sound's levels a frame of the project at a time (effects.ts `levelsOf`): `rms[i]` how loud frame i is, and
 /// `bands[i]` its loudness in 16 bands from 40 Hz to 12 kHz; each 0 (-60 dB) to 1 (full scale).
 pub fn levels_of(samples: &[f32], rate: f64, fps: f64) -> Value {
     let frames = ((samples.len() as f64 / rate) * fps).floor() as usize;
-    const SIZE: usize = 1024;
     let edges: Vec<f64> = (0..=BANDS)
         .map(|band| 40.0 * (12_000.0_f64 / 40.0).powf(band as f64 / BANDS as f64))
         .collect();
@@ -183,8 +138,6 @@ pub fn levels_of(samples: &[f32], rate: f64, fps: f64) -> Value {
     };
     let mut rms = Vec::with_capacity(frames);
     let mut bands = Vec::with_capacity(frames);
-    let mut re = vec![0.0; SIZE];
-    let mut im = vec![0.0; SIZE];
     for index in 0..frames {
         let from = ((index as f64 / fps) * rate).floor() as i64;
         let to = (samples.len() as i64).min((((index + 1) as f64 / fps) * rate).floor() as i64);
@@ -195,13 +148,9 @@ pub fn levels_of(samples: &[f32], rate: f64, fps: f64) -> Value {
             0.0
         })));
         let middle = (from + to) / 2;
-        for (slot, (real, imaginary)) in re.iter_mut().zip(im.iter_mut()).enumerate() {
-            let window =
-                0.5 - 0.5 * ((2.0 * std::f64::consts::PI * slot as f64) / (SIZE - 1) as f64).cos();
-            *real = at(middle - (SIZE / 2) as i64 + slot as i64) * window;
-            *imaginary = 0.0;
-        }
-        fft(&mut re, &mut im);
+        let bins = AUDIO.power(std::array::from_fn(|slot| {
+            at(middle - (SIZE / 2) as i64 + slot as i64)
+        }));
         let quarter = (SIZE / 4) as f64;
         let row: Vec<f64> = (0..BANDS)
             .map(|band| {
@@ -209,13 +158,8 @@ pub fn levels_of(samples: &[f32], rate: f64, fps: f64) -> Value {
                 let low = ((edge(band) * SIZE as f64) / rate).floor().max(1.0) as usize;
                 let high = (((edge(band + 1) * SIZE as f64) / rate).floor() as usize).max(low + 1);
                 let power: f64 = (low..high.min(SIZE / 2))
-                    .map(|bin| {
-                        let (r, i) = (
-                            re.get(bin).copied().unwrap_or(0.0),
-                            im.get(bin).copied().unwrap_or(0.0),
-                        );
-                        (r * r + i * i) / (quarter * quarter)
-                    })
+                    .filter_map(|bin| bins.get(bin))
+                    .map(|value| value / (quarter * quarter))
                     .sum();
                 rounded(scale(power / (high - low) as f64))
             })

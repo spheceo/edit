@@ -37,7 +37,7 @@ fn color(value: Option<&Value>, fallback: &str, what: &str) -> Result<String, St
     match value {
         None | Some(Value::Null) => Ok(fallback.to_owned()),
         Some(Value::String(given))
-            if crate::team_docs::matches(
+            if crate::patterns::matches(
                 crate::re!(r"(?i)^(#[0-9a-f]{3,8}|rgba?\([\d\s.,%]+\)|[a-z]{3,20})$"),
                 given.trim(),
             ) =>
@@ -347,7 +347,7 @@ pub fn layer_of(
     }
     let id = given
         .string("id")
-        .filter(|id| crate::team_docs::matches(crate::re!(r"^[\w-]{1,40}$"), id))
+        .filter(|id| crate::patterns::matches(crate::re!(r"^[\w-]{1,40}$"), id))
         .map(str::to_owned)
         .or_else(|| before.and_then(|one| one.string("id")).map(str::to_owned))
         .unwrap_or_else(short_id);
@@ -1051,7 +1051,7 @@ pub fn same_design(a: &Design, b: &Design) -> bool {
 pub fn label_of(before: &Design, after: &Design) -> String {
     let name = |layer: &Value| {
         if kind_of(layer) == "text" {
-            let words = crate::team_docs::replaced(
+            let words = crate::patterns::replaced(
                 crate::re!(r#"^["“”']+|["“”']+$"#),
                 layer.string("text").unwrap_or(""),
                 "",

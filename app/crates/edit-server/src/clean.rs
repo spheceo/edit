@@ -103,16 +103,11 @@ pub type Options = Map<String, Value>;
 /// threads, device, encoder, reset, chunkSeconds.
 pub type Args = Map<String, Value>;
 
-static KINDS: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^(?:logo|moving_logo|subs|text|custom)\d*$").ok());
-static HASHES: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^(?:[0-9a-f]{3,8}|[sc][0-9a-f]{3})$").ok());
-static NOT_FOOTAGE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^(desktop|map|frame|board|paper)-").ok());
-static REUSE_CASE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^Reuse \(case (\d+)\)$").ok());
-static QUEUED_STEP: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r" · \d+ queued cleans?$").ok());
+crate::re!(KINDS, r"^(?:logo|moving_logo|subs|text|custom)\d*$");
+crate::re!(HASHES, r"^(?:[0-9a-f]{3,8}|[sc][0-9a-f]{3})$");
+crate::re!(NOT_FOOTAGE, r"^(desktop|map|frame|board|paper)-");
+crate::re!(REUSE_CASE, r"^Reuse \(case (\d+)\)$");
+crate::re!(QUEUED_STEP, r" · \d+ queued cleans?$");
 
 /// Whether a fixed pattern matches `text`.
 fn found(pattern: &LazyLock<Option<Regex>>, text: &str) -> bool {

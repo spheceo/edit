@@ -5,9 +5,7 @@
 //! exception, each thread's frames and the names of the code they're in. A field not named here never leaves.
 
 use crate::fields::Fields as _;
-use std::sync::LazyLock;
 
-use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::diag;
@@ -31,9 +29,10 @@ const BUNDLE: &str = "com.spheceo.edit";
 /// Whether `file` is a crash report of one of Edit's programs. macOS's other kinds (`.diag`, `.spin`) are left alone:
 /// they're words, not fields to choose from.
 pub fn is_edits(file: &str) -> bool {
-    static NAME: LazyLock<Option<Regex>> = LazyLock::new(|| {
-        Regex::new(r"^(.+?)[-_]\d{4}-\d\d-\d\d-\d{6}(?:[._-][\w.-]*)?\.ips$").ok()
-    });
+    crate::re!(
+        NAME,
+        r"^(.+?)[-_]\d{4}-\d\d-\d\d-\d{6}(?:[._-][\w.-]*)?\.ips$"
+    );
     NAME.as_ref()
         .and_then(|name| name.captures(file))
         .and_then(|found| found.get(1))

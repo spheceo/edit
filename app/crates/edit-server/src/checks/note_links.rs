@@ -1,16 +1,14 @@
 //! Match the sources requested by directing notes with research already
 //! brought in and media actually used on the timeline (note_links.ts).
 use crate::fields::Fields as _;
-use std::{collections::HashSet, sync::LazyLock};
+use std::collections::HashSet;
 
 use edit_core::{Project, ScriptBlock};
-use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::script::{preview::drive_file_id, sources::video_id};
 
-static URL: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r#"https?://[^\s)<>"'\]]+"#).ok());
+crate::re!(URL, r#"https?://[^\s)<>"'\]]+"#);
 
 fn page_key(raw: &str) -> Option<String> {
     let mut url = reqwest::Url::parse(raw.trim_end_matches(['.', ',', ';', ':', '!', '?'])).ok()?;

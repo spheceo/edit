@@ -15,12 +15,11 @@ pub use crate::http::uri::query_value as encode;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use edit_core::LibraryKind;
 use parking_lot::Mutex;
-use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -44,11 +43,11 @@ const HIT_STEP: f64 = 0.02;
 pub const HIT: &str = "hit";
 pub const OTHER_HIT: &str = "another hit";
 const HIT_PLAY: f64 = 1.8;
-/// A one-moment sound, whatever its length (sfx.ts `MOMENT`).
-static MOMENT: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?i)whoosh|swoosh|swish|impact|\bhit\b|boom|click|riser|stinger|slam|thud|transition|shutter")
-        .ok()
-});
+// A one-moment sound, whatever its length (sfx.ts `MOMENT`).
+crate::re!(
+    MOMENT,
+    r"(?i)whoosh|swoosh|swish|impact|\bhit\b|boom|click|riser|stinger|slam|thud|transition|shutter"
+);
 /// A download that takes longer than this is given up.
 const DOWNLOAD_TIME: Duration = Duration::from_secs(600);
 /// The most a library file may be.

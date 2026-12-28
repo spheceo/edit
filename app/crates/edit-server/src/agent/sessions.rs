@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use regex::Regex;
 use serde_json::Value;
 
 use crate::{diag, App};
@@ -107,10 +106,10 @@ pub fn sweep_folders(
     now: u64,
     dry_run: bool,
 ) -> Swept {
-    static SESSION: std::sync::LazyLock<Option<Regex>> = std::sync::LazyLock::new(|| {
-        Regex::new(r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(\.jsonl)?$")
-            .ok()
-    });
+    crate::re!(
+        SESSION,
+        r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(\.jsonl)?$"
+    );
     let mut out = Swept::default();
     let Some(session) = SESSION.as_ref() else {
         return out;

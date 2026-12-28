@@ -3,9 +3,6 @@
 //! back. `grep '\[hearing\]'` is every word Edit got.
 
 use crate::http::uri::decode_segment as percent_decode;
-use std::sync::LazyLock;
-
-use regex::Regex;
 
 /// The log's area for every hearing.
 pub const AREA: &str = "hearing";
@@ -30,13 +27,10 @@ pub fn said(model: Option<&str>) -> String {
     }
 }
 
-static KEY: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"[?&]key=([^&]+)").ok());
-static PLACE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^edit/(proxies|originals|excerpts)/").ok());
-static SHA_NAME: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^sha256/[0-9a-f]{64}/(.+)$").ok());
-static JOINED: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"/joined-[0-9a-f]+/joined\.wav$").ok());
+crate::re!(KEY, r"[?&]key=([^&]+)");
+crate::re!(PLACE, r"^edit/(proxies|originals|excerpts)/");
+crate::re!(SHA_NAME, r"^sha256/[0-9a-f]{64}/(.+)$");
+crate::re!(JOINED, r"/joined-[0-9a-f]+/joined\.wav$");
 
 fn without_place(text: &str) -> String {
     match PLACE.as_ref() {

@@ -22,17 +22,17 @@ use axum::routing::get;
 use axum::{Json, Router};
 use edit_core::{ClipContent, Media, MediaKind, Project, ScriptBlock, SpokenBy};
 use parking_lot::Mutex;
-use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::http::error::not_found;
 use crate::voice::{Take, Voices};
 use crate::{diag, App};
 
-/// Edit's own takes, as a voice-over's send names them ("<project> (voice-over) - Cut-in 3 (t17…).mp3").
-static EDITS_TAKE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"\((?:voice-over|case [^)]*)\) - (?:Cut-in|Added case line) \d+").ok()
-});
+// Edit's own takes, as a voice-over's send names them ("<project> (voice-over) - Cut-in 3 (t17…).mp3").
+crate::re!(
+    EDITS_TAKE,
+    r"\((?:voice-over|case [^)]*)\) - (?:Cut-in|Added case line) \d+"
+);
 
 /// Projects whose takes were looked for since the server started, and records found whose save was refused.
 static FILLED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));

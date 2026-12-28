@@ -10,6 +10,7 @@
 //!   room. How close is the channel's to set (`punch_in`, `room_share`), never past what's subtle.
 
 use crate::fields::Fields as _;
+use crate::patterns::PatternExt as _;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;

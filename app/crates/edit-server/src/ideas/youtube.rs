@@ -156,7 +156,7 @@ pub(crate) fn turned_away() {
 /// A direct refusal. A bot check is YouTube saying so outright, not a burst's stray 403 or 429 (two of those within
 /// the cooldown start it, Dec 19's restart): it cools down at once.
 pub(crate) fn turned_away_by(error: &str) {
-    if !crate::team_docs::matches(re!(r"(?i)not a bot"), error) {
+    if !crate::patterns::matches(re!(r"(?i)not a bot"), error) {
         return turned_away();
     }
     let mut refusals = STRAIGHT_REFUSED.lock();
@@ -257,7 +257,7 @@ pub fn session(proxy: &str) -> String {
         return proxy.to_owned();
     }
     let (user, password) = login.split_once(':').unwrap_or((login, ""));
-    let user = crate::team_docs::replaced(re!(r"(%3B|;)sessid\.[^;%]*"), user, "");
+    let user = crate::patterns::replaced(re!(r"(%3B|;)sessid\.[^;%]*"), user, "");
     let joiner = if user.contains("__") { "%3B" } else { "__" };
     let id = super::types::hex_token(8);
     let password = if password.is_empty() {
@@ -327,9 +327,9 @@ pub(crate) fn error_line(stderr: &str, proxy: &str) -> String {
     let error = error
         .split_once(" Use --cookies")
         .map_or(error, |(why, _)| why);
-    let line = crate::team_docs::replaced(re!(r"\x1b\[[0-?]*[ -/]*[@-~]"), error, "");
+    let line = crate::patterns::replaced(re!(r"\x1b\[[0-?]*[ -/]*[@-~]"), error, "");
     // Discard lines that could include cookie/header values. URLs and bare proxy logins are masked below.
-    if crate::team_docs::matches(
+    if crate::patterns::matches(
         re!(
             r"(?i)(?:cookie|authorization|credential|password|bearer|(?:access|refresh|api)[_-]?(?:token|key)|(?:secret|token|sid|sapisid)\s*[:=])"
         ),
@@ -337,7 +337,7 @@ pub(crate) fn error_line(stderr: &str, proxy: &str) -> String {
     ) {
         return "yt-dlp reported an error involving sign-in or credentials".to_owned();
     }
-    let line = crate::team_docs::replaced(
+    let line = crate::patterns::replaced(
         re!(r#"(?i)[a-z][a-z0-9+.-]*://[^\s'\"<>]+|[^\s/@]+:[^\s/@]+@[^\s/]+"#),
         &line,
         "<url>",
@@ -365,7 +365,7 @@ pub(crate) fn download_retryable(error: &str) -> bool {
     !gone(error)
         && (error == COOLING_DOWN
             || refused(error)
-            || crate::team_docs::matches(
+            || crate::patterns::matches(
                 re!(
                     r"(?i)yt-dlp failed|proxy|timed? ?out|timeout|stood still|connection|network|temporary failure|name resolution|resolve host|getaddrinfo|name or service not known|HTTP Error (?:408|5[0-9]{2})"
                 ),
@@ -375,16 +375,16 @@ pub(crate) fn download_retryable(error: &str) -> bool {
 
 /// Whether a failed try ends it: the video itself can't be had, or needs a signed-in YouTube.
 pub(crate) fn gone(stderr: &str) -> bool {
-    crate::team_docs::matches(
+    crate::patterns::matches(
         re!(
             r"(?i)has been removed|no longer available|copyright|Private video|This video is private|video does not exist|(?:account|channel).*terminated|confirm your age|age.restricted|members.only|Join this channel"
         ),
         stderr,
-    ) || (!refused(stderr) && crate::team_docs::matches(re!(r"(?i)video unavailable"), stderr))
+    ) || (!refused(stderr) && crate::patterns::matches(re!(r"(?i)video unavailable"), stderr))
 }
 
 pub(crate) fn refused(stderr: &str) -> bool {
-    crate::team_docs::matches(
+    crate::patterns::matches(
         re!(r"(?i)not a bot|HTTP Error 403|HTTP Error 429|page needs to be reloaded"),
         stderr,
     )

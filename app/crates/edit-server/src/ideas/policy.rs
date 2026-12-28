@@ -7,8 +7,8 @@ use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
+use crate::patterns::{matches, replaced};
 use crate::re;
-use crate::team_docs::{matches, replaced};
 
 /// A title's words.
 pub fn words_in(title: &str) -> usize {

@@ -252,8 +252,7 @@ fn asked_in(line: &str) -> Vec<String> {
 
 /// First nonempty line with Markdown links and emphasis reduced to plain text.
 pub(crate) fn line(text: &str) -> String {
-    static LINKS: std::sync::LazyLock<Option<regex::Regex>> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"\[([^\]]*)\]\([^)]*\)").ok());
+    crate::re!(LINKS, r"\[([^\]]*)\]\([^)]*\)");
     let first = text
         .lines()
         .map(|s| s.replace(['*', '_', '`', '#', '>'], ""))

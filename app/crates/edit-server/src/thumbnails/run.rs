@@ -1731,7 +1731,7 @@ fn video_id_of(given: Option<&Value>) -> Result<String, String> {
     let given = given.and_then(Value::as_str).map(str::trim).unwrap_or("");
     crate::ideas::youtube::video_id(given)
         .or_else(|| {
-            crate::team_docs::matches(crate::re!(r"^[A-Za-z0-9_-]{11}$"), given)
+            crate::patterns::matches(crate::re!(r"^[A-Za-z0-9_-]{11}$"), given)
                 .then(|| given.to_owned())
         })
         .ok_or_else(|| "video is a YouTube video's link.".to_owned())

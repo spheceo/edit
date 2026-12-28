@@ -12,6 +12,7 @@
 //! Text is the engine's (screen_text.rs, a frame a second), faces its (faces.rs, two a second); the cuts
 //! (`cuts-v1.json`) and the censor boxes (`source-censor-v1.json`) are found here, each once a file.
 
+use crate::patterns::PatternExt as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 

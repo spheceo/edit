@@ -103,9 +103,9 @@ fn for_reference(text: &str) -> bool {
         r"(?i)\b(?:add|adding|use|using|include|insert|import|bring|put|place|download|footage|clips?|recordings?|bodycam|interrogation)\b"
     );
     // The words alone: a link's own never count.
-    let words = crate::team_docs::replaced(crate::re!(r"https?://\S+"), text, " ");
-    crate::team_docs::matches(given, &words)
-        && !crate::team_docs::matches(adds, &crate::team_docs::replaced(given, &words, " "))
+    let words = crate::patterns::replaced(crate::re!(r"https?://\S+"), text, " ");
+    crate::patterns::matches(given, &words)
+        && !crate::patterns::matches(adds, &crate::patterns::replaced(given, &words, " "))
 }
 
 /// The footage links in a message, each once: a Drive folder is all its recordings; a Doc isn't footage, nor are Edit's

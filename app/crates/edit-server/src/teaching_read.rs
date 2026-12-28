@@ -22,7 +22,7 @@
 use crate::fields::{Fields as _, ObjectField as _, OptionalFields as _};
 use crate::http::{Reply, Target};
 use std::collections::HashSet;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use axum::extract::{RawQuery, Request};
 use axum::http::StatusCode;
@@ -394,8 +394,8 @@ pub fn described(tool: &str, args: &Value) -> (String, String, Option<String>) {
 
 /// A batch's answer, line `[n] tool: …` for its call `n` (1-based), up to the next call's line.
 fn batch_line(result: &str, n: usize) -> Option<String> {
-    static CALL: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^\[\d+\] ").ok());
-    static HEAD: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^\[\d+\] [^:]*: ").ok());
+    crate::re!(CALL, r"^\[\d+\] ");
+    crate::re!(HEAD, r"^\[\d+\] [^:]*: ");
     let lines: Vec<&str> = result.split('\n').collect();
     let start = lines
         .iter()
@@ -592,8 +592,7 @@ async fn newer(
 
 /// When a kept chat says it was saved, read off its end where the agent writes it; parsed whole only when it isn't.
 pub fn chat_saved_at(text: &str) -> f64 {
-    static END: LazyLock<Option<Regex>> =
-        LazyLock::new(|| Regex::new(r#""savedAt":\s*(\d+)\s*\}\s*$"#).ok());
+    crate::re!(END, r#""savedAt":\s*(\d+)\s*\}\s*$"#);
     let tail: String = {
         let chars: Vec<char> = text.chars().collect();
         chars
@@ -880,7 +879,7 @@ pub async fn taught_to(app: &Arc<App>, channel_key: &str) -> ApiResult<Value> {
 
 /// The end-of-turn question an answer asks: its last paragraph with a question in it, else its last paragraph.
 fn question_in(text: &str) -> String {
-    static GAP: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\n\s*\n").ok());
+    crate::re!(GAP, r"\n\s*\n");
     let paragraphs: Vec<&str> = match GAP.as_ref() {
         Some(gap) => gap
             .split(text)
@@ -1015,8 +1014,7 @@ pub fn project_summary_of(project: &Project) -> String {
         })
         .collect();
     if !texts.is_empty() {
-        static INTRO: LazyLock<Option<Regex>> =
-            LazyLock::new(|| Regex::new(r"(?i)body|case\s*1|main|part\s*1|chapter").ok());
+        crate::re!(INTRO, r"(?i)body|case\s*1|main|part\s*1|chapter");
         #[allow(clippy::cast_possible_truncation)]
         let intro_end = markers
             .iter()
@@ -1491,13 +1489,18 @@ pub fn kept_findings(answer: &Value, lessons: &[&Value]) -> Vec<Value> {
 
 // ------------------------------------------------------------------------------------------------ references (#174)
 
-static SLUG: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?i)`([a-z0-9][a-z0-9-]{0,59})`|(?:effect|sound|template)\s+([a-z0-9][a-z0-9-]{0,59})|([a-z0-9][a-z0-9-]{0,59})\s+(?:effect|sound)").ok()
-});
-static LONG_SLUG: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)(^|[^a-z0-9-])([a-z0-9]+(?:-[a-z0-9]+){2,})").ok());
-static INTRO_SOUNDS: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?im)^\[requires-intro-sounds:\s*([^\]]+)\]\s*$").ok());
+crate::re!(
+    SLUG,
+    r"(?i)`([a-z0-9][a-z0-9-]{0,59})`|(?:effect|sound|template)\s+([a-z0-9][a-z0-9-]{0,59})|([a-z0-9][a-z0-9-]{0,59})\s+(?:effect|sound)"
+);
+crate::re!(
+    LONG_SLUG,
+    r"(?i)(^|[^a-z0-9-])([a-z0-9]+(?:-[a-z0-9]+){2,})"
+);
+crate::re!(
+    INTRO_SOUNDS,
+    r"(?im)^\[requires-intro-sounds:\s*([^\]]+)\]\s*$"
+);
 
 /// Effect and sound references in active edit lessons that the channel's library can't honour: names still in the
 /// library wherever they appear; a name never saved where it's marked as one (in backticks, or beside the word
@@ -1611,8 +1614,7 @@ pub fn missing_effect_findings(taught: &Value) -> Vec<Value> {
 
 /// The lesson name `edit lessons add` gives a lesson when none is asked for: its first few words as a slug.
 pub fn lesson_name_of(text: &str) -> Result<String, String> {
-    static PUNCTUATION: LazyLock<Option<Regex>> =
-        LazyLock::new(|| Regex::new(r#"[`*_#\[\](){}.,;:!?"'’/\\]+"#).ok());
+    crate::re!(PUNCTUATION, r#"[`*_#\[\](){}.,;:!?"'’/\\]+"#);
     let lower = text.to_lowercase();
     let spaced = PUNCTUATION.as_ref().map_or(lower.clone(), |punctuation| {
         punctuation.replace_all(&lower, " ").into_owned()

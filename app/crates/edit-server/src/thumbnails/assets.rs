@@ -99,7 +99,7 @@ pub async fn add(
 /// Where a picture of `key` is kept on this computer.
 pub fn cache_path(cache_dir: &Path, key: &str) -> PathBuf {
     let rest = key.strip_prefix("edit/thumbnails/").unwrap_or(key);
-    let name = crate::team_docs::replaced(crate::re!(r"[^\w.-]+"), rest, "_");
+    let name = crate::patterns::replaced(crate::re!(r"[^\w.-]+"), rest, "_");
     cache_dir.join("thumbnails").join(name)
 }
 

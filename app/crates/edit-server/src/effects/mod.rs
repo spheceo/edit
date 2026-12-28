@@ -223,8 +223,7 @@ pub fn own_families() -> Vec<&'static str> {
     families
 }
 
-static NAME: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9-]{0,39}$").ok());
+crate::re!(NAME, r"^[a-z0-9][a-z0-9-]{0,39}$");
 
 /// Whether `name` can be an effect's folder: lower-case letters, digits and hyphens.
 pub fn valid_name(name: &str) -> bool {
@@ -416,9 +415,8 @@ impl Stamp {
     }
 }
 
-/// The files an effect's folder can name a font in: its page, scripts, styles and drawings.
-static NAMES_FONTS: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)\.(html?|m?js|css|svg)$").ok());
+// The files an effect's folder can name a font in: its page, scripts, styles and drawings.
+crate::re!(NAMES_FONTS, r"(?i)\.(html?|m?js|css|svg)$");
 /// A file bigger than this is data (a tracked path, sound levels), never read for the fonts it names.
 const NAMES_MOST_BYTES: u64 = 2 * 1024 * 1024;
 

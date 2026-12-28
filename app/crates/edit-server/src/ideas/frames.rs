@@ -317,7 +317,7 @@ async fn fetch(
     }
     request.send().await.map_err(|error| {
         let said = error.to_string();
-        crate::diag::scrub(&crate::team_docs::replaced(
+        crate::diag::scrub(&crate::patterns::replaced(
             crate::re!(r"https?://[^\s@]*@[^\s]*"),
             &said,
             "<proxy>",

@@ -4,6 +4,7 @@
 //! script ranges not played whole or out of order, footage shown before the video gets to it, dead air in a teaser,
 //! an intro that doesn't end on the arrest.
 
+use crate::patterns::PatternExt as _;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 

@@ -21,7 +21,6 @@ use std::time::{Duration, Instant};
 
 use edit_core::{Clip, ClipContent, InLanguage, Media, MediaKind, Project};
 use parking_lot::Mutex;
-use regex::Regex;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -37,10 +36,8 @@ const LOOK: Duration = Duration::from_secs(2);
 /// How far a file's length may be off its project's edit: an encoder's padding, not another cut.
 const SAME_CUT: f64 = 2.0;
 
-static EXTENSION: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"\.[A-Za-z0-9]{2,4}$").ok());
-static VIDEO_ID: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"\s*\[([A-Za-z0-9_-]{11})\]$").ok());
+crate::re!(EXTENSION, r"\.[A-Za-z0-9]{2,4}$");
+crate::re!(VIDEO_ID, r"\s*\[([A-Za-z0-9_-]{11})\]$");
 
 fn bare(file: &str) -> &str {
     let at = EXTENSION.as_ref().and_then(|end| end.find(file));

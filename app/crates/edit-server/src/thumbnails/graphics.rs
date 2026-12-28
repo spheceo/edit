@@ -67,7 +67,7 @@ async fn taught_graphics(app: &App, channel: Option<&str>) -> Result<Vec<Item>, 
 }
 
 fn valid_name(name: &str) -> bool {
-    crate::team_docs::matches(crate::re!(r"^[a-z0-9][a-z0-9-]{0,59}$"), name)
+    crate::patterns::matches(crate::re!(r"^[a-z0-9][a-z0-9-]{0,59}$"), name)
 }
 
 /// The graphics tools, as Claude's list says them.

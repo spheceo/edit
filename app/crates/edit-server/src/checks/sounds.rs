@@ -7,6 +7,7 @@
 //! peak as round(sqrt(peak) × 255)); a file whose waveform isn't made yet is passed over.
 
 use crate::fields::Fields as _;
+use crate::patterns::PatternExt as _;
 use std::collections::{BTreeMap, HashMap};
 
 use edit_core::{Clip, ClipContent, Media, MediaKind, TextPreset};

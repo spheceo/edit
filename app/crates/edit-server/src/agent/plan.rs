@@ -7,7 +7,6 @@
 use crate::fields::Fields as _;
 use std::path::Path;
 
-use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::diag;
@@ -22,12 +21,14 @@ const AFTER_RESET_MS: u64 = 60_000;
 
 /// Whether Claude Code said the plan is used up (not busy: a rate limit passes in a minute).
 pub fn is_limit(said: &str) -> bool {
-    static NOT: std::sync::LazyLock<Option<Regex>> = std::sync::LazyLock::new(|| {
-        Regex::new(r"(?i)rate.?limit|output (token|limit)|max.?turns|maximum number of turns").ok()
-    });
-    static LIMIT: std::sync::LazyLock<Option<Regex>> = std::sync::LazyLock::new(|| {
-        Regex::new(r"(?i)\bhit your\b[^.]*\blimit|usage limit|limit (?:will )?reset|limit reached|out of (?:extra )?usage").ok()
-    });
+    crate::re!(
+        NOT,
+        r"(?i)rate.?limit|output (token|limit)|max.?turns|maximum number of turns"
+    );
+    crate::re!(
+        LIMIT,
+        r"(?i)\bhit your\b[^.]*\blimit|usage limit|limit (?:will )?reset|limit reached|out of (?:extra )?usage"
+    );
     if NOT.as_ref().is_some_and(|not| not.is_match(said)) {
         return false;
     }
@@ -49,9 +50,10 @@ struct ResetParts {
 }
 
 fn reset_parts(said: &str) -> Option<ResetParts> {
-    static PATTERN: std::sync::LazyLock<Option<Regex>> = std::sync::LazyLock::new(|| {
-        Regex::new(r"(?i)resets?\s+(?:at\s+)?(?:([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b(?:\s*\(([^)]+)\))?").ok()
-    });
+    crate::re!(
+        PATTERN,
+        r"(?i)resets?\s+(?:at\s+)?(?:([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b(?:\s*\(([^)]+)\))?"
+    );
     let found = PATTERN.as_ref()?.captures(said)?;
     Some(ResetParts {
         month: found.get(1).map(|one| one.as_str().to_lowercase()),
@@ -224,8 +226,7 @@ pub fn too_long(until: u64) -> String {
 
 /// The family a limit names ("hit your Fable limit"), "" when it's the whole plan's.
 fn limited_family(said: &str) -> &'static str {
-    static NAMED: std::sync::LazyLock<Option<Regex>> =
-        std::sync::LazyLock::new(|| Regex::new(r"(?i)\bhit your (\w+) (?:weekly )?limit").ok());
+    crate::re!(NAMED, r"(?i)\bhit your (\w+) (?:weekly )?limit");
     NAMED
         .as_ref()
         .and_then(|named| named.captures(said))
@@ -345,8 +346,7 @@ pub(super) fn day_of(at: u64) -> String {
 
 /// One label for the same kind of call: no repair turns, no "section 3 of 5".
 pub fn label_of(label: &str) -> String {
-    static OF: std::sync::LazyLock<Option<Regex>> =
-        std::sync::LazyLock::new(|| Regex::new(r"\b\d+ of \d+\b").ok());
+    crate::re!(OF, r"\b\d+ of \d+\b");
     let label = label
         .replacen(" (repair turn)", "", 1)
         .replacen("(repair turn)", "", 1);

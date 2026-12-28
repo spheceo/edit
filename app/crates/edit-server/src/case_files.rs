@@ -28,9 +28,10 @@ const WORDS: usize = 60_000;
 
 /// The Drive folders `script` names, each once, as it names them.
 fn folders_named(script: &str) -> Vec<String> {
-    static LINK: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"drive\.google\.com/[A-Za-z0-9/_-]*?folders/([A-Za-z0-9_-]{10,})").ok()
-    });
+    crate::re!(
+        LINK,
+        r"drive\.google\.com/[A-Za-z0-9/_-]*?folders/([A-Za-z0-9_-]{10,})"
+    );
     let mut out: Vec<String> = Vec::new();
     for found in LINK.iter().flat_map(|link| link.captures_iter(script)) {
         if let Some(id) = found.get(1).map(|id| id.as_str().to_owned()) {

@@ -134,6 +134,7 @@ pub mod outages;
 pub mod package;
 pub mod paid;
 pub mod patch;
+mod patterns;
 pub mod people;
 pub mod platform;
 pub mod playback;

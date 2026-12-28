@@ -5,6 +5,7 @@
 //! - `sfx_loud`: a whoosh, hit or typing not at least `SFX_CLOSEST` LU under it.
 //! - `music_mood` (interrogation-music): a drone, pulsing or high-pace bed under an interrogation's narration.
 
+use crate::patterns::PatternExt as _;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;

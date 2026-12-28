@@ -301,7 +301,7 @@ async fn add_asset(
         return Err(bad("Name the overlay."));
     }
     let id = query_param(&query, "id").unwrap_or_else(|| {
-        crate::team_docs::replaced(crate::re!(r"[^a-z0-9]+"), &name.to_lowercase(), "-")
+        crate::patterns::replaced(crate::re!(r"[^a-z0-9]+"), &name.to_lowercase(), "-")
             .trim_matches('-')
             .to_owned()
     });
@@ -546,8 +546,8 @@ async fn stop(Target(app, id): Target) -> Reply {
 
 /// A picture's name as the images list shows it: without its extension or odd marks.
 fn clean_name(name: &str, fallback: &str) -> String {
-    let stem = crate::team_docs::replaced(crate::re!(r"(?i)\.[a-z0-9]{2,5}$"), name, "");
-    let words = crate::team_docs::replaced(crate::re!(r"[^\p{L}\p{N} _-]+"), &stem, " ");
+    let stem = crate::patterns::replaced(crate::re!(r"(?i)\.[a-z0-9]{2,5}$"), name, "");
+    let words = crate::patterns::replaced(crate::re!(r"[^\p{L}\p{N} _-]+"), &stem, " ");
     let out: String = words.trim().chars().take(80).collect();
     if out.is_empty() {
         fallback.to_owned()
@@ -631,8 +631,8 @@ async fn image(
 
 /// A picture Claude showed in the chat (a look, a comparison), kept in the thumbnail's folder.
 async fn file(Target(app, (id, file)): Target<(String, String)>) -> Reply {
-    if !crate::team_docs::matches(crate::re!(r"^[a-f0-9]{24}\.(png|jpg|webp|gif)$"), &file)
-        || !crate::team_docs::matches(crate::re!(r"(?i)^[a-z0-9-]+$"), &id)
+    if !crate::patterns::matches(crate::re!(r"^[a-f0-9]{24}\.(png|jpg|webp|gif)$"), &file)
+        || !crate::patterns::matches(crate::re!(r"(?i)^[a-z0-9-]+$"), &id)
     {
         return Err(not_found("No such picture."));
     }

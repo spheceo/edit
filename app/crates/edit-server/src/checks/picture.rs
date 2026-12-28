@@ -2,6 +2,7 @@
 //! end, the same picture or moment shown again, pictures glimpsed, shots held too long, transitions and pop-ups that
 //! repeat or land together, a pause that jumps, copies stacked on themselves, stills with nothing designed round them.
 
+use crate::patterns::PatternExt as _;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use edit_core::{Clip, ClipContent, Media, MediaKind, ScriptBlock};

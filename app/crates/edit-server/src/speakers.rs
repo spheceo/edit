@@ -11,7 +11,6 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
 use parking_lot::Mutex;
-use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::ask_claude::{self, Question};
@@ -498,8 +497,10 @@ pub fn allowed(role: &str, color: &str, woman: bool) -> bool {
     !(official(role) && pinkish(color)) || (woman && role != "dispatch")
 }
 
-static WOMAN: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(female|woman|lady|policewoman|mrs|ms|miss)\b").ok());
+crate::re!(
+    WOMAN,
+    r"(?i)\b(female|woman|lady|policewoman|mrs|ms|miss)\b"
+);
 
 /// Whether a label or name says the person is a woman.
 pub fn woman(names: &[&str]) -> bool {

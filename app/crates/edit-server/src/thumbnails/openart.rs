@@ -568,7 +568,7 @@ const HIDDEN: [&str; 10] = [
 ];
 
 fn is_aspect(key: &str) -> bool {
-    crate::team_docs::matches(crate::re!(r"(?i)^aspect[_-]?ratio$"), key)
+    crate::patterns::matches(crate::re!(r"(?i)^aspect[_-]?ratio$"), key)
 }
 
 /// A picture given to OpenArt with the request.
@@ -586,7 +586,7 @@ async fn upload(
     account: Account,
     stop: Option<&Stop>,
 ) -> Result<Value, String> {
-    let stem = crate::team_docs::replaced(crate::re!(r"\.[^.]+$"), &reference.name, "");
+    let stem = crate::patterns::replaced(crate::re!(r"\.[^.]+$"), &reference.name, "");
     let mut label: String = stem.chars().take(60).collect();
     if label.is_empty() {
         label = "reference".to_owned();
@@ -800,7 +800,7 @@ pub async fn form_of(
 }
 
 fn is_input_key(key: &str) -> bool {
-    crate::team_docs::matches(
+    crate::patterns::matches(
         crate::re!(r"(?i)^(inputImages|visualReferences|references)$"),
         key,
     )
@@ -816,7 +816,7 @@ fn find_string(value: &Value, pattern: Option<&regex::Regex>, depth: usize) -> O
             .find_map(|item| find_string(item, pattern, depth + 1)),
         Value::Object(object) => {
             for (key, item) in object {
-                if crate::team_docs::matches(pattern, key) {
+                if crate::patterns::matches(pattern, key) {
                     if let Some(found) = item.as_str() {
                         return Some(found.to_owned());
                     }
@@ -883,7 +883,7 @@ pub fn state_of(data: &Value) -> Standing {
     let status = find_string(data, crate::re!(r"(?i)^(status|state)$"), 0)
         .unwrap_or_default()
         .to_lowercase();
-    let running = crate::team_docs::matches(
+    let running = crate::patterns::matches(
         crate::re!(r"^(pending|queued|running|processing|still_running|generating)$"),
         &status,
     );
@@ -900,7 +900,7 @@ pub fn state_of(data: &Value) -> Standing {
         crate::re!(r"(?i)^(historyId|history_id|creation_id|generation_id|job_id|task_id|id)$"),
         0,
     );
-    if crate::team_docs::matches(crate::re!(r"^(failed|error|cancelled)$"), &status) {
+    if crate::patterns::matches(crate::re!(r"^(failed|error|cancelled)$"), &status) {
         return Standing::Failed(
             find_string(data, crate::re!(r"(?i)^(error|message)$"), 0)
                 .unwrap_or_else(|| "OpenArt couldn't make the picture.".to_owned()),
@@ -1062,7 +1062,7 @@ fn cost_of(app: &App, model: &str) -> f64 {
 
 /// OpenArt refusing a picture for the account's credit (its words vary).
 pub fn out_of_credits(error: &str) -> bool {
-    crate::team_docs::matches(
+    crate::patterns::matches(
         crate::re!(
             r"(?i)\b(?:(?:insufficient|not enough|no more|out of|exceeded|exhausted|low|no) (?:available )?(?:credits?|balance|quota)\b|(?:credits?|balance|quota) (?:is |are |has been )?(?:too low|insufficient|exhausted|exceeded|depleted|reached|limit)|can(?:not|'t) afford)"
         ),

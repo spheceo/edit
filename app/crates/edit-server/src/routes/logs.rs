@@ -18,13 +18,12 @@
 use crate::fields::Fields as _;
 use crate::http::Reply;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::config::current_build;
@@ -372,8 +371,7 @@ async fn client_log(request: axum::extract::Request) -> Reply {
 }
 
 async fn client_timings(request: axum::extract::Request) -> Reply {
-    static NAME: LazyLock<Option<Regex>> =
-        LazyLock::new(|| Regex::new(r"^(preview|script preview): [\w ,()]{1,80}$").ok());
+    crate::re!(NAME, r"^(preview|script preview): [\w ,()]{1,80}$");
     let body = Body::read(request).await?;
     let list = match body.value("timings")? {
         Some(Value::Array(list)) => list,

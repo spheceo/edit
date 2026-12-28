@@ -14,8 +14,9 @@ use serde_json::{json, Map, Value};
 
 use super::policy::clean_title;
 use super::types::{footage_line, Card, Comment, Idea};
+use crate::patterns::replaced;
 use crate::re;
-use crate::team_docs::{now, replaced, Failure};
+use crate::team_docs::{now, Failure};
 use crate::{channels, App};
 
 /// Which board: a channel's own when it has one (pasted on its page), else the workspace's.
@@ -480,7 +481,7 @@ pub fn parse_card(name: &str, desc: &str) -> Parsed {
         }
         match section.as_str() {
             "titles" => {
-                if crate::team_docs::matches(re!(r"^(?:[-*•]|\d+[.)])\s+"), &bare) {
+                if crate::patterns::matches(re!(r"^(?:[-*•]|\d+[.)])\s+"), &bare) {
                     out.titles.push(clean_title(&bare));
                 } else if !bare.starts_with("http://") && !bare.starts_with("https://") {
                     section = "after-titles".to_owned();
@@ -489,7 +490,7 @@ pub fn parse_card(name: &str, desc: &str) -> Parsed {
             "guide" => {
                 let words = replaced(re!(r"^[-*•]+\s*"), &bare, "").trim().to_owned();
                 if !words.is_empty()
-                    && !crate::team_docs::matches(re!(r"(?i)^text\s*:?$"), &words)
+                    && !crate::patterns::matches(re!(r"(?i)^text\s*:?$"), &words)
                     && !words.starts_with("http://")
                     && !words.starts_with("https://")
                 {

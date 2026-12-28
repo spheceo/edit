@@ -5,6 +5,7 @@
 //! left as plain subtitles, too few Windows screens or too little on one (edit_plan.ts, text_frame.ts, subtitles.ts
 //! `wordListIssues`, edit_tools.ts).
 
+use crate::patterns::PatternExt as _;
 use std::collections::{BTreeMap, HashSet};
 
 use edit_core::{Clip, ClipContent, TextPreset, TextStyle};

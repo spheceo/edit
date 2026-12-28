@@ -839,8 +839,7 @@ pub(crate) fn pace_flags(script: &Value, clips: &[Value], single: bool) -> Vec<S
     if !crumbs.is_empty() {
         flags.push(format!("Crumbs: clips of only {}. Take them out, or play the stretch around them as one range.", crumbs.join(", ")));
     }
-    static CHILD: LazyLock<Option<regex::Regex>> =
-        LazyLock::new(|| regex::Regex::new(r"(?i)\bchild(?:ren)?\b").ok());
+    crate::re!(CHILD, r"(?i)\bchild(?:ren)?\b");
     let child = clips
         .iter()
         .filter(|clip| store::is_cut_in(clip))

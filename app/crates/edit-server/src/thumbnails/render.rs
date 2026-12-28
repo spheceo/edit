@@ -493,7 +493,7 @@ pub async fn graphic(
         return hook(code.to_owned(), w, h).await;
     }
     let framed = graphic_page(&origin(app), code, w, h);
-    let waits = crate::team_docs::matches(crate::re!(r#"postMessage\(\s*["']ready["']"#), code);
+    let waits = crate::patterns::matches(crate::re!(r#"postMessage\(\s*["']ready["']"#), code);
     on_page(app, move |page| {
         let wait = Duration::from_secs(15);
         page.call(

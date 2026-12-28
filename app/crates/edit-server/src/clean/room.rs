@@ -1,7 +1,6 @@
 //! Admit all targets before detection starts, then recheck each once its
 //! visible ranges are known. A resumed clean already has some chunk bytes.
 use std::path::Path;
-use std::sync::LazyLock;
 
 use crate::failure::{Failure, Kind};
 use regex::Regex;
@@ -121,10 +120,11 @@ pub(super) fn job<'a>(
 
 /// Legacy errors from external tools and nested imports may carry only a message.
 fn short_of(why: &str) -> u64 {
-    static SHORT: LazyLock<Option<Regex>> =
-        LazyLock::new(|| Regex::new(r"(\d+) MB (?:more needed|short\))").ok());
-    static NEEDS: LazyLock<Option<Regex>> =
-        LazyLock::new(|| Regex::new(r"needs about ([\d.]+) GB free and .* has ([\d.]+) GB").ok());
+    crate::re!(SHORT, r"(\d+) MB (?:more needed|short\))");
+    crate::re!(
+        NEEDS,
+        r"needs about ([\d.]+) GB free and .* has ([\d.]+) GB"
+    );
     let numbers = |pattern: &Option<Regex>| -> Option<Vec<f64>> {
         let found = pattern.as_ref()?.captures(why)?;
         let texts = found.iter().skip(1).flatten();

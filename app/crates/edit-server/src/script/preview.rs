@@ -12,15 +12,14 @@
 //! ranges, cut-ins and seconds.
 
 use crate::fields::{Fields as _, OptionalFields as _};
+use crate::patterns::PatternExt as _;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::LazyLock;
 use std::time::Duration;
 
 use base64::Engine;
 use edit_core::ScriptBlock;
-use regex::Regex;
 use reqwest::Method;
 use serde_json::{json, Map, Value};
 
@@ -49,13 +48,7 @@ const MOST_SOURCES: usize = 40;
 const DOC_MOST_BYTES: usize = 20_000_000;
 const GOOGLE_API: &str = "https://www.googleapis.com/";
 
-type Pattern = LazyLock<Option<Regex>>;
-
-macro_rules! pattern {
-    ($name:ident, $re:expr) => {
-        static $name: Pattern = LazyLock::new(|| Regex::new($re).ok());
-    };
-}
+use crate::{patterns::Pattern, re as pattern};
 
 pattern!(
     RECORDING_LINE,
@@ -118,23 +111,8 @@ pattern!(MARKDOWN_ESCAPE, r"\\([\\\[\]()*_!#+\-.`>~|{}])");
 pattern!(MARKDOWN_LINK, r"\[([^\]]+)\]\((https?://[^)\s]+)\)");
 pattern!(BARE_URL, r"\bhttps?://[^\s)\]]+");
 
-fn is(pattern: &Pattern, text: &str) -> bool {
-    pattern.as_ref().is_some_and(|re| re.is_match(text))
-}
-
 fn group(pattern: &Pattern, text: &str) -> Option<String> {
-    pattern
-        .as_ref()?
-        .captures(text)?
-        .get(1)
-        .map(|found| found.as_str().to_owned())
-}
-
-fn replace(pattern: &Pattern, text: &str, with: &str) -> String {
-    match pattern.as_ref() {
-        Some(re) => re.replace_all(text, with).into_owned(),
-        None => text.to_owned(),
-    }
+    pattern.group(text).map(str::to_owned)
 }
 
 fn chars_of(text: &str) -> Vec<char> {
@@ -260,7 +238,7 @@ fn parsed_url(url: &str) -> Option<reqwest::Url> {
 pub fn review_code(url: &str) -> Option<String> {
     let parsed = parsed_url(url)?;
     let host = parsed.host_str()?.to_lowercase();
-    if !is(&REVIEW_HOST, &host) {
+    if !REVIEW_HOST.is(&host) {
         return None;
     }
     group(&REVIEW_PATH, parsed.path())
@@ -513,7 +491,7 @@ fn read_html(html: &str) -> (String, Vec<Para>, HashMap<String, String>) {
                         });
                         let class = attribute(tag, "class").unwrap_or_default();
                         let bold = class.split_whitespace().any(|name| classes.contains(name))
-                            || is(&BOLD_STYLE, &attribute(tag, "style").unwrap_or_default());
+                            || BOLD_STYLE.is(&attribute(tag, "style").unwrap_or_default());
                         spans.push(bold);
                     }
                 }
@@ -757,11 +735,7 @@ fn beside_ranges(text: &str) -> Option<String> {
     if words < 3 {
         return None;
     }
-    let cleaned = replace(
-        &TRAILING_JOINS,
-        &replace(&LEADING_JOINS, &collapse(text), ""),
-        "",
-    );
+    let cleaned = TRAILING_JOINS.replace(&LEADING_JOINS.replace(&collapse(text), ""), "");
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
@@ -798,12 +772,12 @@ fn without_doc_links(text: &[char], links: &[(usize, usize, String)]) -> Option<
         at = at.max(*end);
     }
     kept.push_str(&cut(text, at, text.len()));
-    let kept = replace(&DOC_URL, &collapse(&kept), "").trim().to_owned();
+    let kept = DOC_URL.replace(&collapse(&kept), "").trim().to_owned();
     let words = kept
         .split_whitespace()
         .filter(|word| has_word_char(word))
         .count();
-    (words >= 5 && !is(&LABEL_END, &kept)).then_some(kept)
+    (words >= 5 && !LABEL_END.is(&kept)).then_some(kept)
 }
 
 /// A paragraph of narration: a sentence of eight words or more, ended as one.
@@ -812,13 +786,13 @@ fn prose(text: &str) -> bool {
         .filter(|word| word.chars().any(char::is_alphabetic))
         .count()
         >= 8
-        && is(&SENTENCE_END, text)
+        && SENTENCE_END.is(text)
 }
 
 /// A chapter title on its own line: a Doc heading, or a short line all in bold that doesn't end as a sentence.
 fn chapter_title(para: &Para, text: &str) -> bool {
     let letters = text.chars().filter(|char| char.is_alphabetic()).count();
-    if letters == 0 || text.split_whitespace().count() > 12 || is(&SENTENCE_END, text) {
+    if letters == 0 || text.split_whitespace().count() > 12 || SENTENCE_END.is(text) {
         return false;
     }
     para.heading || para.bold >= letters
@@ -842,7 +816,7 @@ fn take_reuse_links(para: &mut Para, comments: &HashMap<String, String>) -> VecD
         .iter()
         .enumerate()
         .filter(|(_, (start, end, url))| {
-            is(&REUSE_WORD, cut(&para.text, *start, *end).trim()) && footage_file(url).is_some()
+            REUSE_WORD.is(cut(&para.text, *start, *end).trim()) && footage_file(url).is_some()
         })
         .map(|(index, _)| index)
         .collect();
@@ -1154,7 +1128,7 @@ pub fn parse(html: &str) -> Parsed {
     // A range without its own link belongs to the last linked file (or the only one).
     let mut files: Vec<(String, String)> = Vec::new();
     for para in &paras {
-        if is(&RECORDING_LINE, &collapse(&para.string())) {
+        if RECORDING_LINE.is(&collapse(&para.string())) {
             continue;
         }
         for (_, _, url) in &para.links {
@@ -1180,7 +1154,7 @@ pub fn parse(html: &str) -> Parsed {
         let ranges = find_ranges_in(&para.text);
         if ranges.is_empty() {
             let text = collapse(&text_string);
-            if is(&RECORDING_LINE, &text) {
+            if RECORDING_LINE.is(&text) {
                 if let Some(url) = para
                     .links
                     .iter()
@@ -1194,7 +1168,7 @@ pub fn parse(html: &str) -> Parsed {
             if !b.started && prose(&text) && !chapter_title(para, &text) {
                 b.started = true;
             }
-            let meta = is(&META_LINE, &text);
+            let meta = META_LINE.is(&text);
             if b.started && !text.is_empty() && (meta || chapter_title(para, &text)) {
                 if !meta {
                     b.pending.push(format!("{CHAPTER_NOTE}{text}"));
@@ -1439,7 +1413,7 @@ fn three_letters(text: &[char]) -> bool {
 /// The first and last words of a range's "first words....last words" comment, "first / last", or a quote.
 pub fn cue_words(found: &[String]) -> Option<[String; 2]> {
     for note in found {
-        if is(&QUOTED, note) {
+        if QUOTED.is(note) {
             if let Some(said) = quote_cue(&note.replace(['"', '“', '”'], " ")) {
                 return Some(said);
             }
@@ -1730,7 +1704,7 @@ pub fn source_kind(value: &str) -> Option<&'static str> {
 
 /// Puts a line break before each "case N:" or "reuse: <link>" run on after other words.
 fn split_cases(text: &str) -> String {
-    let Some(spaces) = Regex::new(r"[\t ]+").ok() else {
+    let Some(spaces) = crate::re!(r"[\t ]+") else {
         return text.to_owned();
     };
     let mut out = String::with_capacity(text.len());
@@ -1738,7 +1712,7 @@ fn split_cases(text: &str) -> String {
     for run in spaces.find_iter(text) {
         let before = text.get(..run.start()).and_then(|head| head.chars().last());
         let ahead = text.get(run.end()..).unwrap_or("");
-        if before.is_some_and(|char| !char.is_whitespace()) && is(&CASE_AHEAD, ahead) {
+        if before.is_some_and(|char| !char.is_whitespace()) && CASE_AHEAD.is(ahead) {
             out.push_str(text.get(at..run.start()).unwrap_or(""));
             out.push('\n');
             at = run.end();
@@ -1759,7 +1733,7 @@ pub fn source_lines(text: &str) -> Vec<Source> {
         .split('\n')
         .map(|line| line.strip_suffix('\r').unwrap_or(line))
         .collect();
-    let mut active = !lines.iter().any(|line| is(&CASE_HEADING, line));
+    let mut active = !lines.iter().any(|line| CASE_HEADING.is(line));
     for (index, line) in lines.iter().enumerate() {
         let heading = group(&CASE_HEADING, line);
         if let Some(number) = &heading {
@@ -1768,11 +1742,11 @@ pub fn source_lines(text: &str) -> Vec<Source> {
             marked = false;
             active = true;
         }
-        let words = replace(&SOURCE_URL, line, " ");
-        let reuse = is(&SAYS_REUSE, &words);
+        let words = SOURCE_URL.replace(line, " ");
+        let reuse = SAYS_REUSE.is(&words);
         if heading.is_none()
             && !current_case.is_empty()
-            && is(&OTHER_FIELD, &words)
+            && OTHER_FIELD.is(&words)
             && out.iter().any(|one| one.case == current_case)
         {
             active = false;
@@ -1795,7 +1769,7 @@ pub fn source_lines(text: &str) -> Vec<Source> {
             if reuse {
                 marked = true;
                 section = line.trim().ends_with(':');
-            } else if is(&SECTION_LINE, line) {
+            } else if SECTION_LINE.is(line) {
                 section = false;
                 marked = false;
             }
@@ -1880,7 +1854,7 @@ pub fn card_sources(card: &Value) -> Vec<Source> {
     let excluded: HashSet<String> = labels
         .iter()
         .filter_map(Value::as_str)
-        .filter(|label| is(&REFERENCE_LABEL, label))
+        .filter(|label| REFERENCE_LABEL.is(label))
         .flat_map(source_lines)
         .map(|source| source.url)
         .collect();
@@ -1888,12 +1862,12 @@ pub fn card_sources(card: &Value) -> Vec<Source> {
         .iter()
         .chain(card.items("attachments"))
         .flat_map(|item| match item {
-            Value::String(text) if is(&REFERENCE_LABEL, text) || excluded.contains(text) => {
+            Value::String(text) if REFERENCE_LABEL.is(text) || excluded.contains(text) => {
                 Vec::new()
             }
             Value::Object(one) => {
                 let name = one.text("name");
-                if is(&REFERENCE_NAME, name) {
+                if REFERENCE_NAME.is(name) {
                     Vec::new()
                 } else {
                     vec![format!("{name} {}", one.text("url"))]
@@ -1953,7 +1927,7 @@ fn escape(text: &str) -> String {
 
 /// script mode's whole Doc text, each link as `label <URL>`, read as the Doc would be.
 pub fn parse_script_text(text: &str, title: &str) -> Parsed {
-    let Some(linked) = Regex::new(r"<\s*(https?://[^\s<>]+)\s*>").ok() else {
+    let Some(linked) = crate::re!(r"<\s*(https?://[^\s<>]+)\s*>") else {
         return Parsed::default();
     };
     let paragraphs: Vec<String> = text
@@ -2099,13 +2073,14 @@ pub fn pasted_script(text: &str) -> Option<Parsed> {
     let marked: Vec<String> = text
         .split('\n')
         .map(|line| {
-            replace(&COMMENT_MARKER, line.strip_suffix('\r').unwrap_or(line), "")
+            COMMENT_MARKER
+                .replace(line.strip_suffix('\r').unwrap_or(line), "")
                 .trim()
                 .to_owned()
         })
         .filter(|line| !line.is_empty())
         .collect();
-    let unescape = |line: &str| replace(&MARKDOWN_ESCAPE, line, "$1").trim().to_owned();
+    let unescape = |line: &str| MARKDOWN_ESCAPE.replace(line, "$1").trim().to_owned();
     let lines: Vec<String> = marked.iter().map(|line| unescape(line)).collect();
     let posted = |line: &str| {
         bare_links(line)
@@ -2124,7 +2099,7 @@ pub fn pasted_script(text: &str) -> Option<Parsed> {
         || prose_lines < 1
         || !lines
             .iter()
-            .any(|line| is(&MARKDOWN_LINK, line) || posted(line))
+            .any(|line| MARKDOWN_LINK.is(line) || posted(line))
     {
         return None;
     }
@@ -2394,7 +2369,7 @@ pub async fn read(app: &App, input: &str) -> Result<Parsed, String> {
         && sources
             .first()
             .is_some_and(|source| source.kind == "script")
-        && !is(&REUSE_ANYWHERE, input);
+        && !REUSE_ANYWHERE.is(input);
     let mut blocks: Vec<ScriptBlock> = Vec::new();
     let mut reused: Vec<Value> = Vec::new();
     let mut skipped: Vec<Value> = Vec::new();

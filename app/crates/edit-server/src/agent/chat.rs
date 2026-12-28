@@ -742,9 +742,10 @@ pub fn fresh_prompt(entries: &[Entry], text: &str, brief: &str) -> String {
 /// A resumed conversation Claude refuses before its first model call (too long, a picture it won't take): the turn
 /// starts a new one instead.
 pub fn stuck_conversation(error: &str) -> bool {
-    static PATTERN: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)prompt is too long|invalid_request_error|request_too_large|request too large|could not process image|\bimage\b[^.]{0,120}\b(exceeds|too large|too big|dimensions)").ok()
-    });
+    crate::re!(
+        PATTERN,
+        r"(?i)prompt is too long|invalid_request_error|request_too_large|request too large|could not process image|\bimage\b[^.]{0,120}\b(exceeds|too large|too big|dimensions)"
+    );
     PATTERN
         .as_ref()
         .is_some_and(|pattern| pattern.is_match(error))

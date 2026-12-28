@@ -2,35 +2,10 @@
 //! from, its name, and whether it fills the frame; and the patterns clip names are known by.
 
 use std::collections::HashMap;
-use std::sync::LazyLock;
 
 use edit_core::{Clip, ClipContent, LibraryKind, Media, MediaKind, Project, TrackKind, Transform};
-use regex::Regex;
 
-/// A clip-name pattern, made once.
-pub struct Pattern(pub LazyLock<Option<Regex>>);
-
-impl Pattern {
-    pub fn is(&self, text: &str) -> bool {
-        debug_assert!(self.0.is_some(), "a check's pattern doesn't compile");
-        self.0.as_ref().is_some_and(|one| one.is_match(text))
-    }
-
-    /// The pattern's first group in `text`.
-    pub fn group<'t>(&self, text: &'t str) -> Option<&'t str> {
-        Some(self.0.as_ref()?.captures(text)?.get(1)?.as_str())
-    }
-}
-
-macro_rules! pattern {
-    ($name:ident, $given:expr) => {
-        static $name: $crate::checks::view::Pattern =
-            $crate::checks::view::Pattern(std::sync::LazyLock::new(|| {
-                regex::Regex::new($given).ok()
-            }));
-    };
-}
-pub(crate) use pattern;
+pub(crate) use crate::{patterns::Pattern, re as pattern};
 
 /// A project as the checks read it.
 pub struct View<'a> {

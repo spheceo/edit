@@ -11,6 +11,7 @@
 //! `bind` is a plan's own rule: a box blur laid over a picture that moves (a card sliding in, a push) moves with it and
 //! is cut to its edges.
 
+use crate::patterns::PatternExt as _;
 use std::collections::BTreeSet;
 
 use edit_core::{BlurPurpose, BlurShape, BlurStyle, Clip, ClipContent, MediaKind, Project};

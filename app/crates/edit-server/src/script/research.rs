@@ -7,9 +7,7 @@
 
 use crate::fields::Fields as _;
 use std::path::Path;
-use std::sync::LazyLock;
 
-use regex::Regex;
 use serde_json::{json, Value};
 
 use super::store;
@@ -366,8 +364,10 @@ const REFERENCE: &str = "The producer's reference";
 /// The Google Docs a build's note links to (the first three), read with the team's sign-in and given to the writer
 /// beside the research. One that can't be read is said so to the writer, which tells the producer.
 pub async fn with_note_docs(app: &App, note: &str, mut found: Value, title: &str) -> Value {
-    static LINKS: LazyLock<Option<Regex>> =
-        LazyLock::new(|| Regex::new(r"https://docs\.google\.com/document/d/([\w-]+)[^\s)]*").ok());
+    crate::re!(
+        LINKS,
+        r"https://docs\.google\.com/document/d/([\w-]+)[^\s)]*"
+    );
     let mut links: Vec<(String, String)> = Vec::new();
     for link in LINKS.iter().flat_map(|links| links.captures_iter(note)) {
         let part = |at: usize| link.get(at).map_or("", |one| one.as_str()).to_owned();

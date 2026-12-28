@@ -50,13 +50,10 @@ type Dated = (String, String);
 
 /// A numeric date in one word of on-screen text: year first, or month first (a day first only when it can't be one).
 fn numeric(word: &str) -> Option<Dated> {
-    static ISO: LazyLock<Option<Regex>> =
-        LazyLock::new(|| Regex::new(r"^((\d{4})[-/.](\d{1,2})[-/.](\d{1,2}))(?:\D|$)").ok());
+    crate::re!(ISO, r"^((\d{4})[-/.](\d{1,2})[-/.](\d{1,2}))(?:\D|$)");
     // Vision reads a stamp's slashes as 1s or bars ("08/14/2025" as "0811412025").
-    static MISREAD: LazyLock<Option<Regex>> =
-        LazyLock::new(|| Regex::new(r"^(\d{2})[1lI|\\](\d{2})[1lI|\\](\d{4})(?:\D|$)").ok());
-    static US: LazyLock<Option<Regex>> =
-        LazyLock::new(|| Regex::new(r"^((\d{1,2})[-/.](\d{1,2})[-/.](\d{4}))(?:\D|$)").ok());
+    crate::re!(MISREAD, r"^(\d{2})[1lI|\\](\d{2})[1lI|\\](\d{4})(?:\D|$)");
+    crate::re!(US, r"^((\d{1,2})[-/.](\d{1,2})[-/.](\d{4}))(?:\D|$)");
     let part = |found: &regex::Captures, at: usize| {
         found.get(at).map_or("", |one| one.as_str()).to_owned()
     };

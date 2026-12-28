@@ -17,7 +17,6 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use regex::Regex;
 use serde::Serialize;
 
 pub use for_team::{for_team, for_team_at, secret_name, secrets, value_for_team, Places};
@@ -404,8 +403,7 @@ pub fn uptime() -> f64 {
     STARTED.elapsed().as_secs_f64() * 1000.0
 }
 
-static EMAIL: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").ok());
+crate::re!(EMAIL, r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}");
 
 /// `text` with each email address masked (`someone@gmail.com` → `s***@gmail.com`): the domain stays whole, the
 /// mailbox is the private part. A match always starts at the start of its run (leftmost), as Bun's lookbehind says.
@@ -430,9 +428,10 @@ pub fn mask_emails(text: &str) -> String {
         .into_owned()
 }
 
-static ASSET: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"^http://(?:127\.0\.0\.1|localhost):\d+/(assets/[\w.-]+\.js(?::\d+){0,2}\)?)$").ok()
-});
+crate::re!(
+    ASSET,
+    r"^http://(?:127\.0\.0\.1|localhost):\d+/(assets/[\w.-]+\.js(?::\d+){0,2}\)?)$"
+);
 
 /// `text` with every URL replaced: presigned URLs are credentials, never shown or logged. The page's own built code
 /// on this server stays, as `assets/<file>:<line>:<column>`.
@@ -465,8 +464,8 @@ pub fn scrub(text: &str) -> String {
     mask_emails(&out)
 }
 
-static ADDRESS: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?i)@ 0x[0-9a-f]+").ok());
-static NUMBER: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"-?\d+").ok());
+crate::re!(ADDRESS, r"(?i)@ 0x[0-9a-f]+");
+crate::re!(NUMBER, r"-?\d+");
 
 /// A tool's error output short enough to keep: each message once, in order, at most `max` characters, and how many
 /// lines were left out.

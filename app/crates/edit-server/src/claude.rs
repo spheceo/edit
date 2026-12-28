@@ -216,9 +216,10 @@ pub fn check(binary: Option<PathBuf>) -> Value {
 
 /// Whether Claude said its sign-in is the problem.
 pub fn sign_in_problem(message: &str) -> bool {
-    static PATTERN: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)failed to authenticate|oauth (access )?token|invalid (api|x-api) key|authentication_error|please run /login|not logged in|\b401\b").ok()
-    });
+    crate::re!(
+        PATTERN,
+        r"(?i)failed to authenticate|oauth (access )?token|invalid (api|x-api) key|authentication_error|please run /login|not logged in|\b401\b"
+    );
     PATTERN
         .as_ref()
         .is_some_and(|pattern| pattern.is_match(message))
@@ -243,8 +244,7 @@ pub fn busy_model(error: &str) -> bool {
         "econnreset",
         "socket hang up",
     ];
-    static CODES: std::sync::LazyLock<Option<regex::Regex>> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"\b(500|502|503|504|529)\b").ok());
+    crate::re!(CODES, r"\b(500|502|503|504|529)\b");
     SIGNS.iter().any(|sign| lower.contains(sign))
         || CODES.as_ref().is_some_and(|codes| codes.is_match(&lower))
 }

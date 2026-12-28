@@ -297,9 +297,10 @@ fn given_title(body: &Value) -> Option<String> {
 
 /// `youtube.secure`: plain-http YouTube links made https, as YouTube itself serves them.
 pub fn secure(text: &str) -> String {
-    static HTTP: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\bhttp://((?:www\.|m\.)?youtube\.com|youtu\.be)([/?#\s]|$)").ok()
-    });
+    crate::re!(
+        HTTP,
+        r"(?i)\bhttp://((?:www\.|m\.)?youtube\.com|youtu\.be)([/?#\s]|$)"
+    );
     match HTTP.as_ref() {
         Some(http) => http.replace_all(text, "https://$1$2").into_owned(),
         None => text.to_owned(),

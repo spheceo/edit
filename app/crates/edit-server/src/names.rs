@@ -17,7 +17,6 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use edit_core::{Project, ScriptBlock};
-use regex::Regex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -314,14 +313,14 @@ pub fn covers(heard: &[String], names: &[String]) -> bool {
     names.is_empty() || (!had.is_empty() && missing.count() * 2 <= names.len())
 }
 
-/// Ranks, offices and the words around them: never someone's misspelt name.
-static RANKS: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(officers?|offices?|deputy|deputies|sergeant|sargent|trooper|detective|sheriff'?s?|department|police|station|county|captain|lieutenant|corporal|chief|marshal|warden|agent|agency|patrol)$").ok()
-});
+// Ranks, offices and the words around them: never someone's misspelt name.
+crate::re!(
+    RANKS,
+    r"(?i)^(officers?|offices?|deputy|deputies|sergeant|sargent|trooper|detective|sheriff'?s?|department|police|station|county|captain|lieutenant|corporal|chief|marshal|warden|agent|agency|patrol)$"
+);
 
-/// A capitalised word of four letters or more.
-static CAPITALISED: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"\b\p{Lu}[\p{L}'’-]{3,}").ok());
+// A capitalised word of four letters or more.
+crate::re!(CAPITALISED, r"\b\p{Lu}[\p{L}'’-]{3,}");
 
 /// `text` with the case's names spelled as the case spells them: a capitalised word one letter off a name's word
 /// becomes it ("Cornelius" for the script's "Corneliuz"). Ranks and offices are words of their own, never corrected to

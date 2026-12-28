@@ -14,10 +14,9 @@
 
 use crate::fields::Fields as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use edit_core::{Clip, ClipContent, Media, MediaKind, Project, TrackKind};
-use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::effect_tools::{text, Answer, Call};
@@ -48,8 +47,7 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
 
 /// The page's name for a given file: the media's name (or `as`), lower-case words joined by hyphens.
 fn stem_of(given: &str) -> String {
-    static EXTENSION: LazyLock<Option<Regex>> =
-        LazyLock::new(|| Regex::new(r"\.[A-Za-z0-9]+$").ok());
+    crate::re!(EXTENSION, r"\.[A-Za-z0-9]+$");
     let bare = EXTENSION.as_ref().map_or_else(
         || given.to_owned(),
         |extension| extension.replace(given, "").into_owned(),

@@ -3,6 +3,7 @@
 //! coded into a graphic is said (`transition_off_lesson`). A clip's kind is what it is: the house op's clip name, the
 //! effect it shows, and for the agent's own graphics a glitch or a shutter coded inside them.
 
+use crate::patterns::PatternExt as _;
 use std::collections::{BTreeMap, HashMap};
 
 use edit_core::{Clip, ClipContent, Project};

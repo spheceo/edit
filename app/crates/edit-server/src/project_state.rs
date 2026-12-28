@@ -36,7 +36,6 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use edit_core::{ClipContent, Project, ScriptBlock};
 use parking_lot::Mutex;
-use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::files::now_ms;
@@ -109,7 +108,7 @@ pub fn footage_label(project: &Project, file: &str) -> String {
         .collect();
     let notes: Vec<&String> = blocks.iter().flat_map(|(_, notes)| notes.iter()).collect();
     let named = notes.iter().find_map(|note| note.strip_prefix("Source: "));
-    static CASE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^Case [^:]+:").ok());
+    crate::re!(CASE, r"^Case [^:]+:");
     let case = notes
         .iter()
         .find(|note| CASE.as_ref().is_some_and(|pattern| pattern.is_match(note)))

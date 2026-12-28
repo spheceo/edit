@@ -30,7 +30,6 @@ use std::sync::Arc;
 
 use edit_core::{Clip, Media, Project};
 use parking_lot::Mutex;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -238,8 +237,7 @@ pub fn is_map_stand_in(path: &str) -> bool {
 /// Whether `media` is something Edit makes for the edit rather than footage (a coded effect, a map shot or its
 /// stand-in, smoothed slow motion, a strip with words taken out): Edit's to make again, never "didn't come in".
 fn made_here(home: &Path, media: &Media) -> bool {
-    static MADE_HERE: std::sync::LazyLock<Option<Regex>> =
-        std::sync::LazyLock::new(|| Regex::new(r"^[^/]+/(?:effect-renders|maps|smooth)/").ok());
+    crate::re!(MADE_HERE, r"^[^/]+/(?:effect-renders|maps|smooth)/");
     if media.effect.is_some() || media.cleans.is_some() || is_map_stand_in(&media.path) {
         return true;
     }

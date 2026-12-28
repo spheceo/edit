@@ -6,7 +6,6 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
 use regex::{Regex, RegexBuilder};
 use serde::Serialize;
@@ -17,8 +16,7 @@ use crate::trace_read::{self, Timeline};
 
 /// `30m`, `2h`, `1d`, `45s` (or seconds) in ms; `None` when it isn't one.
 pub fn duration(text: &str) -> Option<u64> {
-    static DURATION: LazyLock<Option<Regex>> =
-        LazyLock::new(|| Regex::new(r"^(\d+(?:\.\d+)?)(s|m|h|d|w)?$").ok());
+    crate::re!(DURATION, r"^(\d+(?:\.\d+)?)(s|m|h|d|w)?$");
     let found = DURATION.as_ref()?.captures(text.trim())?;
     let amount: f64 = found.get(1)?.as_str().parse().ok()?;
     let unit = match found.get(2).map_or("s", |unit| unit.as_str()) {
@@ -119,8 +117,10 @@ pub fn local_log(dir: &Path, from: u64) -> Vec<Chunk> {
 
 /// A log line's time (ms since the epoch) from its local stamp and the zone it was written in.
 pub fn line_time(line: &str, tz: i64) -> Option<u64> {
-    static STAMP: LazyLock<Option<Regex>> =
-        LazyLock::new(|| Regex::new(r"^(\d{4})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)\.(\d{3}) ").ok());
+    crate::re!(
+        STAMP,
+        r"^(\d{4})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)\.(\d{3}) "
+    );
     let found = STAMP.as_ref()?.captures(line)?;
     let part = |at: usize| -> Option<i64> { found.get(at)?.as_str().parse().ok() };
     let days = days_from_civil(part(1)?, part(2)?, part(3)?);
@@ -230,10 +230,10 @@ pub struct Entry {
 
 /// Lines as entries (time, level, area, words; a continuation joined to its line), for --json.
 pub fn entries(lines: &[String]) -> Vec<Entry> {
-    static LINE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-        Regex::new(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}) (INFO|WARN|ERROR) \[([^\]]*)\] (.*)$")
-            .ok()
-    });
+    crate::re!(
+        LINE,
+        r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}) (INFO|WARN|ERROR) \[([^\]]*)\] (.*)$"
+    );
     let mut out: Vec<Entry> = Vec::new();
     for line in lines {
         let found = LINE.as_ref().and_then(|re| re.captures(line));

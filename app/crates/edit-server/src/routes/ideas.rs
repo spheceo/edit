@@ -566,7 +566,7 @@ async fn idea_from_card(app: &Arc<App>, given: &str, workspace: &str) -> Result<
         .map(|one| {
             let name = one.text("name");
             let name: String =
-                crate::team_docs::replaced(crate::re!(r"(?i)\.[a-z0-9]{2,5}$"), name, "")
+                crate::patterns::replaced(crate::re!(r"(?i)\.[a-z0-9]{2,5}$"), name, "")
                     .chars()
                     .take(80)
                     .collect();
@@ -1455,8 +1455,8 @@ async fn upload(
     let key = cloud::put_picture(app, &format!("edit/ideas/{id}"), bytes, &kind, extension)
         .await
         .map_err(|error| ApiError::new(StatusCode::BAD_GATEWAY, error))?;
-    let named = crate::team_docs::replaced(crate::re!(r"(?i)\.[a-z0-9]{2,5}$"), name, "");
-    let named = crate::team_docs::replaced(crate::re!(r"[^\p{L}\p{N} _-]+"), &named, " ");
+    let named = crate::patterns::replaced(crate::re!(r"(?i)\.[a-z0-9]{2,5}$"), name, "");
+    let named = crate::patterns::replaced(crate::re!(r"[^\p{L}\p{N} _-]+"), &named, " ");
     let named: String = named.trim().chars().take(80).collect();
     Ok(Image {
         id: short_id(),
@@ -1587,7 +1587,7 @@ async fn chat_image(Target(app, (id, image)): Target<(String, String)>) -> Reply
 /// A picture Claude showed in the chat (a frame, a sheet), kept in the idea's folder.
 async fn file(Target(app, (id, file)): Target<(String, String)>) -> Reply {
     guard_id(&app, &id).await?;
-    if !crate::team_docs::matches(crate::re!(r"^[a-f0-9]+\.(png|jpg|webp|gif)$"), &file) {
+    if !crate::patterns::matches(crate::re!(r"^[a-f0-9]+\.(png|jpg|webp|gif)$"), &file) {
         return Err(not_found("No such picture."));
     }
     picture(&app, Some(&format!("edit/ideas/{id}/{file}")), None).await

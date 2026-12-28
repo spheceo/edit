@@ -4,11 +4,9 @@
 //! its clips onto it (clean.rs). One grabbed before names said so has no `from`.
 
 use std::path::Path;
-use std::sync::LazyLock;
 use std::time::Duration;
 
 use edit_core::Media;
-use regex::Regex;
 
 use crate::App;
 
@@ -30,12 +28,10 @@ pub struct StillSource {
     pub from: Option<String>,
 }
 
-static NAMED: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(
-        r"^(.*) (\d+(?:\.\d+)?)s(?: (\d+)-(\d+)-(\d+)x(\d+))?(?: from ([A-Za-z0-9_-]+))?\.png$",
-    )
-    .ok()
-});
+crate::re!(
+    NAMED,
+    r"^(.*) (\d+(?:\.\d+)?)s(?: (\d+)-(\d+)-(\d+)x(\d+))?(?: from ([A-Za-z0-9_-]+))?\.png$"
+);
 
 /// Where the still named `name` is from; `None` when it isn't named as a grabbed still.
 pub fn still_source(name: &str) -> Option<StillSource> {

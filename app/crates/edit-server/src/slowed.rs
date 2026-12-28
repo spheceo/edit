@@ -34,8 +34,7 @@ pub struct Smoothed {
     pub speed: f64,
 }
 
-static LEGACY: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)-(\d+(?:\.\d+)?)x-[0-9a-f]{12}\.mp4$").ok());
+crate::re!(LEGACY, r"(?i)-(\d+(?:\.\d+)?)x-[0-9a-f]{12}\.mp4$");
 
 /// What a media's smoothed-slow-motion marker says, or `None` for any other file.
 pub fn smoothed_info(media: &Media) -> Option<Smoothed> {

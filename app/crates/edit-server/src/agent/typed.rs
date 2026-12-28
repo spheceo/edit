@@ -10,10 +10,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use parking_lot::Mutex;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use super::chat::Queued;
@@ -224,9 +223,8 @@ fn named_in(words: &str, name: &str) -> bool {
         })
 }
 
-/// A quote among a message's words, as the composer puts it (chatQuotes.ts `inlineQuote`).
-static QUOTE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"\[Quoted from [^\n]*?: “[\s\S]*?”\]").ok());
+// A quote among a message's words, as the composer puts it (chatQuotes.ts `inlineQuote`).
+crate::re!(QUOTE, r"\[Quoted from [^\n]*?: “[\s\S]*?”\]");
 
 /// A message without what isn't the person's own: all of one Edit or its page wrote or that passes on a guest's review
 /// notes, and in any other what's quoted (the composer's quotes, `>` lines) or fenced (pasted output).

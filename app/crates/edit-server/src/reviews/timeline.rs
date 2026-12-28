@@ -12,7 +12,7 @@ use edit_core::{Clip, ClipContent, LibraryKind, Media, MediaKind, Project};
 use serde_json::{json, Value};
 
 use crate::mcp::tools::footage::is_voiceover;
-use crate::team_docs::{matches, replaced};
+use crate::patterns::{matches, replaced};
 
 /// Rows top to bottom, as Edit's timeline has them.
 const ROWS: [&str; 9] = [

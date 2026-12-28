@@ -19,7 +19,6 @@
 use crate::fields::OptionalFields as _;
 use crate::http::{Reply, Target};
 use std::sync::Arc;
-use std::sync::LazyLock;
 
 use axum::body::Body as AxumBody;
 use axum::extract::{RawQuery, Request, State};
@@ -27,7 +26,6 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::agent::{self, chat, context, models::ModelChoice, pictures, slots};
@@ -172,7 +170,7 @@ impl Drop for Sending<'_> {
     }
 }
 
-static SEND_ID: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[\w-]{1,100}$").ok());
+crate::re!(SEND_ID, r"^[\w-]{1,100}$");
 
 async fn send(Target(app, id): Target, request: Request) -> Reply {
     let here = sent_here(&request);

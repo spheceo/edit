@@ -104,12 +104,9 @@ pub struct Support {
 
 /// Its output with escapes and anything like a key taken out, its last 6000 characters.
 fn safe_detail(text: &str) -> String {
-    static ESCAPES: std::sync::LazyLock<Option<regex::Regex>> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"\x1b\[[0-9;]*[a-zA-Z]").ok());
-    static KEYS: std::sync::LazyLock<Option<regex::Regex>> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"\bsk-[a-zA-Z0-9_-]+").ok());
-    static BEARER: std::sync::LazyLock<Option<regex::Regex>> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r#"(?i)(Bearer\s+)[^\s"']+"#).ok());
+    crate::re!(ESCAPES, r"\x1b\[[0-9;]*[a-zA-Z]");
+    crate::re!(KEYS, r"\bsk-[a-zA-Z0-9_-]+");
+    crate::re!(BEARER, r#"(?i)(Bearer\s+)[^\s"']+"#);
     let mut out = text.to_owned();
     if let Some(escapes) = ESCAPES.as_ref() {
         out = escapes.replace_all(&out, "").into_owned();
@@ -129,8 +126,7 @@ fn safe_detail(text: &str) -> String {
 
 /// Claude's sign-in page in what `claude auth login` printed.
 pub fn login_url(text: &str) -> Option<String> {
-    static URL: std::sync::LazyLock<Option<regex::Regex>> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r#"https://[^\s<>"'\x1b]+"#).ok());
+    crate::re!(URL, r#"https://[^\s<>"'\x1b]+"#);
     URL.as_ref()?
         .find_iter(text)
         .map(|one| one.as_str())

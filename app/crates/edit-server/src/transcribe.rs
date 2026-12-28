@@ -23,12 +23,11 @@
 use crate::fields::{Fields as _, ObjectField as _};
 pub(crate) mod joined;
 
+use crate::patterns::PatternExt as _;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use regex::Regex;
 use reqwest::header::{HeaderValue, CONTENT_TYPE};
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -60,22 +59,15 @@ const JOB_KEPT_MS: u64 = 24 * 3_600_000;
 /// Cloudflare's gateway statuses.
 const GATEWAY: [u16; 6] = [502, 503, 504, 520, 522, 524];
 
-/// The relay's daily refusals: used up until midnight UTC, never asked again as "busy".
-static DAILY_REFUSAL: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)allowance|budget[^.]*used up|for today is used up|share for hearing[^.]*used up",
-    )
-    .ok()
-});
-static LETTER: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\p{L}").ok());
-static LATIN: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\p{Script=Latin}").ok());
-static NOT_WORD: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"[^\p{L}\p{N}]").ok());
-static COULDNT_HEAR: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)couldn't hear").ok());
-
-fn matches(pattern: &LazyLock<Option<Regex>>, text: &str) -> bool {
-    pattern.as_ref().is_some_and(|one| one.is_match(text))
-}
+// The relay's daily refusals: used up until midnight UTC, never asked again as "busy".
+crate::re!(
+    DAILY_REFUSAL,
+    r"(?i)allowance|budget[^.]*used up|for today is used up|share for hearing[^.]*used up"
+);
+crate::re!(LETTER, r"\p{L}");
+crate::re!(LATIN, r"\p{Script=Latin}");
+crate::re!(NOT_WORD, r"[^\p{L}\p{N}]");
+crate::re!(COULDNT_HEAR, r"(?i)couldn't hear");
 
 /// One spoken word. Times are seconds into the source.
 #[derive(Clone, Debug, PartialEq)]
@@ -432,11 +424,11 @@ pub fn garbled_share(words: &[Word]) -> f64 {
     for word in words {
         for char in word.text.chars() {
             let one = char.encode_utf8(&mut buffer);
-            if !matches(&LETTER, one) {
+            if !LETTER.is(one) {
                 continue;
             }
             letters += 1;
-            if !matches(&LATIN, one) {
+            if !LATIN.is(one) {
                 other += 1;
             }
         }
@@ -936,7 +928,7 @@ fn refusal_of(status: u16, body: &str, bytes: u64, with_names: bool) -> AskError
         return AskError::Gateway { status, message };
     }
     if status == 429 {
-        return if matches(&DAILY_REFUSAL, body) {
+        return if DAILY_REFUSAL.is(body) {
             AskError::Allowance(message)
         } else {
             AskError::Busy(message)
@@ -1356,7 +1348,7 @@ async fn poll_job(app: &App, job: &Value) -> Result<Option<Transcript>, AskError
     if answer.status == 202 {
         return Ok(None);
     }
-    if answer.status == 502 && matches(&COULDNT_HEAR, &text) {
+    if answer.status == 502 && COULDNT_HEAR.is(&text) {
         return Err(AskError::JobFailed(said(&text)));
     }
     if answer.status != 200 {

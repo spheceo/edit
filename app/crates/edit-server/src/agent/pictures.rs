@@ -11,7 +11,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use regex::Regex;
 use sha1::{Digest, Sha1};
 
 use super::chat::{Attached, Entry};
@@ -23,13 +22,12 @@ pub const CHAT_PICTURES: &str = "chat-pictures";
 /// The longest side the model is sent.
 const LONGEST: u32 = 1568;
 
-static PICTURE: std::sync::LazyLock<Option<Regex>> = std::sync::LazyLock::new(|| {
-    Regex::new(r#"!\[([^\]\n]*)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"\n]*")?\s*\)"#).ok()
-});
-static CODE: std::sync::LazyLock<Option<Regex>> =
-    std::sync::LazyLock::new(|| Regex::new(r"```[\s\S]*?```|`[^`\n]+`").ok());
-static KEPT: std::sync::LazyLock<Option<Regex>> =
-    std::sync::LazyLock::new(|| Regex::new(r"^[0-9a-f]{16}\.(png|jpg|webp|gif)$").ok());
+crate::re!(
+    PICTURE,
+    r#"!\[([^\]\n]*)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"\n]*")?\s*\)"#
+);
+crate::re!(CODE, r"```[\s\S]*?```|`[^`\n]+`");
+crate::re!(KEPT, r"^[0-9a-f]{16}\.(png|jpg|webp|gif)$");
 
 /// Whether `name` is a kept picture's name.
 pub fn is_kept_name(name: &str) -> bool {
@@ -353,12 +351,10 @@ pub fn picture_key(project: &str, name: &str) -> String {
 /// Pictures referenced by a saved chat, including a sub-agent's chat. Only
 /// local content names from the owning project may be used as file names.
 fn pictures_in(project: &str, text: &str) -> std::collections::BTreeSet<String> {
-    static ADDRESS: std::sync::LazyLock<Option<Regex>> = std::sync::LazyLock::new(|| {
-        Regex::new(
-            r"/api/projects/([a-zA-Z0-9_-]+)/chat-pictures/([0-9a-f]{16}\.(?:png|jpg|webp|gif))\b",
-        )
-        .ok()
-    });
+    crate::re!(
+        ADDRESS,
+        r"/api/projects/([a-zA-Z0-9_-]+)/chat-pictures/([0-9a-f]{16}\.(?:png|jpg|webp|gif))\b"
+    );
     ADDRESS
         .iter()
         .flat_map(|re| re.captures_iter(text))

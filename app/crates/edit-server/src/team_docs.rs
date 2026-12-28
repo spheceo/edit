@@ -38,29 +38,6 @@ use crate::files::{now_ms, write_atomic};
 use crate::service::ServiceError;
 use crate::{diag, App};
 
-/// A regex compiled once, where it's used: `None` only if the pattern were wrong (never, with the patterns written).
-#[macro_export]
-macro_rules! re {
-    ($pattern:expr) => {{
-        static RE: std::sync::LazyLock<Option<regex::Regex>> =
-            std::sync::LazyLock::new(|| regex::Regex::new($pattern).ok());
-        RE.as_ref()
-    }};
-}
-
-/// Whether `re` matches `text`.
-pub fn matches(re: Option<&regex::Regex>, text: &str) -> bool {
-    re.is_some_and(|re| re.is_match(text))
-}
-
-/// `text` with every match of `re` replaced (`$1` names a group).
-pub fn replaced(re: Option<&regex::Regex>, text: &str, with: &str) -> String {
-    re.map_or_else(
-        || text.to_owned(),
-        |re| re.replace_all(text, with).into_owned(),
-    )
-}
-
 /// Why a document's read or change failed.
 #[derive(Clone, Debug)]
 pub enum Failure {

@@ -10,6 +10,7 @@
 //! and nothing waits.
 
 use crate::fields::{Fields as _, OptionalFields as _};
+use crate::patterns::PatternExt as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -28,46 +29,39 @@ const SMALLEST: f64 = 20.0;
 /// How long the channel's other edits' names are kept.
 const KEPT: Duration = Duration::from_secs(15 * 60);
 
-/// Every match of a pattern, made once.
-macro_rules! finder {
-    ($name:ident, $given:expr) => {
-        static $name: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new($given).ok());
-    };
-}
-
-finder!(
+crate::re!(
     COUNTS,
     r"\b(?:(?i:murdering|killing|manslaughter of|abuse of|assaulting|kidnapping))\s+([A-Z][\p{L}'’.-]*(?:\s+[A-Z][\p{L}'’.-]*){0,3})"
 );
-finder!(
+crate::re!(
     ROLE_KEY,
     r#"(?i)\b(?:person|victim|victims|suspect|accused|defendant|offender|officer|detective|witness|location|place|city|county|state)\s*[:=]\s*(?:"([^"'`]{2,90})"|'([^"'`]{2,90})'|`([^"'`]{2,90})`)"#
 );
-finder!(
+crate::re!(
     LABELLED,
     r#"(?i)\b(?:victim|accused|suspect|defendant|offender|location)\s*:\s*([^\n"'<>{}\[\],;]{2,90})"#
 );
-finder!(
+crate::re!(
     PROPER,
     r"\b[A-Z][\p{L}'’.-]+(?:[ \t]+(?:of|the|de|del|der|van|von|le|la)[ \t]+)?(?:[ \t]+[A-Z][\p{L}'’.-]+){1,3}\b"
 );
-finder!(
+crate::re!(
     LITERAL,
     r#""((?:\\.|[^"\\\n])*)"|'((?:\\.|[^'\\\n])*)'|`((?:\\.|[^`\\\n])*)`"#
 );
-finder!(MARKUP, r"(?s)`([^`]*<[A-Za-z][^`]*)`");
-finder!(
+crate::re!(MARKUP, r"(?s)`([^`]*<[A-Za-z][^`]*)`");
+crate::re!(
     UNSEEN,
     r"(?is)<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>"
 );
-finder!(TAG, r"<[^>]*>");
-finder!(
+crate::re!(TAG, r"<[^>]*>");
+crate::re!(
     SAID_OF,
     r"(?is)\s+(?:was|were|is|are|has|have|had|said|says|pleaded|convicted|guilty)\b.*$"
 );
-finder!(CSS_SIZE, r"(?i)font-size\s*:\s*(\d+(?:\.\d+)?)px");
-finder!(SCRIPT_SIZE, r#"fontSize\s*[:=]\s*["'`]?(\d+(?:\.\d+)?)px"#);
-finder!(
+crate::re!(CSS_SIZE, r"(?i)font-size\s*:\s*(\d+(?:\.\d+)?)px");
+crate::re!(SCRIPT_SIZE, r#"fontSize\s*[:=]\s*["'`]?(\d+(?:\.\d+)?)px"#);
+crate::re!(
     FONT_SIZE,
     r#"(?i)\bfont\s*[:=]\s*["'`](?:[a-z]+\s+|\d{3}\s+)*(\d+(?:\.\d+)?)px"#
 );

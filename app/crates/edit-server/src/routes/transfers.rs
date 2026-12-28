@@ -171,12 +171,9 @@ async fn begin(
     State(app): State<Arc<App>>,
     Extension(lane): Extension<Lane>,
     Path(id): Path<String>,
-    request: Request,
+    body: Body,
 ) -> Reply {
-    let size = Body::read(request)
-        .await?
-        .u64("size")?
-        .ok_or_else(|| bad("Missing file size."))?;
+    let size = body.u64("size")?.ok_or_else(|| bad("Missing file size."))?;
     if size == 0 || size > uploads::LIMIT {
         return Err(ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,

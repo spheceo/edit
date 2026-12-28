@@ -27,6 +27,7 @@ pub fn bad_shape(why: impl std::fmt::Display) -> ApiError {
 }
 
 /// A JSON object's fields, each as its text.
+#[derive(Default)]
 pub struct Body {
     fields: HashMap<String, Box<RawValue>>,
 }
@@ -126,7 +127,23 @@ pub(crate) async fn json_bytes(request: Request) -> ApiResult<Bytes> {
     Ok(bytes)
 }
 
+/// Required object bodies use the same content type, size and error handling
+/// everywhere. Handlers with access checks before reading can still use read.
+impl<S: Send + Sync> axum::extract::FromRequest<S> for Body {
+    type Rejection = ApiError;
+    async fn from_request(request: Request, _: &S) -> ApiResult<Self> {
+        Self::read(request).await
+    }
+}
 impl Body {
+    /// For routes where an absent or malformed body means no options.
+    pub(crate) async fn lenient(request: Request) -> Self {
+        Self::read(request).await.unwrap_or_default()
+    }
+    /// Only for fields where a wrong type and a missing value mean the same thing.
+    pub(crate) fn maybe<T: serde::de::DeserializeOwned>(&self, name: &str) -> Option<T> {
+        serde_json::from_str(self.raw(name)?.get()).ok()
+    }
     /// The request's body as a JSON object.
     pub async fn read(request: Request) -> ApiResult<Self> {
         Self::parse(&json_payload(request).await?)
@@ -135,9 +152,7 @@ impl Body {
     /// `Option<Json<T>>`: no content type is no body (the defaults); one is read as `Json`.
     pub async fn optional(request: Request) -> ApiResult<Self> {
         if !request.headers().contains_key(header::CONTENT_TYPE) {
-            return Ok(Self {
-                fields: HashMap::new(),
-            });
+            return Ok(Self::default());
         }
         Self::read(request).await
     }
@@ -273,6 +288,28 @@ mod tests {
                 .body(axum::body::Body::from(text))
                 .unwrap()
         };
+        use axum::extract::FromRequest as _;
+        for (input, status) in [
+            ("{", StatusCode::BAD_REQUEST),
+            ("[]", StatusCode::UNPROCESSABLE_ENTITY),
+        ] {
+            assert_eq!(
+                Body::from_request(body(input), &())
+                    .await
+                    .err()
+                    .unwrap()
+                    .status,
+                status
+            );
+            assert!(!Body::lenient(body(input)).await.has("x"));
+        }
+        let data = Body::from_request(body(r#"{"x":null,"name":3,"valid":true}"#), &())
+            .await
+            .unwrap();
+        assert_eq!(data.maybe::<Value>("x"), Some(Value::Null));
+        assert_eq!(data.maybe::<String>("name"), None);
+        assert_eq!(data.maybe("valid"), Some(true));
+        assert!(data.string("name").is_err());
         assert_eq!(json_bytes(body("-0")).await.unwrap(), "-0");
         assert_eq!(read_json(body("true")).await.unwrap(), Value::Bool(true));
         assert_eq!(

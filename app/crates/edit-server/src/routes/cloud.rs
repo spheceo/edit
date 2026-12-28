@@ -98,8 +98,7 @@ fn client_of(body: &Body) -> ApiResult<(String, bool)> {
     ))
 }
 
-async fn open(Target(app, id): Target, request: Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn open(Target(app, id): Target, body: Body) -> Reply {
     let (client, heartbeat) = client_of(&body)?;
     // Keep a live editor pinned in memory. A heartbeat isn't a new visit.
     let now = crate::files::now_ms();
@@ -115,8 +114,7 @@ async fn open(Target(app, id): Target, request: Request) -> Reply {
         .map_err(refused)
 }
 
-async fn close(Target(app, id): Target, request: Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn close(Target(app, id): Target, body: Body) -> Reply {
     let (client, _) = client_of(&body)?;
     app.cloud_projects.closed(&id, &client);
     Ok(json_of(json!({ "ok": true })))

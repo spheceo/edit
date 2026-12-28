@@ -307,8 +307,7 @@ async fn project_export_file(
     .await
 }
 
-async fn delete_project_export(Target(app, id): Target, request: Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn delete_project_export(Target(app, id): Target, body: Body) -> Reply {
     let path = body.required_string("path")?;
     let rows = blocking(move || {
         app.exports
@@ -363,8 +362,7 @@ async fn cancel_ranges(Target(app, id): Target) -> Reply {
 }
 
 /// `edit frames`: frames of the edit drawn in one pass and written as PNGs into `dir` on this machine.
-async fn frames_to_folder(Target(app, id): Target, request: Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn frames_to_folder(Target(app, id): Target, body: Body) -> Reply {
     let wanted = || bad(format!("frames: 1 to {FRAMES_AT_ONCE} frame numbers"));
     let frames: Vec<i64> = match body.value("frames")? {
         Some(Value::Array(list)) if !list.is_empty() && list.len() <= FRAMES_AT_ONCE => list
@@ -427,8 +425,7 @@ async fn export_folder(State(app): State<Arc<App>>) -> Reply {
     Ok(Json(json!(folder)).into_response())
 }
 
-async fn set_export_folder(State(app): State<Arc<App>>, request: Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn set_export_folder(State(app): State<Arc<App>>, body: Body) -> Reply {
     let path = body.required_string("path")?;
     reach(&app, &[&expand_home(path.trim()).to_string_lossy()]).await?;
     let folder = blocking(move || {
@@ -563,8 +560,7 @@ async fn exports_viewed(State(app): State<Arc<App>>) -> Reply {
     Ok(Json(json!({ "viewed_ms": at })).into_response())
 }
 
-async fn copy_export(State(app): State<Arc<App>>, request: Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn copy_export(State(app): State<Arc<App>>, body: Body) -> Reply {
     let (Some(path), Some(folder)) = (body.string("path")?, body.string("folder")?) else {
         return Err(bad("path and folder are required"));
     };
@@ -746,8 +742,7 @@ async fn stored(State(app): State<Arc<App>>) -> Reply {
 
 /// Deletes export files picked in Settings → Storage: only one that list shows, never one in use. A listed export
 /// with a cloud copy keeps its entry; one without goes from the list with its file.
-async fn delete_stored(State(app): State<Arc<App>>, request: Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn delete_stored(State(app): State<Arc<App>>, body: Body) -> Reply {
     let paths: Vec<String> = match body.value("paths")? {
         Some(Value::Array(list)) => list
             .iter()

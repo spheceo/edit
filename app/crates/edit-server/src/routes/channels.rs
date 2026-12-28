@@ -92,6 +92,18 @@ pub fn routes() -> Router<Arc<App>> {
         .merge(crate::avatars::routes())
 }
 
+/// Checked after path decoding and before reading any upload or JSON.
+struct Teacher;
+impl axum::extract::FromRequestParts<Arc<App>> for Teacher {
+    type Rejection = ApiError;
+    async fn from_request_parts(
+        _: &mut axum::http::request::Parts,
+        app: &Arc<App>,
+    ) -> ApiResult<Self> {
+        need_teacher(app)?;
+        Ok(Self)
+    }
+}
 fn ok(value: Value) -> Response {
     Json(value).into_response()
 }
@@ -142,8 +154,7 @@ async fn voices(State(app): State<Arc<App>>) -> Reply {
     })))
 }
 
-async fn board(State(app): State<Arc<App>>, RawQuery(raw): RawQuery) -> Reply {
-    need_teacher(&app)?;
+async fn board(State(app): State<Arc<App>>, RawQuery(raw): RawQuery, _: Teacher) -> Reply {
     let link = param(raw.as_deref(), "url")
         .unwrap_or_default()
         .trim()
@@ -178,9 +189,7 @@ fn nonempty(value: Option<&Value>) -> Option<&str> {
         .filter(|text| !text.trim().is_empty())
 }
 
-async fn add(State(app): State<Arc<App>>, request: Request) -> Reply {
-    need_teacher(&app)?;
-    let body = Body::read(request).await?;
+async fn add(State(app): State<Arc<App>>, _: Teacher, body: Body) -> Reply {
     let title = body.value("title")?;
     let url = body.value("url")?;
     if let (Some(Value::String(title)), None) = (&title, &url) {
@@ -210,9 +219,7 @@ async fn add(State(app): State<Arc<App>>, request: Request) -> Reply {
     Ok(ok(json!({ "channel": channel })))
 }
 
-async fn link(Target(app, key): Target, request: Request) -> Reply {
-    need_teacher(&app)?;
-    let body = Body::read(request).await?;
+async fn link(Target(app, key): Target, _: Teacher, body: Body) -> Reply {
     let url = body.value("url")?;
     let url = nonempty(url.as_ref()).ok_or_else(|| bad("url: a link to the YouTube channel."))?;
     let youtube = channels::resolve(&app, url).await?;
@@ -377,9 +384,7 @@ async fn read(Target(app, key): Target) -> Reply {
     })))
 }
 
-async fn change(Target(app, key): Target, request: Request) -> Reply {
-    need_teacher(&app)?;
-    let body = Body::read(request).await?;
+async fn change(Target(app, key): Target, _: Teacher, body: Body) -> Reply {
     let mut args = Map::new();
     args.insert("key".to_owned(), Value::String(key));
     if let Some(narration) = body.value("narration")? {
@@ -453,8 +458,7 @@ async fn change(Target(app, key): Target, request: Request) -> Reply {
     Ok(ok(json!({ "channel": channel })))
 }
 
-async fn put_away(Target(app, key): Target) -> Reply {
-    need_teacher(&app)?;
+async fn put_away(Target(app, key): Target, _: Teacher) -> Reply {
     mutation(
         &app,
         "channels:archiveChannel",
@@ -519,9 +523,7 @@ async fn read_group(Target(app, key): Target) -> Reply {
     ))
 }
 
-async fn make_group(State(app): State<Arc<App>>, request: Request) -> Reply {
-    need_teacher(&app)?;
-    let body = Body::read(request).await?;
+async fn make_group(State(app): State<Arc<App>>, _: Teacher, body: Body) -> Reply {
     let given = body.value("channels")?;
     let from = body.value("from")?;
     let keys = given
@@ -554,9 +556,7 @@ async fn make_group(State(app): State<Arc<App>>, request: Request) -> Reply {
     Ok(ok(json!({ "group": group })))
 }
 
-async fn change_group(Target(app, key): Target, request: Request) -> Reply {
-    need_teacher(&app)?;
-    let body = Body::read(request).await?;
+async fn change_group(Target(app, key): Target, _: Teacher, body: Body) -> Reply {
     let mut args = Map::new();
     args.insert("key".to_owned(), Value::String(key));
     if let Some(lanes) = body.value("lanes")? {
@@ -571,8 +571,7 @@ async fn change_group(Target(app, key): Target, request: Request) -> Reply {
     Ok(ok(json!({ "group": group })))
 }
 
-async fn put_group_away(Target(app, key): Target) -> Reply {
-    need_teacher(&app)?;
+async fn put_group_away(Target(app, key): Target, _: Teacher) -> Reply {
     mutation(&app, "groups:archiveGroup", json!({ "key": key })).await?;
     diag::info!(
         "channels",
@@ -582,9 +581,7 @@ async fn put_group_away(Target(app, key): Target) -> Reply {
     Ok(ok(json!({ "ok": true })))
 }
 
-async fn add_to_group(Target(app, key): Target, request: Request) -> Reply {
-    need_teacher(&app)?;
-    let body = Body::read(request).await?;
+async fn add_to_group(Target(app, key): Target, _: Teacher, body: Body) -> Reply {
     let Some(Value::String(channel)) = body.value("channel")? else {
         return Err(bad("channel is a channel's key"));
     };
@@ -598,8 +595,10 @@ async fn add_to_group(Target(app, key): Target, request: Request) -> Reply {
     Ok(ok(json!({ "group": group })))
 }
 
-async fn take_out_of_group(Target(app, (key, channel)): Target<(String, String)>) -> Reply {
-    need_teacher(&app)?;
+async fn take_out_of_group(
+    Target(app, (key, channel)): Target<(String, String)>,
+    _: Teacher,
+) -> Reply {
     let left = mutation(
         &app,
         "groups:removeChannel",
@@ -614,9 +613,7 @@ async fn take_out_of_group(Target(app, (key, channel)): Target<(String, String)>
     Ok(ok(left))
 }
 
-async fn move_into_group(Target(app, _key): Target, request: Request) -> Reply {
-    need_teacher(&app)?;
-    let body = Body::read(request).await?;
+async fn move_into_group(Target(app, _key): Target, _: Teacher, body: Body) -> Reply {
     let Some(Value::String(item)) = body.value("item")? else {
         return Err(bad("item is a channel's own item's key"));
     };
@@ -675,8 +672,7 @@ async fn watermark_picture(Target(app, key): Target) -> Reply {
         .into_response())
 }
 
-async fn upload_watermark(Target(app, key): Target, request: Request) -> Reply {
-    need_teacher(&app)?;
+async fn upload_watermark(Target(app, key): Target, _: Teacher, request: Request) -> Reply {
     let bytes = bounded(request, channel_marks::UPLOAD_LIMIT)
         .await?
         .to_vec();
@@ -858,8 +854,7 @@ fn record_activity(home: &std::path::Path, id: &str, at: u64) -> Result<(), Stri
     crate::files::write_atomic(&file, &bytes).or_message()
 }
 
-async fn mark_activity(State(app): State<Arc<App>>, request: Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn mark_activity(State(app): State<Arc<App>>, body: Body) -> Reply {
     let key = body
         .string("key")?
         .filter(|key| key_with(key, &["edit", "script"]))
@@ -890,8 +885,7 @@ async fn mark_activity(State(app): State<Arc<App>>, request: Request) -> Reply {
     Ok(ok(json!({ "ok": marked })))
 }
 
-async fn mark_seen(State(app): State<Arc<App>>, request: Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn mark_seen(State(app): State<Arc<App>>, body: Body) -> Reply {
     let key = body.value("key")?;
     let key = key
         .as_ref()

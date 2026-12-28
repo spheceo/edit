@@ -17,7 +17,7 @@
 use std::path::{Path as FilePath, PathBuf};
 use std::sync::Arc;
 
-use axum::extract::{RawQuery, Request, State};
+use axum::extract::RawQuery;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -330,11 +330,7 @@ pub fn bad_folder_name(name: &str) -> Option<&'static str> {
 }
 
 /// A new folder `name` in `path`, inside this person's home or on a drive plugged in: its real path.
-async fn new_folder(State(_app): State<Arc<App>>, request: Request) -> Response {
-    let body = match Body::read(request).await {
-        Ok(body) => body,
-        Err(error) => return error.into_response(),
-    };
+async fn new_folder(body: Body) -> Response {
     let (Some(Value::String(path)), Some(Value::String(name))) = (
         body.value("path").ok().flatten(),
         body.value("name").ok().flatten(),

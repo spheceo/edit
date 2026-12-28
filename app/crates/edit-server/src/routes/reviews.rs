@@ -102,29 +102,21 @@ async fn first(app: &Arc<App>, id: &str, source: Share, reviewed: Option<Value>)
 
 async fn share(Target(app, id): Target, request: Request) -> Reply {
     // A body that won't read is as none (Home's Share sends none).
-    let given = Body::optional(request).await.ok();
+    let body = Body::lenient(request).await;
     here(&app, &id)?;
-    let value = |name: &str| {
-        given
-            .as_ref()
-            .and_then(|body| body.value(name).ok().flatten())
-    };
-    let options = match value("options") {
-        Some(Value::Object(options)) => Some(options),
-        _ => None,
-    };
-    let watermark = match value("watermark") {
+    let options = body.maybe::<Option<_>>("options").flatten();
+    let watermark = match body.maybe::<Value>("watermark") {
         Some(Value::String(mark)) if !mark.is_empty() => Some(Some(mark)),
         Some(Value::Null) => Some(None),
         _ => None,
     };
-    let languages = match value("languages") {
+    let languages = match body.maybe::<Value>("languages") {
         None => Vec::new(),
         Some(asked) => reviews::languages_of(&asked).ok_or_else(|| {
             bad("languages: a list of the languages to share in, each once (en, es, de…)")
         })?,
     };
-    let into = match value("into") {
+    let into = match body.maybe::<Value>("into") {
         Some(Value::String(into)) if !into.trim().is_empty() => {
             Some(reviews::review_target(&app, &into).await.map_err(bad)?)
         }
@@ -136,7 +128,7 @@ async fn share(Target(app, id): Target, request: Request) -> Reply {
         languages,
         into,
     };
-    first(&app, &id, Share::Fresh(asked), value("reviewed")).await
+    first(&app, &id, Share::Fresh(asked), body.maybe("reviewed")).await
 }
 
 async fn cancel(Target(app, id): Target) -> Reply {
@@ -145,14 +137,9 @@ async fn cancel(Target(app, id): Target) -> Reply {
 }
 
 async fn review_share(Target(app, id): Target, request: Request) -> Reply {
-    let given = Body::optional(request).await.ok();
-    let path = given
-        .as_ref()
-        .and_then(|body| body.value("path").ok().flatten())
-        .and_then(|path| path.as_str().map(str::to_owned));
-    let reviewed = given
-        .as_ref()
-        .and_then(|body| body.value("reviewed").ok().flatten());
+    let body = Body::lenient(request).await;
+    let path = body.maybe("path");
+    let reviewed = body.maybe("reviewed");
     first(&app, &id, Share::Existing(path), reviewed).await
 }
 
@@ -221,8 +208,7 @@ async fn drive_link(Target(app, id): Target) -> Reply {
     Ok(Json(json!({ "drive": file })).into_response())
 }
 
-async fn drive_again(Target(app, id): Target, request: Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn drive_again(Target(app, id): Target, body: Body) -> Reply {
     let path = body.required_string("path")?;
     let Some(live) = app.store.load(&id).await else {
         return Err(not_found("no such project"));
@@ -234,8 +220,7 @@ async fn drive_again(Target(app, id): Target, request: Request) -> Reply {
     Ok(Json(json!({ "ok": true })).into_response())
 }
 
-async fn export_to_drive(Target(app, id): Target, request: Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn export_to_drive(Target(app, id): Target, body: Body) -> Reply {
     let path = body.required_string("path")?;
     let folder = body.required_string("folder")?;
     let replace = body.boolean("replace")? == Some(true);
@@ -280,8 +265,7 @@ async fn export_to_drive(Target(app, id): Target, request: Request) -> Reply {
     Ok(Json(json!(uploaded)).into_response())
 }
 
-async fn import_drive(Target(app, id): Target, request: Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn import_drive(Target(app, id): Target, body: Body) -> Reply {
     let url = body.required_string("url")?;
     let place = body.boolean("place")?.unwrap_or(true);
     let origin = body.string("origin")?.unwrap_or_default();
@@ -336,8 +320,7 @@ async fn update_install(
     Ok(Json(installed).into_response())
 }
 
-async fn update_channel(State(app): State<Arc<App>>, request: Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn update_channel(State(app): State<Arc<App>>, body: Body) -> Reply {
     let channel = body.string("channel")?.unwrap_or_default();
     let set = crate::update::set_channel(&app, &channel)
         .await

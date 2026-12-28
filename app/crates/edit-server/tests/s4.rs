@@ -1128,6 +1128,11 @@ async fn teachers_only_change_channels_and_groups() {
         .post("/api/channels", json!({ "url": "https://youtube.com/@x" }))
         .await;
     assert_eq!(add.status, StatusCode::FORBIDDEN);
+    // Access is checked before deserializing even a malformed request.
+    assert_eq!(
+        client.post("/api/channels", json!([])).await.status,
+        StatusCode::FORBIDDEN
+    );
     let group = client.put("/api/groups/g1", json!({ "lanes": {} })).await;
     assert_eq!(group.status, StatusCode::FORBIDDEN);
     let read = client.get("/api/groups/g1").await;
@@ -1142,6 +1147,10 @@ async fn teachers_only_change_channels_and_groups() {
     let home2 = Home::new();
     let teacher = open(&home2, &base);
     sign_in_with_code(&teacher, &world, &["agent.teach"], false).await;
+    assert_eq!(
+        teacher.post("/api/channels", json!([])).await.status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     let empty = teacher.post("/api/channels", json!({ "url": "  " })).await;
     assert_eq!(empty.status, StatusCode::BAD_REQUEST);
     assert!(empty.text().contains("url: a link to the channel."));

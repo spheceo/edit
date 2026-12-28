@@ -11,7 +11,7 @@ use crate::http::Reply;
 use std::path::Path;
 use std::sync::Arc;
 
-use axum::extract::{Request, State};
+use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -52,8 +52,7 @@ async fn current(State(app): State<Arc<App>>) -> Response {
     Json(json!({ "style": read(app.store.home()) })).into_response()
 }
 
-async fn pick(State(app): State<Arc<App>>, request: Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn pick(State(app): State<Arc<App>>, body: Body) -> Reply {
     let asked = body.string("style")?.unwrap_or_default();
     let style = style(&asked).ok_or_else(|| bad(format!("no icon style {asked:?}")))?;
     write(app.store.home(), style).map_err(bad)?;

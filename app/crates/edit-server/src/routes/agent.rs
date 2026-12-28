@@ -85,8 +85,7 @@ async fn claude_setup(State(app): State<Arc<App>>) -> Response {
     Json(agent::setup(&app, None)).into_response()
 }
 
-async fn claude_action(State(app): State<Arc<App>>, request: Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn claude_action(State(app): State<Arc<App>>, body: Body) -> Reply {
     let action = body.required_string("action")?;
     if !["diagnose", "repair", "login", "cancel"].contains(&action.as_str()) {
         return Err(bad("action: expected diagnose, repair, login or cancel"));

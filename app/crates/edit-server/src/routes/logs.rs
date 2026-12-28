@@ -337,8 +337,7 @@ async fn diagnostics(State(app): State<Arc<App>>) -> Reply {
     .into_response())
 }
 
-async fn client_log(request: axum::extract::Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn client_log(body: Body) -> Reply {
     let level = body.required_string("level")?;
     let message: String = body
         .required_string("message")?
@@ -353,9 +352,8 @@ async fn client_log(request: axum::extract::Request) -> Reply {
     Ok(Json(json!({ "ok": true })).into_response())
 }
 
-async fn client_timings(request: axum::extract::Request) -> Reply {
+async fn client_timings(body: Body) -> Reply {
     crate::re!(NAME, r"^(preview|script preview): [\w ,()]{1,80}$");
-    let body = Body::read(request).await?;
     let list = match body.value("timings")? {
         Some(Value::Array(list)) => list,
         _ => Vec::new(),

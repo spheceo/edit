@@ -56,8 +56,7 @@ fn json_text(status: StatusCode, value: &Value) -> Response {
 // ---------------------------------------------------------------------------
 // Media in
 
-async fn import_media(Target(app, id): Target, request: Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn import_media(Target(app, id): Target, body: Body) -> Reply {
     let paths: Vec<String> = match body.value("paths")? {
         None => return Err(bad_shape("missing field `paths`")),
         Some(Value::Array(items)) if items.iter().all(Value::is_string) => items

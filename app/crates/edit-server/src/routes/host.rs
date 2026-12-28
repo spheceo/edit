@@ -12,7 +12,7 @@ use crate::fields::{Fields as _, ObjectField as _, WriteFields as _};
 use crate::http::Reply;
 use std::sync::Arc;
 
-use axum::extract::{RawQuery, Request, State};
+use axum::extract::{RawQuery, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -367,8 +367,7 @@ fn script_of(app: &App, key: &str) -> Option<String> {
 /// import (running or in line) and Claude's work on it end at once and the script is marked stopped, so it neither
 /// finishes into a build nor comes back after a restart (#202); an export, an agent's turn (`turn:` or `agent:<project>`)
 /// and a share stop as their own Stop stops them; work listed beside the table is stopped by what lists it.
-async fn cancel_job(State(app): State<Arc<App>>, request: Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn cancel_job(State(app): State<Arc<App>>, body: Body) -> Reply {
     let key = match body.value("key")? {
         Some(Value::String(key)) if !key.is_empty() => key,
         _ => return Err(bad("key: one of those edit jobs lists")),

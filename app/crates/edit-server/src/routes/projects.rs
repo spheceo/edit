@@ -130,13 +130,11 @@ fn conflict(rev: u64, json: &str) -> Response {
     )
 }
 
-async fn save(Target(app, id): Target, request: Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn save(Target(app, id): Target, body: Body) -> Reply {
     put(app, id, body).await
 }
 
-async fn patch(Target(app, id): Target, request: Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn patch(Target(app, id): Target, body: Body) -> Reply {
     if body.has("project") {
         return Err(bad_shape(
             "unknown field `project`, expected `base_rev`, `patch` or `origin`",

@@ -759,8 +759,7 @@ pub async fn answer(app: &Arc<App>, id: &str, question: &str, value: &str) -> Ap
     Ok("fetching it from the new link".to_owned())
 }
 
-async fn answer_route(Target(app, id): Target, request: Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn answer_route(Target(app, id): Target, body: Body) -> Reply {
     let (Some(Value::String(question)), Some(Value::String(value))) =
         (body.value("question")?, body.value("value")?)
     else {

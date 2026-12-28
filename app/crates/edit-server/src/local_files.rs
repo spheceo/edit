@@ -188,8 +188,7 @@ pub fn known(app: &App, path: &str) -> bool {
             .any(|one| one == path)
 }
 
-async fn reveal_route(State(app): State<Arc<App>>, request: Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn reveal_route(State(app): State<Arc<App>>, body: Body) -> Reply {
     let Some(serde_json::Value::String(path)) = body.value("path")? else {
         return Err(bad("path is required"));
     };

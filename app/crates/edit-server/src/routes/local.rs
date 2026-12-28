@@ -18,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use edit_core::Project;
-use serde_json::{json, Value};
+use serde_json::json;
 
 use crate::http::body::Body;
 use crate::http::error::{bad, bad_if, not_found, ApiError, ApiResult};
@@ -41,20 +41,6 @@ pub fn routes() -> Router<Arc<App>> {
             "/api/projects/{id}/background/{key}/stop",
             post(background_stop),
         )
-}
-
-/// A field as JSON, whatever its type (`None`: not there or unreadable).
-fn field(body: &Body, name: &str) -> Option<Value> {
-    serde_json::from_str(body.raw(name)?.get()).ok()
-}
-
-/// A body read leniently: what isn't a JSON object is an empty one.
-async fn lenient(request: Request) -> Option<Body> {
-    Body::read(request).await.ok()
-}
-
-fn lenient_field(body: Option<&Body>, name: &str) -> Option<Value> {
-    body.and_then(|body| field(body, name))
 }
 
 /// Whether project `id` is here (blocking).
@@ -151,9 +137,9 @@ async fn reset_pending(Target(app, id): Target) -> Response {
 }
 
 async fn reset_answer(Target(app, id): Target, request: Request) -> Reply {
-    let body = lenient(request).await;
-    let accept = lenient_field(body.as_ref(), "accept")
-        .and_then(|accept| accept.as_bool())
+    let body = Body::lenient(request).await;
+    let accept = body
+        .maybe::<bool>("accept")
         .ok_or_else(|| bad("accept: true or false"))?;
     if !app.platform.resets.answer(&id, accept) {
         return Err(ApiError::conflict(
@@ -166,8 +152,9 @@ async fn reset_answer(Target(app, id): Target, request: Request) -> Reply {
 async fn first_prompt(Target(app, id): Target, request: Request) -> Reply {
     here(&app, &id).await?;
     let body = Body::read(request).await?;
-    let text = field(&body, "text")
-        .and_then(|text| text.as_str().map(|text| text.trim().to_owned()))
+    let text = body
+        .maybe::<String>("text")
+        .map(|text| text.trim().to_owned())
         .unwrap_or_default();
     bad_if(text.is_empty(), "say something")?;
     blocking(move || crate::local::give_first_prompt(app.store.home(), &id, &text))

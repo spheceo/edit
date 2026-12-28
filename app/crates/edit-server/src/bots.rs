@@ -605,8 +605,8 @@ async fn space(State(app): State<Arc<App>>) -> Reply {
 /// Settings > Storage's Free up space, by its rules (cache_cleanup/by_hand.rs): never work, and never the only copy.
 /// With `project`, that one's alone, however lately it was worked on, as `edit cache clean <project>` does it: a queue
 /// of videos on a small disk makes room for the next as each is finished (#267).
-async fn free_space(State(app): State<Arc<App>>, request: Request) -> Reply {
-    if let Some(project) = Body::read(request).await?.string("project")? {
+async fn free_space(State(app): State<Arc<App>>, body: Body) -> Reply {
+    if let Some(project) = body.string("project")? {
         load_or_404(&app, &project).await?;
         let let_go = blocking(move || {
             let mut said = crate::footage_map::evict(&app, &project);
@@ -629,8 +629,7 @@ async fn free_space(State(app): State<Arc<App>>, request: Request) -> Reply {
 
 /// A lesson of a channel's, or its group's, added or changed as its person asked their bot, without a project's agent to
 /// carry it (#226).
-async fn teach(Target(app, channel): Target, request: Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn teach(Target(app, channel): Target, body: Body) -> Reply {
     let mut args = Map::new();
     for (name, kept) in [
         ("name", "skill"),
@@ -666,8 +665,7 @@ async fn teach(Target(app, channel): Target, request: Request) -> Reply {
 
 /// How Edit runs on this computer, as its person asked their bot. Never what would leave the computer out of reach: an
 /// Edit that's only running because it starts at login would stop, and nothing here could start it again.
-async fn change_computer(State(app): State<Arc<App>>, request: Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn change_computer(State(app): State<Arc<App>>, body: Body) -> Reply {
     let given = |name: &str| {
         body.raw(name)
             .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
@@ -746,8 +744,7 @@ pub const AUDIO_SECONDS: f64 = 600.0;
 /// A clip not made by now is given up on.
 const CLIP_WAIT: Duration = Duration::from_secs(240);
 
-async fn clip(Target(app, id): Target, request: axum::extract::Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn clip(Target(app, id): Target, body: Body) -> Reply {
     let number = |name: &str| -> ApiResult<f64> {
         body.value(name)?
             .and_then(|value| value.as_f64())
@@ -872,8 +869,7 @@ async fn diagnostics(State(app): State<Arc<App>>, request: axum::extract::Reques
 }
 
 /// `edit report`: the diagnostics sent, then the issue filed by the relay, which holds the GitHub key.
-async fn report(State(app): State<Arc<App>>, request: axum::extract::Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn report(State(app): State<Arc<App>>, body: Body) -> Reply {
     let title = body.required_string("title")?;
     let what = body.string("what")?.unwrap_or_default();
     let work = body.string("work")?;

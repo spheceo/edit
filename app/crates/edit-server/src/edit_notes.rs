@@ -255,15 +255,6 @@ pub fn routes() -> Router<Arc<App>> {
         )
 }
 
-/// A body read leniently: what isn't a JSON object is an empty one.
-async fn lenient(request: Request) -> Option<Body> {
-    Body::read(request).await.ok()
-}
-
-fn field(body: Option<&Body>, name: &str) -> Option<Value> {
-    body.and_then(|body| serde_json::from_str(body.raw(name)?.get()).ok())
-}
-
 fn number(value: Option<&Value>) -> Option<f64> {
     value
         .and_then(Value::as_f64)
@@ -281,13 +272,13 @@ async fn listed(Target(app, id): Target) -> Reply {
 }
 
 async fn added(Target(app, id): Target, request: Request) -> Reply {
-    let body = lenient(request).await;
+    let body = Body::lenient(request).await;
     let live = project_of(&app, &id)
         .await?
         .ok_or_else(|| not_found("no such project"))?;
-    let frame = number(field(body.as_ref(), "frame").as_ref())
-        .ok_or_else(|| bad("frame (a number) is required"))?;
-    let given_end = field(body.as_ref(), "end_frame");
+    let frame =
+        number(body.maybe("frame").as_ref()).ok_or_else(|| bad("frame (a number) is required"))?;
+    let given_end = body.maybe("end_frame");
     let mut end_frame = number(given_end.as_ref());
     let span = live.in_out();
     if let (None, None, Some((start, end))) = (&given_end, end_frame, span) {
@@ -299,9 +290,7 @@ async fn added(Target(app, id): Target, request: Request) -> Reply {
         Some((start, end)) if end_frame == Some(end as f64) => start as f64,
         _ => frame,
     };
-    let text = field(body.as_ref(), "text")
-        .and_then(|text| text.as_str().map(str::to_owned))
-        .unwrap_or_default();
+    let text = body.maybe::<String>("text").unwrap_or_default();
     let note = add(
         &app,
         &id,
@@ -309,7 +298,7 @@ async fn added(Target(app, id): Target, request: Request) -> Reply {
             text,
             frame,
             end_frame,
-            box_: as_box(field(body.as_ref(), "box")),
+            box_: as_box(body.maybe("box")),
         },
     )
     .await?;
@@ -317,10 +306,8 @@ async fn added(Target(app, id): Target, request: Request) -> Reply {
 }
 
 async fn edited(Target(app, (id, note)): Target<(String, String)>, request: Request) -> Reply {
-    let body = lenient(request).await;
-    let text = field(body.as_ref(), "text")
-        .and_then(|text| text.as_str().map(str::to_owned))
-        .unwrap_or_default();
+    let body = Body::lenient(request).await;
+    let text = body.maybe::<String>("text").unwrap_or_default();
     Ok(Json(edit(&app, &id, &note, &text).await?).into_response())
 }
 

@@ -72,8 +72,7 @@ async fn loose(request: Request) -> Value {
 }
 
 /// The script read and attached to the project, its import started.
-async fn attach(Target(app, id): Target, request: Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn attach(Target(app, id): Target, body: Body) -> Reply {
     let url = body.required_string("url")?;
     let recording_error = body
         .string("recording_error")?
@@ -284,8 +283,7 @@ async fn research_list(Target(app, id): Target) -> Reply {
 }
 
 /// Images collected for the project's review, in the background.
-async fn research_collect(Target(app, id): Target, request: Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn research_collect(Target(app, id): Target, body: Body) -> Reply {
     let queries = match body.value("queries")? {
         None => return Err(bad_shape("missing field `queries`")),
         Some(Value::Array(list)) => list
@@ -328,11 +326,7 @@ async fn research_collect(Target(app, id): Target, request: Request) -> Reply {
     Ok(Json(json!({"started": true})).into_response())
 }
 
-async fn research_review(
-    Target(app, (id, item)): Target<(String, String)>,
-    request: Request,
-) -> Reply {
-    let body = Body::read(request).await?;
+async fn research_review(Target(app, (id, item)): Target<(String, String)>, body: Body) -> Reply {
     let status = body.required_string("status")?;
     let origin = body.required_string("origin")?;
     if !["new", "kept", "rejected"].contains(&status.as_str()) {

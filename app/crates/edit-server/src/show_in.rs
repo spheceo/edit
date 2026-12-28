@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use axum::extract::{Request, State};
+use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -63,8 +63,7 @@ async fn current(State(app): State<Arc<App>>) -> Response {
     Json(json!({ "show_in": read(app.store.home()) })).into_response()
 }
 
-async fn pick(State(app): State<Arc<App>>, request: Request) -> Reply {
-    let body = Body::read(request).await?;
+async fn pick(State(app): State<Arc<App>>, body: Body) -> Reply {
     let place = set(&app, &body.string("show_in")?.unwrap_or_default())?;
     Ok(Json(json!({ "show_in": place })).into_response())
 }

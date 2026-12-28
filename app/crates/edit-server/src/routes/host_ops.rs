@@ -46,11 +46,6 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/storage/space", get(space).post(free_space))
 }
 
-/// A field as JSON, whatever its type (`None`: not there or unreadable).
-fn field(body: &Body, name: &str) -> Option<Value> {
-    serde_json::from_str(body.raw(name)?.get()).ok()
-}
-
 /// The `edit` command: this program's own, else the one on PATH.
 fn edit_command() -> Option<PathBuf> {
     std::env::current_exe()
@@ -100,9 +95,8 @@ fn run_host_command(home: &Path, port: u16, what: &str) -> Result<(), String> {
     ))
 }
 
-async fn mode(State(app): State<Arc<App>>, request: Request) -> Reply {
-    let body = Body::read(request).await?;
-    let Some(on) = field(&body, "on").and_then(|on| on.as_bool()) else {
+async fn mode(State(app): State<Arc<App>>, body: Body) -> Reply {
+    let Some(on) = body.maybe::<bool>("on") else {
         return Err(bad("on: true or false"));
     };
     let host = set_mode(&app, on, "the window").await?;
@@ -145,13 +139,12 @@ async fn stop(State(app): State<Arc<App>>) -> Response {
         .into_response()
 }
 
-async fn open(State(app): State<Arc<App>>, request: Request) -> Reply {
-    let body = Body::read(request).await?;
-    if field(&body, "focus") == Some(Value::Bool(true)) {
+async fn open(State(app): State<Arc<App>>, body: Body) -> Reply {
+    if body.maybe("focus") == Some(true) {
         return Ok(Json(json!({ "shown": app.platform.window.show_desktop("") })).into_response());
     }
-    let path = field(&body, "path")
-        .and_then(|path| path.as_str().map(str::to_owned))
+    let path = body
+        .maybe::<String>("path")
         .filter(|path| path.starts_with('/'))
         .ok_or_else(|| bad("path is a page of Edit's, starting with /"))?;
     Ok(Json(json!({ "shown": app.platform.window.open(&path) })).into_response())
@@ -180,14 +173,6 @@ fn with_scripts(app: &App, mut view: Value, done: &HashSet<String>) -> Value {
     view
 }
 
-/// A positive number, as a whole count.
-fn positive(value: Option<Value>) -> Option<u64> {
-    value
-        .and_then(|value| value.as_f64())
-        .filter(|value| value.is_finite() && *value > 0.0)
-        .map(|value| value as u64)
-}
-
 async fn cache_clean(State(app): State<Arc<App>>, request: Request) -> Reply {
     // An older client posts nothing: the pass now.
     let json_body = request
@@ -196,24 +181,22 @@ async fn cache_clean(State(app): State<Arc<App>>, request: Request) -> Reply {
         .and_then(|kind| kind.to_str().ok())
         .is_some_and(|kind| kind.contains("json"));
     let body = if json_body {
-        Some(Body::read(request).await?)
+        Body::read(request).await?
     } else {
-        None
+        Body::default()
+    };
+    let key = |name| body.maybe::<String>(name).filter(|s| !s.is_empty());
+    let positive = |name| {
+        body.maybe::<f64>(name)
+            .filter(|n| n.is_finite() && *n > 0.0)
+            .map(|n| n as u64)
     };
     let ask = CleanAsk {
-        project: body
-            .as_ref()
-            .and_then(|body| field(body, "project"))
-            .and_then(|project| project.as_str().map(str::to_owned))
-            .filter(|project| !project.is_empty()),
-        older_than_ms: positive(body.as_ref().and_then(|body| field(body, "older_than_ms"))),
-        need_bytes: positive(body.as_ref().and_then(|body| field(body, "need_bytes"))),
+        project: key("project"),
+        older_than_ms: positive("older_than_ms"),
+        need_bytes: positive("need_bytes"),
     };
-    let script = body
-        .as_ref()
-        .and_then(|body| field(body, "script"))
-        .and_then(|script| script.as_str().map(str::to_owned))
-        .filter(|script| !script.is_empty());
+    let script = key("script");
     let done = crate::cache_cleanup::Cleaner::done_on_home(&app).await;
     let answer = blocking(move || {
         let mut ctx = cache_context(&app);

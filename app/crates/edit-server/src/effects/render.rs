@@ -186,6 +186,16 @@ impl Running {
         self.pieces.lock().values().sum::<u64>().min(pace.frames)
     }
 
+    /// The same live pace and published count for status and the agent's wait.
+    pub(crate) fn visible_progress(&self, app: &App) -> Option<(Pace, u64)> {
+        if self.interrupted(app) {
+            return None;
+        }
+        let pace = self.pace();
+        let saved = self.saved(&pace);
+        Some((pace, saved))
+    }
+
     pub(crate) fn progress(&self, now: u64, paused: bool) -> Value {
         let pace = self.pace();
         let done = self.saved(&pace);
@@ -2153,15 +2163,13 @@ pub fn under_way(app: &App) -> Vec<Value> {
         .renders
         .all()
         .into_iter()
-        .filter(|r| !r.interrupted(app))
-        .map(|r| {
-            let pace = r.pace();
-            let saved = r.saved(&pace);
-            json!({
+        .filter_map(|r| {
+            let (pace, saved) = r.visible_progress(app)?;
+            Some(json!({
                 "project": r.project, "effect": r.name, "engine": *r.engine.lock(),
                 "drawn": saved, "frames": pace.frames, "holding": r.held(), "eta_s": pace.left_s,
                 "run_id": r.run_id, "version": r.key, "reason": r.reason,
-            })
+            }))
         })
         .collect()
 }

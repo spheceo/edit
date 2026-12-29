@@ -1726,8 +1726,17 @@ async fn a_turn_ends_on_long_work_and_edit_starts_the_next_when_its_over() {
     // Reopen the saved chats without starting any agent. Only the other
     // project's unfinished request should still be pending.
     let second = live.project("Still working").await;
-    live.app.jobs.begin("clean", &second, estimate(), "", None);
+    // The first easy frames can suggest one minute left. The turn must
+    // also be released if a later estimate grows to nineteen minutes.
+    let mut brief = estimate();
+    brief.insert("fraction".to_owned(), json!(0.5));
+    let key = live.app.jobs.begin("clean", &second, brief, "", None);
     live.say(&second, "Finish later [wait]").await;
+    live.until_log("a wait on the short estimate", |_| {
+        live.app.agent.waits_now(&second)
+    })
+    .await;
+    live.app.jobs.patch(&key, estimate());
     live.until_log("the other project's wait", |log| waits(log) == 7)
         .await;
     live.idle(&second).await;

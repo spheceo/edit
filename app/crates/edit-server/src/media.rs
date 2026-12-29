@@ -342,17 +342,7 @@ impl Processor {
     }
 
     fn paths_for_key(&self, key: &str) -> CachePaths {
-        let dir = self.shared.cache.join(key);
-        CachePaths {
-            proxy: dir.join("preview.mp4"),
-            audio: dir.join("preview.m4a"),
-            proxy_done: dir.join("preview.done"),
-            thumbs: dir.join("thumbs.jpg"),
-            thumbs_meta: dir.join("thumbs.json"),
-            peaks: dir.join("peaks.bin"),
-            transcript: dir.join("transcript.json"),
-            light: dir.join("preview-light.mp4"),
-        }
+        CachePaths::in_dir(&self.shared.cache.join(key))
     }
 
     /// Notes the files project `id`'s native window was told to read.
@@ -754,12 +744,27 @@ impl Processor {
                 if from_cloud_proxy {
                     engine::preview_from_cloud_proxy(Path::new(source), probe, paths)
                 } else {
-                    engine::make_proxy(Path::new(source), probe, paths, |progress| {
-                        if progress - told >= PROGRESS_STEP {
-                            told = progress;
-                            self.set(source, |s| s.proxy_progress = progress);
-                        }
-                    })
+                    let together = cfg!(target_os = "linux")
+                        && probe.kind == MediaKind::Video
+                        && self.shared.owner.upgrade().is_some_and(|app| {
+                            !app.blocks.playing()
+                                && !app.blocks.viewer_busy()
+                                && app.platform.headroom.headroom().memory.level
+                                    == crate::memory::Level::Ok
+                        });
+                    engine::make_proxy(
+                        Path::new(source),
+                        probe,
+                        paths,
+                        together,
+                        || self.stopped(),
+                        |progress| {
+                            if progress - told >= PROGRESS_STEP {
+                                told = progress;
+                                self.set(source, |s| s.proxy_progress = progress);
+                            }
+                        },
+                    )
                 }
             });
             if self.stopped() {
@@ -779,11 +784,17 @@ impl Processor {
         if self.stopped() {
             return;
         }
-        // Then the light one, from the preview (already scaled and tagged).
-        let proxied = self.status(source).proxy == Stage::Ready;
+        // An import may already have made the light picture in the same
+        // decode. Tell current subscribers too, without taking a second slot.
+        let current = self.status(source);
+        let proxied = current.proxy == Stage::Ready;
         if probe.kind != MediaKind::Video || whole || streamed {
             self.set(source, |s| s.light = Stage::Skipped);
-        } else if proxied && !is_file(&paths.light) {
+        } else if proxied && is_file(&paths.light) {
+            if current.light != Stage::Ready {
+                self.set(source, |s| s.light = Stage::Ready);
+            }
+        } else if proxied {
             let Ok(_encoder) = crate::encoder::background_blocking(|| self.stopped()) else {
                 return;
             };

@@ -267,17 +267,37 @@ mod tests {
     use super::super::retention_floor;
     use super::*;
 
+    const DISKS: [(&str, u64); 6] = [
+        ("JJ", 41 * GB),
+        ("Marc", 113 * GB),
+        ("Sphe", 17 * GB),
+        ("kenobi", 24 * GB),
+        ("report 299", 14_900_000_000),
+        ("worker", 5_540_000_000),
+    ];
+
+    #[test]
+    fn growing_indexes_fit_with_two_hours_of_video_and_review() {
+        // Both 30 fps files are open together, with a GB claimed by other jobs.
+        // The 3 Mbps review and the full export each carry their own AAC.
+        let indexes = 2 * edit_engine::render::index_room(216_000, 7_200.0);
+        assert!(indexes <= 32_000_000);
+        for (machine, free) in DISKS {
+            for ram in [8, 16] {
+                let fits = [8_000_u64, 16_000].map(|kbps| {
+                    let bytes = (kbps + 192 + 3_000 + 128) * 1_000 * 7_200 / 8 + indexes;
+                    may_fit(free, targets(bytes, GB, ram << 30).0, Some(0))
+                });
+                assert_eq!(fits, [free >= 14_900_000_000, free >= 24 * GB], "{machine}");
+                eprintln!("{machine} · {ram} GiB · {indexes} index bytes · 8/16 Mbps {fits:?}");
+            }
+        }
+    }
+
     #[test]
     fn a_map_fits_above_the_active_cache_floor_on_the_disk_profiles() {
         let tiles = crate::map_tiles::MOST_BYTES;
-        for (machine, free) in [
-            ("JJ", 41 * GB),
-            ("Marc", 113 * GB),
-            ("Sphe", 17 * GB),
-            ("kenobi", 24 * GB),
-            ("report 299", 14_900_000_000),
-            ("worker", 5_540_000_000),
-        ] {
+        for (machine, free) in DISKS {
             for (ram, reserve) in [(8, 4 * GB), (16, 3 * GB)] {
                 assert_eq!(cache_floor_for(ram << 30), reserve);
                 assert!(free - tiles >= reserve, "{machine}");

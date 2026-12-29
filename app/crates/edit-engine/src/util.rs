@@ -275,7 +275,9 @@ fn chosen() -> Option<OsString> {
 
 /// Whether the FFmpeg in use is the one shipped with Edit.
 pub fn bundled() -> bool {
-    PathBuf::from(ffmpeg()).is_absolute()
+    // EDIT_FFMPEG can also name an absolute path to the system binary.
+    let path = Path::new(ffmpeg());
+    path.is_absolute() && path.file_stem().is_some_and(|name| name == "edit-ffmpeg")
 }
 
 /// The `edit` binary as installed: `EDIT_EXE` when this process is the same

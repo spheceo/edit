@@ -736,7 +736,7 @@ pub async fn get_edit_context(call: ToolCall) -> Answer {
         &found.project,
         0,
         i64::MAX,
-        crate::burned_subtitles::CONTEXT_WAIT,
+        crate::burned_subtitles::Wait::Context,
     )
     .await;
     let args = call.args.clone();

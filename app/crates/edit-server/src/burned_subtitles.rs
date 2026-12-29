@@ -66,8 +66,18 @@ const NEAR: f64 = 5.0;
 const SAID: f64 = 0.5;
 /// How long a subtitling tool waits for the footage it subtitles to be read.
 pub const WAIT: Duration = Duration::from_secs(60);
-/// How long the agent's first get_edit_context of a project waits for the footage on its timeline to be read.
-pub const CONTEXT_WAIT: Duration = Duration::from_secs(8);
+/// Planning shares one grace period per scan. A tool placing captions still waits in its own right.
+#[derive(Clone, Copy)]
+pub enum Wait {
+    Context,
+    UpTo(Duration),
+}
+
+impl From<Duration> for Wait {
+    fn from(value: Duration) -> Self {
+        Self::UpTo(value)
+    }
+}
 /// A file whose reading failed is tried again after this.
 const RETRY: Duration = Duration::from_secs(10 * 60);
 
@@ -126,9 +136,24 @@ static KNOWN: LazyLock<Mutex<HashMap<String, State>>> = LazyLock::new(Mutex::def
 /// Files with nothing kept yet, and when that was seen: looked for again after a few seconds (every save asks).
 static MISSING: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Mutex::default);
 static FAILED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Mutex::default);
-/// The files being read now; its sender goes when the read is over, however it ends.
-static READING: LazyLock<Mutex<HashMap<String, tokio::sync::watch::Receiver<()>>>> =
-    LazyLock::new(Mutex::default);
+/// The sender goes when the scan ends, including on failure. A retry has its own deadline.
+struct Reading {
+    done: tokio::sync::watch::Receiver<()>,
+    context_until: Option<Instant>,
+}
+
+impl Reading {
+    fn until(&mut self, wait: Wait, now: Instant) -> Instant {
+        match wait {
+            Wait::Context => *self
+                .context_until
+                .get_or_insert(now + Duration::from_secs(8)),
+            Wait::UpTo(most) => now + most,
+        }
+    }
+}
+
+static READING: LazyLock<Mutex<HashMap<String, Reading>>> = LazyLock::new(Mutex::default);
 /// Files someone waits on now, and how many wait: read before the ones nobody waits on.
 static WAITED: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Mutex::default);
 /// One file read at a time: each is text recognition on up to MOST frames, beside the edit's own work.
@@ -436,7 +461,13 @@ pub fn warm(app: &Arc<App>, media: &Media) {
         if busy.contains_key(&media.path) {
             return;
         }
-        busy.insert(media.path.clone(), reading);
+        busy.insert(
+            media.path.clone(),
+            Reading {
+                done: reading,
+                context_until: None,
+            },
+        );
     }
     let media = media.clone();
     tokio::spawn(async move {
@@ -534,9 +565,8 @@ fn rejudge(media: &Media, transcript: &Path, state: State) {
     );
 }
 
-/// Waits up to `most` for each of `media` to be read (started if it isn't, ahead of the reads nobody waits on): the
-/// ones still unread. Read before, it's at once.
-pub async fn ready(app: &Arc<App>, media: &[Media], most: Duration) -> Vec<Media> {
+/// Start missing scans ahead of background work. Return the files still unread at the deadline.
+pub async fn ready(app: &Arc<App>, media: &[Media], wait: impl Into<Wait>) -> Vec<Media> {
     let unread: Vec<&Media> = media
         .iter()
         .filter(|one| readable(one) && of(one).is_none())
@@ -563,20 +593,23 @@ pub async fn ready(app: &Arc<App>, media: &[Media], most: Duration) -> Vec<Media
     for path in &waiting.0 {
         *WAITED.lock().entry(path.clone()).or_insert(0) += 1;
     }
+    let wait = wait.into();
+    let now = Instant::now();
     let mut reads = Vec::new();
     for one in &unread {
         warm(app, one);
-        if let Some(reading) = READING.lock().get(&one.path) {
-            reads.push(reading.clone());
+        if let Some(reading) = READING.lock().get_mut(&one.path) {
+            let until = reading.until(wait, now);
+            if until > now {
+                reads.push((until, reading.done.clone()));
+            }
         }
     }
-    let _ = tokio::time::timeout(most, async {
-        for mut read in reads {
-            // An error is the read being over.
-            while read.changed().await.is_ok() {}
+    for (until, mut read) in reads {
+        if until > Instant::now() {
+            let _ = tokio::time::timeout_at(until.into(), read.changed()).await;
         }
-    })
-    .await;
+    }
     unread
         .into_iter()
         .filter(|one| of(one).is_none())
@@ -1117,9 +1150,13 @@ pub fn row(media: &Media) -> String {
 
 /// get_edit_context's `burned_subtitles`: where the timeline shows footage's own, and what to do about ours there.
 pub fn context(project: &Project, from: i64, to: i64) -> Option<Value> {
-    let (shown, _) = on_timeline(project, from, to);
+    let (shown, unread) = on_timeline(project, from, to);
     if shown.is_empty() {
-        return None;
+        return (!unread.is_empty()).then(|| json!({
+            "shown": [],
+            "unchecked": unread.len(),
+            "note": "Some footage has yet to be checked for burned-in subtitles. The subtitle tools check before placing ours."
+        }));
     }
     let fps = project.fps();
     let rows: Vec<Value> = shown
@@ -1140,6 +1177,9 @@ pub fn context(project: &Project, from: i64, to: i64) -> Option<Value> {
     if let Some(fields) = out.as_object_mut().filter(|_| shown.len() > 40) {
         fields.put("more", json!(shown.len() - 40));
     }
+    if let Some(fields) = out.as_object_mut().filter(|_| !unread.is_empty()) {
+        fields.put("unchecked", json!(unread.len()));
+    }
     Some(out)
 }
 
@@ -1148,13 +1188,13 @@ pub fn unread(project: &Project, from: i64, to: i64) -> Vec<Media> {
     on_timeline(project, from, to).1
 }
 
-/// Starts reading (and judges again, a transcript come) what the timeline plays, waiting `most` for what's unread.
+/// Read what the timeline plays and judge it again when a transcript arrives.
 pub async fn prepare(
     app: &Arc<App>,
     project: &Project,
     from: i64,
     to: i64,
-    most: Duration,
+    wait: impl Into<Wait>,
 ) -> Vec<Media> {
     let played: HashSet<&str> = project
         .clips
@@ -1167,12 +1207,36 @@ pub async fn prepare(
             warm(app, media);
         }
     }
-    ready(app, &unread(project, from, to), most).await
+    ready(app, &unread(project, from, to), wait).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_shares_one_grace_period_per_read_but_subtitles_keep_their_own_wait() {
+        let scan = || Reading {
+            done: tokio::sync::watch::channel(()).1,
+            context_until: None,
+        };
+        let start = Instant::now();
+        let expiry = start + Duration::from_secs(8);
+        let again = start + Duration::from_secs(12);
+        let mut reading = scan();
+        assert_eq!(reading.until(WAIT.into(), start), start + WAIT);
+        assert_eq!(reading.until(Wait::Context, start), expiry);
+        assert_eq!(
+            reading.until(Wait::Context, start + Duration::from_secs(3)),
+            expiry
+        );
+        assert_eq!(reading.until(Wait::Context, again), expiry);
+        assert_eq!(reading.until(WAIT.into(), again), again + WAIT);
+        assert_eq!(
+            scan().until(Wait::Context, again),
+            again + Duration::from_secs(8)
+        );
+    }
 
     const SAID: [(i64, &str); 9] = [
         (2, "That house is horrible."),

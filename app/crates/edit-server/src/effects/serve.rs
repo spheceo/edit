@@ -454,11 +454,11 @@ pub async fn file(
             std::borrow::Cow::Borrowed(page.as_str())
         };
         let faces = fonts::faces_of(&effects.fonts_for(&app.store, project));
-        // A render's own page names what it draws.
-        let prints = if joined == super::ENTRY
-            && query.split('&').any(|one| one == super::render::NAMED)
-        {
+        let wants = |key: &str| joined == super::ENTRY && query.split('&').any(|one| one == key);
+        let prints = if wants(super::render::NAMED) {
             super::render::pixels::SCRIPT.to_owned() + &super::render::prints::script(effects, &dir)
+        } else if wants(super::render::MAP_CANVAS) {
+            super::render::pixels::SCRIPT.to_owned()
         } else {
             String::new()
         };

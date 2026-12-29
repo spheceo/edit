@@ -7,6 +7,8 @@
 //! each time they change, and on each chunk's first and last frame, the browser's own picture of the same moment is held
 //! against what was read (`alike`). One that differs, or a page whose elements change too often for this to be any
 //! quicker, and the render is drawn from screenshots, all of it (`SHOT`).
+//! On a map page we never reuse a picture. A full-frame 2D overlay can be
+//! read between map views. Every other frame goes through Chrome's capture.
 
 use crate::fields::Fields as _;
 use std::collections::HashSet;
@@ -93,8 +95,10 @@ struct Said {
 fn ask(hand: &Hand<'_>, mail: &Mailbox<'_>, index: u64, again: bool) -> Result<Said, String> {
     let Capture { frame, waits, .. } = hand.of;
     let time = index as f64 / frame.fps;
+    let map = hand.of.another.is_none();
+    let again = again || map;
     let expression = format!(
-        "Promise.resolve({}).then((said) => window.__editPixels.send(said, {again}, {}, {}, \"{}{index}\"))",
+        "Promise.resolve({}).then((said) => window.__editPixels.send(said, {again}, {}, {}, \"{}{index}\", {map}))",
         crate::browser::seek_expression(time),
         frame.width,
         frame.height,
@@ -110,6 +114,14 @@ fn ask(hand: &Hand<'_>, mail: &Mailbox<'_>, index: u64, again: bool) -> Result<S
 
 /// Why the page's frame in the middle can't be read, or isn't what the browser shows. None: it can.
 pub(super) fn unreadable(hand: &Hand<'_>, mail: &Mailbox<'_>) -> Result<Option<String>, String> {
+    if hand.of.another.is_none() {
+        // Seeking to the middle here could trigger a second, unrelated
+        // camera's tile requests. Check the first canvas we read in piece.
+        let Frame { width, height, .. } = hand.of.frame;
+        let probe = format!("window.__editPixels?.single({width}, {height})");
+        let layout = hand.page.evaluate(&probe, Duration::from_secs(10))?;
+        return Ok((!layout.is_string()).then(|| "a visible map".to_owned()));
+    }
     let index = hand.of.count / 2;
     if let Err(why) = ask(hand, mail, index, true)?.dom {
         return Ok(Some(why));
@@ -146,6 +158,8 @@ fn alike(read: &[u8], png: &[u8], frame: Frame) -> Result<bool, String> {
 enum Next {
     /// The one before it.
     Same,
+    /// The page shows more than the canvas at this time.
+    Screen(Vec<u8>),
     /// Read from the page, and the browser's picture of it when the two are held against each other.
     Read(u64, Option<Vec<u8>>),
 }
@@ -188,24 +202,23 @@ pub(super) fn piece(
                 crate::reject_if(hand.stopped(), "cancelled")?;
                 let last = at + 1 == indexes.len();
                 let said = ask(hand, mail, index, at == 0 || last)?;
-                let frame = if said.same {
-                    Next::Same
-                } else {
-                    let dom = match said.dom {
-                        Ok(dom) => dom,
-                        Err(why) => return Ok(Some(why)),
-                    };
-                    let shot = if held.contains(&dom) && !last {
-                        None
-                    } else {
-                        checks += 1;
-                        if checks > most {
-                            return Ok(Some("elements that keep changing".to_owned()));
-                        }
-                        held.insert(dom);
-                        Some(hand.shoot()?)
-                    };
-                    Next::Read(index, shot)
+                let frame = match said.dom {
+                    _ if said.same => Next::Same,
+                    Err(_) if of.another.is_none() => Next::Screen(hand.shoot()?),
+                    Err(why) => return Ok(Some(why)),
+                    Ok(dom) => {
+                        let shot = if held.contains(&dom) && !last {
+                            None
+                        } else {
+                            checks += 1;
+                            if checks > most {
+                                return Ok(Some("elements that keep changing".to_owned()));
+                            }
+                            held.insert(dom);
+                            Some(hand.shoot()?)
+                        };
+                        Next::Read(index, shot)
+                    }
                 };
                 // The encoder ended early: it says why.
                 if next.send(frame).is_err() {
@@ -277,22 +290,35 @@ fn encode(
     let mut before = Bytes::new();
     let mut written = 0;
     while let Ok(next) = frames.recv() {
-        if let Next::Read(index, shot) = next {
-            before = mail.picture(index)?;
-            if let Some(shot) = shot {
-                if !alike(&before, &shot, frame)? {
-                    return Ok(Ended::Apart(index));
+        let changed = !matches!(next, Next::Same);
+        match next {
+            Next::Read(index, shot) => {
+                before = mail.picture(index)?;
+                if let Some(shot) = shot {
+                    if !alike(&before, &shot, frame)? {
+                        return Ok(Ended::Apart(index));
+                    }
                 }
             }
-            if !stacked
-                && before
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .any(|[.., alpha]| *alpha < 255)
-            {
-                return Ok(Ended::SeeThrough);
+            Next::Screen(png) => {
+                let (w, h, pixels) = crate::browser::capture::png_rgba(&png)?;
+                crate::reject_if(
+                    (w, h) != (frame.width, frame.height),
+                    "map frame changed size",
+                )?;
+                before = Bytes::from(pixels);
             }
+            Next::Same => {}
+        }
+        if changed
+            && !stacked
+            && before
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|[.., alpha]| *alpha < 255)
+        {
+            return Ok(Ended::SeeThrough);
         }
         writer.write_all(&before).map_err(|_| said())?;
         written += 1;

@@ -430,7 +430,7 @@ impl Capture<'_> {
         let line = Line::default();
         let mut hand = self.hand(self.page, &line);
         // WebKit's helpers hand their pictures over quicker than its pages do (Linux: 66 ms a frame to 79).
-        if self.another.is_some() && self.page.webkit().is_none() && !root.join(SHOT).exists() {
+        if self.page.webkit().is_none() && !root.join(SHOT).exists() {
             let (project, name) = (&self.render.project, &self.render.name);
             let mail = Mailbox::open(self.app, project, name, self.frame)?;
             // Whatever is wrong with it, drawing it says so.

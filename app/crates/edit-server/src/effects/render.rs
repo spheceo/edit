@@ -61,6 +61,9 @@ const TELL_AFTER: u32 = 4;
 pub const CLEAR_ALPHA_LUMA: u32 = 18;
 /// In a render page's address: its pictures are named as they're drawn (`prints`), and may be read from it (`pixels`).
 pub const NAMED: &str = "named";
+/// A map draws on one page, without naming WebGL pictures. Between views
+/// of the map, a page showing just a canvas can still hand over its pixels.
+pub const MAP_CANVAS: &str = "map-canvas";
 /// The profile prefix of the Chromes renders are drawn in.
 const PROFILE: &str = "edit-effect-render-";
 
@@ -1634,17 +1637,19 @@ fn in_browser(
     // WebGL's pictures have no names, and one asked for again was wrong: all of it is drawn.
     let base = (!map && !render.replacing() && chunks::needs_no_card(&dir))
         .then(|| prints::base(&app.effects, &app.store, &render.project, &dir, frame));
-    let named = if map {
-        String::new()
-    } else {
-        format!("&{NAMED}")
-    };
     let load = |page: &Page| {
         static PAGE: AtomicU64 = AtomicU64::new(0);
         let nth = PAGE.fetch_add(1, Ordering::Relaxed);
         let token = format!("{}-{nth}-{}", crate::files::now_ms(), render.key);
+        let capture = if !map {
+            format!("&{NAMED}")
+        } else if page.webkit().is_none() {
+            format!("&{MAP_CANVAS}")
+        } else {
+            String::new()
+        };
         let url = format!(
-            "http://{}{}{ENTRY}?render={token}{patience}{named}",
+            "http://{}{}{ENTRY}?render={token}{patience}{capture}",
             look::page_host(app),
             app.effects.address_of(&render.project, &render.name)
         );

@@ -2162,6 +2162,50 @@ window.seek = (t) => {{
     server.stop().await;
 }
 
+/// A page can use a map for only a few frames. The map script selects the
+/// real single-page path. A solid stand-in needs neither tiles nor a key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_map_between_two_canvas_sections_keeps_the_picture_on_every_frame() {
+    let home = Home::new();
+    let Some((client, server)) = drawing(&home, 1).await else {
+        return;
+    };
+    let id = project(&client, "Map cut", 640, 360, false).await;
+    let page = |extra: &str| {
+        format!(
+            r##"<!doctype html><html><head><script src="edit-map/map.js"></script>
+<style>html,body {{ margin:0; overflow:hidden }} canvas,#map {{ position:absolute; inset:0 }}
+#map {{ background:#f04; visibility:hidden }}</style></head><body>
+<div id="map"></div><canvas id="paint" width="640" height="360"></canvas>{extra}<script>
+const ctx = document.getElementById("paint").getContext("2d");
+window.duration = 2;
+window.ready = Promise.resolve();
+window.seek = (t) => {{
+  document.getElementById("map").style.visibility = t >= 0.5 && t < 1.5 ? "visible" : "hidden";
+  ctx.clearRect(0, 0, 640, 360);
+  ctx.fillStyle = "#49e";
+  ctx.fillRect(40 + Math.round(200 * t), 60, 135, 210);
+}};
+</script></body></html>"##
+        )
+    };
+    let (mixed, _) = render_of(&client, &id, "mixed-map", &page(""), 60).await;
+    let id = project(&client, "Map capture", 640, 360, false).await;
+    let forced = page(r#"<p style="position:absolute;color:transparent">x</p>"#);
+    let (shot, _) = render_of(&client, &id, "shot-map", &forced, 60).await;
+    assert!(mixed.stacked_alpha && shot.stacked_alpha);
+    let scores = psnrs(Path::new(&mixed.path), Path::new(&shot.path));
+    assert_eq!(scores.len(), 60);
+    assert!(scores.iter().all(|v| *v > 40.0), "{scores:?}");
+    let fallback = |name: &str| {
+        said().lines().any(|line| {
+            line.contains(&format!(": {name} ")) && line.contains("shows more than its canvases")
+        })
+    };
+    assert!(fallback("shot-map") && !fallback("mixed-map"), "{}", said());
+    server.stop().await;
+}
+
 /// How long a full-size effect takes, for comparing two versions of it: `SECONDS` of 1080p with `PAGES` browsers, in
 /// Chrome or the helper `WEBKIT` names.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

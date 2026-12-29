@@ -13,8 +13,10 @@
 
   /** What each canvas is drawn with: one drawn with none yet may still be drawn in a way that can't be read. */
   const kinds = new WeakMap();
+  const flat = new WeakSet();
   HTMLCanvasElement.prototype.getContext = function (kind, ...rest) {
     const context = getContext.call(this, kind, ...rest);
+    if (context && kind === "2d") flat.add(this);
     // A WebGL picture is gone once it's shown, unless it was asked to stay.
     if (context) kinds.set(this, kind === "2d" || (/^webgl/.test(kind) && context.getContextAttributes()?.preserveDrawingBuffer === true));
     return context;
@@ -92,6 +94,22 @@
   };
 
   let known = { dom: null, shows: null };
+  // A map doesn't name its drawings. Inspect the layout anew after every
+  // seek. Only a single full-size 2D canvas qualifies. Showing the map
+  // again, even for one frame, returns that frame to the browser.
+  let turn = 0;
+  const single = (width, height) => {
+    const shows = found(width, height);
+    const one = shows?.canvases[0];
+    if (!one || shows.back || shows.canvases.length !== 1 || !flat.has(one.canvas) ||
+        one.left !== 0 || one.top !== 0 || one.right !== width || one.bottom !== height) {
+      known = { dom: null, shows: null };
+      return null;
+    }
+    if (one.canvas !== known.shows?.canvases[0]?.canvas) ++turn;
+    known = { dom: String(turn), shows };
+    return known.dom;
+  };
   let board = null;
   const read = (dom, width, height) => {
     if (dom !== known.dom) known = { dom, shows: found(width, height) };
@@ -117,13 +135,14 @@
   let sending = Promise.resolve();
   let lost = null;
   window.__editPixels = {
+    single,
     /**
      * What a seek `said`, and the picture it left on its way to `to`: `dom` then says what the elements were, null when
      * its pixels can't be read. One that's the picture before it isn't sent, unless it's asked for (`again`).
      */
-    async send(said, again, width, height, to) {
+    async send(said, again, width, height, to, map) {
       if (!said || said.error || (said.same && !again)) return said;
-      const dom = window.__editPrints ? window.__editPrints.dom() : null;
+      const dom = map ? single(width, height) : (window.__editPrints?.dom() ?? null);
       const pixels = dom === null ? no("elements that can't be told") : read(dom, width, height);
       if (!pixels) return { ...said, dom: null, why };
       const body = new Blob([pixels]);

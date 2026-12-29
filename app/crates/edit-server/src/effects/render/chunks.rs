@@ -346,6 +346,8 @@ pub(super) struct Capture<'a> {
     pub count: u64,
     pub waits: Waits,
     pub rate: String,
+    /// The project remembers a stacked movie made from this exact code.
+    pub had_alpha: bool,
     /// What its pictures are drawn with besides its page, when they can be named (`prints::base`).
     pub base: Option<String>,
     /// Opens another page of the effect, as this one is, if there's a place for one now. None: it's never shared out.
@@ -586,13 +588,19 @@ impl Capture<'_> {
         // Names stop being believed for the whole of this version once one was wrong, across turns too.
         let doubted = root.join("doubted");
         let mut base = self.base.as_deref().filter(|_| !doubted.exists());
-        if let (false, Some(base)) = (stacked, base) {
-            let app = self.app;
-            if prints::was_stacked(app, &self.render.project, &self.render.name, base, kind) {
-                std::fs::create_dir_all(root).or_message()?;
-                std::fs::write(&marker, []).or_message()?;
-                stacked = true;
-            }
+        let in_prints = |base: &str| {
+            prints::was_stacked(
+                self.app,
+                &self.render.project,
+                &self.render.name,
+                base,
+                kind,
+            )
+        };
+        if !stacked && (self.had_alpha || base.is_some_and(in_prints)) {
+            std::fs::create_dir_all(root).or_message()?;
+            std::fs::write(&marker, []).or_message()?;
+            stacked = true;
         }
         loop {
             let pieces = Pieces {

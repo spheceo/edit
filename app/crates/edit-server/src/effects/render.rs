@@ -11,7 +11,7 @@
 //! - **WebKit** (`browser::webkit`), for the pages `webkit_draws` selects. On Linux, a page with no WebGL
 //!   (`chunks::software`) draws on the GPU in the card's turn and on the CPU in a software turn. GStreamer decodes
 //!   footage on the CPU (gst-libav). On a Mac the helper makes the video itself on
-//!   VideoToolbox (`encode`, plain first, stacked again only when a frame came out see-through), elsewhere it writes
+//!   VideoToolbox (`encode`, keeping alpha from the start when the edit already records it), elsewhere it writes
 //!   straight RGBA frames into FFmpeg's input pipe;
 //! - **Chrome**, for pages `webkit_draws` leaves there, or when WebKit is unavailable or fails.
 //!
@@ -1717,6 +1717,15 @@ fn in_browser(
         }
         Ok(spare)
     };
+    let (rate, had_alpha) = app.store.get(&render.project).map_or_else(
+        || ("30".to_owned(), false),
+        |live| {
+            (
+                Frame::rate_arg(&live.project),
+                kept_alpha(&live.project.media, &render.name, &render.key),
+            )
+        },
+    );
     chunks::Capture {
         app,
         render,
@@ -1726,18 +1735,24 @@ fn in_browser(
         out,
         count,
         waits,
-        rate: rate_arg(app, &render.project),
+        rate,
+        had_alpha,
         base,
         another: (!map).then_some(&another),
     }
     .run()
 }
 
-/// The project's rate as FFmpeg reads it.
-fn rate_arg(app: &App, project: &str) -> String {
-    app.store
-        .get(project)
-        .map_or_else(|| "30".to_owned(), |live| Frame::rate_arg(&live.project))
+/// A fresh worker may have the edit but no movies or local prints. For the
+/// same version, keep transparency from the start even if it first appears
+/// minutes into the page. Never infer opacity from a prior render.
+fn kept_alpha(media: &[edit_core::Media], name: &str, key: &str) -> bool {
+    media.iter().any(|m| {
+        m.stacked_alpha
+            && m.kind == edit_core::MediaKind::Video
+            && m.effect.as_deref() == Some(name)
+            && m.effect_key.as_deref() == Some(key)
+    })
 }
 
 /// The frames in `dir` made into the render's H.264 at `out`.
@@ -2187,6 +2202,27 @@ pub fn engine_of(page: &Page) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clean_worker_can_keep_alpha_only_for_the_same_page_and_code() {
+        let mut film: edit_core::Media = serde_json::from_value(serde_json::json!({
+            "id": "m1", "name": "Card", "path": "absent.mp4",
+            "kind": "video", "duration": 60, "effect": "card",
+            "effect_key": "d9930d295683", "stacked_alpha": true
+        }))
+        .unwrap();
+        let known = |m: &edit_core::Media, name: &str, key: &str| {
+            kept_alpha(std::slice::from_ref(m), name, key)
+        };
+        assert!(known(&film, "card", "d9930d295683"));
+        assert!(!known(&film, "other", "d9930d295683"));
+        assert!(!known(&film, "card", "changed"));
+        film.stacked_alpha = false;
+        assert!(!known(&film, "card", "d9930d295683"));
+        film.stacked_alpha = true;
+        film.effect_key = None;
+        assert!(!known(&film, "card", "d9930d295683"));
+    }
 
     #[test]
     fn a_map_with_canvas_shadows_draws_in_chrome() {

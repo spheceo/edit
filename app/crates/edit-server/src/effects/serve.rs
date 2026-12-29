@@ -291,7 +291,8 @@ pub async fn picture(
     let [key, _, _, kind, render, frame] = segments else {
         return Err(gone());
     };
-    let frame: u64 = frame.parse().map_err(|_| gone())?;
+    let tagged = frame.strip_suffix(".rows");
+    let frame: u64 = tagged.unwrap_or(frame).parse().map_err(|_| gone())?;
     if *key != app.effects.key || kind != super::PIXELS {
         return Err(gone());
     }
@@ -303,7 +304,13 @@ pub async fn picture(
     let bytes = axum::body::to_bytes(body, size)
         .await
         .ok()
-        .filter(|bytes| bytes.len() == size)
+        .filter(|bytes| {
+            if tagged.is_some() {
+                bytes.len() < size && bytes.starts_with(b"EGR1")
+            } else {
+                bytes.len() == size
+            }
+        })
         .ok_or_else(|| bad("not a whole picture"))?;
     to.send((frame, bytes)).map_err(|_| gone())?;
     Ok(StatusCode::NO_CONTENT.into_response())

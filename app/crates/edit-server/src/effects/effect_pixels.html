@@ -132,6 +132,41 @@
     }
   };
 
+  // Many overlays paint just a caption on a solid or transparent backdrop.
+  // Send each row's first colour and the span between its two flat margins.
+  // Only use a shorter body when it saves at least 30% of the trip to Edit.
+  const littleEndian = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+  let rows;
+  const packRows = (pixels, width, height) => {
+    if (!littleEndian || pixels.byteOffset % 4 || width < 64 || width > 65535 || pixels.length < 262144) return null;
+    const src = new Uint32Array(pixels.buffer, pixels.byteOffset, width * height);
+    // Skip the extra copy for busy frames. This guess only chooses a wire format.
+    let flat = 0;
+    for (let i = 0; i < 16; ++i) {
+      const start = Math.floor(i * height / 16) * width;
+      if (src[start] === src[start + (width >> 2)] || src[start] === src[start + width - 1]) flat++;
+    }
+    if (flat < 4) return null;
+    const limit = Math.floor(src.length * 0.7);
+    if (!rows || rows.length < limit) rows = new Uint32Array(limit);
+    rows[0] = 0x31524745; // EGR1
+    let n = 1;
+    for (let at = 0; at < src.length; at += width) {
+      const fill = src[at];
+      let i = at + 1, j = at + width;
+      while (i < j && src[i] === fill) ++i;
+      while (i < j && src[j - 1] === fill) --j;
+      if (n + 2 + j - i > limit) return null;
+      rows[n++] = fill;
+      rows[n++] = (i - at) | ((j - i) << 16);
+      if (i < j) {
+        rows.set(src.subarray(i, j), n);
+        n += j - i;
+      }
+    }
+    return rows.subarray(0, n);
+  };
+
   let sending = Promise.resolve();
   let lost = null;
   window.__editPixels = {
@@ -140,15 +175,16 @@
      * What a seek `said`, and the picture it left on its way to `to`: `dom` then says what the elements were, null when
      * its pixels can't be read. One that's the picture before it isn't sent, unless it's asked for (`again`).
      */
-    async send(said, again, width, height, to, map) {
+    async send(said, again, width, height, to, map, compact) {
       if (!said || said.error || (said.same && !again)) return said;
       const dom = map ? single(width, height) : (window.__editPrints?.dom() ?? null);
       const pixels = dom === null ? no("elements that can't be told") : read(dom, width, height);
       if (!pixels) return { ...said, dom: null, why };
-      const body = new Blob([pixels]);
+      const span = compact ? packRows(pixels, width, height) : null;
+      const body = new Blob([span ?? pixels]);
       await sending;
       if (lost) return { error: lost };
-      sending = fetch(to, { method: "POST", mode: "no-cors", body }).then(
+      sending = fetch(span ? to + ".rows" : to, { method: "POST", mode: "no-cors", body }).then(
         () => {},
         (error) => {
           lost = `Edit didn't get its picture: ${error}`;

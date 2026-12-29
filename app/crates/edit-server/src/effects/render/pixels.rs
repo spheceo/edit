@@ -42,6 +42,7 @@ pub(super) struct Mailbox<'a> {
     app: &'a App,
     key: String,
     address: String,
+    frame: Frame,
     from: Mutex<mpsc::Receiver<(u64, Bytes)>>,
 }
 
@@ -58,6 +59,7 @@ impl<'a> Mailbox<'a> {
             app,
             address: format!("{}{PIXELS}/{key}/", app.effects.address_of(project, name)),
             key,
+            frame,
             from: Mutex::new(from),
         })
     }
@@ -68,13 +70,51 @@ impl<'a> Mailbox<'a> {
         loop {
             let left = ends.saturating_duration_since(Instant::now());
             match from.recv_timeout(left) {
-                Ok((at, picture)) if at == index => return Ok(picture),
+                Ok((at, picture)) if at == index => {
+                    let size = self.frame.width as usize * self.frame.height as usize * 4;
+                    if picture.len() == size {
+                        return Ok(picture);
+                    }
+                    return unpack_rows(self.frame, &picture)
+                        .ok_or_else(|| "invalid canvas rows".to_string());
+                }
                 // One a stopped chunk never came to.
                 Ok(_) => {}
                 Err(_) => return Err(format!("its page's picture {index} never came")),
             }
         }
     }
+}
+
+/// Expand only the frame asked for on the encoder thread. The render owns both dimensions.
+/// Each row carries a four-byte RGBA margin colour, two little-endian u16s (offset, length)
+/// and exactly that many RGBA pixels. Rows can never write into their neighbours.
+fn unpack_rows(frame: Frame, bytes: &[u8]) -> Option<Bytes> {
+    let width = usize::from(u16::try_from(frame.width).ok()?);
+    let height = frame.height as usize;
+    let size = (width * 4).checked_mul(height)?;
+    if width == 0 || bytes.len() >= size || bytes.len() < height.checked_mul(8)?.checked_add(4)? {
+        return None;
+    }
+    let mut packed = bytes.strip_prefix(b"EGR1")?;
+    let mut whole = vec![0; size];
+    for row in whole.chunks_exact_mut(width * 4) {
+        let (header, rest) = packed.split_at_checked(8)?;
+        let start = usize::from(u16::from_le_bytes([header[4], header[5]]));
+        let count = usize::from(u16::from_le_bytes([header[6], header[7]]));
+        let (pixels, next) = rest.split_at_checked(count * 4)?;
+        let (left, other) = row.split_at_mut_checked(start * 4)?;
+        let (part, right) = other.split_at_mut_checked(count * 4)?;
+        let colour: [u8; 4] = header[..4].try_into().ok()?;
+        if colour != [0; 4] {
+            for edge in [left, right] {
+                edge.as_chunks_mut::<4>().0.fill(colour);
+            }
+        }
+        part.copy_from_slice(pixels);
+        packed = next;
+    }
+    packed.is_empty().then(|| Bytes::from(whole))
 }
 
 impl Drop for Mailbox<'_> {
@@ -97,8 +137,9 @@ fn ask(hand: &Hand<'_>, mail: &Mailbox<'_>, index: u64, again: bool) -> Result<S
     let time = index as f64 / frame.fps;
     let map = hand.of.another.is_none();
     let again = again || map;
+    let compact = cfg!(target_os = "linux") && hand.hardware.is_none();
     let expression = format!(
-        "Promise.resolve({}).then((said) => window.__editPixels.send(said, {again}, {}, {}, \"{}{index}\", {map}))",
+        "Promise.resolve({}).then((said) => window.__editPixels.send(said, {again}, {}, {}, \"{}{index}\", {map}, {compact}))",
         crate::browser::seek_expression(time),
         frame.width,
         frame.height,
@@ -333,4 +374,45 @@ fn encode(
         return Err(said());
     }
     Ok(Ended::Whole)
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+
+    #[test]
+    fn exact_margins_and_alpha_even_when_the_row_is_solid() {
+        let frame = Frame {
+            width: 8,
+            height: 3,
+            fps: 30.0,
+        };
+        let mut data = Vec::from(*b"EGR1");
+        data.extend([9, 2, 13, 51, 2, 0, 1, 0, 76, 42, 8, 150]);
+        data.extend([0, 0, 0, 0, 8, 0, 0, 0]);
+        data.extend([1, 2, 3, 4, 7, 0, 1, 0, 67, 88, 9, 0]);
+        let mut expected = [9, 2, 13, 51].repeat(8);
+        expected[8..12].copy_from_slice(&[76, 42, 8, 150]);
+        expected.extend([0; 32]);
+        expected.extend([1, 2, 3, 4].repeat(7));
+        expected.extend([67, 88, 9, 0]);
+        assert_eq!(
+            unpack_rows(frame, &data).as_deref(),
+            Some(expected.as_slice())
+        );
+
+        for n in 0..data.len() {
+            assert!(unpack_rows(frame, &data[..n]).is_none());
+        }
+        for (offset, change) in [(1, 0), (8, 8), (9, 255), (10, 7), (11, 1), (20, 9)] {
+            let mut bad = data.clone();
+            bad[offset] = change;
+            assert!(unpack_rows(frame, &bad).is_none());
+        }
+        data.extend([1; 4]);
+        assert!(unpack_rows(frame, &data).is_none());
+        for width in [0, 1, 65536, u32::MAX] {
+            assert!(unpack_rows(Frame { width, ..frame }, &data).is_none());
+        }
+    }
 }

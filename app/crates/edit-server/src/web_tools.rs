@@ -301,6 +301,25 @@ async fn card(app: &App, id: &str) -> Option<(String, String)> {
     (!title.is_empty()).then(|| (title.to_owned(), card.text("author_name").to_owned()))
 }
 
+/// A video's details and what's said in it, kept once read.
+pub(crate) async fn video(app: &App, id: &str) -> Result<Value, String> {
+    let folder = app.store.home().join("cache/youtube-research").join(id);
+    broll::source(app, id, &folder).await.map(|(read, _)| read)
+}
+
+/// Its chapters, "0:00 Intro; 12:30 …"; None when it has none.
+pub(crate) fn chapters(video: &Value) -> Option<String> {
+    let all: Vec<String> = video
+        .items("chapters")
+        .iter()
+        .map(|one| {
+            let at = sources::clock(one.number_or_zero("start_time"));
+            format!("{at} {}", one_line(one.text("title")))
+        })
+        .collect();
+    (!all.is_empty()).then(|| all.join("; "))
+}
+
 async fn read_video(app: &App, id: &str, args: &Value) -> Result<Vec<Content>, String> {
     let url = format!("https://www.youtube.com/watch?v={id}");
     let wants_words = args.get("words") != Some(&json!(false));
@@ -308,8 +327,7 @@ async fn read_video(app: &App, id: &str, args: &Value) -> Result<Vec<Content>, S
         if !wants_words {
             return None;
         }
-        let folder = app.store.home().join("cache/youtube-research").join(id);
-        Some(broll::source(app, id, &folder).await.map(|(read, _)| read))
+        Some(video(app, id).await)
     };
     let (picture, read) = tokio::join!(thumbnail(app, id), read);
     let mut text = match read {
@@ -402,6 +420,9 @@ fn video_text(source: &Value, phrase: &str) -> String {
         .collect();
     if !description.is_empty() {
         out.push_str(&format!("\n\nDescription: {description}"));
+    }
+    if let Some(chapters) = chapters(source) {
+        out.push_str(&format!("\n\nChapters: {chapters}"));
     }
     let comments: Vec<String> = source
         .items("comments")

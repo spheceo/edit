@@ -102,7 +102,8 @@ pub fn system_prompt(app: &App, script: &Value, tools: bool) -> String {
     };
     let style = Some(script.text("style")).filter(|style| !style.is_empty());
     format!(
-        "{HEAD}\n{EDGES}\n{REVISE_EDITS}{note}{rule}\nProject title: {}{}",
+        "{HEAD}\n{}\n{EDGES}\n{REVISE_EDITS}{note}{rule}\nProject title: {}{}",
+        plan::SETTLE_FIRST,
         script.text("title"),
         lanes::section(app, Some(channel), "script", teach, style)
     )
@@ -246,6 +247,7 @@ pub fn current(script: &Value, format: &Format, shown: Words) -> String {
         clips.iter().filter(|clip| store::is_cut_in(clip)).count(),
         audit::page_count(script)
     )];
+    lines.extend(Some(super::reuse::length_line(script)).filter(|line| !line.is_empty()));
     let mut cue = 0;
     for (index, clip) in clips.iter().enumerate() {
         let label = format!("i{}", index + 1);

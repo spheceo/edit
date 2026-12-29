@@ -749,6 +749,16 @@ describe("its tools", () => {
     devices = devices.map((one) => ({ ...one, online: false }));
     expect((await use("list_channels")).refused).toContain("None of your computers is online");
   });
+
+  it("say the bot is on another account, not that computers are offline, when it has none (#307)", async () => {
+    devices = [];
+    expect((await use("list_computers")).note).toContain("has no computers");
+    for (const [name, given] of [["list_channels", {}], ["list_work", {}], ["get_status", { work: `edit:${PROJECT}` }], ["start_work", { kind: "edit", instructions: "x", computer: "Mac mini", channel: "bodycam" }]] as const) {
+      const { refused } = await use(name, given);
+      expect(refused, name).toContain("connect it again, choosing the account");
+      expect(refused, name).not.toContain("None of your computers is online");
+    }
+  });
 });
 
 describe("problems", () => {

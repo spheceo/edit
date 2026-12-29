@@ -9,7 +9,7 @@ import { cardLink, placeOf } from "@edit/types/cards";
 import type { Listed } from "../devices";
 import { isObject, limitedBytes } from "../http";
 import { addCard, cardPicture, changeCard, KanbanError, readKanban, type On } from "../kanban";
-import { ask, computersOf, fileLink, forNew, freest, look, Missing, onlineOf, reach, Refused, type Ctx, type Live, type Row } from "./computers";
+import { ask, computersOf, fileLink, forNew, freest, look, Missing, NO_COMPUTERS, onlineOf, reach, Refused, type Ctx, type Live, type Row } from "./computers";
 import { askEvents, askForKey, EventError, KINDS, WHATS } from "./events";
 import { ALL_RELEASES, changelog } from "./releases";
 import { fileProblem } from "./reports";
@@ -320,7 +320,7 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
         };
       }),
       last_event: isObject(newest.event) && isObject(newest.event.data) ? { cursor: newest.cursor, at: newest.event.timestamp, ...newest.event.data } : null,
-      note: `free_score is 0 (full) to 100 (idle).${updates}`,
+      note: all.length === 0 ? NO_COMPUTERS : `free_score is 0 (full) to 100 (idle).${updates}`,
     };
   },
 

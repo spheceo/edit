@@ -48,12 +48,18 @@ export async function computersOf(ctx: Ctx): Promise<Listed[]> {
   return ((await answer.json()) as { devices: Listed[] }).devices;
 }
 
-export const NONE_ONLINE = "None of your computers is online. Open Edit on one (it needs no more than that), then try again.";
+/** An account no computer has ever signed in to: nearly always a bot connected with another of the person's Google accounts (#307). */
+export const NO_COMPUTERS =
+  "The account this bot is connected with has no computers, so nothing is offline. If Edit is open on one, it's signed in there with another account. Disconnect Edit in this bot and connect it again, choosing the account Edit shows on that computer.";
+
+/** Why nothing can be reached: none is online, or this account has none at all. */
+export const noneOnline = (all: Listed[]) => new Refused(all.length === 0 ? NO_COMPUTERS : "None of your computers is online. Open Edit on one (it needs no more than that), then try again.");
 
 /** Those a request may reach: offline ones never, one Cloudflare can't tell of tried. */
 export async function onlineOf(ctx: Ctx): Promise<Listed[]> {
-  const online = (await computersOf(ctx)).filter((one) => one.online !== false);
-  if (online.length === 0) throw new Refused(NONE_ONLINE);
+  const all = await computersOf(ctx);
+  const online = all.filter((one) => one.online !== false);
+  if (online.length === 0) throw noneOnline(all);
   return online;
 }
 
@@ -61,6 +67,7 @@ export const slug = (text: string) => text.toLowerCase().replace(/[^a-z0-9]+/gu,
 
 /** The computer `named` names: its id, its name, or the only one with that in its name. */
 export function pick(named: string, all: Listed[]): Listed {
+  if (all.length === 0) throw noneOnline(all);
   const exact = all.filter((one) => one.machine === named || slug(one.name) === slug(named));
   const found = exact.length > 0 ? exact : all.filter((one) => slug(named) !== "" && slug(one.name).includes(slug(named)));
   if (found.length === 1) return found[0];

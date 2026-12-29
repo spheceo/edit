@@ -3,7 +3,7 @@
 
 import { isCard } from "@edit/types/cards";
 import { quietImport } from "@edit/types/script";
-import { ask, computersOf, forNew, Missing, NONE_ONLINE, onlineOf, pick, reach, Refused, slug, type Ctx, type Row } from "./computers";
+import { ask, computersOf, forNew, Missing, noneOnline, onlineOf, pick, reach, Refused, slug, type Ctx, type Row } from "./computers";
 import { livePortCtx } from "../db/port-kit";
 import { answerOf } from "../db/ports";
 import type { Listed } from "../devices";
@@ -112,7 +112,7 @@ async function holderOf(ctx: Ctx, work: Work, seen: Seen | undefined): Promise<s
 export async function where(ctx: Ctx, work: Work, named: string | null): Promise<{ seen: Seen | null; away: Away | null }> {
   const all = await computersOf(ctx);
   const online = all.filter((one) => one.online !== false);
-  if (online.length === 0) throw new Refused(NONE_ONLINE);
+  if (online.length === 0) throw noneOnline(all);
   const asked = named === null ? online : [pick(named, online)];
   const silent: Away[] = [];
   const found: Seen[] = [];

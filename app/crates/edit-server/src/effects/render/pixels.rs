@@ -9,6 +9,8 @@
 //! quicker, and the render is drawn from screenshots, all of it (`SHOT`).
 //! On a map page we never reuse a picture. A full-frame 2D overlay can be
 //! read between map views. Every other frame goes through Chrome's capture.
+//! When a whole Linux software chunk needs screenshots with transparency,
+//! the same bounded pipe carries the PNGs. FFmpeg decodes each just once.
 
 use crate::fields::Fields as _;
 use std::collections::HashSet;
@@ -215,7 +217,7 @@ enum Ended {
 /// Frames `indexes` of the hand's page read and encoded into `out`. `Encoded::Shot`: they have to be shot.
 pub(super) fn piece(
     hand: &Hand<'_>,
-    mail: &Mailbox<'_>,
+    mail: Option<&Mailbox<'_>>,
     indexes: &[u64],
     out: &Path,
     stacked: bool,
@@ -242,23 +244,33 @@ pub(super) fn piece(
             for (at, &index) in indexes.iter().enumerate() {
                 crate::reject_if(hand.stopped(), "cancelled")?;
                 let last = at + 1 == indexes.len();
-                let said = ask(hand, mail, index, at == 0 || last)?;
-                let frame = match said.dom {
-                    _ if said.same => Next::Same,
-                    Err(_) if of.another.is_none() => Next::Screen(hand.shoot()?),
-                    Err(why) => return Ok(Some(why)),
-                    Ok(dom) => {
-                        let shot = if held.contains(&dom) && !last {
-                            None
-                        } else {
-                            checks += 1;
-                            if checks > most {
-                                return Ok(Some("elements that keep changing".to_owned()));
-                            }
-                            held.insert(dom);
-                            Some(hand.shoot()?)
-                        };
-                        Next::Read(index, shot)
+                let frame = if let Some(mail) = mail {
+                    let said = ask(hand, mail, index, at == 0 || last)?;
+                    match said.dom {
+                        _ if said.same => Next::Same,
+                        Err(_) if of.another.is_none() => Next::Screen(hand.shoot()?),
+                        Err(why) => return Ok(Some(why)),
+                        Ok(dom) => {
+                            let shot = if held.contains(&dom) && !last {
+                                None
+                            } else {
+                                checks += 1;
+                                if checks > most {
+                                    return Ok(Some("elements that keep changing".to_owned()));
+                                }
+                                held.insert(dom);
+                                Some(hand.shoot()?)
+                            };
+                            Next::Read(index, shot)
+                        }
+                    }
+                } else {
+                    let time = index as f64 / of.frame.fps;
+                    let said = crate::browser::sought(hand.page, time, of.waits)?;
+                    if at != 0 && said.is_true("same") {
+                        Next::Same
+                    } else {
+                        Next::Screen(hand.shoot()?)
                     }
                 };
                 // The encoder ended early: it says why.
@@ -286,10 +298,32 @@ pub(super) fn piece(
     })
 }
 
+fn pipe_input(frame: Frame, rate: &str, pngs: bool) -> Vec<String> {
+    let mut input = if pngs {
+        vec![
+            "-f".into(),
+            "image2pipe".into(),
+            "-c:v".into(),
+            "png".into(),
+        ]
+    } else {
+        vec![
+            "-f".into(),
+            "rawvideo".into(),
+            "-pix_fmt".into(),
+            "rgba".into(),
+            "-video_size".into(),
+            format!("{}x{}", frame.width, frame.height),
+        ]
+    };
+    input.extend(["-framerate", rate, "-i", "pipe:0"].map(str::to_owned));
+    input
+}
+
 /// Writes the frames to FFmpeg as they come.
 fn encode(
     of: &Capture<'_>,
-    mail: &Mailbox<'_>,
+    mail: Option<&Mailbox<'_>>,
     frames: &mpsc::Receiver<Next>,
     count: usize,
     out: &Path,
@@ -300,18 +334,9 @@ fn encode(
     let scratch = crate::effects::Scratch::new(&of.app.store.cache_dir(), "effect-stream-")
         .map_err(|e| e.to_string())?;
     let log = scratch.path().join("ffmpeg.log");
-    let input = [
-        "-f".into(),
-        "rawvideo".into(),
-        "-pix_fmt".into(),
-        "rgba".into(),
-        "-video_size".into(),
-        format!("{}x{}", frame.width, frame.height),
-        "-framerate".into(),
-        of.rate.clone(),
-        "-i".into(),
-        "pipe:0".into(),
-    ];
+    let pngs = mail.is_none();
+    crate::reject_if(pngs && !stacked, "plain pictures still need an alpha check")?;
+    let input = pipe_input(frame, &of.rate, pngs);
     let argv = super::encoder_command(input, frame, stacked, out, count, hardware);
     let failed = |error: std::io::Error| format!("ffmpeg: {error}");
     let (reader, mut writer) = std::io::pipe().map_err(failed)?;
@@ -334,12 +359,19 @@ fn encode(
         let changed = !matches!(next, Next::Same);
         match next {
             Next::Read(index, shot) => {
-                before = mail.picture(index)?;
+                before = mail.ok_or("a canvas without a mailbox")?.picture(index)?;
                 if let Some(shot) = shot {
                     if !alike(&before, &shot, frame)? {
                         return Ok(Ended::Apart(index));
                     }
                 }
+            }
+            Next::Screen(png) if pngs => {
+                crate::reject_if(
+                    crate::browser::capture::png_size(&png) != Some((frame.width, frame.height)),
+                    "screenshot changed size",
+                )?;
+                before = Bytes::from(png);
             }
             Next::Screen(png) => {
                 let (w, h, pixels) = crate::browser::capture::png_rgba(&png)?;
@@ -349,7 +381,7 @@ fn encode(
                 )?;
                 before = Bytes::from(pixels);
             }
-            Next::Same => {}
+            Next::Same => crate::reject_if(before.is_empty(), "no preceding frame")?,
         }
         if changed
             && !stacked
@@ -379,6 +411,54 @@ fn encode(
 #[cfg(test)]
 mod wire_tests {
     use super::*;
+
+    #[test]
+    fn a_pipe_keeps_the_same_stacked_picture_clock_and_last_frame_as_numbered_pngs() {
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path();
+        let frame = Frame {
+            width: 64,
+            height: 48,
+            fps: 30_000. / 1001.,
+        };
+        let rate = "30000/1001";
+        let indexes = [32, 33, 34, 35, 36];
+        let mut frames = Vec::new();
+        for (&index, a) in indexes.iter().zip([255, 255, 254, 0, 120]) {
+            let png = edit_engine::render::encode_png(&edit_engine::render::RgbaImage {
+                width: 64,
+                height: 48,
+                pixels: [90, 40, 244, a].repeat(64 * 48),
+            })
+            .unwrap();
+            std::fs::write(dir.join(crate::browser::capture::frame_name(index)), &png).unwrap();
+            frames.extend(png);
+        }
+        let old = dir.join("numbered.mp4");
+        super::super::encode_pngs(dir, frame, rate, true, &old, &indexes, None).unwrap();
+        let new = dir.join("pipe.mp4");
+        let argv = super::super::encoder_command(
+            pipe_input(frame, rate, true),
+            frame,
+            true,
+            &new,
+            indexes.len(),
+            None,
+        );
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let mut command = Group::command(&argv).unwrap();
+        command.stdin(reader);
+        let mut child = Group::spawn(command).unwrap();
+        writer.write_all(&frames).unwrap();
+        drop(writer);
+        assert!(child
+            .wait_until(Instant::now() + Duration::from_secs(30))
+            .unwrap()
+            .unwrap()
+            .success());
+        assert!(super::super::chunks::complete(&new, 5));
+        assert!(std::fs::read(old).unwrap() == std::fs::read(new).unwrap());
+    }
 
     #[test]
     fn exact_margins_and_alpha_even_when_the_row_is_solid() {

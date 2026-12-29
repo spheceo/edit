@@ -1257,11 +1257,19 @@ impl Hand<'_> {
                 Encoded::Whole
             }
         };
-        if let Some(mail) = &self.mail {
-            return pixels::piece(self, mail, indexes, out, stacked);
-        }
         let page = self.page;
         let frame = self.of.frame;
+        // Once a software render needs alpha throughout, Chrome's PNGs
+        // can go straight to FFmpeg. Keep the first plain chunk on disk
+        // so we can still encode it with alpha if it turns out to need it.
+        let stream_shots = cfg!(target_os = "linux")
+            && stacked
+            && page.webkit().is_none()
+            && hardware.is_none()
+            && self.of.another.is_some();
+        if self.mail.is_some() || stream_shots {
+            return pixels::piece(self, self.mail.as_ref(), indexes, out, stacked);
+        }
         if let Some(helper) = page.webkit().filter(|_| cfg!(target_os = "macos")) {
             let (bitrate, gop) = video_rate(frame, stacked);
             return helper

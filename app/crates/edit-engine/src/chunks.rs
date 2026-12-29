@@ -636,9 +636,16 @@ fn old_picture(packets: impl IntoIterator<Item = crate::probe::Packet>) -> Resul
 
 /// FFmpeg reads a file relative to the list's directory. Both the cleanup
 /// and export lists can already include that directory in a relative path.
+/// A growing export also lists HTTP addresses for pieces still being made.
 pub(crate) fn concat_path(path: &Path) -> Result<String, String> {
-    let absolute = std::path::absolute(path).map_err(|error| format!("join path: {error}"))?;
-    let name = absolute
+    let absolute;
+    let name = if crate::util::is_url(path) || path.is_absolute() {
+        path
+    } else {
+        absolute = std::path::absolute(path).map_err(|error| format!("join path: {error}"))?;
+        &absolute
+    };
+    let name = name
         .to_str()
         .filter(|s| !s.contains(['\r', '\n']))
         .ok_or("The video path cannot be written to a concat list")?;
@@ -886,6 +893,24 @@ mod tests {
         for broken in ["two\nlines", "two\rlines"] {
             assert!(concat_path(Path::new(broken)).is_err());
         }
+    }
+
+    #[test]
+    fn a_growing_join_keeps_the_chunk_address_until_the_file_is_ready() {
+        let address = "http://127.0.0.1:7123/join/1.mp4";
+        let pieces = [
+            (Piece::File("exports/first.mp4".into()), 30),
+            (Piece::File(address.into()), 30),
+        ];
+        let old = OldFile {
+            lead: 0.,
+            keyframes: Vec::new(),
+        };
+        let list = concat_list(&pieces, 30., &old).unwrap();
+        assert!(list.contains(&concat_path(Path::new("exports/first.mp4")).unwrap()));
+        let expected = format!("file '{address}'");
+        assert!(list.lines().any(|line| line == expected));
+        assert!(concat_path(Path::new(&format!("{address}\nfile 'other'"))).is_err());
     }
 
     #[test]

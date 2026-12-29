@@ -36,6 +36,21 @@ pattern!(LABEL, r"(?i)label|subtitle|text blur|burned-in");
 pattern!(CHILD, r"(?i)child");
 pattern!(FACE, r"(?i)face|censor|redaction");
 
+pattern!(
+    PRIVATE,
+    r"(?i)\b(names?|address|numbers?|plates?|phones?|e-?mails?|schools?|house|homes?|street|town|posters?|notepad|licen[cs]es?|birth|dob|ssn|private|privacy)\b"
+);
+
+/// A cover that has to stay: a blur of the whole frame is the backdrop our words stand on, and one named for what
+/// identifies someone hides it on purpose (79 of one edit's flags before its share, #310).
+fn meant(view: &View, clip: &Clip, rect: Rect) -> bool {
+    let (width, height) = view.frame();
+    let frame = [-width / 2.0, -height / 2.0, width / 2.0, height / 2.0];
+    // A clip the agent left unnamed says what it is in its id ("plate_a").
+    let said = format!("{} {}", name(clip), clip.id).replace('_', " ");
+    share(frame, rect) >= 0.9 || PRIVATE.is(&said)
+}
+
 /// What a cover is for: its own `purpose`, else what its name says (older projects have no such field).
 pub fn purpose(clip: &Clip) -> Option<BlurPurpose> {
     if let ClipContent::Adjustment { blur, .. } = &clip.content {
@@ -204,7 +219,9 @@ pub fn issues(view: &View, files: &Files) -> Vec<Value> {
         matches!(clip.content, ClipContent::Adjustment { .. }) && covers_a_mark(clip)
     }) {
         let level = view.level(cover);
-        if box_at(view, cover, cover.start + cover.duration / 2).is_some() {
+        if box_at(view, cover, cover.start + cover.duration / 2)
+            .is_some_and(|rect| !meant(view, cover, rect))
+        {
             issues.push(json!({"kind":"source_mark_blurred","clip":cover.id,"start":cover.start,
                 "fix":"Check the covered mark. Prefer clean_footage in short sections, preserving the camera stamp. Keep a tight blur only when removal fails or privacy requires it."}));
         }

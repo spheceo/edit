@@ -462,6 +462,37 @@ fn jobs_lists_and_cancels() {
 }
 
 #[test]
+fn a_clip_uses_timing_without_opening_the_editor_and_still_works_on_older_servers() {
+    for project in [
+        j!({"settings":{"fps":30,"ntsc":true},"duration_frames":75}),
+        j!({"settings":{"fps":30,"ntsc":true},"clips":[{"start":45,"duration":30},{"start":0,"duration":45}]}),
+    ] {
+        let server = mock(move |req| match (req.method.as_str(), req.route()) {
+            ("GET", "/api/host/projects") => Some(json(projects())),
+            ("GET", "/api/projects/proj-0001-alpha") => Some(json(j!({"project":project}))),
+            ("POST", "/api/projects/proj-0001-alpha/export") => Some(json(j!({"path":"clip.mp4"}))),
+            ("GET", "/api/wait") => Some(stream(&[
+                j!({"hello":{"pid":std::process::id()}}),
+                j!({"end":{"state":"done","line":"Exported","data":{"path":"clip.mp4"}}}),
+            ])),
+            _ => None,
+        });
+        let home = running_home(server.port);
+        let dir = home.path().to_str().unwrap();
+        let ran = edit(home.path(), server.port, &["clip", ID, "1-5", "--out", dir]);
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        let read = server.find("GET", "/api/projects/proj-0001-alpha").unwrap();
+        assert_eq!(read.query("timing").as_deref(), Some("1"));
+        let export = server
+            .find("POST", "/api/projects/proj-0001-alpha/export")
+            .unwrap()
+            .json();
+        assert_eq!(export["options"]["range"], j!([29, 75]));
+        assert_eq!(export["keepLocal"], true);
+    }
+}
+
+#[test]
 fn export_wait_starts_the_export_and_follows_it_to_its_end() {
     let server = mock(|req| match (req.method.as_str(), req.route()) {
         ("GET", "/api/host/projects") => Some(json(projects())),

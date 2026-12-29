@@ -8,6 +8,7 @@
 //!   GET    /api/projects                      {projects: [summary]}
 //!   POST   /api/projects                      {name, style?, width?, height?, fps?, person?, channel?, compilation?} → {rev, project}
 //!   GET    /api/projects/{id}                 {rev, project}
+//!   GET    /api/projects/{id}?timing=1        {rev, project: {settings, duration_frames}} without opening it
 //!   PUT    /api/projects/{id}                 {base_rev?, project | patch, origin?} → {rev}; 409 {error: "conflict", rev, project}
 //!   POST   /api/projects/{id}/patch           {base_rev?, patch, origin?} → as PUT
 //!   POST   /api/projects/{id}/undo            {revs?: [rev], back_to?: rev} → {rev, what}; none: the top of the undo stack
@@ -110,16 +111,27 @@ fn unknown_style(given: &str) -> ApiError {
     ))
 }
 
-async fn read(Target(app, id): Target) -> Reply {
-    let live = blocking(move || {
+async fn read(Target(app, id): Target, uri: Uri) -> Reply {
+    blocking(move || {
         let live = live_or_404(&app, &id)?;
+        // A script choosing a clip or frame range only needs the clock. Opening the editor here would
+        // change the active project and start making previews of every source alongside the export.
+        if uri.param("timing").as_deref() == Some("1") {
+            return Ok(Json(json!({
+                "rev": live.rev,
+                "project": {
+                    "settings": live.project.settings,
+                    "duration_frames": live.project.duration()
+                }
+            }))
+            .into_response());
+        }
         app.store.set_active(&id);
         // Each file's thumbnails, waveform and previews made in the background if they aren't yet (media.rs).
         app.media.ensure_project(&live.project);
-        Ok::<_, ApiError>(live)
+        Ok(live_json(&live))
     })
-    .await??;
-    Ok(live_json(&live))
+    .await?
 }
 
 /// The 409 a save made against an older revision gets: the revision and project as they are now.

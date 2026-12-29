@@ -339,7 +339,13 @@ mod tests {
             ("kenobi", 24 * GB, [3, 3]),
             ("report 299", 14_900_000_000, [2, 2]),
         ] {
-            for (ram, want) in [8, 16].into_iter().zip(expected) {
+            // Include a 4 GiB cloud worker on a larger host and a 32 GiB workstation.
+            for (ram, want) in [
+                (4, expected[0]),
+                (8, expected[0]),
+                (16, expected[1]),
+                (32, expected[1]),
+            ] {
                 let memory = ram << 30;
                 let claimed = GB;
                 let usable = available - targets(0, claimed, memory).0;

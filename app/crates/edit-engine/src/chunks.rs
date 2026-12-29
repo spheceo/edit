@@ -634,9 +634,22 @@ fn old_picture(packets: impl IntoIterator<Item = crate::probe::Packet>) -> Resul
     Ok(old)
 }
 
-/// A path as FFmpeg's concat list quotes it.
-fn quoted(path: &Path) -> String {
-    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+/// FFmpeg reads a file relative to the list's directory. Both the cleanup
+/// and export lists can already include that directory in a relative path.
+pub(crate) fn concat_path(path: &Path) -> Result<String, String> {
+    let absolute = std::path::absolute(path).map_err(|error| format!("join path: {error}"))?;
+    let name = absolute
+        .to_str()
+        .filter(|s| !s.contains(['\r', '\n']))
+        .ok_or("The video path cannot be written to a concat list")?;
+    Ok(format!("'{}'", name.replace('\'', "'\\''")))
+}
+
+/// The concat demuxer adds microseconds. Round the two positions on the
+/// source clock so fractional frames do not accumulate across long exports.
+pub(crate) fn concat_duration(first: i64, end: i64, fps: f64) -> f64 {
+    let at = |frame: i64| (frame as f64 * 1_000_000. / fps).round();
+    (at(end) - at(first)) / 1_000_000.
 }
 
 /// The concat list joining `pieces` (with their chunks' lengths) at `fps`;
@@ -647,11 +660,24 @@ pub fn concat_list(pieces: &[(Piece, i64)], fps: f64, old: &OldFile) -> Result<S
     // export's sound starts early (AAC's priming), and concat would shift the
     // picture by that much if it counted it.
     let mut text = String::from("ffconcat version 1.0\nstream\nexact_stream_id 1\n");
+    // A reused stretch has its own seek points and lead from the old file.
+    let fresh = pieces.iter().all(|(p, _)| matches!(p, Piece::File(_)));
+    let mut at = 0_i64;
     for (piece, frames) in pieces {
-        let duration = *frames as f64 / fps;
+        let duration = if fresh {
+            let end = at.checked_add(*frames).ok_or("Export is too long")?;
+            let seconds = concat_duration(at, end, fps);
+            at = end;
+            seconds
+        } else {
+            *frames as f64 / fps
+        };
         match piece {
             Piece::File(path) => {
-                text.push_str(&format!("file {}\nduration {duration}\n", quoted(path)));
+                text.push_str(&format!(
+                    "file {}\nduration {duration}\n",
+                    concat_path(path)?
+                ));
             }
             Piece::Old { file, at } => {
                 // Just past the keyframe the chunk starts on, as the file has
@@ -671,7 +697,7 @@ pub fn concat_list(pieces: &[(Piece, i64)], fps: f64, old: &OldFile) -> Result<S
                 let outpoint = (*at + frames) as f64 / fps - old.lead - 0.5 / fps;
                 text.push_str(&format!(
                     "file {}\ninpoint {inpoint}\noutpoint {outpoint}\nduration {duration}\n",
-                    quoted(file)
+                    concat_path(file)?
                 ));
             }
         }
@@ -850,6 +876,44 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_relative_work_folder_is_resolved_once_in_the_join_list() {
+        let path = Path::new("exports/finished/it's a clip.mp4");
+        let absolute = std::env::current_dir().unwrap().join(path);
+        assert_eq!(concat_path(path).unwrap(), concat_path(&absolute).unwrap());
+        assert!(concat_path(path).unwrap().ends_with("it'\\''s a clip.mp4'"));
+        for broken in ["two\nlines", "two\rlines"] {
+            assert!(concat_path(Path::new(broken)).is_err());
+        }
+    }
+
+    #[test]
+    fn fresh_pieces_stay_on_their_clock_for_an_hour() {
+        let file = Piece::File("clip.mp4".into());
+        let mut pieces = vec![(file.clone(), 299); 360];
+        pieces.push((file, 360));
+        let old = OldFile {
+            lead: 0.,
+            keyframes: vec![],
+        };
+        for fps in [30., 30_000. / 1001., 24_000. / 1001., 60.] {
+            let text = concat_list(&pieces, fps, &old).unwrap();
+            let mut lengths = text.lines().filter_map(|l| l.strip_prefix("duration "));
+            let (mut us, mut frame) = (0_i64, 0_i64);
+            for (_, length) in &pieces {
+                // ffconcat reads up to six decimal places.
+                let value = lengths.next().unwrap();
+                let (s, f) = value.split_once('.').unwrap_or((value, ""));
+                assert!(f.len() <= 6);
+                us += s.parse::<i64>().unwrap() * 1_000_000
+                    + format!("{f:0<6}").parse::<i64>().unwrap();
+                frame += length;
+                assert_eq!(us, (frame as f64 * 1_000_000. / fps).round() as i64);
+            }
+            assert_eq!(lengths.next(), None);
+        }
+    }
 
     #[test]
     fn a_concat_list_copies_old_stretches_up_to_the_next_keyframe() {

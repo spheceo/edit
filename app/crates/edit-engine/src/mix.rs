@@ -1388,10 +1388,18 @@ fn integrated(energies: &[f64]) -> f64 {
 /// `window` (stereo, starting `pre` frames before a block at `from` of
 /// `frames`) measured as [`Measured`]: each gating block ending in the block
 /// (on the mix's 100 ms grid), read from the meter as it's fed.
-fn measure(window: &[f32], pre: usize, from: usize, frames: usize) -> Result<Measured, String> {
-    let mut meter =
-        ebur128::EbuR128::new(2, RATE as u32, ebur128::Mode::M | ebur128::Mode::TRUE_PEAK)
-            .map_err(|error| format!("loudness meter: {error}"))?;
+fn measure(window: &[f32], block: &Block, true_peak: bool) -> Result<Measured, String> {
+    // The first pass needs the true peak. After the limiter only the gating
+    // energies feed the correction, so don't oversample the whole mix again.
+    let mut mode = ebur128::Mode::M;
+    if true_peak {
+        mode |= ebur128::Mode::TRUE_PEAK;
+    }
+    let mut meter = ebur128::EbuR128::new(2, RATE as u32, mode)
+        .map_err(|error| format!("loudness meter: {error}"))?;
+    let Block {
+        pre, from, frames, ..
+    } = *block;
     let start = from - pre;
     let mut fed = start;
     let mut out = Measured::default();
@@ -1421,9 +1429,11 @@ fn measure(window: &[f32], pre: usize, from: usize, frames: usize) -> Result<Mea
             .add_frames_f32(rest)
             .map_err(|error| format!("loudness meter: {error}"))?;
     }
-    out.peak = (0..2)
-        .filter_map(|channel| meter.true_peak(channel).ok())
-        .fold(0.0_f64, f64::max);
+    if true_peak {
+        out.peak = (0..2)
+            .filter_map(|channel| meter.true_peak(channel).ok())
+            .fold(0.0_f64, f64::max);
+    }
     Ok(out)
 }
 
@@ -1453,6 +1463,11 @@ fn write_samples(path: &Path, samples: &[f32]) -> Result<(), String> {
 /// back behind what's read.
 fn limit_in_place(window: &mut [f32]) {
     let mut limiter = Limiter::default();
+    // Each block starts at unity. With no peak over the threshold anywhere
+    // (including both overlaps), every sample's gain remains exactly one.
+    if window.iter().all(|sample| sample.abs() <= limiter.ceiling) {
+        return;
+    }
     let mut out = Vec::with_capacity(RATE * 2 + LIMIT_LOOK * 2);
     let mut written = 0;
     let mut read = 0;
@@ -1668,7 +1683,7 @@ fn render_kept_in(
             &mut |done| progress(done * share),
             &|one| {
                 let window = mix_block(one)?;
-                let found = measure(&window, one.pre, one.from, one.frames)?;
+                let found = measure(&window, one, true)?;
                 write_samples(&one.scratch_path(blocks), &window)?;
                 save_measurement(&one.measure_path(blocks), &found)
             },
@@ -1747,7 +1762,7 @@ fn render_kept_in(
                     limit_in_place(&mut window);
                     // A settled gain was just measured with this exact limiter.
                     if !settled {
-                        let found = measure(&window, one.pre, one.from, one.frames)?;
+                        let found = measure(&window, one, false)?;
                         save_measurement(&path.with_extension("lim"), &found)?;
                     }
                 }
@@ -2902,6 +2917,36 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_quiet_block_keeps_every_sample_and_its_exact_gating_energies() {
+        let ceiling = Limiter::default().ceiling;
+        let mut window: Vec<f32> = (0..RATE * 3)
+            .map(|i| ceiling * (i as f32 * 0.027).sin())
+            .collect();
+        window[0] = ceiling;
+        window[1] = -ceiling;
+        let mut limiter = Limiter::default();
+        let mut expected = Vec::new();
+        limiter.process(&window, &mut expected);
+        limiter.finish(&mut expected);
+        limit_in_place(&mut window);
+        assert_eq!(window, expected);
+        let block = Block {
+            from: BLOCK_FRAMES,
+            pre: LOUD_BEFORE,
+            after: CONTEXT,
+            frames: window.len() / 2 - LOUD_BEFORE - CONTEXT,
+            window_frames: window.len() / 2,
+            window: Vec::new(),
+            key: String::new(),
+        };
+        let first = measure(&window, &block, true).unwrap();
+        let limited = measure(&window, &block, false).unwrap();
+        assert!(first.peak > 0. && limited.peak == 0.);
+        assert!(!first.energies.is_empty());
+        assert_eq!(first.energies, limited.energies);
     }
 
     /// A minute limited in its own place is what the limiter makes of it into a new one.

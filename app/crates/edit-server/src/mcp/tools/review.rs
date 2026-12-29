@@ -21,7 +21,7 @@ use crate::mcp::{instructions::INSTRUCTIONS, stable_stringify};
 use crate::store::Live;
 use crate::App;
 
-/// How much context an answer carries at most (characters).
+/// Target serialized bytes. The first read preserves the complete audit even if it exceeds this.
 pub const BUDGET: usize = 36_000;
 
 // ------------------------------------------------------------------ the audit
@@ -341,6 +341,76 @@ fn media_kind(media: &edit_core::Media) -> &'static str {
     }
 }
 
+/// A long audit can fill the first answer before a single clip fits. Continue
+/// in project order at the same revision, even when many clips start together.
+/// Frames keep the original span exact on an NTSC clock.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct ClipPage {
+    id: String,
+    rev: u64,
+    offset: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    to: Option<i64>,
+}
+
+impl ClipPage {
+    fn inside(&self, start: i64, end: i64) -> bool {
+        !(self.from.is_some_and(|from| end <= from) || self.to.is_some_and(|to| start >= to))
+    }
+
+    // Only format the rows we can send. A long audit may leave room for
+    // none, even when the edit contains thousands of clips.
+    fn portion<'a>(
+        project: &Project,
+        selected: impl Iterator<Item = &'a Clip>,
+        mut room: usize,
+    ) -> (Vec<Value>, Option<&'a Clip>) {
+        let mut rows = Vec::new();
+        for clip in selected {
+            if room == 0 {
+                return (rows, Some(clip));
+            }
+            let row = Value::String(clip_row(project, clip));
+            let size = stable_stringify(&row).len() + 1;
+            if size > room {
+                return (rows, Some(clip));
+            }
+            room -= size;
+            rows.push(row);
+        }
+        (rows, None)
+    }
+
+    fn rows(mut self, found: &Live) -> Result<String, String> {
+        let project = &found.project;
+        let selected = project
+            .clips
+            .iter()
+            .filter(|clip| {
+                self.inside(clip.start, clip.end())
+                    && !project.track(&clip.track).is_some_and(|t| t.subtitles)
+            })
+            .skip(self.offset);
+        // Reserve space for the duration, revision and next page.
+        let (clips, next) = Self::portion(project, selected, BUDGET - 512);
+        if let Some(clip) = next.filter(|_| clips.is_empty()) {
+            return Err(format!(
+                "Clip {} is too large for a row. Request it with clip_ids.",
+                clip.id
+            ));
+        }
+        let more = next.is_some();
+        self.offset += clips.len();
+        Ok(stable_stringify(&json!({
+            "rev": found.rev, "duration_frames": project.duration(), "clips": clips,
+            "next_clip_page": more.then_some(self)
+        })))
+    }
+}
+
 /// The edit's context (edit_tools.ts `editContext`).
 pub fn edit_context(found: &Live, args: &Value, full_audit: Value) -> Value {
     context_for(found, args, full_audit, None, vec![])
@@ -378,40 +448,41 @@ fn context_for(
         .number("end")
         .map(|seconds| round(seconds * fps))
         .or(span.map(|(_, end)| end));
-    let ids: Option<Vec<String>> = args.array("clip_ids").map(|ids| {
-        ids.iter()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect()
-    });
-    let inside = |start: i64, end: i64| {
-        !(from.is_some_and(|from| end <= from) || to.is_some_and(|to| start >= to))
+    let page = ClipPage {
+        id: project.id.clone(),
+        rev: found.rev,
+        offset: 0,
+        from,
+        to,
     };
+    let inside = |start: i64, end: i64| page.inside(start, end);
     if let Some(issues) = full_audit.get_mut("issues") {
         let rows = crate::checks::group_alike(issues.as_array().map_or(&[], Vec::as_slice));
         *issues = Value::Array(rows);
     }
-    let mut clips: Vec<Value> = Vec::new();
+    let selected = project
+        .clips
+        .iter()
+        .filter(|clip| inside(clip.start, clip.end()));
+    if let Some(ids) = args.array("clip_ids") {
+        let ids: HashSet<_> = ids.iter().filter_map(Value::as_str).collect();
+        let clips: Vec<_> = selected
+            .filter(|clip| ids.contains(clip.id.as_str()))
+            .map(super::common::clip_json)
+            .collect();
+        return json!({ "rev": found.rev, "duration_frames": total, "clips": clips, "audit": full_audit });
+    }
+    let mut clips = Vec::new();
     let mut subtitles = 0;
-    for clip in &project.clips {
-        if ids.as_ref().is_some_and(|ids| !ids.contains(&clip.id))
-            || !inside(clip.start, clip.end())
-        {
-            continue;
-        }
-        if ids.is_some() {
-            clips.push(super::common::clip_json(clip));
-        } else if project
+    for clip in selected {
+        if project
             .track(&clip.track)
             .is_some_and(|track| track.subtitles)
         {
             subtitles += 1;
         } else {
-            clips.push(Value::String(clip_row(project, clip)));
+            clips.push(clip);
         }
-    }
-    if ids.is_some() {
-        return json!({ "rev": found.rev, "duration_frames": total, "clips": clips, "audit": full_audit });
     }
     let mut cut_ins: Vec<Value> = Vec::new();
     let mut footage: Vec<Value> = Vec::new();
@@ -695,26 +766,26 @@ fn context_for(
         }
     }
     // Clips last, cut to what fits.
-    let mut room = BUDGET.saturating_sub(stable_stringify(&context).len());
-    let mut kept = Vec::new();
-    for clip in &clips {
-        let size = stable_stringify(clip).len() + 1;
-        if size > room {
-            break;
-        }
-        room -= size;
-        kept.push(clip.clone());
-    }
+    let room = BUDGET.saturating_sub(stable_stringify(&context).len() + 512);
+    let count = clips.len();
+    let (kept, next) = ClipPage::portion(project, clips.into_iter(), room);
     let Some(fields) = context.as_object_mut() else {
         return context;
     };
-    if kept.len() < clips.len() {
+    if next.is_some() {
+        fields.put(
+            "next_clip_page",
+            json!(ClipPage {
+                offset: kept.len(),
+                ..page
+            }),
+        );
         fields.put(
             "clips_cut",
             format!(
-                "{} of {} clips shown; narrow with section, start/end or clip_ids",
+                "{} of {} clips shown. Pass next_clip_page as clip_page for more rows or narrow with section, start/end or clip_ids",
                 kept.len(),
-                clips.len()
+                count
             ),
         );
     }
@@ -729,6 +800,29 @@ pub async fn get_edit_context(call: ToolCall) -> Answer {
     let id = call.project.clone();
     let _ = crate::spawn_blocking(move || crate::script::sync::catch_up_comments(&app, &id)).await;
     let found = call.live().await?;
+    if let Some(next) = call.args.get("clip_page") {
+        if ["clip_ids", "section", "start", "end", "include_transcript"]
+            .iter()
+            .any(|key| call.args.get(*key).is_some())
+        {
+            return Err(
+                "Use clip_page on its own. The original span is already in the page.".into(),
+            );
+        }
+        let page: ClipPage = serde_json::from_value(next.clone())
+            .map_err(|_| "Pass the next_clip_page from get_edit_context as clip_page".to_owned())?;
+        if page.id != call.project
+            || page.rev != found.rev
+            || call.app.mcp.shown(&call.project, found.rev).is_none()
+        {
+            return Err(
+                "That page is out of date. Read get_edit_context again without clip_page.".into(),
+            );
+        }
+        return Ok(text(
+            super::common::blocking(move || page.rows(&found)).await?,
+        ));
+    }
     call.app.mcp.show_agent(&found, true);
     // The first time, the timeline's footage is looked at for subtitles of its own.
     crate::burned_subtitles::prepare(

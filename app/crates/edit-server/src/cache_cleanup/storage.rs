@@ -20,7 +20,11 @@ pub(crate) fn work_floor(memory: u64) -> u64 {
 }
 
 pub(crate) fn cache_floor() -> u64 {
-    work_floor(crate::memory::total_memory()) + GB
+    cache_floor_for(crate::memory::total_memory())
+}
+
+fn cache_floor_for(memory: u64) -> u64 {
+    work_floor(memory) + GB
 }
 
 /// The minimum for this write, and the higher goal for the cleaner.
@@ -262,6 +266,28 @@ fn check_write(
 mod tests {
     use super::super::retention_floor;
     use super::*;
+
+    #[test]
+    fn a_map_fits_above_the_active_cache_floor_on_the_disk_profiles() {
+        let tiles = crate::map_tiles::MOST_BYTES;
+        for (machine, free) in [
+            ("JJ", 41 * GB),
+            ("Marc", 113 * GB),
+            ("Sphe", 17 * GB),
+            ("kenobi", 24 * GB),
+            ("report 299", 14_900_000_000),
+            ("worker", 5_540_000_000),
+        ] {
+            for (ram, reserve) in [(8, 4 * GB), (16, 3 * GB)] {
+                assert_eq!(cache_floor_for(ram << 30), reserve);
+                assert!(free - tiles >= reserve, "{machine}");
+                eprintln!(
+                    "{machine} · {ram} GiB RAM · {free} free · {} above reserve after tiles",
+                    free - tiles - reserve
+                );
+            }
+        }
+    }
 
     #[test]
     fn resumable_jobs_keep_their_exact_size_even_when_displayed_gigabytes_are_rounded() {

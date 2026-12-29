@@ -5224,6 +5224,46 @@ async fn script_import_resumes_after_disk_pressure_without_repeating_finished_wo
     app.jobs.stop();
 }
 
+/// #316: a clean asked for on a computer that hadn't kept the footage's original failed for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_clean_brings_the_original_it_needs_down_from_the_cloud() {
+    use edit_server::clean::bring_original;
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let app = Arc::clone(&open(&home, &base, false).app);
+    let key = "edit/originals/sha256/hash/tape.mp4";
+    let bytes = vec![7_u8; 300_000];
+    let media: Media = serde_json::from_value(json!({
+        "id": "m1", "name": "tape.mp4", "duration": 30, "kind": "video", "path": "cloud:offline",
+        "cloud": { "source": "sha256:hash", "original": key, "size": bytes.len() },
+    }))
+    .unwrap();
+    let ask = |stopped: bool| {
+        let (app, media) = (Arc::clone(&app), media.clone());
+        tokio::task::spawn_blocking(move || {
+            let said = StdMutex::new(Vec::new());
+            let got = bring_original(&app, &media, &|| stopped, &|why| {
+                said.lock().unwrap().push(why.to_owned());
+            });
+            (got, said.into_inner().unwrap())
+        })
+    };
+    // Not in the cloud either: said, and it can be asked again.
+    assert!(ask(false).await.unwrap().0.is_err());
+    world
+        .lock()
+        .unwrap()
+        .objects
+        .insert(key.into(), bytes.clone());
+    let (got, said) = ask(false).await.unwrap();
+    assert_eq!(std::fs::read(got.unwrap()).unwrap(), bytes);
+    assert_eq!(said, ["fetching tape.mp4's original from the cloud"]);
+    // Here now: nothing is fetched, even when it's being stopped.
+    let (got, said) = ask(true).await.unwrap();
+    assert!(got.is_ok() && said.is_empty());
+}
+
 /// A clean whose copy the disk has no room for waits, what's asked meanwhile behind it, and both end by themselves once
 /// there is room (#276).
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

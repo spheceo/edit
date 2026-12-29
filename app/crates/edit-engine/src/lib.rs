@@ -22,6 +22,7 @@ pub mod export;
 pub mod face_model;
 pub mod faces;
 pub mod fast_effect;
+pub mod find_sound;
 pub mod gpu;
 pub mod growing;
 pub mod gunfire;

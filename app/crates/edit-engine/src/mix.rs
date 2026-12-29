@@ -29,6 +29,9 @@ pub const RATE: usize = 48_000;
 /// Frames mixed at a time (4 s: 1.5 MB of stereo float).
 const WINDOW: usize = RATE * 4;
 
+/// Seconds before its stretch FFmpeg's decode of a sound starts (`decode_chain`).
+const SEEK_EARLY: f64 = 0.25;
+
 /// One heard clip cut to the export's span.
 #[derive(Clone, Debug)]
 pub struct Part {
@@ -137,7 +140,11 @@ pub(crate) fn mute_filter(segment: &AudioSegment) -> Option<String> {
 
 /// The FFmpeg chain decoding a stretch already sought to its `source_in`:
 /// format, length, mutes and tempo (volume and fades are applied in the mix).
-fn decode_chain(segment: &AudioSegment) -> String {
+/// `early` is how many seconds before it the decode started. FFmpeg can drop
+/// the first packet after a seek (an MP3 kept in a .mov: 26 ms), and what's
+/// left was played from the start: narration ran up to 22 ms early from every
+/// kept minute that began inside it. Cut by its timestamps, it can't.
+fn decode_chain(segment: &AudioSegment, early: f64) -> String {
     let mut sought = segment.clone();
     sought.source_in = 0.0;
     for mute in &mut sought.mutes {
@@ -149,7 +156,7 @@ fn decode_chain(segment: &AudioSegment) -> String {
         part.to -= segment.source_in;
     }
     let mut chain = format!(
-        "aformat=sample_fmts=flt:sample_rates=48000:channel_layouts=stereo,atrim=duration={:.6}",
+        "aformat=sample_fmts=flt:sample_rates=48000:channel_layouts=stereo,atrim=start={early:.6}:duration={:.6},asetpts=PTS-STARTPTS",
         segment.duration * segment.speed
     );
     // At normal speed the Rust reader applies the same sample ramps as
@@ -257,12 +264,13 @@ struct FfmpegSource {
 
 impl FfmpegSource {
     fn open(path: &Path, segment: &AudioSegment) -> Result<Self, String> {
+        let early = SEEK_EARLY.min(segment.source_in).max(0.0);
         let mut child = crate::util::quiet_ffmpeg()
             .args(["-nostdin", "-threads", "1"])
-            .args(["-ss", &format!("{:.6}", segment.source_in)])
+            .args(["-ss", &format!("{:.6}", segment.source_in - early)])
             .args([
                 "-t",
-                &format!("{:.6}", segment.duration * segment.speed + 0.05),
+                &format!("{:.6}", early + segment.duration * segment.speed + 0.05),
             ])
             .args(crate::util::input_args(path))
             .arg("-i")
@@ -270,7 +278,7 @@ impl FfmpegSource {
             .args([
                 "-vn",
                 "-af",
-                &decode_chain(segment),
+                &decode_chain(segment, early),
                 "-f",
                 "f32le",
                 "pipe:1",
@@ -1010,7 +1018,7 @@ const AT_PRIMING: usize = 2112;
 const AT_CONTEXT: usize = 3008;
 /// What drawing a mix means for its kept blocks and the export's sound key: bump it by hand when a change makes
 /// an export sound different (the mixer, fades, mutes, the limiter, the loudness). See chunks.rs's `RENDER_VERSION`.
-pub const SOUND_VERSION: u32 = 3;
+pub const SOUND_VERSION: u32 = 4;
 /// A gating block of the loudness measure (BS.1770: 400 ms), and the step between them (100 ms).
 const GATE: usize = RATE * 2 / 5;
 const HOP: usize = RATE / 10;
@@ -2406,6 +2414,49 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// FFmpeg drops the first packet after a seek in an MP3 kept in a .mov, as cloud sounds are for an export:
+    /// what followed was heard that much early, from every kept minute that began inside a narration.
+    #[test]
+    fn a_packet_dropped_after_a_seek_does_not_move_the_sound() {
+        let dir = temp_dir("mov-seek");
+        let (mp3, mov) = (dir.join("voice.mp3"), dir.join("voice.mp3.mov"));
+        let run = |args: &[&str], out: &Path| {
+            let made = crate::util::ffmpeg_command()
+                .args(["-v", "error", "-y"])
+                .args(args)
+                .arg(out)
+                .status()
+                .unwrap();
+            assert!(made.success());
+        };
+        // Noise, so only one offset fits.
+        run(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "anoisesrc=r=44100:a=0.3:c=pink:seed=5:d=12",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                "128k",
+            ],
+            &mp3,
+        );
+        run(&["-i", mp3.to_str().unwrap(), "-c", "copy"], &mov);
+        let whole = mixed_with(false, &[part(&mov, segment(0.0, 11.0, 0.0))], RATE * 11);
+        for at in [0.1, 2.2, 4.7107, 6.9533, 8.05] {
+            let some = mixed_with(false, &[part(&mov, segment(0.0, 1.0, at))], RATE);
+            let from = (at * RATE as f64).round() as usize * 2;
+            let found = crate::find_sound::find(&whole[from..from + RATE * 2], &some, 1.0);
+            let crate::find_sound::Placed::There { late, .. } = found else {
+                panic!("{at}: {found:?}");
+            };
+            assert!(late.abs() <= 1, "{at} s in, it's {late} frames out");
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn overlapping_sounds_add_up() {
         let dir = temp_dir("overlap");
@@ -2617,11 +2668,11 @@ mod tests {
                 to: 31.0,
             },
         ];
-        let chain = decode_chain(&muted);
+        let chain = decode_chain(&muted, 0.25);
         assert_eq!(chain.matches("cos(").count(), 0, "{chain}");
         let mut sped = muted.clone();
         sped.speed = 2.0;
-        let chain = decode_chain(&sped);
+        let chain = decode_chain(&sped, 0.25);
         assert_eq!(chain.matches("cos(").count(), 2, "{chain}");
         let dir = temp_dir("chain");
         let path = ramp(&dir, "ramp.wav");

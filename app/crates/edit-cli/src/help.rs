@@ -134,7 +134,7 @@ USAGE
                           Messages waiting behind a project's running turn; --drop takes one or all out
   edit pause <id> / edit resume <id>
                           Hold the project's agent turn and queued work, or carry on in the same conversation
-  edit models [--refresh] Claude Code's models (alias, id, name, efforts), Edit's default, and what
+  edit models [--refresh] Available models (alias, id, name, efforts), Edit's default, and what
                           each project's latest turn ran on and spent; --refresh asks Claude Code now
   edit open <id|link>     Open a project in Edit's window
   edit export <id> [--review [--into <review>]] [--wait[=review|full]] [--json]

@@ -1213,6 +1213,58 @@ fn write_setup_probe(home: &Path) -> PathBuf {
     fake
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn models_survive_a_missing_claude_and_recover_without_changing_the_default() {
+    use edit_server::{codex, opencode};
+
+    if !python() {
+        return;
+    }
+    let home = Home::new();
+    let live = Live::start(&home, |_| {}).await;
+    let path = "/api/agent/models";
+    let missing = home.path().join("missing");
+    let ready = home.path().join("ready");
+    common::program::test_program(&ready, "#!/bin/sh\necho 1.2.3\n");
+    let agent = &live.app.agent;
+    agent.use_claude(Some(missing.clone()));
+    agent.use_opencode(Some(missing.clone()));
+    agent.use_codex(Some(missing.clone()));
+    let (status, _) = live.send(reqwest::Method::GET, path, None).await;
+    assert_ne!(status, 200);
+
+    agent.use_codex(Some(ready.clone()));
+    let list = live.get(path).await;
+    assert_eq!(list["provider"], "codex");
+    assert_eq!(list["models"], json!([]));
+    assert_eq!(list["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(list["rows"][0]["alias"], codex::MODEL);
+    assert_eq!(list["rows"][0]["efforts"], json!([codex::EFFORT]));
+    agent.use_opencode(Some(ready));
+    agent.use_codex(Some(missing));
+    let other = live.get("/api/agent/models?refresh=true").await;
+    assert_eq!(other["provider"], "opencode");
+    assert_eq!(
+        other["rows"].as_array().unwrap().len(),
+        opencode::MODELS.len()
+    );
+    live.flush().await;
+    assert!(!home.path().join("agent/claude-models.json").exists());
+
+    agent.use_claude(Some(home.path().join("fake-claude")));
+    let back = live.get(path).await;
+    assert_eq!(back["provider"], "claude");
+    assert_eq!(back["models"][0]["id"], "opus");
+    assert_eq!(back["default"], list["default"]);
+    assert!(back["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["alias"] == opencode::MODELS[0]));
+    live.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn models_status_and_what_a_message_may_ask_for() {
     if !python() {

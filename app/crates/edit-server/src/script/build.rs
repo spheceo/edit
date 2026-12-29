@@ -707,7 +707,7 @@ fn plan_value(state: &State) -> Value {
 
 /// The producer's report as saved: with what the spelling pass did and left to check, and a missing date said.
 fn saved_report(state: &State, report: &str) -> String {
-    let mut parts = vec![plan::clip_text(report, 4_000)];
+    let mut parts = vec![report.trim().to_owned()];
     let mut names = Vec::new();
     if !state.name_fixes.is_empty() {
         names.push(format!(

@@ -704,6 +704,19 @@ describe("its tools", () => {
     expect(await use("get_status", { work: `edit:${PROJECT}` })).toMatchObject({ state: "retrying", problems: [{ why: "the network is down", retries_at: "2026-12-22T12:01:00.000Z" }], last_reply: { text: "Laid out." } });
   });
 
+  it("read a long reply whole, and count what one read can't carry", async () => {
+    answers[`GET /api/host/projects/${PROJECT}/state`] = () => state();
+    const long = "a".repeat(9_000);
+    answers[`GET /api/host/projects/${PROJECT}/chat`] = () => ({ messages: [{ at: clock, who: "agent", text: "b".repeat(55_000) }, { at: clock, who: "person", text: "Audit it" }, { at: clock, who: "agent", text: long }] });
+    const read = await use("read_conversation", { work: `edit:${PROJECT}` });
+    expect(read.messages.map((one: Json) => one.text)).toEqual(["Audit it", long]);
+    expect(read.earlier).toBe(1);
+    expect((await use("get_status", { work: `edit:${PROJECT}` })).last_reply).toMatchObject({ cut: true, rest: "read_conversation has the whole reply" });
+    // One reply longer than a read still comes whole.
+    answers[`GET /api/host/projects/${PROJECT}/chat`] = () => ({ messages: [{ at: clock, who: "agent", text: "c".repeat(80_000) }] });
+    expect((await use("read_conversation", { work: `edit:${PROJECT}` })).messages[0].text).toHaveLength(80_000);
+  });
+
   it("show frames as pictures and clips as links through this server", async () => {
     answers[`GET /api/host/projects/${PROJECT}/state`] = () => state();
     answers[`GET /api/bots/projects/${PROJECT}/frame`] = () => new Response(new Uint8Array([1, 2, 3]), { headers: { "content-type": "image/jpeg", "x-edit-length": "90.0" } });

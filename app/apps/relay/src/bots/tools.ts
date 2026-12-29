@@ -13,7 +13,7 @@ import { ask, computersOf, fileLink, forNew, freest, look, Missing, NO_COMPUTERS
 import { askEvents, askForKey, EventError, KINDS, WHATS } from "./events";
 import { ALL_RELEASES, changelog } from "./releases";
 import { fileProblem } from "./reports";
-import { bring, cardOf, conversation, cut, doc, editOf, find, inner, linkOf, nameOf, reviewOf, rows, scriptShare, status, text, unreachable, when, where, workOf, type Kind, type Work } from "./work";
+import { bring, cardOf, conversation, cut, doc, editOf, find, inner, latest, linkOf, nameOf, reviewOf, rows, scriptShare, status, text, unreachable, when, where, workOf, type Kind, type Work } from "./work";
 
 const ACCOUNTS = "https://accounts.spheceo.com/account";
 
@@ -175,7 +175,7 @@ export const TOOLS = [
     "write",
   ),
   tool("get_status", "Get status", "How a piece of work is going: what's being done now and how far (progress counts saved frames, with in_progress still drawing, speed and seconds left. Compare the same run_id and version only. reason and started_over explain a redraw), what's wrong and when Edit tries again, what the agent asked at the end of its turn (asks), questions waiting for an answer, the agent's last reply, the rewrites a script's agent proposes (pending_proposals: answer_proposals accepts or rejects them), its review link, and whether that link has the full-quality video yet (full_quality: ready, or still uploading, failed or none; without it people can watch and leave notes, but only the small copy). completed means the latest review has a full-quality download and no work is pending. earlier_failures lists clean or import failures before that share. state is unreachable when the computer it's on can't be asked now: that isn't idle or done, so ask again later.", { work: WORK }, ["work"], "read"),
-  tool("read_conversation", "Read the conversation", "The latest messages between the person, you and the agent about a piece of work.", { work: WORK, last: { type: "integer", minimum: 1, maximum: 100, default: 20 } }, ["work"], "read"),
+  tool("read_conversation", "Read the conversation", "The latest messages between the person, you and the agent about a piece of work, each one whole. earlier counts the ones before them that weren't sent.", { work: WORK, last: { type: "integer", minimum: 1, maximum: 100, default: 20 } }, ["work"], "read"),
   tool("answer_question", "Answer a question", "Answers one of the questions get_status shows for an edit (footage that couldn't be fetched, for one). Ask the person when you don't know the answer.", { work: WORK, question: string("The question's id."), answer: string("One of the answers it takes, or a link if it asks for one.") }, ["work", "question", "answer"], "write"),
   tool(
     "answer_proposals",
@@ -643,7 +643,7 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
     const work = workOf(must(given, "work"));
     const last = typeof given.last === "number" ? Math.max(1, Math.min(100, Math.floor(given.last))) : 20;
     const all = await conversation(ctx, work, await bring(ctx, work, null));
-    return { work: nameOf(work), messages: all.slice(-last).map((one) => ({ ...one, text: cut(one.text, 6_000) })), earlier: Math.max(0, all.length - last) };
+    return { work: nameOf(work), ...latest(all, last) };
   },
 
   async answer_question(ctx, given) {

@@ -1338,7 +1338,8 @@ fn carried_out(
     ask: &Ask<'_>,
     plan: &Value,
 ) -> Result<Revised, String> {
-    let answer = plan::clip_text(plan.text("answer"), 4_000);
+    // Whole: this is the only copy of a reply, however long an audit it is (#308).
+    let answer = plan.text("answer").trim().to_owned();
     let or = |fallback: &str| {
         if answer.is_empty() {
             fallback.to_owned()
@@ -1461,6 +1462,27 @@ pub async fn keep_lesson(app: &Arc<App>, script: &Value, lesson: Option<&Value>)
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    /// #308: an audit's reply was saved cut at 4,000 characters, and the rest was gone.
+    #[test]
+    fn a_long_reply_is_saved_whole() {
+        let script = json!({"durationMs": 60_000.0, "clips": []});
+        let long = "Case 12: the date is wrong.\n".repeat(400);
+        let ask = Ask {
+            request: "Audit every case",
+            focus: &Value::Null,
+            chat: "",
+            research: None,
+            names: &[],
+            reading: None,
+            peaks: &[],
+            direct: false,
+            tools: None,
+        };
+        let plan = json!({"answer": long, "edits": []});
+        let done = carried_out(&script, &audit::format_of(&script), &ask, &plan).unwrap();
+        assert_eq!(done.answer, long.trim());
+    }
 
     #[test]
     fn an_approved_proposal_goes_in_word_for_word_and_the_rest_wait() {

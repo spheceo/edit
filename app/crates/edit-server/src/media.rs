@@ -641,7 +641,14 @@ impl Processor {
 
     /// Every file of `project` that's here (or streamed) made ready to play (routes.ts `getProject`).
     pub fn ensure_project(&self, project: &Project) {
+        self.ensure_for_review(project, false);
+    }
+
+    pub(crate) fn ensure_for_review(&self, project: &Project, defer_local_video: bool) {
         for media in &project.media {
+            if defer_local_video && media.kind == MediaKind::Video && media.cloud.is_none() {
+                continue;
+            }
             if media.cloud.is_none()
                 && !crate::drives::present_blocking(Path::new(&media.path)).unwrap_or(false)
             {

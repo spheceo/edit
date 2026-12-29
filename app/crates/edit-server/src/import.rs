@@ -1,6 +1,9 @@
 //! Bringing files into a project (apps/server/src/import.ts): each probed, added as media once per path, optionally
 //! laid at the end of the timeline, then its previews and loudness analysis started (media.rs). A file Edit doesn't
 //! play is converted beside the project's media, or kept as one of its files (uploads.rs).
+//! A headless local import can leave its video previews to the first open or final review.
+//! The decision only affects this warm-up. It never changes the saved project, any other
+//! viewer's ongoing work, or the handling of cloud copies and speech.
 //!
 //! A cloud project's first video chooses local-first storage. Build its files before writing the project,
 //! then enqueue their uploads. Existing projects with legacy cloud video stay on their original path.
@@ -72,9 +75,24 @@ pub fn import_paths(
     place: bool,
     origin: &str,
 ) -> Result<Imported, String> {
+    import_disk(app, id, paths, place, origin, false)
+}
+
+pub(crate) fn import_disk(
+    app: &App,
+    id: &str,
+    paths: &[String],
+    place: bool,
+    origin: &str,
+    defer_previews: bool,
+) -> Result<Imported, String> {
     let given: Vec<(String, Option<String>)> =
         paths.iter().map(|path| (path.clone(), None)).collect();
-    import_from(app, id, &given, place, origin)
+    let placement = Placement::Files {
+        place,
+        defer_previews,
+    };
+    import_files(app, id, &given, placement, origin)
 }
 
 /// One input can be a whole recording or one of several excerpts from it.
@@ -206,9 +224,11 @@ fn ready_one(app: &App, id: &str, mut item: Made, report: &dyn Fn(Preparation)) 
 
 #[derive(Clone, Copy)]
 enum Placement<'a> {
-    Bin,
+    Files {
+        place: bool,
+        defer_previews: bool,
+    },
     Script(&'a dyn Fn(usize, usize, Preparation), &'a Arrived),
-    Timeline,
     Earlier(Option<&'a str>),
     /// The clear picture standing in for the effect of this name until its render lands.
     Effect(&'a str),
@@ -268,10 +288,9 @@ pub fn import_from(
         app,
         id,
         paths,
-        if place {
-            Placement::Timeline
-        } else {
-            Placement::Bin
+        Placement::Files {
+            place,
+            defer_previews: false,
         },
         origin,
     )
@@ -505,7 +524,7 @@ fn add_prepared(
     fetched: &HashMap<String, String>,
     prepared: &HashMap<String, local_first::Prepared>,
 ) -> Result<(u64, Vec<String>), String> {
-    let place = matches!(placement, Placement::Timeline);
+    let place = matches!(placement, Placement::Files { place: true, .. });
     let earlier = matches!(placement, Placement::Earlier(_));
     let replace = match placement {
         Placement::Earlier(replace) => replace,
@@ -619,12 +638,21 @@ fn add_prepared(
         }
         Ok(added)
     })?;
+    let on_open = matches!(
+        placement,
+        Placement::Files {
+            defer_previews: true,
+            ..
+        }
+    ) && app.platform.window.can_defer_previews();
     for item in items {
         if item.probe.has_audio {
             app.media.warm_loudness(&item.path);
         }
-        app.media
-            .ensure(&item.path, &item.probe, prepared.contains_key(&item.path));
+        let whole = prepared.contains_key(&item.path);
+        if !on_open || whole || item.probe.kind != MediaKind::Video {
+            app.media.ensure(&item.path, &item.probe, whole);
+        }
     }
     for media in live
         .project
@@ -751,6 +779,60 @@ pub fn remember_added(app: &App, id: &str, added: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_headless_import_can_place_footage_and_make_its_previews_on_open() {
+        let home = tempfile::tempdir().unwrap();
+        let mut config = crate::Config::new(home.path());
+        config.port = 0;
+        let app = App::open(&config).unwrap();
+        let id = "disk";
+        let project = Project::new(id.into(), "Local".into(), Default::default());
+        app.store.put(project, "test").unwrap();
+        let path = home.path().join("camera.mp4");
+        assert!(edit_engine::util::quiet_ffmpeg()
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=128x72:rate=30:duration=1",
+                "-threads",
+                "1",
+                "-c:v",
+                "libx264"
+            ])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let paths = [path.to_string_lossy().into_owned()];
+        let imported = import_disk(&app, id, &paths, true, "test", true).unwrap();
+        assert!(imported.errors.is_empty());
+        assert_eq!(imported.added.len(), 1);
+        let live = app.store.get(id).unwrap();
+        assert_eq!(live.project.clips.len(), 1);
+        let source = &live.project.media[0].path;
+        let files = app.media.paths(source);
+        // ensure() creates this directory before queuing any work.
+        assert!(!files.proxy.parent().unwrap().exists());
+        app.media.ensure_for_review(&live.project, true);
+        assert!(!files.proxy.parent().unwrap().exists());
+        app.media.ensure_project(&live.project);
+        assert!(files.proxy.parent().unwrap().is_dir());
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !files.proxy_done.is_file() || !files.light.is_file() {
+                if let Some(error) = app.media.status(source).error {
+                    panic!("opening the project failed to warm the previews: {error}");
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(files.proxy.is_file());
+        assert_eq!(app.store.get(id).unwrap().rev, live.rev);
+        app.media.stop();
+    }
 
     #[test]
     fn footage_sets_a_rate_it_divides_into() {

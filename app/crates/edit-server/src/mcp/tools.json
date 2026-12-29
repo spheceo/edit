@@ -118,6 +118,10 @@
           "type": "boolean",
           "description": "Run finish_edit with stereo and house-word passes before the final visual review."
         },
+        "defer_previews": {
+          "type": "boolean",
+          "description": "With finish enabled on an unattended export, leave local video previews to the first viewer. The review frames and audit still run."
+        },
         "review_frames": {
           "type": "array",
           "minItems": 1,
@@ -141,6 +145,10 @@
     "description": "Run Edit's end-of-turn polish passes on the project (route one-sided speech to both ears, mute house words in footage/narration and star them on screen, warm local previews) and return the final mechanical audit. Call once when finishing an editing session from an external MCP client or CLI.",
     "inputSchema": {
       "properties": {
+        "defer_previews": {
+          "type": "boolean",
+          "description": "For an unattended export, leave local video previews to the first viewer. All polish passes and the audit still run."
+        },
         "project_id": {
           "description": "Defaults to the project open in the UI.",
           "type": "string"

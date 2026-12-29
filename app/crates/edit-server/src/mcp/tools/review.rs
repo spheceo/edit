@@ -961,14 +961,32 @@ pub async fn review_edit(call: ToolCall) -> Answer {
     with_review(&call.app, &found, frames, report).await
 }
 
+pub(super) fn defer_previews(args: &Value) -> Result<bool, String> {
+    match args.get("defer_previews") {
+        None => Ok(false),
+        Some(Value::Bool(defer)) => Ok(*defer),
+        _ => Err("defer_previews must be a boolean".into()),
+    }
+}
+
 pub async fn finish_edit(call: ToolCall) -> Answer {
+    let defer = defer_previews(&call.args)?;
     call.live().await?;
     let sided = crate::ears::fix(&call.app, &call.project).await?;
     let words = crate::house_pass::pass(&call.app, &call.project).await?;
     let gunfire = crate::gunfire_pass::pass(&call.app, &call.project).await?;
     let latest = call.live().await?;
     crate::sharpness::ensure(&call.app, &latest.project).await;
-    call.app.media.ensure_project(&latest.project);
+    // End-of-edit checks still run for an unattended export. Leave only the
+    // local video previews to the first viewer when explicitly requested.
+    let app = call.app.clone();
+    let project = latest.project.clone();
+    super::common::blocking(move || {
+        let on_open = defer && app.platform.window.can_defer_previews();
+        app.media.ensure_for_review(&project, on_open);
+        Ok(())
+    })
+    .await?;
     Ok(text(stable_stringify(&json!({
         "rev": latest.rev,
         "stereo_clips_fixed": sided,

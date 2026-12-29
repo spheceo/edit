@@ -86,7 +86,7 @@ pub async fn answer(client: &Client, args: &[String]) -> Res<()> {
 }
 
 const IMPORT_USAGE: &str =
-    "usage: edit import <project> <file|folder|Drive link>… [--place] [--machine <name|id>] [--json]";
+    "usage: edit import <project> <file|folder|Drive link>… [--place] [--defer-previews] [--machine <name|id>] [--json]";
 
 /// A Drive download of a whole folder can take long: the call waits this long for it.
 const IMPORT: Duration = Duration::from_secs(3 * 3600);
@@ -94,6 +94,7 @@ const IMPORT: Duration = Duration::from_secs(3 * 3600);
 /// `edit import <id> <file|folder|link>… [--place]`: footage into a project, as the window's file browser brings it
 /// (files and folders on this machine, or a Google Drive link downloaded here first). What it added is printed, a
 /// line each, and what it couldn't on stderr (exit 1); how long it's been goes to stderr while it works.
+/// A script importing local files with no viewer can leave video previews to the first open.
 pub async fn import(client: &Client, args: &[String]) -> Res<()> {
     import_given(client, args)
         .await
@@ -102,7 +103,7 @@ pub async fn import(client: &Client, args: &[String]) -> Res<()> {
 
 async fn import_given(client: &Client, args: &[String]) -> Res<()> {
     let given = Flags::parse(args);
-    check_flags!(given, IMPORT_USAGE, &["place"]);
+    check_flags!(given, IMPORT_USAGE, &["place", "defer-previews"]);
     let [query, things @ ..] = given.rest.as_slice() else {
         return Err(Fail::new(IMPORT_USAGE));
     };
@@ -129,12 +130,20 @@ async fn import_given(client: &Client, args: &[String]) -> Res<()> {
     let found = client.resolve_project(query).await?;
     let at = format!("/api/projects/{}", encode(&found.id));
     let place = given.has("place");
+    let defer = given.has("defer-previews");
+    if defer && (client.remote() || !links.is_empty()) {
+        return Err(Fail::new(
+            "--defer-previews requires local files or folders on this computer",
+        ));
+    }
     let mut calls: Vec<(String, J)> = Vec::new();
     if !paths.is_empty() && !client.remote() {
-        calls.push((
-            format!("{at}/import"),
-            obj! { "paths" => J::Arr(paths.iter().map(J::from).collect()), "place" => place },
-        ));
+        let mut body =
+            obj! { "paths" => J::Arr(paths.iter().map(J::from).collect()), "place" => place };
+        if defer {
+            body.set("defer_previews", J::from(true));
+        }
+        calls.push((format!("{at}/import"), body));
     }
     for url in links {
         calls.push((

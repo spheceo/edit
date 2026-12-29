@@ -2713,6 +2713,18 @@ async fn published_before(app: &App, project: &str, id: &str) -> Option<(String,
 
 // ── The review copy and its check ──
 
+/// An older review key may now hold a different render of the same
+/// timeline. Check before signing a link or downloading several GB.
+pub(crate) fn check_archive_size(expected: Option<u64>, size: u64) -> Result<(), String> {
+    crate::reject_if(size == 0, "the archived export was empty")?;
+    if let Some(bytes) = expected.filter(|bytes| *bytes != size) {
+        return Err(format!(
+            "the archived file is {size} bytes but this export is {bytes} bytes"
+        ));
+    }
+    Ok(())
+}
+
 /// Restore into an isolated staging folder. The download verifies its own
 /// object size, but the export record must agree too. A render finishing
 /// at this address during the download must not be overwritten or removed.
@@ -2731,14 +2743,19 @@ async fn restore_export(app: &App, record: &ExportRecord, path: &Path) -> Result
     let temp = tempfile::NamedTempFile::new_in(dir.path())
         .or_message()?
         .into_temp_path();
-    app.cloud.download(key, &temp, None).await.or_message()?;
+    let object = app
+        .cloud
+        .head(key)
+        .await
+        .or_message()?
+        .ok_or("the archived export is missing")?;
+    check_archive_size(record.bytes, object.size)?;
+    app.cloud
+        .download_object(key, &temp, object, None)
+        .await
+        .or_message()?;
     let size = tokio::fs::metadata(&temp).await.or_message()?.len();
-    crate::reject_if(size == 0, "the archived export was empty")?;
-    if let Some(bytes) = record.bytes.filter(|bytes| *bytes != size) {
-        return Err(format!(
-            "the archived export came back {size} bytes, not {bytes}"
-        ));
-    }
+    check_archive_size(record.bytes, size)?;
     temp.persist_noclobber(path)
         .map_err(|e| format!("could not restore {}: {e}", path.display()))?;
     Ok(size)

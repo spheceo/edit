@@ -2310,6 +2310,41 @@ async fn a_share_keeps_english_when_an_earlier_parts_spanish_export_fails() {
     assert!(!world.objects.keys().any(|key| key.contains("/es/")));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replaced_review_file_cannot_pass_for_the_recorded_export() {
+    let _turn = SERIAL.lock().await;
+    let (base, mock) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    let id = client.new_project("Archive").await;
+    let path = home.path().join("exports/cut.mp4");
+    let key = format!("edit/reviews/{id}/old/full.mp4");
+    let record = serde_json::from_value(json!({
+        "name":"cut.mp4", "path":path, "cloudKey":key, "bytes":1234,
+        "finished_ms":now_ms(), "seconds":1.0, "frames":30, "format":"mp4"
+    }))
+    .unwrap();
+    client.app.exports.remember(home.path(), &id, record);
+    let url = format!("/api/projects/{id}/exports/cloud?path={}", path.display());
+    mock.world
+        .lock()
+        .unwrap()
+        .objects
+        .insert(key.clone(), vec![7; 1235]);
+    assert_eq!(client.get(&url).await.status, StatusCode::CONFLICT);
+    let fetch = format!("/api/projects/{id}/exports/fetch");
+    let failed = client.post(&fetch, json!({})).await;
+    assert!(failed.text().contains("1234") && !path.exists());
+    mock.world
+        .lock()
+        .unwrap()
+        .objects
+        .insert(key, vec![8; 1234]);
+    assert_eq!(client.get(&url).await.json()["bytes"], 1234);
+    assert_eq!(client.post(&fetch, json!({})).await.status, StatusCode::OK);
+    assert_eq!(std::fs::read(&path).unwrap(), vec![8; 1234]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_export_is_shared_heard_approved_pulled_and_its_link_deleted() {
     let _turn = SERIAL.lock().await;

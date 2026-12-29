@@ -11,9 +11,9 @@
 //!   keys and files. If space is short, work from the oldest idle edit first.
 //! - Settled (archived, nine days idle or explicitly let go by
 //!   hand): its copies go at each pass, room needed or not.
-//! - Nobody's copies (no project here uses them): for room first; under
-//!   `<cache>/cloud/` nine days after they were last written; at once when
-//!   asked by hand (`edit cache clean`).
+//! - Unreferenced cleaned videos can retire after six hours, once the
+//!   original is confirmed in R2. Other unowned cloud copies wait nine
+//!   days unless space is short or someone asks (`edit cache clean`).
 //!
 //! Wherever they are, half-written files a day old go (a writer's whose
 //! process is gone), as do an export's chunks, sound minutes and review
@@ -946,6 +946,7 @@ fn intermediate(entry: &Entry, cache: &Path, used: &Used, recent_project: bool) 
         _ if recent_project => false,
         Kind::Pieces | Kind::Excerpts => true,
         Kind::Derived => [
+            "clean-preview/",
             "cloud/sound/",
             "cloud/scrub/",
             "cloud/exports/playback/",
@@ -1015,11 +1016,49 @@ fn old_folder(path: &Path, cutoff: u64) -> bool {
         })
 }
 
-fn downloads(cache: &Path) -> HashMap<String, String> {
-    crate::cloud_media::read_local_originals(cache)
-        .into_iter()
-        .map(|(key, entry)| (entry.path, key))
-        .collect()
+fn downloads(ctx: &Context, entries: &mut [Entry], used: &Used) -> HashMap<String, String> {
+    let known = crate::cloud_media::read_local_originals(&ctx.cache);
+    let media = ctx.home.join("media");
+    // A cut next to a download is normally private source footage. Only a
+    // matching import makes it an original eligible for the same R2 checks.
+    let paths = entries
+        .iter()
+        .filter(|entry| match entry.kind {
+            ledger::Kind::Original => download_token(&ctx.home, &entry.path).is_some(),
+            ledger::Kind::Excerpts => {
+                !entry.evictable && Path::new(&entry.path).starts_with(&media)
+            }
+            _ => false,
+        })
+        .map(|entry| entry.path.as_str())
+        .filter(|path| !used.paths.contains(*path));
+    let mut downloads = crate::cloud_media::imported_downloads(&ctx.home, &known, paths);
+    for entry in entries {
+        if entry.kind == ledger::Kind::Excerpts && downloads.contains_key(&entry.path) {
+            entry.kind = ledger::Kind::Original;
+            entry.evictable = true;
+        }
+    }
+    for (key, entry) in known {
+        downloads.entry(entry.path).or_insert(key);
+    }
+    downloads
+}
+
+/// Match the name made by clean.rs, only inside a content-addressed cache
+/// folder. The project may still keep an earlier cut for clips or undo.
+fn clean_token(cloud: &Path, path: &str) -> Option<String> {
+    let relative = Path::new(path).strip_prefix(cloud).ok()?.to_str()?;
+    hash_folder_of(relative)?;
+    let (_, stamp) = relative.strip_suffix(").mp4")?.rsplit_once(" (cleaned ")?;
+    if stamp.is_empty()
+        || !stamp
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return None;
+    }
+    owner_token(relative)
 }
 
 struct OriginalCandidates<'a> {
@@ -1027,6 +1066,7 @@ struct OriginalCandidates<'a> {
     standing: &'a HashMap<String, Standing>,
     used: &'a Used,
     downloads: &'a HashMap<String, String>,
+    superseded: &'a HashMap<&'a str, String>,
     now: u64,
 }
 
@@ -1275,6 +1315,10 @@ impl Pass<'_> {
                     None => {
                         pressure
                             || self.limits.unused
+                            || candidates.superseded.contains_key(entry.path.as_str())
+                            || (candidates.downloads.contains_key(&entry.path)
+                                && Path::new(&entry.path)
+                                    .starts_with(self.ctx.home.join("media/drive")))
                             || (Path::new(&entry.path).starts_with(self.ctx.cache.join("cloud"))
                                 && now.saturating_sub(entry.at) >= LET_GO_MS)
                             || download_token(&self.ctx.home, &entry.path).is_some()
@@ -1328,6 +1372,11 @@ impl Pass<'_> {
                 break;
             }
             if self.original_confirmed(&key, entry.bytes) {
+                if candidates.superseded.contains_key(entry.path.as_str())
+                    && (!busy.is_empty() || clean_on_table(&self.ctx.home))
+                {
+                    continue;
+                }
                 if state == Some(State::Work)
                     && entry.owners.iter().any(|id| {
                         standing
@@ -1733,7 +1782,7 @@ impl Pass<'_> {
 
     /// By project state: done projects' copies at each pass, then for room nobody's and idle projects' copies.
     fn by_state(&mut self, entries: &mut [Entry], used: &Used, now: u64) {
-        let downloads = downloads(&self.ctx.cache);
+        let downloads = downloads(self.ctx, entries, used);
         attribute(entries, self.ctx, used, &downloads);
         if !self.limits.dry {
             self.ledger.set_owners(entries);
@@ -1749,6 +1798,7 @@ impl Pass<'_> {
         let exporting = !self.ctx.busy.is_empty();
         let cleaning = clean_on_table(&self.ctx.home);
         let cloud_root = self.ctx.cache.join("cloud");
+        let previews = self.ctx.cache.join("clean-preview");
         let scripts = format!("{}/", text(&ledger::scripts_of(&self.ctx.home)));
         let mut groups: Vec<Group> = Vec::new();
         let mut group_index = HashMap::new();
@@ -1802,8 +1852,17 @@ impl Pass<'_> {
                 stays(&mut self.why, "written in the last hours (it may be uploading or playing): goes at a later pass");
                 continue;
             }
-            if entry.kind == ledger::Kind::Clean && cleaning {
-                stays(&mut self.why, "a clean's chunk, and a clean is running or waiting to carry on here: goes once it's done");
+            let preview = entry.kind == ledger::Kind::Derived
+                && Path::new(&entry.path).starts_with(&previews);
+            if preview && used.paths.contains(&entry.path) {
+                stays(&mut self.why, "a project uses this file directly");
+                continue;
+            }
+            if cleaning && (entry.kind == ledger::Kind::Clean || preview) {
+                stays(
+                    &mut self.why,
+                    "a clean is running or waiting to carry on here",
+                );
                 continue;
             }
             if pending.as_ref().is_none_or(|pending| {
@@ -1877,14 +1936,38 @@ impl Pass<'_> {
                 group.files.push(entry);
             }
         }
+        // Only files past the write grace period, absent from every project
+        // and through the upload guards above can enter this group.
+        let mut superseded = HashMap::new();
+        if !cleaning && !exporting && !self.ctx.render_activity_unknown && used.missing == 0 {
+            for entry in groups
+                .iter()
+                .filter(|g| g.state.is_none())
+                .flat_map(|g| &g.files)
+            {
+                if entry.kind == ledger::Kind::Original {
+                    if let Some(token) = clean_token(&cloud_root, &entry.path) {
+                        superseded.insert(entry.path.as_str(), token);
+                    }
+                }
+            }
+        }
         let original_candidates = OriginalCandidates {
             groups: &groups,
             standing: &standing,
             used,
             downloads: &downloads,
+            superseded: &superseded,
             now,
         };
         self.originals(&original_candidates, false, Some(State::Done));
+        // Keep the working copy too if the master was pinned, the project
+        // changed, the cloud check failed, or removal itself failed.
+        let retired: HashSet<_> = superseded
+            .iter()
+            .filter(|(path, _)| self.gone.contains(**path))
+            .map(|(_, token)| token.as_str())
+            .collect();
         // Don't let old intermediates fill the disk while waiting for the
         // free-space alarm. Shared files have the most active owner's state.
         for group in &groups {
@@ -1901,6 +1984,14 @@ impl Pass<'_> {
                     }
                     None => {
                         self.limits.unused
+                            || (entry.kind == ledger::Kind::Proxy
+                                && !retired.is_empty()
+                                && Path::new(&entry.path)
+                                    .strip_prefix(&cloud_root)
+                                    .ok()
+                                    .and_then(Path::to_str)
+                                    .and_then(owner_token)
+                                    .is_some_and(|token| retired.contains(token.as_str())))
                             || (Path::new(&entry.path).starts_with(&cloud_root)
                                 && now.saturating_sub(entry.at) >= LET_GO_MS)
                     }
@@ -2272,7 +2363,8 @@ impl Cleaner {
         };
         let used = used(&ctx.home, &ctx.cache, pending_uploads(&ctx.home).as_ref());
         if let Some(used) = used.as_ref() {
-            attribute(&mut entries, ctx, used, &downloads(&ctx.cache));
+            let downloads = downloads(ctx, &mut entries, used);
+            attribute(&mut entries, ctx, used, &downloads);
         }
         Self::view_of(ctx, now, &entries, used.as_ref())
     }
@@ -2329,7 +2421,7 @@ impl Cleaner {
                         "no project here uses these, but none are copies Edit takes (its own state, or files brought in): kept".to_owned()
                     } else {
                         format!(
-                            "no project here uses it: goes when room is short, nine days after it was last written, or now with edit cache clean{}",
+                            "no project here uses it: confirmed cleaned copies can go after six hours, other cloud copies after nine days, sooner for room or with edit cache clean{}",
                             if copies < held {
                                 " (the rest isn't Edit's to take: its own state, or files brought in)"
                             } else {

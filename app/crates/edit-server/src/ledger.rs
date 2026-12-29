@@ -251,6 +251,13 @@ pub fn classify_cache(relative: &str) -> Class {
     if (top == "reviews" || top == "range-exports") && parts.len() >= 3 {
         return own(Kind::Derived, second);
     }
+    // clean/watermark.rs publishes the finished pair by renaming the scratch
+    // directory. Never claim a work in progress or a file placed beside it.
+    if let ["clean-preview", project, run, "before.mp4" | "after.mp4"] = parts.as_slice() {
+        if is_id(project) && uuid::Uuid::parse_str(run).is_ok() {
+            return own(Kind::Derived, second);
+        }
+    }
     if top == "cleaned" || top == "watermarks" {
         return keep(Kind::Strips);
     }
@@ -935,6 +942,12 @@ mod tests {
         );
         assert_eq!(class("cloud/blocks/abc/0"), (Kind::Proxy, None, true));
         assert_eq!(class("cloud/tmp/x"), (Kind::Scratch, None, false));
+        for path in [
+            "clean-preview/p/watermark-temp/before.mp4",
+            "clean-preview/p/8b6e0ac6-1abb-4cfc-bbb9-2ccd045acc3c/input.mp4",
+        ] {
+            assert_eq!(class(path), (Kind::Other, None, false));
+        }
         assert_eq!(
             class("cloud/exports/p1/effect-a.mp4"),
             (Kind::Effects, Some("p1".into()), true)

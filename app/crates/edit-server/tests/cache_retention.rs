@@ -22,10 +22,16 @@ struct Relay {
     slow: AtomicBool,
     wrong_size: AtomicBool,
     heads: AtomicUsize,
+    keys: std::sync::Mutex<Vec<String>>,
 }
 
-async fn head(State(relay): State<Arc<Relay>>) -> Json<Value> {
+async fn head(State(relay): State<Arc<Relay>>, Json(body): Json<Value>) -> Json<Value> {
     relay.heads.fetch_add(1, Ordering::Relaxed);
+    relay
+        .keys
+        .lock()
+        .unwrap()
+        .push(body["key"].as_str().unwrap().to_owned());
     if relay.slow.load(Ordering::Relaxed) {
         std::future::pending::<()>().await;
     }
@@ -70,6 +76,139 @@ fn original_file(path: &Path) {
         .unwrap()
         .set_modified(SystemTime::now() - DAY * 2)
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_download_needs_its_own_import_and_the_raw_source_beside_a_master() {
+    use edit_server::cloud_media::{original_key, remember_local_original, sha256_file};
+    let home = Home::new();
+    let (client, relay) = open(&home).await;
+    let cache = client.app.store.cache_dir();
+    let dir = home.path().join("media/drive/youtube/abc123");
+    let raw = dir.join("raw.mp4");
+    let cut = dir.join("excerpts/cut.mp4");
+    let changed = dir.join("changed.mp4");
+    let direct = dir.join("excerpts/direct.mp4");
+    for path in [&raw, &cut, &changed, &direct] {
+        original_file(path);
+        let hex = sha256_file(&client.app, path).unwrap();
+        let name = if path == &raw {
+            "raw.master.mp4"
+        } else {
+            path.file_name().unwrap().to_str().unwrap()
+        };
+        let key = original_key(&hex, name);
+        let file = edit_server::cloud_media::local_path(&cache, &key);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"cached").unwrap();
+        remember_local_original(&cache, &key, &file);
+    }
+    let hex = sha256_file(&client.app, &raw).unwrap();
+    let previous = dir.join("previous");
+    std::fs::rename(&changed, &previous).unwrap();
+    original_file(&changed);
+    let projects = home.path().join("projects");
+    std::fs::create_dir_all(&projects).unwrap();
+    std::fs::write(
+        projects.join("shared.json"),
+        json!({"media":[{"path":direct}]}).to_string(),
+    )
+    .unwrap();
+    let ctx = Context {
+        home: home.path().into(),
+        cache,
+        ..Context::default()
+    };
+    let app = Arc::clone(&client.app);
+    let n = tokio::task::spawn_blocking(move || {
+        app.platform
+            .cleaner
+            .pass(&ctx, &Limits::default(), edit_server::files::now_ms())
+            .0
+            .files
+    })
+    .await
+    .unwrap();
+    assert_eq!(n, 2);
+    assert!(!raw.exists() && !cut.exists() && changed.exists() && direct.exists());
+    let mut keys = relay.keys.lock().unwrap().clone();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            original_key(&hex, "cut.mp4"),
+            format!("edit/originals/sha256/{hex}/source/raw.mp4")
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn superseded_cleans_wait_for_the_last_owner_and_a_confirmed_original() {
+    let home = Home::new();
+    let (client, relay) = open(&home).await;
+    let cache = client.app.store.cache_dir();
+    let projects = home.path().join("projects");
+    std::fs::create_dir_all(&projects).unwrap();
+    let hash = "a".repeat(64);
+    let key = format!("edit/originals/sha256/{hash}/clip (cleaned my792p2p).mp4");
+    let proxy = format!("edit/proxies/v720/sha256/{hash}.mp4");
+    let master = edit_server::cloud_media::local_path(&cache, &key);
+    let working = edit_server::cloud_media::local_path(&cache, &proxy);
+    let unrelated = cache.join(format!(
+        "cloud/originals/sha256/{}/clip.mp4",
+        "b".repeat(64)
+    ));
+    for file in [&master, &working, &unrelated] {
+        original_file(file);
+    }
+    let project = projects.join("shared.json");
+    std::fs::write(
+        &project,
+        json!({"media":[{"id":"v","kind":"video",
+        "cloud":{"original":key,"proxy":proxy}}]})
+        .to_string(),
+    )
+    .unwrap();
+    let pass = |hours: u64| {
+        let app = Arc::clone(&client.app);
+        let ctx = Context {
+            home: home.path().into(),
+            cache: cache.clone(),
+            ..Context::default()
+        };
+        tokio::task::spawn_blocking(move || {
+            app.platform
+                .cleaner
+                .pass(
+                    &ctx,
+                    &Limits::default(),
+                    edit_server::files::now_ms() + hours * 3_600_000,
+                )
+                .0
+                .files
+        })
+    };
+    assert_eq!(pass(0).await.unwrap(), 0);
+    std::fs::write(&project, b"{}").unwrap();
+    let jobs = home.path().join("jobs.json");
+    for job in [
+        json!({"kind":"clean","state":"waiting"}),
+        json!({"kind":"upload","state":"running","args":{"originalKey":key}}),
+    ] {
+        std::fs::write(&jobs, json!([job]).to_string()).unwrap();
+        assert_eq!(pass(0).await.unwrap(), 0);
+    }
+    std::fs::write(jobs, b"[]").unwrap();
+    let pin = edit_server::file_pins::pin([&master]);
+    assert_eq!(pass(0).await.unwrap(), 0);
+    drop(pin);
+    assert_eq!(relay.heads.load(Ordering::Relaxed), 0);
+    relay.wrong_size.store(true, Ordering::Relaxed);
+    assert_eq!(pass(0).await.unwrap(), 0);
+    assert_eq!(relay.heads.load(Ordering::Relaxed), 1);
+    relay.wrong_size.store(false, Ordering::Relaxed);
+    assert_eq!(pass(2).await.unwrap(), 2);
+    assert!(!master.exists() && !working.exists() && unrelated.exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -174,9 +174,17 @@ export const TOOLS = [
     ["work", "text"],
     "write",
   ),
-  tool("get_status", "Get status", "How a piece of work is going: what's being done now and how far (progress counts saved frames, with in_progress still drawing, speed and seconds left. Compare the same run_id and version only. reason and started_over explain a redraw), what's wrong and when Edit tries again, what the agent asked at the end of its turn (asks), questions waiting for an answer, the agent's last reply, its review link, and whether that link has the full-quality video yet (full_quality: ready, or still uploading, failed or none; without it people can watch and leave notes, but only the small copy). completed means the latest review has a full-quality download and no work is pending. earlier_failures lists clean or import failures before that share. state is unreachable when the computer it's on can't be asked now: that isn't idle or done, so ask again later.", { work: WORK }, ["work"], "read"),
+  tool("get_status", "Get status", "How a piece of work is going: what's being done now and how far (progress counts saved frames, with in_progress still drawing, speed and seconds left. Compare the same run_id and version only. reason and started_over explain a redraw), what's wrong and when Edit tries again, what the agent asked at the end of its turn (asks), questions waiting for an answer, the agent's last reply, the rewrites a script's agent proposes (pending_proposals: answer_proposals accepts or rejects them), its review link, and whether that link has the full-quality video yet (full_quality: ready, or still uploading, failed or none; without it people can watch and leave notes, but only the small copy). completed means the latest review has a full-quality download and no work is pending. earlier_failures lists clean or import failures before that share. state is unreachable when the computer it's on can't be asked now: that isn't idle or done, so ask again later.", { work: WORK }, ["work"], "read"),
   tool("read_conversation", "Read the conversation", "The latest messages between the person, you and the agent about a piece of work.", { work: WORK, last: { type: "integer", minimum: 1, maximum: 100, default: 20 } }, ["work"], "read"),
   tool("answer_question", "Answer a question", "Answers one of the questions get_status shows for an edit (footage that couldn't be fetched, for one). Ask the person when you don't know the answer.", { work: WORK, question: string("The question's id."), answer: string("One of the answers it takes, or a link if it asks for one.") }, ["work", "question", "answer"], "write"),
+  tool(
+    "answer_proposals",
+    "Accept or reject a script's rewrites",
+    "A script's agent proposes changes to narration that's already saved, and they wait for the person. get_status lists them under pending_proposals, each with its id, the words now (before) and the words proposed (after). Read them to the person first, and accept or reject only the ones they decided on. Accepted words go into the script exactly as proposed. The review link shows them after share_for_review.",
+    { work: WORK, proposals: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 100, description: "Their ids from get_status." }, answer: { type: "string", enum: ["accept", "reject"] } },
+    ["work", "proposals", "answer"],
+    "write",
+  ),
   tool("control_work", "Pause, resume or stop", "Pauses, resumes or stops the agent on a piece of work. Nothing made is lost. Only edits can be paused.", { work: WORK, action: { type: "string", enum: ["pause", "resume", "stop"] } }, ["work", "action"], "stop"),
   tool("get_frames", "See frames", "Pictures of an edit at given times, or a thumbnail as it is now. Use it to see how something looks before describing or judging it.", { work: WORK, at: { type: "array", items: { type: "number", minimum: 0 }, minItems: 1, maxItems: 6, description: "Times in seconds, for an edit." } }, ["work"], "read"),
   tool("get_clip", "Get a clip", "A stretch of an edit to download, as video (60 seconds at most, small) or its sound alone (10 minutes at most). The link works for an hour.", { work: WORK, start: { type: "number", minimum: 0, description: "Seconds." }, end: { type: "number", minimum: 0, description: "Seconds." }, kind: { type: "string", enum: ["video", "audio"], default: "video" } }, ["work", "start", "end"], "read"),
@@ -645,6 +653,30 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
     const answer = await ask(ctx, computer, "POST", `/api/host/projects/${work.id}/answer`, { question: must(given, "question"), value: must(given, "answer") });
     await mine(ctx, work, computer);
     return { answered: true, ...answer };
+  },
+
+  async answer_proposals(ctx, given) {
+    const work = workOf(must(given, "work"));
+    if (work.kind !== "script") throw new Refused("Only a script has proposals.");
+    const answer = must(given, "answer");
+    if (answer !== "accept" && answer !== "reject") throw new Refused("answer is accept or reject.");
+    const ids = [...new Set((Array.isArray(given.proposals) ? given.proposals : []).filter((one): one is string => typeof one === "string" && one !== ""))];
+    if (ids.length === 0) throw new Refused("Give the ids of the proposals the person decided on, from get_status.");
+    const { computer, row } = await bring(ctx, work, null);
+    const waiting = new Set(rows(row.proposals).map((one) => one.id));
+    // One the agent has written again since has a new id: nobody approved those words.
+    if (ids.some((id) => !waiting.has(id))) throw new Refused(waiting.size === 0 ? "Nothing is waiting: every proposal was accepted, rejected or replaced already." : "Some of those proposals aren't waiting any more, so nothing was changed. get_status has the ones that are.");
+    const live = await look(ctx, computer);
+    if (typeof live === "string") throw new Refused(live);
+    if (live.resolves !== true) throw new Refused(`Edit on ${computer.name} is too old for this. Update it first (update_computer), or the person accepts them in Edit: ${linkOf(work, computer)}`);
+    const script = await ask(ctx, computer, "POST", `/api/script/scripts/${work.id}/proposals`, { revision: row.revision, proposals: ids, accept: answer === "accept" });
+    return {
+      work: nameOf(work),
+      computer: computer.name,
+      [answer === "accept" ? "accepted" : "rejected"]: ids.length,
+      still_waiting: rows(script.proposals).length,
+      ...(answer === "accept" ? { next: "They're in the script. share_for_review puts them on the review link." } : {}),
+    };
   },
 
   async control_work(ctx, given) {

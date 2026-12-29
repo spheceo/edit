@@ -444,7 +444,8 @@ export async function status(ctx: Ctx, work: Work, seen: Seen): Promise<Status> 
       ...importing,
       ...((stage === "writing" && inner(row, "sharing") === null) || importingScript(stage) ? null : scriptShare(row)),
       review_link: text(review, "url"),
-      proposals: Array.isArray(row.proposals) ? row.proposals.length : 0,
+      proposals: rows(row.proposals).length,
+      ...(rows(row.proposals).length === 0 ? {} : { pending_proposals: rows(row.proposals).map((one) => ({ id: one.id, before: one.before, after: one.after, at: when(one.at) })), answer_with: "answer_proposals" }),
       last_reply: last ? { text: cut(last.text, 2_000), at: last.at } : null,
     };
   }

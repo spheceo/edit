@@ -145,6 +145,7 @@ const ALLOWED: &[(&str, &str)] = &[
     ("GET", "/api/script/scripts/*/chat"),
     ("POST", "/api/script/scripts/*/build"),
     ("POST", "/api/script/scripts/*/revise"),
+    ("POST", "/api/script/scripts/*/proposals"),
     ("POST", "/api/script/scripts/*/stop"),
     ("POST", "/api/script/scripts/*/share"),
     ("POST", "/api/script/scripts/*/auto-edit"),
@@ -206,6 +207,9 @@ const FIELDS: &[&str] = &[
     "reviewed",
     "drive",
     "confirm",
+    "revision",
+    "proposals",
+    "accept",
 ];
 
 /// The most a bot's call may send.
@@ -487,6 +491,7 @@ async fn computer(State(app): State<Arc<App>>) -> Reply {
         "frees": true,
         "frees_one": true,
         "teaches": true,
+        "resolves": true,
         "working": working,
     }))
     .into_response())
@@ -1403,6 +1408,7 @@ mod tests {
             (Method::POST, "/api/projects/p1/agent/queue/q1/steer"),
             (Method::GET, "/api/bots/projects/p1/frame"),
             (Method::POST, "/api/script/scripts/youtube"),
+            (Method::POST, "/api/script/scripts/s1/proposals"),
             (Method::GET, "/api/bots/drives"),
             (Method::POST, "/api/bots/drives"),
             (Method::POST, "/api/bots/update"),

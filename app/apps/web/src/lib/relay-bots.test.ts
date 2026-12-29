@@ -370,6 +370,31 @@ describe("its tools", () => {
     expect((await use("share_for_review", { work })).refused).toContain("No playable preview.");
   });
 
+  it("lists a script's proposed rewrites and answers only the ones still waiting", async () => {
+    const work = "script:words-306";
+    const path = "/api/script/scripts/words-306";
+    const proposal = (id: string) => ({ id, cutIn: `c-${id}`, before: "He was driving.", after: "He was in the car.", at: clock });
+    let script: Json = { id: "words-306", status: "ready", title: "Words", revision: 7, proposals: [proposal("p1"), proposal("p2")] };
+    answers["GET " + path] = () => script;
+    answers["GET " + path + "/chat"] = () => [];
+    answers["POST " + path + "/proposals"] = ({ body }) => (script = { ...script, revision: 8, proposals: script.proposals.filter((one: Json) => !body.proposals.includes(one.id)) });
+    const decide = use.bind(null, "answer_proposals");
+    const answer = (proposals: string[], say = "accept") => decide({ work, proposals, answer: say });
+    const sent = () => asked.filter((one) => one.path === path + "/proposals").map((one) => one.body);
+    expect(await use("get_status", { work })).toMatchObject({ proposals: 2, answer_with: "answer_proposals", pending_proposals: [{ id: "p1", before: "He was driving.", after: "He was in the car." }, { id: "p2" }] });
+    // An Edit from before this says so, never that the person lacks permission.
+    expect((await answer(["p1"])).refused).toContain("too old");
+    for (const host of [MINI, BOOK]) answers[`${host} GET /api/bots/computer`] = () => ({ ...live(20), resolves: true });
+    expect((await answer(["p1", "gone"])).refused).toContain("aren't waiting");
+    expect((await answer([])).refused).toContain("ids");
+    expect(sent()).toEqual([]);
+    expect(await answer(["p1"])).toMatchObject({ accepted: 1, still_waiting: 1 });
+    expect(await answer(["p2"], "reject")).toMatchObject({ rejected: 1, still_waiting: 0 });
+    expect(sent()).toEqual([{ revision: 7, proposals: ["p1"], accept: true }, { revision: 8, proposals: ["p2"], accept: false }]);
+    expect(await use("get_status", { work })).not.toHaveProperty("pending_proposals");
+    expect((await use("answer_proposals", { work: `edit:${PROJECT}`, proposals: ["p1"], answer: "accept" })).refused).toContain("Only a script");
+  });
+
   it("reports the import before a Kanban script starts writing, including delays, retries and decisions", async () => {
     const id = "script-1";
     clock = Date.now();

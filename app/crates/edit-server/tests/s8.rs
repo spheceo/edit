@@ -2202,6 +2202,157 @@ async fn claude_makes_a_thumbnail_with_openart_through_the_relay_and_lays_it_out
     assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']));
 }
 
+/// Sphe, Dec 30: "it will be able to know, 'Oh these are the changes made. Let me remember this for the future.'"
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_person_moves_by_hand_is_told_to_claude_and_stays_where_they_put_it() {
+    if !python() {
+        return;
+    }
+    let home = Home::new();
+    let (relay, _world) = mock().await;
+    let edit = Edit::start(&home, &relay).await;
+    let id = edit
+        .post("/api/thumbnails", json!({ "title": "Moved By Hand" }))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let page = format!("/api/thumbnails/{id}");
+    let words = |id: &str, text: &str, y: i32| json!({ "id": id, "kind": "text", "text": text, "x": 300, "y": y, "size": 60, "color": "#ffffff" });
+    let turn = |calls: Value, text: &'static str| {
+        let (edit, page) = (&edit, &page);
+        async move {
+            edit.script(&calls, "Done.");
+            let from = edit.log().len();
+            edit.post(&format!("{page}/chat"), json!({ "text": text }))
+                .await;
+            let thumb = edit
+                .until(page, |now| {
+                    ended(&now["thumb"]["run"])
+                        && now["thumb"]["chat"]
+                            .as_array()
+                            .unwrap()
+                            .last()
+                            .is_some_and(|one| one["role"] == "claude")
+                })
+                .await["thumb"]
+                .clone();
+            let log = edit.log()[from..].to_vec();
+            let prompt = log
+                .iter()
+                .find_map(|entry| entry["prompt"].as_str())
+                .unwrap()
+                .to_owned();
+            (thumb, prompt, self::calls(&log))
+        }
+    };
+    let (_, prompt, _) = turn(
+        json!([["set_layers", { "layers": [words("top", "moments", 150), words("big", "before", 220)] }]]),
+        "Lay it out",
+    )
+    .await;
+    assert!(!prompt.contains("changed by hand"), "{prompt}");
+
+    // Moved twice, then a change that isn't one: Claude hears where it was and where it ended up, once.
+    for x in [340, 380] {
+        edit.put(
+            &format!("{page}/layers"),
+            json!({ "changes": [{ "id": "top", "x": x }], "places": { "top": "centred on “before”" } }),
+        )
+        .await;
+    }
+    let moved = edit
+        .put(
+            &format!("{page}/layers"),
+            json!({ "changes": [{ "id": "big", "text": "after" }], "places": { "top": "centred on “after”" } }),
+        )
+        .await;
+    assert_eq!(moved["thumb"]["design"]["layers"][0]["x"], 380);
+    assert_eq!(moved["thumb"]["design"]["layers"][1]["text"], "after");
+    let (status, _) = edit
+        .send(
+            reqwest::Method::PUT,
+            &format!("{page}/layers"),
+            Some(json!({ "add": [{ "id": "new", "kind": "image", "source": "nowhere", "x": 0, "y": 0, "width": 9, "height": 9 }] })),
+        )
+        .await;
+    assert_ne!(status, 200, "a picture that isn't the thumbnail's");
+
+    // While Claude works on the next message, the big caption is moved too (as its first layout is being drawn).
+    let (http, url, token) = (
+        edit.http.clone(),
+        format!("{}{page}/layers", edit.base),
+        edit.token.clone(),
+    );
+    let meanwhile = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    edit.app.thumbnails.hooks.lock().draw = Some(Arc::new(move |_, _: Design, _: Options| {
+        let first = !meanwhile.swap(true, std::sync::atomic::Ordering::SeqCst);
+        let (http, url, token) = (http.clone(), url.clone(), token.clone());
+        async move {
+            if first {
+                let answer = http
+                    .put(url)
+                    .header("x-edit-token", token)
+                    .header("content-type", "application/json")
+                    .body(json!({ "changes": [{ "id": "big", "y": 400 }] }).to_string())
+                    .send()
+                    .await
+                    .unwrap();
+                assert!(answer.status().is_success());
+            }
+            Ok((png(1280, 720), Vec::new()))
+        }
+        .boxed()
+    }));
+    let (thumb, prompt, called) = turn(
+        json!([
+            ["change_layers", { "changes": [{ "id": "top", "color": "#ff0000" }] }],
+            ["change_layers", { "changes": [{ "id": "top", "size": 70 }] }],
+        ]),
+        "Remember this for the future",
+    )
+    .await;
+    let by_hand = "# What they changed by hand since your last turn\n";
+    let told = prompt
+        .split(by_hand)
+        .nth(1)
+        .unwrap_or_else(|| panic!("{prompt}"));
+    assert!(
+        told.contains("(top)") && told.contains("centred on “after”"),
+        "{told}"
+    );
+    assert!(told.contains("words changed to “after”"), "{told}");
+    assert!(
+        told.contains("# The person asks\nRemember this for the future"),
+        "{told}"
+    );
+    assert!(
+        called[0].2.contains("the person changed this by hand") && called[0].2.contains("(big)"),
+        "{called:#?}"
+    );
+    assert!(
+        !called[1].2.contains("changed this by hand"),
+        "said once: {called:#?}"
+    );
+    let layers = &thumb["design"]["layers"];
+    assert_eq!(
+        (&layers[0]["x"], &layers[0]["size"], &layers[1]["y"]),
+        (&json!(380), &json!(70), &json!(400))
+    );
+
+    // Its own message keeps what went with it; the next is told only what's new since.
+    let (_, prompt, _) = turn(json!([]), "And the next one?").await;
+    let (before, since) = prompt.split_once(by_hand).unwrap();
+    assert!(
+        before.contains("What they had changed by hand before that"),
+        "{before}"
+    );
+    assert!(
+        since.contains("(big)") && !since.contains("(top)"),
+        "{since}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queued_turn_cannot_revive_a_newer_finished_turn_on_the_same_machine() {
     let home = Home::new();

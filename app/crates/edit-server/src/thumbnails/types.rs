@@ -292,6 +292,9 @@ pub struct Thumbnail {
     pub final_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comments: Option<Vec<ThumbComment>>,
+    /// What people changed on it themselves since Claude's last turn (by_hand.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_hand: Option<Vec<super::by_hand::HandChange>>,
     #[serde(default, deserialize_with = "whole")]
     pub created_at: i64,
     #[serde(default)]

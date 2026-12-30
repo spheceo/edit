@@ -1,12 +1,12 @@
 // A thumbnail's page: the thumbnail big in the middle (drawn by the same code
 // Claude's looks use), its versions side by side under it once it has more
 // than one, the conversation with Claude on the right. The page has no
-// controls of its own (Sphe, Nov 4: "give more of that to the agents on the
-// right and then have the user just chat with it"): no layers, pictures or
-// sliders; every change is asked of Claude. Pictures dropped or pasted
-// anywhere go to Claude with the next message.
+// panels (Sphe, Nov 4: "give more of that to the agents on the right and then
+// have the user just chat with it"): no layers list, pictures or sliders.
+// Captions and overlays are moved, sized, turned and retyped on the thumbnail
+// itself (hands.tsx); every other change is asked of Claude. Pictures dropped
+// or pasted anywhere go to Claude with the next message.
 
-import { machinePath } from "../lib/devices";
 import { AnimatePresence, motion } from "motion/react";
 import { ArrowLeft, Check, ChevronDown, Copy, Download, Image as ImageIcon, Link2, MessageSquare, MessageSquarePlus, RefreshCw } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -28,100 +28,13 @@ import { useAccount } from "../lib/account";
 import { navigate } from "../lib/route";
 import { useEditor } from "../lib/store";
 import { addPicture, sourceUrl, thumbnailsApi, working, type Design, type OpenArtState, type Thumbnail, type ThumbComment, type ThumbRun, type ThumbVersion } from "../lib/thumbnails";
-import { drawThumbnail, type Context as DrawContext } from "@edit/types/thumbnail_render";
 import { captionShadow, HEIGHT, WIDTH } from "@edit/types/thumbnails";
 import { Loader } from "../components/Logo";
 import { ProblemView } from "../components/ProblemView";
 import { teamPoll } from "../lib/team";
-
-// The caption faces ship with Edit (the server has them); Helvetica Neue, Arial Black and Impact are the Mac's own.
-let fontsAdded = false;
-function addFonts(): void {
-  if (fontsAdded) return;
-  fontsAdded = true;
-  for (const [family, file] of [
-    ["Montserrat", "Montserrat.ttf"],
-    ["Arabic-font-2013", "Arabic-font-2013.ttf"],
-    ["ITC Avant Garde Gothic", "ITCAvantGardeGothic-Bold.otf"],
-  ] as const) {
-    const face = new FontFace(family, `url("${machinePath("/api/thumbnails/fonts/" + encodeURIComponent(file))}")`, { weight: "100 900" });
-    void face.load().then((loaded) => document.fonts.add(loaded), () => {});
-  }
-}
-
-// ---------------------------------------------------------------- pictures, as the canvas loads them
-
-const loaded = new Map<string, HTMLImageElement | null>();
-/** Every picture the given layouts show (the one showing and each version's), loaded once; the tick moves as they land. */
-function usePictures(id: string, designs: Design[]): [(source: string) => HTMLImageElement | null, number] {
-  const [tick, setTick] = useState(0);
-  const sources = [...new Set(designs.flatMap((design) => design.layers.flatMap((layer) => (layer.kind === "image" ? [layer.source] : []))))].join("\n");
-  useEffect(() => {
-    for (const source of sources === "" ? [] : sources.split("\n")) {
-      const url = sourceUrl(id, source);
-      if (loaded.has(url)) continue;
-      loaded.set(url, null);
-      const image = new Image();
-      image.onload = () => {
-        loaded.set(url, image);
-        setTick((n) => n + 1);
-      };
-      // Tried again with the next change, not never.
-      image.onerror = () => loaded.delete(url);
-      image.src = url;
-    }
-  }, [id, sources]);
-  // A caption's face landing redraws too (what was drawn in a stand-in face isn't kept).
-  useEffect(() => {
-    const landed = () => {
-      faces++;
-      setTick((n) => n + 1);
-    };
-    document.fonts.addEventListener("loadingdone", landed);
-    return () => document.fonts.removeEventListener("loadingdone", landed);
-  }, []);
-  const picture = useCallback((source: string) => loaded.get(sourceUrl(id, source)) ?? null, [id]);
-  return [picture, tick];
-}
-
-const surface = (width: number, height: number) => {
-  const made = document.createElement("canvas");
-  made.width = width;
-  made.height = height;
-  return made;
-};
-
-/** How many caption faces have landed: a drawing made before one did isn't the same drawing. */
-let faces = 0;
-
-/**
- * Each layout drawn whole, kept (Sphe, Nov 4: switching versions should be
- * "a lot more instant"): the canvas and the version tiles show a layout drawn
- * once, so moving between versions is a copy, not the adjustments worked out
- * again. Only a drawing with all its pictures in is kept; the last dozen.
- */
-const drawings = new Map<string, HTMLCanvasElement>();
-function drawingOf(design: Design, picture: (source: string) => HTMLImageElement | null): HTMLCanvasElement {
-  const key = `${faces}:${JSON.stringify(design)}`;
-  const kept = drawings.get(key);
-  if (kept !== undefined) {
-    drawings.delete(key);
-    drawings.set(key, kept);
-    return kept;
-  }
-  const made = surface(WIDTH, HEIGHT);
-  const context = made.getContext("2d", { willReadFrequently: true })!;
-  drawThumbnail(context as unknown as DrawContext, design, { picture, canvas: surface }, WIDTH, HEIGHT);
-  if (design.layers.every((layer) => layer.kind !== "image" || layer.hidden || picture(layer.source) !== null)) {
-    drawings.set(key, made);
-    if (drawings.size > 12) drawings.delete(drawings.keys().next().value!);
-  }
-  return made;
-}
-
-function draw(canvas: HTMLCanvasElement, design: Design, picture: (source: string) => HTMLImageElement | null): void {
-  canvas.getContext("2d")?.drawImage(drawingOf(design, picture), 0, 0);
-}
+import { addFonts, drawingOf, usePictures } from "./drawing";
+import { Hands } from "./hands";
+import { withChange, type LayersChange } from "./layers";
 
 /** A box-less caption still carrying an older house shadow shows the current one (opacity 100, spread 36, size 32, angle 90). */
 function settleCaptions(design: Design): Design {
@@ -213,11 +126,6 @@ export function ThumbnailScreen({ id }: { id: string }) {
     runningNow.current = running;
   }, [running, view, thumb?.activeVersion]);
   const [picture, tick] = usePictures(id, [...(thumb ? [thumb.design] : []), ...versions.map((one) => one.design)]);
-  useEffect(() => {
-    if (canvas.current === null || design === null) return;
-    const frame = requestAnimationFrame(() => draw(canvas.current!, design, picture));
-    return () => cancelAnimationFrame(frame);
-  }, [design, tick, picture]);
 
   /**
    * Another version shown at once, from the layouts already here; the server
@@ -286,6 +194,25 @@ export function ThumbnailScreen({ id }: { id: string }) {
         },
       )
       .finally(() => switching.current--);
+  };
+  /**
+   * What the person changed on the thumbnail itself, there at once and told to the server behind it, one at a time so
+   * they land in the order they were made. A refusal shows the thumbnail as the server has it.
+   */
+  const telling = useRef<Promise<unknown>>(Promise.resolve());
+  const changeLayers = (change: LayersChange) => {
+    const version = viewing;
+    setThumb((was) => {
+      if (was === null) return was;
+      if (version === was.activeVersion) return { ...was, design: withChange(was.design, change) };
+      return { ...was, versions: (was.versions ?? []).map((one) => (one.id === version ? { ...one, design: withChange(one.design, change) } : one)) };
+    });
+    const call = telling.current.then(() => thumbnailsApi.changeLayers(id, change, version));
+    telling.current = call.catch(() => {});
+    behind(call, () => {
+      shownRev.current = null;
+      setTimeout(() => void load());
+    }, "save that change");
   };
   const comment = (at: { x: number; y: number }, text: string) => {
     const local: ThumbComment = { id: `local-${Math.random().toString(36).slice(2, 10)}`, n: (thumb?.comments ?? []).reduce((most, one) => Math.max(most, one.n), 0) + 1, x: Math.round(at.x), y: Math.round(at.y), text: text.trim(), by: me ?? "You", at: Date.now(), ...(viewing !== undefined ? { version: viewing } : {}) };
@@ -431,7 +358,12 @@ export function ThumbnailScreen({ id }: { id: string }) {
                   if (image !== null) openMenu(event, imageMenu(image), { width: 190 });
                 }}
               >
-                {(scale) => <Comments thumb={thumb} viewing={viewing} scale={scale} commenting={commenting} onComment={comment} onEdit={editComment} onRemove={removeComment} />}
+                {(scale) => (
+                  <>
+                    <Hands key={viewing} canvas={canvas} design={design} picture={picture} tick={tick} scale={scale} disabled={commenting} onChange={changeLayers} />
+                    <Comments thumb={thumb} viewing={viewing} scale={scale} commenting={commenting} onComment={comment} onEdit={editComment} onRemove={removeComment} />
+                  </>
+                )}
               </Stage>
               <Versions thumb={thumb} viewing={viewing} picture={picture} tick={tick} running={running} onShow={showVersion} onFinal={takeFinal} onMenu={(event, version, design) => openMenu(event, imageMenu({ drawing: drawingOf(design, picture), name: `${named} ${version.name}` }), { width: 190 })} />
             </>

@@ -1,4 +1,4 @@
-// Generated from packages/edit-types/src/thumbnail_render.ts (sha256 2ba4dcd8ad81a305b856408e6512160960fd9b4da546209a5555ebffb5bf21a1): the drawing the editor runs, as plain JavaScript for the renderer page (render.rs says how to make it again). Not edited by hand.
+// Generated from packages/edit-types/src/thumbnail_render.ts (sha256 be5e8cbc1fc30ce0d91949b284586fcca4caa3396b1eec0c97bd697ddaf65090): the drawing the editor runs, as plain JavaScript for the renderer page (render.rs says how to make it again). Not edited by hand.
 const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
 const touched = (adjust) => adjust !== undefined && Object.values(adjust).some((value) => typeof value === "number" && value !== 0);
 export function drawThumbnail(context, design, surfaces, width, height) {
@@ -13,7 +13,7 @@ export function drawThumbnail(context, design, surfaces, width, height) {
   }
   context.restore();
 }
-function drawLayer(context, layer, surfaces, width, height) {
+export function drawLayer(context, layer, surfaces, width, height) {
   const own = surfaces.canvas(width, height);
   const ownContext = own.getContext("2d");
   if (ownContext === null)

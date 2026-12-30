@@ -9,6 +9,7 @@
 //! to be carried on after it.
 
 pub mod assets;
+pub mod by_hand;
 pub mod cloud;
 pub mod design;
 pub mod graphics;

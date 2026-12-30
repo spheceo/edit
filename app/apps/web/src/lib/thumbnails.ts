@@ -6,6 +6,7 @@ import { machinePath, selected, type Machine } from "./devices";
 import { postPicture } from "./tiles";
 import type { OpenArtState, Thumbnail, ThumbRow } from "@edit/types/thumbnails";
 
+import type { LayersChange } from "../thumbnails/layers";
 import { call, confirmed } from "./teamApi";
 
 export { working } from "./teamApi";
@@ -23,6 +24,8 @@ export const thumbnailsApi = {
   chat: (id: string, text: string, images: string[], version?: string, machine?: Machine) => call<{ ok: true }>("POST", `${base(id)}/chat`, { text, images, ...(version !== undefined ? { version } : {}) }, machine).then(confirmed),
   stop: (id: string) => call<{ stopped: boolean }>("POST", `${base(id)}/stop`),
   switchVersion: (id: string, version: string) => call<{ thumb: Thumbnail; rev: number }>("POST", `${base(id)}/versions/switch`, { version }),
+  /** Layers the person moved, sized, turned, retyped or took off, on the version they're looking at. */
+  changeLayers: (id: string, change: LayersChange, version?: string) => call<{ thumb: Thumbnail; rev: number }>("PUT", `${base(id)}/layers`, { ...change, ...(version !== undefined ? { version } : {}) }),
   /** A comment pinned at a spot on the canvas (canvas px), on the version showing; and one taken back. */
   comment: (id: string, at: { x: number; y: number }, text: string, version?: string) => call<{ thumb: Thumbnail; rev: number }>("POST", `${base(id)}/comments`, { ...at, text, ...(version !== undefined ? { version } : {}) }),
   /** A comment's pin moved, or its words changed (only what's given). */

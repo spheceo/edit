@@ -12,7 +12,9 @@
 //!                                                   overlay is `bodycam-rec`)
 //!   GET    /api/thumbnails/assets/{asset}/file      an overlay's bytes
 //!   GET    /api/thumbnails/{id}                     {thumb, rev, undone?}, its turn as it goes on this Mac
-//!   PUT    /api/thumbnails/{id}                     {title?, brief?}: the layout is Claude's
+//!   PUT    /api/thumbnails/{id}                     {title?, brief?}
+//!   PUT    /api/thumbnails/{id}/layers              {version?, changes?, remove?, add?, order?, places?}: what the
+//!                                                   person moved, sized, turned, retyped or took off (by_hand.rs)
 //!   DELETE /api/thumbnails/{id}
 //!   POST   /api/thumbnails/{id}/chat                {text, images?, version?}
 //!   POST   /api/thumbnails/{id}/comments            {x, y, text, version?}
@@ -48,7 +50,7 @@ use crate::thumbnails::design::{
     add_comment, edit_comment, same_design, switch_version, take_final,
 };
 use crate::thumbnails::types::{fresh, new_id, Render, ThumbImage, Thumbnail};
-use crate::thumbnails::{assets, cloud, openart, render, review, run};
+use crate::thumbnails::{assets, by_hand, cloud, openart, render, review, run};
 use crate::{channels, diag, App};
 
 pub fn routes() -> Router<Arc<App>> {
@@ -60,6 +62,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/thumbnails/assets", post(add_asset))
         .route("/api/thumbnails/assets/{asset}/file", get(asset_file))
         .route("/api/thumbnails/{id}", get(page).put(patch).delete(remove))
+        .route("/api/thumbnails/{id}/layers", put(layers))
         .route("/api/thumbnails/{id}/chat", post(chat))
         .route("/api/thumbnails/{id}/comments", post(add_comment_route))
         .route(
@@ -342,7 +345,7 @@ async fn page(Target(app, id): Target) -> Reply {
     Ok(Json(out).into_response())
 }
 
-/// The person's change: its title or brief (only what's given). The layout is Claude's.
+/// The person's change: its title or brief (only what's given).
 async fn patch(Target(app, id): Target, request: Request) -> Reply {
     guard(&app)?;
     let body = read_json(request).await?;
@@ -360,6 +363,15 @@ async fn patch(Target(app, id): Target, request: Request) -> Reply {
         Ok(true)
     })
     .await?;
+    Ok(answer(&thumb, rev))
+}
+
+/// What the person changed on the thumbnail itself.
+async fn layers(Target(app, id): Target, request: Request) -> Reply {
+    guard(&app)?;
+    let body = read_json(request).await?;
+    let who = by(&app);
+    let (thumb, rev) = change(&app, &id, move |thumb| by_hand::change(thumb, &body, &who)).await?;
     Ok(answer(&thumb, rev))
 }
 

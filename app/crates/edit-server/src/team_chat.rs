@@ -65,6 +65,9 @@ pub struct Turn<P> {
     pub failed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<P>>,
+    /// What the person changed on it themselves before sending this, for Claude (thumbnails/by_hand.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_hand: Option<String>,
 }
 
 pub(crate) const CHAT_FORMAT:&str="# The chat\nThe person reads your words as Markdown, and it shows pictures: ![what it is](a picture's file path or image id).";
@@ -85,7 +88,11 @@ pub(crate) fn recent<P>(chat: &[Turn<P>], limit: usize) -> Option<String> {
             } else {
                 "You (Claude)"
             };
-            format!("{who}: {}", turn.text)
+            let by_hand = turn
+                .by_hand
+                .as_ref()
+                .map(|one| format!("\n(What they had changed by hand before that:\n{one})"));
+            format!("{who}: {}{}", turn.text, by_hand.unwrap_or_default())
         })
         .join_text("\n\n");
     Some(format!("# The conversation so far\n{text}"))
@@ -191,7 +198,14 @@ pub trait Conversation: Doc {
     fn run(&mut self) -> &mut Option<Run>;
     const KEPT_TURNS: usize;
     fn chat(&mut self) -> &mut Vec<Turn<Self::Picture>>;
-    fn append(&mut self, turn: Turn<Self::Picture>) {
+    /// What people changed on it themselves since the last message, taken by the one it goes with.
+    fn by_hand(&mut self) -> Option<String> {
+        None
+    }
+    fn append(&mut self, mut turn: Turn<Self::Picture>) {
+        if turn.role == "you" {
+            turn.by_hand = self.by_hand();
+        }
         let chat = self.chat();
         chat.push(turn);
         chat.drain(..chat.len().saturating_sub(Self::KEPT_TURNS));

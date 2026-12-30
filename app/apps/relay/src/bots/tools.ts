@@ -219,9 +219,17 @@ export const TOOLS = [
     "read",
   ),
   tool(
+    "read_script",
+    "Read a script",
+    "A whole script as text, in order: each cut-in's words, and the timestamps of the footage between them. Nothing is rendered, so it's how to send someone the cut-ins or the script in writing. Asked for the cut-ins alone, give their words and leave the footage out. proposed is a rewrite of a cut-in that waits for the person's answer.",
+    { work: WORK, said: { type: "boolean", default: false, description: "true adds what's said in the footage. Only when the person asks for it." } },
+    ["work"],
+    "read",
+  ),
+  tool(
     "get_clip",
     "Get a clip",
-    "A stretch of an edit or script to download, as video (2 minutes at most, small) or its sound alone (10 minutes at most). The link works for an hour. A script plays as on its review link: the footage with captions, then each cut-in's words on a card. Either can be left out when the person would rather not see it. Its answer has the script of that stretch too: the footage's timestamps and the cut-ins' words, each with at, its time on the review link. Give those with the clip, and not what's said in the footage unless asked.",
+    "A stretch of an edit or script to download, as video (2 minutes at most, small) or its sound alone (10 minutes at most). The link works for an hour. A script plays as on its review link: the footage with captions, then each cut-in's words on a card. Either can be left out when the person would rather not see it. Its answer has the script of that stretch too: the footage's timestamps and the cut-ins' words, each with at, its time on the review link. Give those with the clip, and not what's said in the footage unless asked. For the words without a video, use read_script.",
     {
       work: WORK,
       start: { type: "number", minimum: 0, description: "Seconds. A script's are its review link's." },
@@ -771,6 +779,22 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
     return content;
   },
 
+  async read_script(ctx, given) {
+    const work = workOf(must(given, "work"));
+    if (work.kind !== "script") throw new Refused("That isn't a script.");
+    const { computer } = await bring(ctx, work, null);
+    const outline = await ask(ctx, computer, "GET", `/api/host/scripts/${work.id}/outline`);
+    let number = 0;
+    const script = rows(outline.items).flatMap((one): Row[] => {
+      if (one.kind !== "cut-in") return [{ footage: one.range ?? `${Math.round(Number(one.durationMs) / 1000)} s`, ...(given.said === true ? { said: one.words } : {}) }];
+      // Counted with the ones that have no words yet, as get_clip counts them.
+      number += 1;
+      const proposed = text(inner(one, "proposal"), "after");
+      return text(one, "narration") === null && proposed === null ? [] : [{ cut_in: number, words: one.narration, ...(proposed === null ? {} : { proposed }) }];
+    });
+    return { work: nameOf(work), title: outline.title, ...(number === 0 ? { note: "It has no cut-ins yet: it isn't written." } : {}), script };
+  },
+
   async get_clip(ctx, given) {
     const work = workOf(must(given, "work"));
     if (work.kind !== "edit" && work.kind !== "script") throw new Refused("Only edits and scripts have clips.");
@@ -993,7 +1017,7 @@ async function playedAt(ctx: Ctx, work: Work, computer: Listed) {
 /** The edit a bot reviews, on a computer whose Edit can: one from before Dec 30 can't. */
 async function reviewed(ctx: Ctx, given: Given) {
   const work = workOf(must(given, "work"));
-  if (work.kind !== "edit") throw new Refused(`Only edits have a timeline. ${work.kind === "script" ? "read_conversation, get_frames and get_clip show a script." : "get_status shows this."}`);
+  if (work.kind !== "edit") throw new Refused(`Only edits have a timeline. ${work.kind === "script" ? "read_script, get_frames and get_clip show a script." : "get_status shows this."}`);
   const { computer } = await bring(ctx, work, null);
   const live = await look(ctx, computer);
   if (typeof live === "string") throw new Refused(live);

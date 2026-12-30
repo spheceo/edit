@@ -13,7 +13,7 @@
 //!   GET  /api/host/scripts[?all=1]      {scripts}: this machine's scripts (and the cloud's with `all`)
 //!   POST /api/host/scripts/pull         {ref} → the script, brought down from the cloud when it isn't here
 //!   GET  /api/host/scripts/resolve?ref= the script a link, id, short id, prefix or title names
-//!   GET  /api/host/scripts/{id}/outline its cut-ins (role, narration) and clips (length, words)
+//!   GET  /api/host/scripts/{id}/outline its cut-ins (role, narration) and clips (range, length, words)
 //!   GET  /api/host/scripts/{id}/feedback {script, notes}: its review notes, read only
 //!   POST /api/host/scripts/{id}/feedback {note, action: done|unfixed|answer, words, replace?}: one marked (#209)
 //!
@@ -1442,6 +1442,7 @@ fn script_outline(app: &App, id: &str) -> ApiResult<Value> {
                 "startMs": start,
                 "endMs": end,
                 "durationMs": (end - start).max(0.0),
+                "range": crate::script::blocks::range(start, end, parts),
                 "part": part,
                 "words": said.join(" "),
                 "wordCount": said.len(),

@@ -2056,6 +2056,12 @@ mod tests {
             "words": [{"id": "w1", "text": "Hello.", "startMs": 1_200, "endMs": 1_600}],
         });
         std::fs::write(dir.join("script.json"), script.to_string()).unwrap();
+        // Its words are read without its preview: read_script's.
+        let outline = "/api/host/scripts/a1b2c3d4/outline";
+        let read = through_the_door(&app, Method::GET, outline, json!({})).await;
+        let read: Value = serde_json::from_slice(&read.2).unwrap();
+        assert_eq!(read["items"][0]["range"], "0:01–0:03", "{read}");
+        assert_eq!(read["items"][1]["narration"], "Five words said in two.");
         let clip = "/api/bots/scripts/a1b2c3d4/clip";
         let gone =
             through_the_door(&app, Method::POST, clip, json!({ "start": 0, "end": 4 })).await;

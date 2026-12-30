@@ -756,6 +756,21 @@ describe("its tools", () => {
     expect((await use("get_frames", { work: "idea:words-306", at: [5] })).refused).toContain("no pictures");
   });
 
+  // Asked for the cut-ins without the footage, a bot could only cut videos of them.
+  it("read a script as text: its cut-ins' words and the footage's timestamps", async () => {
+    const work = "script:words-306";
+    answers["GET /api/script/scripts/words-306"] = () => ({ id: "words-306", status: "ready", title: "Words" });
+    answers["GET /api/host/scripts/words-306/outline"] = () => ({ title: "Words", items: [
+      { kind: "cut-in", narration: "" },
+      { kind: "clip", range: "10:27–10:31", durationMs: 4000, words: "I was home." },
+      { kind: "cut-in", narration: "He said he was home.", proposal: { id: "p1", after: "He claimed he was home." } },
+      { kind: "clip", durationMs: 2000, words: "Yes." },
+    ] });
+    expect(await use("read_script", { work })).toEqual({ work, title: "Words", script: [{ footage: "10:27–10:31" }, { cut_in: 2, words: "He said he was home.", proposed: "He claimed he was home." }, { footage: "2 s" }] });
+    expect((await use("read_script", { work, said: true })).script[0]).toEqual({ footage: "10:27–10:31", said: "I was home." });
+    expect((await use("read_script", { work: `edit:${PROJECT}` })).refused).toContain("isn't a script");
+  });
+
   it("review an edit: its timeline, and its shots and sound up close", async () => {
     const work = `edit:${PROJECT}`;
     const path = `/api/bots/projects/${PROJECT}`;

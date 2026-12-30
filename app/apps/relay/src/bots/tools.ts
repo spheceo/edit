@@ -31,6 +31,7 @@ export const INSTRUCTIONS = `Edit makes YouTube videos: edits, scripts, ideas an
 - "What's taking so long?" is get_status: it says what's being done, any problem, and when Edit tries again by itself. Problems with a retry time need nothing from anybody. unreachable means its computer didn't answer: ask again later, and don't count it as idle.
 - Leave out computer unless the person names one: Edit picks the one the work is on, or the freest. If they say it's on the wrong computer, use move_work.
 - What holds for every video of a channel, not one piece of work, is a lesson: read them with list_lessons, add or change one with save_lesson. No project or agent is needed, so never message an edit's agent for it. Only keep what the person said to keep, in their words.
+- A preview comes in the form the person names: a text preview is read_script (scripts only), an image preview is get_frames, an audio preview is get_clip with kind audio, and a video preview, or just a preview, is get_clip. Send that and no other. When they don't say which part, take the opening: its first minute, or a frame from it. A script's cut-ins are cards to read, so they're silent in its audio: send their words with it.
 - To review an edit (or when the person has given you rules of their own for one), go through it a stretch at a time: get_timeline for what's where and what lines up, look_closely for its shots and its sound, get_frames at any moment that seems off. read_conversation says what its agent was asked for and what it did. Look before you call something wrong, give the time of each finding, and tell the person; only have the agent fix it (send_message) when they want that.
 - Relay the person's wishes to the agent in their words with send_message. Look at frames before saying how something looks.
 - If a tool says "You do not have permission", tell the person that and stop: there's no other way to do it. Some things are the person's alone to do, so give them the link: deleting work is done in Edit (the work's own link); signing out, removing a computer and people's access at ${ACCOUNTS}.
@@ -191,7 +192,7 @@ export const TOOLS = [
     "write",
   ),
   tool("control_work", "Pause, resume or stop", "Pauses, resumes or stops the agent on a piece of work. Nothing made is lost. Only edits can be paused.", { work: WORK, action: { type: "string", enum: ["pause", "resume", "stop"] } }, ["work", "action"], "stop"),
-  tool("get_frames", "See frames", "Pictures of an edit or of a script's preview at given times, or a thumbnail as it is now. Use it to see how something looks before describing or judging it.", { work: WORK, at: { type: "array", items: { type: "number", minimum: 0 }, minItems: 1, maxItems: 6, description: "Times in seconds, for an edit or script. A script's are its review link's." } }, ["work"], "read"),
+  tool("get_frames", "See frames", "An image preview: pictures of an edit or script at given times, or a thumbnail as it is now. Use it to see how something looks before describing or judging it.", { work: WORK, at: { type: "array", items: { type: "number", minimum: 0 }, minItems: 1, maxItems: 6, description: "Times in seconds, for an edit or script. A script's are its review link's." } }, ["work"], "read"),
   tool(
     "get_timeline",
     "Read an edit's timeline",
@@ -221,7 +222,7 @@ export const TOOLS = [
   tool(
     "read_script",
     "Read a script",
-    "A whole script as text, in order: each cut-in's words, and the timestamps of the footage between them. Nothing is rendered, so it's how to send someone the cut-ins or the script in writing. Asked for the cut-ins alone, give their words and leave the footage out. proposed is a rewrite of a cut-in that waits for the person's answer.",
+    "A script's text preview: the whole of it, in order: each cut-in's words, and the timestamps of the footage between them. Nothing is rendered, so it's how to send someone the cut-ins or the script in writing. Asked for the cut-ins alone, give their words and leave the footage out. proposed is a rewrite of a cut-in that waits for the person's answer.",
     { work: WORK, said: { type: "boolean", default: false, description: "true adds what's said in the footage. Only when the person asks for it." } },
     ["work"],
     "read",
@@ -229,7 +230,7 @@ export const TOOLS = [
   tool(
     "get_clip",
     "Get a clip",
-    "A stretch of an edit or script to download, as video (2 minutes at most, small) or its sound alone (10 minutes at most). The link works for an hour. A script plays as on its review link: the footage with captions, then each cut-in's words on a card. Either can be left out when the person would rather not see it. Its answer has the script of that stretch too: the footage's timestamps and the cut-ins' words, each with at, its time on the review link. Give those with the clip, and not what's said in the footage unless asked. For the words without a video, use read_script.",
+    "A video or audio preview: a stretch of an edit or script to download, as video (2 minutes at most, small) or its sound alone (10 minutes at most). The link works for an hour. A script plays as on its review link: the footage with captions, then each cut-in's words on a card. Either can be left out when the person would rather not see it. Its answer has the script of that stretch too: the footage's timestamps and the cut-ins' words, each with at, its time on the review link. Give those with the clip, and not what's said in the footage unless asked. For the words without a video, use read_script.",
     {
       work: WORK,
       start: { type: "number", minimum: 0, description: "Seconds. A script's are its review link's." },

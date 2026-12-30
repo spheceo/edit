@@ -68,7 +68,7 @@ export const EVENTS = [
   {
     name: NAME,
     title: "Work in Edit updated",
-    description: "Something in Edit finished, was shared for review while its agent works on, needs an answer, stalled (running, but no further for a while), failed for good, got feedback, or its computer went offline mid-work. Not sent for problems Edit is retrying by itself.",
+    description: "Something in Edit finished, was shared for review while its agent works on, needs an answer, stalled (no further for a while, running or tried again and again), failed for good, got feedback, or its computer went offline mid-work. Not sent at first for problems Edit is retrying by itself.",
     delivery: ["webhook", "poll"],
     inputSchema: {
       type: "object",

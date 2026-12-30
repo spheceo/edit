@@ -775,7 +775,7 @@ async fn rough_cut(app: &Arc<App>, id: &str, shown: Shown) -> ApiResult<RoughCut
         .ok_or_else(|| {
             bad("its footage preview isn't on this computer or in the cloud: once the script has been opened in Edit it comes back")
         })?;
-    blocking(move || RoughCut::new(&script, &source, captions))
+    blocking(move || RoughCut::new(&script, &source, shown))
         .await?
         .map_err(failed)
 }
@@ -1083,8 +1083,8 @@ fn event_of_notice(notice: &Notice, working: bool) -> Option<Value> {
 
 /// A line of the feed as an event: exports, notes, work that stands still, and trouble that needs somebody. Everything
 /// else is progress, or something Edit tries again by itself. While the edit's agent is on its turn (`working`) its
-/// exports are its own checks and their failures its own to deal with: neither is told (#228). Graphics that failed are
-/// `Broken`'s to tell.
+/// exports are its own checks and their failures its own to deal with: neither is told (#228). Graphics and cleans that
+/// failed are `Broken`'s to tell.
 fn event_of_feed(event: &EditEvent, working: bool) -> Option<Value> {
     let project = event.project.as_ref()?;
     let field = |name: &str| event.data.as_ref().and_then(|data| data.get(name));
@@ -1094,8 +1094,7 @@ fn event_of_feed(event: &EditEvent, working: bool) -> Option<Value> {
         ("agent", _) if state.is_none() => return None,
         ("notes", _) => "feedback",
         ("stalled", _) => "stalled",
-        ("render", Severity::Error) => return None,
-        ("clean", _) if working => return None,
+        ("render" | "clean", Severity::Error) => return None,
         ("export", _) if working && field("by_agent") == Some(&json!(true)) => return None,
         ("export", Severity::Info) if field("path").is_some() => "finished",
         // The version's own file, not each other language's.
@@ -1130,35 +1129,38 @@ fn event_of_feed(event: &EditEvent, working: bool) -> Option<Value> {
     }))
 }
 
-/// Graphics that failed for good, told together: one bug failed sixteen of them at once, and one graphic failed eleven
-/// times while its agent was mending it (#238). They're gathered until the agent's turn is over, or for `GATHER` with
-/// none, and only those still broken then are told, by cause.
+/// Graphics and cleans that failed for good, told together: one bug failed sixteen graphics at once, and one graphic
+/// failed eleven times while its agent was mending it (#238). They're gathered until the agent's turn is over, or for
+/// `GATHER` with none, and only those still broken then are told, by cause. A clean is here by its job's key: its agent
+/// deals with one that fails, and until Dec 30 one it left failed was never told, only that its changes were done.
 #[derive(Default)]
 struct Broken(HashMap<String, BTreeMap<String, String>>);
 
 const GATHER: Duration = Duration::from_secs(60);
 
 impl Broken {
-    /// A graphic that failed: its project, when that's the first one gathered there.
+    /// A graphic or clean that failed: its project, when that's the first one gathered there.
     fn failed(&mut self, event: &EditEvent) -> Option<String> {
         let project = event.project.as_ref()?;
         let data = event.data.as_ref()?;
-        if event.kind != "render" || event.severity != Severity::Error {
+        if event.severity != Severity::Error {
             return None;
         }
-        let name = data.string("effect")?;
-        let why = event
-            .text
-            .split_once(" didn't render: ")
-            .map_or(event.text.as_str(), |(_, why)| why);
+        let (name, lead) = match event.kind.as_str() {
+            "render" => (data.string("effect")?, " didn't render: "),
+            "clean" => (data.string("job")?, " failed: "),
+            _ => return None,
+        };
+        let text = event.text.as_str();
+        let why = text.split_once(lead).map_or(text, |(_, why)| why);
         let of = self.0.entry(project.id.clone()).or_default();
         let first = of.is_empty();
         of.insert(name.to_owned(), why.to_owned());
         first.then(|| project.id.clone())
     }
 
-    /// What's gathered of `project` as one event, and forgotten. `still`: whether that graphic's code now is still
-    /// what failed (the code's own version).
+    /// What's gathered of `project` as one event, and forgotten. `still`: which version of that graphic's code, or which
+    /// run of that clean, it is that's failed now; `None` when it isn't any more.
     fn told(
         &mut self,
         project: &str,
@@ -1167,19 +1169,23 @@ impl Broken {
     ) -> Option<Value> {
         let gathered = self.0.remove(project)?;
         let mut id = String::new();
-        let mut causes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut causes: BTreeMap<(bool, String), Vec<String>> = BTreeMap::new();
         for (graphic, why) in gathered {
             let Some(key) = still(&graphic) else { continue };
             id.push_str(&format!("{graphic}-{key} "));
-            causes.entry(why).or_default().push(graphic);
+            let clean = graphic.starts_with("clean:");
+            causes.entry((clean, why)).or_default().push(graphic);
         }
         if causes.is_empty() {
             return None;
         }
         let parts: Vec<String> = causes
             .iter()
-            .map(|(why, names)| {
+            .map(|((clean, why), names)| {
                 let why = why.trim_end_matches('.');
+                if *clean {
+                    return format!("cleaning its footage failed: {why}");
+                }
                 match names.as_slice() {
                     [one] => format!("the {one} graphic didn't render: {why}"),
                     many => format!(
@@ -1208,8 +1214,13 @@ fn hash_of(text: &str) -> String {
     hash
 }
 
-/// The version of `graphic`'s code when that is on `project`'s timeline and still what failed.
+/// The version of `graphic`'s code when that is on `project`'s timeline and still what failed; for a clean's job, when
+/// it failed, while that's how it still stands.
 fn still_broken(app: &App, project: &str, graphic: &str) -> Option<String> {
+    if graphic.starts_with("clean:") {
+        let job = app.jobs.get(graphic)?;
+        return (job.state == crate::jobs::State::Failed).then(|| job.updated_ms.to_string());
+    }
     let current = app
         .effects
         .needed_for(&app.store, project, |name| name == graphic)
@@ -1820,6 +1831,44 @@ mod tests {
         assert_eq!(again["id"], told["id"]);
     }
 
+    /// An agent said its changes were done with a clean left failed for a full disk, and that was all a bot heard.
+    #[test]
+    fn a_clean_that_stays_failed_is_told() {
+        let feed_of_jobs = crate::events::Feed::default();
+        let mut heard = feed_of_jobs.subscribe();
+        let ended = |why: &str| crate::jobs::Notice {
+            key: "clean:p1:detect".into(),
+            state: crate::jobs::State::Failed,
+            why: Some(why.into()),
+            retry_at: None,
+        };
+        feed_of_jobs.job(&ended("cancelled: stopped by the person"));
+        feed_of_jobs.job(&ended("not enough disk space."));
+        let event = heard.try_recv().unwrap();
+        assert!(
+            event.text.ends_with("not enough disk space."),
+            "a stop is no failure"
+        );
+        assert!(event_of_feed(&event, true).is_none());
+        let mut broken = Broken::default();
+        assert_eq!(broken.failed(&event).as_deref(), Some("p1"));
+        let told = broken.told("p1", "Case", |job| {
+            assert_eq!(job, "clean:p1:detect");
+            Some("1".to_owned())
+        });
+        let told = told.unwrap();
+        assert_eq!(told["what"], "failed");
+        assert_eq!(
+            told["text"],
+            "Case: cleaning its footage failed: not enough disk space"
+        );
+        broken.failed(&event);
+        assert!(
+            broken.told("p1", "Case", |_| None).is_none(),
+            "cleaned since"
+        );
+    }
+
     /// Dec 23: an edit laid out without a video it couldn't fetch asked for another link for hours, and no bot was told.
     #[test]
     fn an_imports_question_is_told_once_and_again_when_its_asked_again() {
@@ -2009,6 +2058,16 @@ mod tests {
             assert!(found.video && found.audio);
             assert!((found.duration_ms - 3_000.0).abs() < 100.0, "{found:?}");
         }
+        let bare = |start: f64| {
+            let app = Arc::clone(&app);
+            let asked = json!({ "start": start, "end": 4, "cut_ins": false });
+            async move { through_the_door(&app, Method::POST, clip, asked).await }
+        };
+        let (status, _, bytes) = bare(0.0).await;
+        let answer: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!((status, &answer["seconds"]), (StatusCode::OK, &json!(2.0)));
+        assert_eq!(answer["script"].as_array().unwrap().len(), 1);
+        assert_eq!(bare(2.0).await.0, StatusCode::BAD_REQUEST, "a cut-in alone");
         let frame = "/api/bots/scripts/a1b2c3d4/frame?at=";
         let shown = |at: &'static str| {
             let app = Arc::clone(&app);
@@ -2058,16 +2117,6 @@ mod tests {
         assert_eq!(
             linux_chip("processor : 0\nmodel name\t: AMD Ryzen 9\n").as_deref(),
             Some("AMD Ryzen 9")
-        let bare = |start: f64| {
-            let app = Arc::clone(&app);
-            let asked = json!({ "start": start, "end": 4, "cut_ins": false });
-            async move { through_the_door(&app, Method::POST, clip, asked).await }
-        };
-        let (status, _, bytes) = bare(0.0).await;
-        let answer: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!((status, &answer["seconds"]), (StatusCode::OK, &json!(2.0)));
-        assert_eq!(answer["script"].as_array().unwrap().len(), 1);
-        assert_eq!(bare(2.0).await.0, StatusCode::BAD_REQUEST, "a cut-in alone");
         );
     }
 }

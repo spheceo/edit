@@ -259,6 +259,7 @@ export const TOOLS = [
       add_labels: names("Labels to put on it."),
       remove_labels: names("Labels to take off."),
       unassign: names("People to take off it."),
+      detach: names("Links to take off it: their addresses, or their ids from read_kanban's attached. Uploaded files can't be."),
       tick: names("Checklist items to tick, by their words."),
       untick: names("Checklist items to untick."),
       add_items: names("New checklist items."),

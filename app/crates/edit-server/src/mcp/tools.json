@@ -1748,6 +1748,13 @@
           },
           "description": "People to take off it."
         },
+        "detach": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Links to take off it: their addresses, or their ids from read_kanban's attached. Uploaded files can't be."
+        },
         "tick": {
           "type": "array",
           "items": {

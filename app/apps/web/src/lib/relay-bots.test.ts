@@ -745,9 +745,11 @@ describe("its tools", () => {
     const clip = await use("get_clip", { work, start: 0, end: 60 });
     expect(clip).toMatchObject({ seconds: 52, script: shown });
     expect(clip.url).toContain("/clip.mp4");
-    expect(asked.at(-1)).toMatchObject({ path: `${path}/clip`, body: { start: 0, end: 60, kind: "video", captions: true } });
+    expect(asked.at(-1)).toMatchObject({ path: `${path}/clip`, body: { start: 0, end: 60, kind: "video", captions: true, cut_ins: true } });
     await use("get_clip", { work, cut_in: 3, captions: false });
-    expect(asked.at(-1)?.body).toEqual({ cut_in: 3, kind: "video", captions: false });
+    expect(asked.at(-1)?.body).toEqual({ cut_in: 3, kind: "video", captions: false, cut_ins: true });
+    await use("get_clip", { work, start: 0, end: 120, cut_ins: false });
+    expect(asked.at(-1)?.body).toEqual({ start: 0, end: 120, kind: "video", captions: true, cut_ins: false });
     expect(await use("get_frames", { work, at: [5] })).toEqual([{ type: "text", text: "At 5 s of 900.0 s" }, { type: "image", data: "AQID", mimeType: "image/jpeg" }]);
     expect((await use("get_clip", { work, start: 0 })).refused).toContain("cut-in");
     expect((await use("get_clip", { work: `edit:${PROJECT}`, cut_in: 1 })).refused).toContain("Only a script");

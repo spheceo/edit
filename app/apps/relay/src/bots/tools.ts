@@ -190,7 +190,7 @@ export const TOOLS = [
   tool(
     "get_clip",
     "Get a clip",
-    "A stretch of an edit or script to download, as video (60 seconds at most, small) or its sound alone (10 minutes at most). The link works for an hour. A script plays as on its review link: the footage with captions, then each cut-in's words on a card. Its answer has the script of that stretch too: the footage's timestamps and the cut-ins' words, each with at, its time on the review link. Give those with the clip, and not what's said in the footage unless asked.",
+    "A stretch of an edit or script to download, as video (2 minutes at most, small) or its sound alone (10 minutes at most). The link works for an hour. A script plays as on its review link: the footage with captions, then each cut-in's words on a card. Either can be left out when the person would rather not see it. Its answer has the script of that stretch too: the footage's timestamps and the cut-ins' words, each with at, its time on the review link. Give those with the clip, and not what's said in the footage unless asked.",
     {
       work: WORK,
       start: { type: "number", minimum: 0, description: "Seconds. A script's are its review link's." },
@@ -199,6 +199,7 @@ export const TOOLS = [
       kind: { type: "string", enum: ["video", "audio"], default: "video" },
       captions: { type: "boolean", default: true, description: "Scripts only. Leave on unless the person asks for none." },
     },
+      cut_ins: { type: "boolean", default: true, description: "Scripts only. false for the footage alone, without the cards of the cut-ins. Leave on unless the person asks for none." },
     ["work"],
     "read",
   ),
@@ -730,7 +731,7 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
     if (!one && (typeof given.start !== "number" || typeof given.end !== "number")) throw new Refused("Give start and end, in seconds" + (work.kind === "script" ? ", or the number of a cut-in." : "."));
     const { computer } = await bring(ctx, work, null);
     const of = one ? { cut_in: given.cut_in } : { start: given.start, end: given.end };
-    const made = await ask(ctx, computer, "POST", `${await playedAt(ctx, work, computer)}/clip`, { ...of, kind: given.kind ?? "video", ...(work.kind === "script" ? { captions: given.captions !== false } : {}) }, 100_000);
+    const made = await ask(ctx, computer, "POST", `${await playedAt(ctx, work, computer)}/clip`, { ...of, kind: given.kind ?? "video", ...(work.kind === "script" ? { captions: given.captions !== false, cut_ins: given.cut_ins !== false } : {}) }, 100_000);
     const { file, bytes, ...rest } = made;
     if (typeof file !== "string") throw new Refused(`${computer.name} didn't make the clip.`);
     return { url: fileLink(ctx, computer, file), megabytes: typeof bytes === "number" ? Math.round(bytes / 1e5) / 10 : null, ...rest };

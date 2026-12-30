@@ -71,7 +71,7 @@ use crate::headroom::{Headroom, Power};
 use crate::http::body::Body;
 use crate::http::error::{bad, bad_if, failed, ApiResult};
 use crate::routes::{blocking, load_or_404};
-use crate::script::rough_cut::{tenths, RoughCut};
+use crate::script::rough_cut::{tenths, RoughCut, Shown};
 use crate::window::Notice;
 use crate::{diag, App, ResultMessage};
 
@@ -217,6 +217,7 @@ const FIELDS: &[&str] = &[
     "proposals",
     "accept",
     "cut_in",
+    "cut_ins",
     "captions",
 ];
 
@@ -762,7 +763,7 @@ async fn frame(Target(app, id): Target, uri: Uri) -> Reply {
 }
 
 /// A script the person may see, as its review link plays it.
-async fn rough_cut(app: &Arc<App>, id: &str, captions: bool) -> ApiResult<RoughCut> {
+async fn rough_cut(app: &Arc<App>, id: &str, shown: Shown) -> ApiResult<RoughCut> {
     let data = crate::script::data_of(app);
     let script = {
         let (app, data, id) = (Arc::clone(app), data.clone(), id.to_owned());
@@ -790,7 +791,7 @@ fn preview_failed(error: String) -> crate::http::error::ApiError {
 
 async fn script_frame(Target(app, id): Target, uri: Uri) -> Reply {
     let (at, max) = moment(&uri)?;
-    let cut = rough_cut(&app, &id, true).await?;
+    let cut = rough_cut(&app, &id, Shown::ALL).await?;
     let length = cut.length() / 1000.0;
     if at >= length {
         return Err(too_late("script", length));
@@ -804,11 +805,12 @@ async fn script_frame(Target(app, id): Target, uri: Uri) -> Reply {
     pictured(images, length).await
 }
 
-/// The longest clips a bot is made, in seconds.
-pub const VIDEO_SECONDS: f64 = 60.0;
+/// The longest clips a bot is made, in seconds. The call that asks for one has 100 s to answer (Cloudflare's end of the
+/// tunnel), so a video is as long as a busy computer still makes well within that.
+pub const VIDEO_SECONDS: f64 = 120.0;
 pub const AUDIO_SECONDS: f64 = 600.0;
-/// A clip not made by now is given up on.
-const CLIP_WAIT: Duration = Duration::from_secs(240);
+/// A clip not made by now is given up on, while there's still somebody to say so to.
+const CLIP_WAIT: Duration = Duration::from_secs(90);
 
 /// Whether a clip is asked for as its sound alone, and the most seconds one may have.
 fn clip_kind(body: &Body) -> ApiResult<(bool, f64)> {
@@ -868,7 +870,11 @@ async fn script_clip(Target(app, id): Target, body: Body) -> Reply {
         Some(_) => None,
         None => Some(stretch(&body, sound, most)?),
     };
-    let script = rough_cut(&app, &id, body.boolean("captions")?.unwrap_or(true)).await?;
+    let shown = Shown {
+        captions: body.boolean("captions")?.unwrap_or(true),
+        cut_ins: body.boolean("cut_ins")?.unwrap_or(true),
+    };
+    let script = rough_cut(&app, &id, shown).await?;
     let length = script.length();
     let (start, end) = match (asked, number) {
         (Some((start, end)), _) => (
@@ -884,16 +890,20 @@ async fn script_clip(Target(app, id): Target, body: Body) -> Reply {
     }
     bad_if(end <= start, "that's too short a stretch to show")?;
     let from = script.frame_at(start);
-    let to = script.frame_at(end).max(from + 1);
+    let to = script.frame_at(end);
+    bad_if(
+        to <= from,
+        "there's nothing to show there with the cut-ins left out",
+    )?;
     let fps = script.project.fps();
-    let shown = script.script(start, end);
+    let plays = script.script(start, end);
     let mut made = cut(&app, sound, 720, [from, to], move || Ok(script.project))
         .await?
         .map_err(preview_failed)?;
     made.put_if_object("start", json!(tenths(start)));
     made.put_if_object("end", json!(tenths(end)));
     made.put_if_object("seconds", json!(tenths((to - from) as f64 * 1000.0 / fps)));
-    made.put_if_object("script", json!(shown));
+    made.put_if_object("script", json!(plays));
     Ok(Json(made).into_response())
 }
 
@@ -2048,6 +2058,16 @@ mod tests {
         assert_eq!(
             linux_chip("processor : 0\nmodel name\t: AMD Ryzen 9\n").as_deref(),
             Some("AMD Ryzen 9")
+        let bare = |start: f64| {
+            let app = Arc::clone(&app);
+            let asked = json!({ "start": start, "end": 4, "cut_ins": false });
+            async move { through_the_door(&app, Method::POST, clip, asked).await }
+        };
+        let (status, _, bytes) = bare(0.0).await;
+        let answer: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!((status, &answer["seconds"]), (StatusCode::OK, &json!(2.0)));
+        assert_eq!(answer["script"].as_array().unwrap().len(), 1);
+        assert_eq!(bare(2.0).await.0, StatusCode::BAD_REQUEST, "a cut-in alone");
         );
     }
 }

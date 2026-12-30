@@ -6,7 +6,8 @@
 //! its card is up for half that, as there, since people read faster than it's said. So a file with cut-ins in it is
 //! shorter than its stretch of the clock. A cut-in with no words yet has no time and isn't shown.
 //!
-//! Captions are what's said in the footage, broken as the site's shared/captions.ts breaks them.
+//! Captions are what's said in the footage, broken as the site's shared/captions.ts breaks them. Either they or the
+//! cut-ins can be left out (`Shown`): a cut-in left out takes no time in the file, and the clock stays the link's.
 
 use crate::fields::{Fields as _, ObjectField as _};
 use edit_core::{Glow, Project, Rgba, Settings, TextAlign, TextBox, TextStyle, TrackKind};
@@ -46,6 +47,21 @@ impl Item {
     }
 }
 
+/// What's on screen besides the footage.
+#[derive(Clone, Copy)]
+pub struct Shown {
+    pub captions: bool,
+    pub cut_ins: bool,
+}
+
+impl Shown {
+    /// As the review link plays it.
+    pub const ALL: Self = Self {
+        captions: true,
+        cut_ins: true,
+    };
+}
+
 pub struct RoughCut {
     pub project: Project,
     items: Vec<Item>,
@@ -53,7 +69,7 @@ pub struct RoughCut {
 
 impl RoughCut {
     /// `source` is the script's preview as `window::preview` gives it.
-    pub fn new(script: &Value, source: &Value, captions: bool) -> Result<Self, String> {
+    pub fn new(script: &Value, source: &Value, shown: Shown) -> Result<Self, String> {
         let settings = Settings {
             width: WIDTH as u32,
             height: HEIGHT as u32,
@@ -105,8 +121,10 @@ impl RoughCut {
             let from = frames(played);
             played += if footage {
                 length
-            } else {
+            } else if shown.cut_ins {
                 length / READING_PACE
+            } else {
+                0.0
             };
             let to = frames(played);
             let said = block.text("text").trim();
@@ -128,7 +146,7 @@ impl RoughCut {
                         json!({ "type": "audio", "media": "preview", "source_in": source_in }),
                     )?;
                 }
-                if captions {
+                if shown.captions {
                     // Each is up until the next, the first from the clip's start.
                     let lines = captions_of(&timed(said, block.items("words"), at, length));
                     let begins = |at: usize| match lines.get(at) {
@@ -196,11 +214,11 @@ impl RoughCut {
         Some((start.map_or(0.0, Item::end).max(end - most), end))
     }
 
-    /// What plays from `from` to `to`, as the script page prints it: the footage's timestamps and the cut-ins' words.
+    /// What's shown from `from` to `to`, as the script page prints it: the footage's timestamps and the cut-ins' words.
     pub fn script(&self, from: f64, to: f64) -> Vec<Value> {
         self.items
             .iter()
-            .filter(|item| item.end() > from && item.start < to)
+            .filter(|item| item.end() > from && item.start < to && item.to > item.from)
             .map(|item| {
                 let at = tenths(item.start);
                 match item.cut_in {
@@ -344,13 +362,17 @@ mod tests {
         })
     }
 
-    fn cut_of(script: &Value, captions: bool, sound: bool) -> RoughCut {
+    fn cut_of(script: &Value, shown: Shown, sound: bool) -> RoughCut {
         let source = json!({"path": "/p.mp4", "width": 854, "height": 480, "fps": 30.0, "durationMs": 100_000.0, "sound": sound});
-        RoughCut::new(script, &source, captions).unwrap()
+        RoughCut::new(script, &source, shown).unwrap()
     }
 
     fn cut(captions: bool, sound: bool) -> RoughCut {
-        cut_of(&script(), captions, sound)
+        let shown = Shown {
+            captions,
+            ..Shown::ALL
+        };
+        cut_of(&script(), shown, sound)
     }
 
     fn words(cut: &RoughCut) -> Vec<(i64, i64, String)> {
@@ -423,8 +445,32 @@ mod tests {
     }
 
     #[test]
+    fn cut_ins_left_out_take_no_time_and_the_clock_stays_the_links() {
+        let shown = Shown {
+            cut_ins: false,
+            ..Shown::ALL
+        };
+        let cut = cut_of(&script(), shown, true);
+        assert!(cut.project.validate().is_ok());
+        assert_eq!((cut.project.duration(), cut.length()), (270, 21_000.0));
+        let words = words(&cut);
+        assert_eq!(words.len(), 3, "captions alone");
+        assert_eq!((words[2].0, words[2].1), (180, 270));
+        // Both ends of the cut-in are the one cut.
+        assert_eq!((cut.frame_at(4_000.0), cut.frame_at(12_000.0)), (120, 120));
+        assert_eq!(cut.around(1, 60_000.0), Some((0.0, 12_000.0)));
+        assert_eq!(
+            cut.script(3_000.0, 12_500.0),
+            [
+                json!({"at": 0.0, "footage": "0:10–0:14"}),
+                json!({"at": 12.0, "footage": "1:00–1:02"}),
+            ]
+        );
+    }
+
+    #[test]
     fn a_script_with_nothing_in_it_has_no_length() {
-        let cut = cut_of(&json!({"id": "a"}), true, true);
+        let cut = cut_of(&json!({"id": "a"}), Shown::ALL, true);
         assert_eq!((cut.length(), cut.frame_at(5.0)), (0.0, 0));
     }
 }

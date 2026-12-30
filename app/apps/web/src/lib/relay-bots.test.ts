@@ -756,6 +756,22 @@ describe("its tools", () => {
     expect((await use("get_frames", { work: "idea:words-306", at: [5] })).refused).toContain("no pictures");
   });
 
+  it("review an edit: its timeline, and its shots and sound up close", async () => {
+    const work = `edit:${PROJECT}`;
+    const path = `/api/bots/projects/${PROJECT}`;
+    answers[`GET /api/host/projects/${PROJECT}/state`] = () => state();
+    const timeline = { length: 60, start: 10, end: 60, rows: [{ id: "c9", kind: "sound_effect", at: 9.6, lands_on: { at: 10, starts_off: -0.4 } }], problems: [] };
+    answers[`GET ${path}/timeline`] = () => timeline;
+    answers[`POST ${path}/look`] = () => ({ text: "1. 0.0–4.0s", pictures: [{ data: "AQID", mime: "image/jpeg" }] });
+    expect((await use("get_timeline", { work })).refused).toContain("too old");
+    for (const host of [MINI, BOOK]) answers[`${host} GET /api/bots/computer`] = () => ({ ...live(20), reviews_edits: true });
+    expect(await use("get_timeline", { work, start: 10, only: ["music", "sound_effect"] })).toEqual(timeline);
+    expect(asked.at(-1)?.path).toContain(`${path}/timeline`);
+    expect(await use("look_closely", { work, look: "shots", start: 0, end: 60 })).toEqual([{ type: "text", text: "1. 0.0–4.0s" }, { type: "image", data: "AQID", mimeType: "image/jpeg" }]);
+    expect(asked.at(-1)).toMatchObject({ path: `${path}/look`, body: { kind: "shots", start: 0, end: 60 } });
+    expect((await use("get_timeline", { work: "script:words-306" })).refused).toContain("Only edits");
+  });
+
   it("move work: stopped and let go there, taken here, with what was queued", async () => {
     answers[`${MINI} GET /api/host/projects/${PROJECT}/state`] = () => state({ agent: { running: true } });
     answers[`GET /api/projects/${PROJECT}/agent`] = () => ({ queue: [{ id: "q1", text: "And make it blue" }] });

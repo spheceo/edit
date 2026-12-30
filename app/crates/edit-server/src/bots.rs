@@ -22,9 +22,10 @@
 //!                                            running carrying on after (update_paused.rs `restart`)
 //!   GET  /api/bots/projects/{id}/frame       ?at=seconds&max=px: the edit's frame then, as a JPEG (`x-edit-length`)
 //!   POST /api/bots/projects/{id}/clip        {start, end, kind: video|audio}: that stretch as a file, `{file, …}`
+//!   GET  /api/bots/projects/{id}/timeline, POST …/look: what an edit is reviewed by (bots/timeline.rs)
 //!   GET  /api/bots/scripts/{id}/frame        ?at=&max=: a script as its review link plays it (script/rough_cut.rs)
-//!   POST /api/bots/scripts/{id}/clip         {start, end | cut_in, kind, captions?}: a stretch of that, or a cut-in with
-//!                                            the footage before it, `{file, script, …}`: what's in it, by timestamp
+//!   POST /api/bots/scripts/{id}/clip         {start, end | cut_in, kind, captions?, cut_ins?}: a stretch of that, or a cut-in
+//!                                            with the footage before it, `{file, script, …}`: what's in it, by timestamp
 //!   POST /api/bots/lessons/{channel}         {lane?, name, text | change, note?, reason, for?, settled?} → {said}: a
 //!                                            lesson added or changed (#226), as the channel's own agent keeps one with
 //!                                            `remember`: a teacher's to do, refused when it clashes or reaches past the
@@ -75,6 +76,8 @@ use crate::script::rough_cut::{tenths, RoughCut, Shown};
 use crate::window::Notice;
 use crate::{diag, App, ResultMessage};
 
+mod timeline;
+
 /// The bot a token was made for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bot {
@@ -105,6 +108,8 @@ const ALLOWED: &[(&str, &str)] = &[
     ("POST", "/api/bots/space"),
     ("GET", "/api/bots/projects/*/frame"),
     ("POST", "/api/bots/projects/*/clip"),
+    ("GET", "/api/bots/projects/*/timeline"),
+    ("POST", "/api/bots/projects/*/look"),
     ("GET", "/api/bots/scripts/*/frame"),
     ("POST", "/api/bots/scripts/*/clip"),
     ("POST", "/api/bots/diagnostics"),
@@ -353,6 +358,8 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/bots/space", get(space).post(free_space))
         .route("/api/bots/projects/{id}/frame", get(frame))
         .route("/api/bots/projects/{id}/clip", post(clip))
+        .route("/api/bots/projects/{id}/timeline", get(timeline::timeline))
+        .route("/api/bots/projects/{id}/look", post(timeline::look))
         .route("/api/bots/scripts/{id}/frame", get(script_frame))
         .route("/api/bots/scripts/{id}/clip", post(script_clip))
         .route("/api/bots/diagnostics", post(diagnostics))
@@ -504,6 +511,7 @@ async fn computer(State(app): State<Arc<App>>) -> Reply {
         "teaches": true,
         "resolves": true,
         "plays_scripts": true,
+        "reviews_edits": true,
         "working": working,
     }))
     .into_response())
@@ -1996,6 +2004,32 @@ mod tests {
         let (head, body) = answer.into_parts();
         let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
         (head.status, head.headers, bytes.to_vec())
+    }
+
+    /// A bot saw frames and clips but not what was on the timeline, so it couldn't say a sound was off.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_edit_is_reviewed_through_the_door() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        app.accounts.signed_in_for_tests(&["use"], true);
+        app.tunnel.trust_bot_for_tests("bot", "person-test", true);
+        app.store.put(timeline::tests::project(), "test").unwrap();
+        let edit = "/api/bots/projects/p1";
+        let asked = format!("{edit}/timeline?start=9&end=12&only=sound_effect");
+        let (status, _, body) = through_the_door(&app, Method::GET, &asked, json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        let told: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(told["rows"].as_array().unwrap().len(), 2, "{told}");
+        assert!(told["problems"].is_array());
+        let look = format!("{edit}/look");
+        for wrong in [
+            json!({ "kind": "smell", "start": 0, "end": 5 }),
+            json!({ "kind": "shots", "start": 0, "end": 500 }),
+        ] {
+            let (status, _, body) = through_the_door(&app, Method::POST, &look, wrong).await;
+            let said = String::from_utf8_lossy(&body).into_owned();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
+        }
     }
 
     /// Only edits had clips, so a script's opening couldn't be sent to anyone without opening Edit (#323).

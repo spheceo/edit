@@ -60,6 +60,11 @@ pub fn is_moment(named: &str) -> bool {
     MOMENT.is(named)
 }
 
+/// Whether a sound builds up to where it ends. A whoosh doesn't: it passes over a cut.
+pub fn is_riser(named: &str) -> bool {
+    RISER_NAME.is(named) && !named.to_lowercase().contains("whoosh")
+}
+
 pub fn is_typing(named: &str) -> bool {
     TYPING.is(named)
 }

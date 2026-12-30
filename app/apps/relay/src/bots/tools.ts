@@ -186,8 +186,22 @@ export const TOOLS = [
     "write",
   ),
   tool("control_work", "Pause, resume or stop", "Pauses, resumes or stops the agent on a piece of work. Nothing made is lost. Only edits can be paused.", { work: WORK, action: { type: "string", enum: ["pause", "resume", "stop"] } }, ["work", "action"], "stop"),
-  tool("get_frames", "See frames", "Pictures of an edit at given times, or a thumbnail as it is now. Use it to see how something looks before describing or judging it.", { work: WORK, at: { type: "array", items: { type: "number", minimum: 0 }, minItems: 1, maxItems: 6, description: "Times in seconds, for an edit." } }, ["work"], "read"),
-  tool("get_clip", "Get a clip", "A stretch of an edit to download, as video (60 seconds at most, small) or its sound alone (10 minutes at most). The link works for an hour.", { work: WORK, start: { type: "number", minimum: 0, description: "Seconds." }, end: { type: "number", minimum: 0, description: "Seconds." }, kind: { type: "string", enum: ["video", "audio"], default: "video" } }, ["work", "start", "end"], "read"),
+  tool("get_frames", "See frames", "Pictures of an edit or of a script's preview at given times, or a thumbnail as it is now. Use it to see how something looks before describing or judging it.", { work: WORK, at: { type: "array", items: { type: "number", minimum: 0 }, minItems: 1, maxItems: 6, description: "Times in seconds, for an edit or script. A script's are its review link's." } }, ["work"], "read"),
+  tool(
+    "get_clip",
+    "Get a clip",
+    "A stretch of an edit or script to download, as video (60 seconds at most, small) or its sound alone (10 minutes at most). The link works for an hour. A script plays as on its review link: the footage with captions, then each cut-in's words on a card. Its answer has the script of that stretch too: the footage's timestamps and the cut-ins' words, each with at, its time on the review link. Give those with the clip, and not what's said in the footage unless asked.",
+    {
+      work: WORK,
+      start: { type: "number", minimum: 0, description: "Seconds. A script's are its review link's." },
+      end: { type: "number", minimum: 0, description: "Seconds." },
+      cut_in: { type: "integer", minimum: 1, description: "Scripts only, instead of start and end: the number of a cut-in, to get it with any footage that leads into it." },
+      kind: { type: "string", enum: ["video", "audio"], default: "video" },
+      captions: { type: "boolean", default: true, description: "Scripts only. Leave on unless the person asks for none." },
+    },
+    ["work"],
+    "read",
+  ),
   tool("export_video", "Export", "Exports an edit's finished video on its computer. To get it to other people, use share_for_review instead, which exports it too.", { work: WORK }, ["work"], "write"),
   tool("share_for_review", "Share for review", "Makes or updates the review link people watch and leave notes on: of an edit (exported first), a script or a thumbnail. get_status has the link when it's ready. The link works first with a small copy to watch; the full-quality video follows, and get_status's full_quality says when it can be downloaded there. Don't tell anyone the full-quality video is there until it's ready. A new video keeps the version's number while nobody has left a note on it: full_quality's shared_at says when the video there now went up.", { work: WORK, when_ready: { type: "boolean", description: "Scripts only. If this draft or revision is still running, share it once it succeeds. A stop, failure or question cancels the request. Only use when asked to share." }, reviewed: string("For edits only. After checking the flagged moments and confirming any deliberate exceptions with the person, send the review key returned by the check. Correct accidental issues first.") }, ["work"], "write"),
   tool("get_feedback", "Get feedback", "The notes people left on an edit's or script's review link, with where in it each is and whether it's been dealt with, and whether an edit's link has the full-quality video (full_quality).", { work: WORK }, ["work"], "read"),
@@ -693,15 +707,16 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
 
   async get_frames(ctx, given) {
     const work = workOf(must(given, "work"));
-    if (work.kind === "idea" || work.kind === "script") throw new Refused(`A${work.kind === "idea" ? "n idea" : " script"} has no pictures of its own.`);
+    if (work.kind === "idea") throw new Refused("An idea has no pictures of its own.");
     const { computer } = await bring(ctx, work, null);
     if (work.kind === "thumbnail") return [{ type: "text", text: `${nameOf(work)} as it is now` }, await picture(ctx, computer, `/api/thumbnails/${work.id}/render`)];
     const at = (Array.isArray(given.at) ? given.at : []).filter((one): one is number => typeof one === "number" && Number.isFinite(one) && one >= 0).slice(0, 6);
     if (at.length === 0) throw new Refused("at is needed: the times to see, in seconds.");
+    const base = await playedAt(ctx, work, computer);
     const content: Content[] = [];
     // One after another: each is drawn by that computer, which may be busy.
     for (const one of at) {
-      const image = await picture(ctx, computer, `/api/bots/projects/${work.id}/frame?at=${one}&max=1024`);
+      const image = await picture(ctx, computer, `${base}/frame?at=${one}&max=1024`);
       content.push({ type: "text", text: `At ${one} s${image.length === null ? "" : ` of ${image.length} s`}` }, { type: "image", data: image.data, mimeType: image.mimeType });
     }
     return content;
@@ -709,9 +724,13 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
 
   async get_clip(ctx, given) {
     const work = workOf(must(given, "work"));
-    if (work.kind !== "edit") throw new Refused("Only edits have clips.");
+    if (work.kind !== "edit" && work.kind !== "script") throw new Refused("Only edits and scripts have clips.");
+    const one = typeof given.cut_in === "number";
+    if (one && work.kind !== "script") throw new Refused("Only a script has cut-ins. Give start and end.");
+    if (!one && (typeof given.start !== "number" || typeof given.end !== "number")) throw new Refused("Give start and end, in seconds" + (work.kind === "script" ? ", or the number of a cut-in." : "."));
     const { computer } = await bring(ctx, work, null);
-    const made = await ask(ctx, computer, "POST", `/api/bots/projects/${work.id}/clip`, { start: given.start, end: given.end, kind: given.kind ?? "video" }, 100_000);
+    const of = one ? { cut_in: given.cut_in } : { start: given.start, end: given.end };
+    const made = await ask(ctx, computer, "POST", `${await playedAt(ctx, work, computer)}/clip`, { ...of, kind: given.kind ?? "video", ...(work.kind === "script" ? { captions: given.captions !== false } : {}) }, 100_000);
     const { file, bytes, ...rest } = made;
     if (typeof file !== "string") throw new Refused(`${computer.name} didn't make the clip.`);
     return { url: fileLink(ctx, computer, file), megabytes: typeof bytes === "number" ? Math.round(bytes / 1e5) / 10 : null, ...rest };
@@ -912,6 +931,15 @@ async function editFromScript(ctx: Ctx, script: Work, named: string | null, want
 }
 
 // ---- Pictures ----------
+
+/** Where a computer renders an edit, or a script as its review link plays it, which an Edit from before Dec 30 can't. */
+async function playedAt(ctx: Ctx, work: Work, computer: Listed) {
+  if (work.kind !== "script") return `/api/bots/projects/${work.id}`;
+  const live = await look(ctx, computer);
+  if (typeof live === "string") throw new Refused(live);
+  if (live.plays_scripts !== true) throw new Refused(`Edit on ${computer.name} is too old for this. Update it first (update_computer), or the person watches it in Edit: ${linkOf(work, computer)}`);
+  return `/api/bots/scripts/${work.id}`;
+}
 
 async function picture(ctx: Ctx, computer: Listed, path: string) {
   const answer = await reach(ctx, computer, "GET", path);

@@ -732,6 +732,28 @@ describe("its tools", () => {
     for (const path of ["/files/evil/x/clip.mp4", `/files/00000000000000aa/${ticket}/../../api/projects`, `/files/00000000000000aa/${ticket}/project.json`]) expect((await bots(new Request(`https://edit.spheceo.com${path}`), new URL(`https://edit.spheceo.com${path}`), env, send)).status).toBe(404);
   });
 
+  it("show a script as its review link plays it: a stretch, or a cut-in with the footage before it", async () => {
+    const work = "script:words-306";
+    const path = "/api/bots/scripts/words-306";
+    answers["GET /api/script/scripts/words-306"] = () => ({ id: "words-306", status: "ready", title: "Words" });
+    const shown = [{ at: 0, footage: "10:27–10:31" }, { at: 4.5, cut_in: 1, words: "He said he was home." }];
+    answers[`POST ${path}/clip`] = () => ({ file: `${"t".repeat(43)}/clip.mp4`, kind: "video", bytes: 1_000_000, start: 0, end: 60, seconds: 52, script: shown });
+    answers[`GET ${path}/frame`] = () => new Response(new Uint8Array([1, 2, 3]), { headers: { "content-type": "image/jpeg", "x-edit-length": "900.0" } });
+    // An Edit from before this says so, never that the person lacks permission.
+    for (const [name, asks] of [["get_clip", { start: 0, end: 60 }], ["get_frames", { at: [5] }]] as const) expect((await use(name, { work, ...asks })).refused).toContain("too old");
+    for (const host of [MINI, BOOK]) answers[`${host} GET /api/bots/computer`] = () => ({ ...live(20), plays_scripts: true });
+    const clip = await use("get_clip", { work, start: 0, end: 60 });
+    expect(clip).toMatchObject({ seconds: 52, script: shown });
+    expect(clip.url).toContain("/clip.mp4");
+    expect(asked.at(-1)).toMatchObject({ path: `${path}/clip`, body: { start: 0, end: 60, kind: "video", captions: true } });
+    await use("get_clip", { work, cut_in: 3, captions: false });
+    expect(asked.at(-1)?.body).toEqual({ cut_in: 3, kind: "video", captions: false });
+    expect(await use("get_frames", { work, at: [5] })).toEqual([{ type: "text", text: "At 5 s of 900.0 s" }, { type: "image", data: "AQID", mimeType: "image/jpeg" }]);
+    expect((await use("get_clip", { work, start: 0 })).refused).toContain("cut-in");
+    expect((await use("get_clip", { work: `edit:${PROJECT}`, cut_in: 1 })).refused).toContain("Only a script");
+    expect((await use("get_frames", { work: "idea:words-306", at: [5] })).refused).toContain("no pictures");
+  });
+
   it("move work: stopped and let go there, taken here, with what was queued", async () => {
     answers[`${MINI} GET /api/host/projects/${PROJECT}/state`] = () => state({ agent: { running: true } });
     answers[`GET /api/projects/${PROJECT}/agent`] = () => ({ queue: [{ id: "q1", text: "And make it blue" }] });

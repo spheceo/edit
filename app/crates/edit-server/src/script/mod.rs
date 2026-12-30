@@ -49,6 +49,7 @@ pub mod research;
 pub mod reuse;
 pub mod reviews;
 pub mod revise;
+pub mod rough_cut;
 pub mod scripting;
 pub(crate) mod share_words;
 pub mod sources;

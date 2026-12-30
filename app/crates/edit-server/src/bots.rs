@@ -22,6 +22,9 @@
 //!                                            running carrying on after (update_paused.rs `restart`)
 //!   GET  /api/bots/projects/{id}/frame       ?at=seconds&max=px: the edit's frame then, as a JPEG (`x-edit-length`)
 //!   POST /api/bots/projects/{id}/clip        {start, end, kind: video|audio}: that stretch as a file, `{file, …}`
+//!   GET  /api/bots/scripts/{id}/frame        ?at=&max=: a script as its review link plays it (script/rough_cut.rs)
+//!   POST /api/bots/scripts/{id}/clip         {start, end | cut_in, kind, captions?}: a stretch of that, or a cut-in with
+//!                                            the footage before it, `{file, script, …}`: what's in it, by timestamp
 //!   POST /api/bots/lessons/{channel}         {lane?, name, text | change, note?, reason, for?, settled?} → {said}: a
 //!                                            lesson added or changed (#226), as the channel's own agent keeps one with
 //!                                            `remember`: a teacher's to do, refused when it clashes or reaches past the
@@ -68,6 +71,7 @@ use crate::headroom::{Headroom, Power};
 use crate::http::body::Body;
 use crate::http::error::{bad, bad_if, failed, ApiResult};
 use crate::routes::{blocking, load_or_404};
+use crate::script::rough_cut::{tenths, RoughCut};
 use crate::window::Notice;
 use crate::{diag, App, ResultMessage};
 
@@ -101,6 +105,8 @@ const ALLOWED: &[(&str, &str)] = &[
     ("POST", "/api/bots/space"),
     ("GET", "/api/bots/projects/*/frame"),
     ("POST", "/api/bots/projects/*/clip"),
+    ("GET", "/api/bots/scripts/*/frame"),
+    ("POST", "/api/bots/scripts/*/clip"),
     ("POST", "/api/bots/diagnostics"),
     ("POST", "/api/bots/lessons/*"),
     ("GET", "/api/host/lessons/*"),
@@ -210,6 +216,8 @@ const FIELDS: &[&str] = &[
     "revision",
     "proposals",
     "accept",
+    "cut_in",
+    "captions",
 ];
 
 /// The most a bot's call may send.
@@ -344,6 +352,8 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/bots/space", get(space).post(free_space))
         .route("/api/bots/projects/{id}/frame", get(frame))
         .route("/api/bots/projects/{id}/clip", post(clip))
+        .route("/api/bots/scripts/{id}/frame", get(script_frame))
+        .route("/api/bots/scripts/{id}/clip", post(script_clip))
         .route("/api/bots/diagnostics", post(diagnostics))
         .route("/api/bots/lessons/{channel}", post(teach))
         .route("/api/report", post(report))
@@ -492,6 +502,7 @@ async fn computer(State(app): State<Arc<App>>) -> Reply {
         "frees_one": true,
         "teaches": true,
         "resolves": true,
+        "plays_scripts": true,
         "working": working,
     }))
     .into_response())
@@ -707,23 +718,16 @@ async fn change_computer(State(app): State<Arc<App>>, body: Body) -> Reply {
 /// The most a frame's longest side is, in pixels.
 const FRAME_MOST: u32 = 1920;
 
-async fn frame(Target(app, id): Target, uri: Uri) -> Reply {
+/// The moment a frame is asked at, in seconds, and its longest side.
+fn moment(uri: &Uri) -> ApiResult<(f64, u32)> {
     let asked = |name| uri.finite_param(name).filter(|&value| value >= 0.0);
     let at = asked("at").ok_or_else(|| bad("at is a time in seconds"))?;
     let max = asked("max").map_or(1024, |max| (max as u32).clamp(160, FRAME_MOST));
-    let live = load_or_404(&app, &id).await?;
-    let fps = live.project.fps();
-    let length = live.project.duration();
-    let number = (at * fps).round() as i64;
-    if number >= length {
-        return Err(bad(format!(
-            "the edit is {:.1} seconds long",
-            length as f64 / fps
-        )));
-    }
-    let (images, _) = crate::render::frames_with_effects(&app, &live, vec![number], max)
-        .await
-        .map_err(failed)?;
+    Ok((at, max))
+}
+
+/// The one frame rendered, as a JPEG that says how long what it's of is.
+async fn pictured(images: Vec<edit_engine::render::RgbaImage>, seconds: f64) -> Reply {
     let image = images
         .into_iter()
         .next()
@@ -732,10 +736,72 @@ async fn frame(Target(app, id): Target, uri: Uri) -> Reply {
         .await?
         .map_err(failed)?;
     let mut answer = ([(header::CONTENT_TYPE, mime)], bytes).into_response();
-    if let Ok(length) = HeaderValue::from_str(&format!("{:.2}", length as f64 / fps)) {
+    if let Ok(length) = HeaderValue::from_str(&format!("{seconds:.2}")) {
         answer.headers_mut().insert("x-edit-length", length);
     }
     Ok(answer)
+}
+
+fn too_late(what: &str, seconds: f64) -> crate::http::error::ApiError {
+    bad(format!("the {what} is {seconds:.1} seconds long"))
+}
+
+async fn frame(Target(app, id): Target, uri: Uri) -> Reply {
+    let (at, max) = moment(&uri)?;
+    let live = load_or_404(&app, &id).await?;
+    let fps = live.project.fps();
+    let length = live.project.duration();
+    let number = (at * fps).round() as i64;
+    if number >= length {
+        return Err(too_late("edit", length as f64 / fps));
+    }
+    let (images, _) = crate::render::frames_with_effects(&app, &live, vec![number], max)
+        .await
+        .map_err(failed)?;
+    pictured(images, length as f64 / fps).await
+}
+
+/// A script the person may see, as its review link plays it.
+async fn rough_cut(app: &Arc<App>, id: &str, captions: bool) -> ApiResult<RoughCut> {
+    let data = crate::script::data_of(app);
+    let script = {
+        let (app, data, id) = (Arc::clone(app), data.clone(), id.to_owned());
+        blocking(move || app.script.read_for(&app, &data, &id)).await??
+    };
+    let source = crate::script::window::preview(app, &data, id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| {
+            bad("its footage preview isn't on this computer or in the cloud: once the script has been opened in Edit it comes back")
+        })?;
+    blocking(move || RoughCut::new(&script, &source, captions))
+        .await?
+        .map_err(failed)
+}
+
+/// What went wrong reading a script's preview: FFmpeg names the address it read, which has this server's token in it.
+fn preview_failed(error: String) -> crate::http::error::ApiError {
+    failed(if error.contains("://") {
+        "its footage preview couldn't be read from the cloud: ask again in a moment".to_owned()
+    } else {
+        error
+    })
+}
+
+async fn script_frame(Target(app, id): Target, uri: Uri) -> Reply {
+    let (at, max) = moment(&uri)?;
+    let cut = rough_cut(&app, &id, true).await?;
+    let length = cut.length() / 1000.0;
+    if at >= length {
+        return Err(too_late("script", length));
+    }
+    let number = cut.frame_at(at * 1000.0).min(cut.project.duration() - 1);
+    let renderer = app.frames.renderer().map_err(failed)?;
+    let images = renderer
+        .render(cut.project, vec![number], max)
+        .await
+        .map_err(preview_failed)?;
+    pictured(images, length).await
 }
 
 /// The longest clips a bot is made, in seconds.
@@ -744,7 +810,17 @@ pub const AUDIO_SECONDS: f64 = 600.0;
 /// A clip not made by now is given up on.
 const CLIP_WAIT: Duration = Duration::from_secs(240);
 
-async fn clip(Target(app, id): Target, body: Body) -> Reply {
+/// Whether a clip is asked for as its sound alone, and the most seconds one may have.
+fn clip_kind(body: &Body) -> ApiResult<(bool, f64)> {
+    match body.string("kind")?.as_deref() {
+        None | Some("video") => Ok((false, VIDEO_SECONDS)),
+        Some("audio") => Ok((true, AUDIO_SECONDS)),
+        Some(_) => Err(bad("kind is video or audio")),
+    }
+}
+
+/// The stretch a clip is asked for, in seconds.
+fn stretch(body: &Body, sound: bool, most: f64) -> ApiResult<(f64, f64)> {
     let number = |name: &str| -> ApiResult<f64> {
         body.value(name)?
             .and_then(|value| value.as_f64())
@@ -752,12 +828,6 @@ async fn clip(Target(app, id): Target, body: Body) -> Reply {
             .ok_or_else(|| bad(format!("{name} is a time in seconds")))
     };
     let (start, end) = (number("start")?, number("end")?);
-    let sound = match body.string("kind")?.as_deref() {
-        None | Some("video") => false,
-        Some("audio") => true,
-        Some(_) => return Err(bad("kind is video or audio")),
-    };
-    let most = if sound { AUDIO_SECONDS } else { VIDEO_SECONDS };
     bad_if(end <= start, "end comes after start")?;
     if end - start > most {
         return Err(bad(format!(
@@ -766,16 +836,76 @@ async fn clip(Target(app, id): Target, body: Body) -> Reply {
             if sound { "audio" } else { "video" }
         )));
     }
+    Ok((start, end))
+}
+
+async fn clip(Target(app, id): Target, body: Body) -> Reply {
+    let (sound, most) = clip_kind(&body)?;
+    let (start, end) = stretch(&body, sound, most)?;
     let live = load_or_404(&app, &id).await?;
     let fps = live.project.fps();
     let from = (start * fps).round() as i64;
     let to = live.project.duration().min((end * fps).round() as i64);
     if to <= from {
-        return Err(bad(format!(
-            "the edit is {:.1} seconds long",
-            live.project.duration() as f64 / fps
-        )));
+        return Err(too_late("edit", live.project.duration() as f64 / fps));
     }
+    let (worker, project) = (Arc::clone(&app), Arc::clone(&live.project));
+    let mut made = cut(&app, sound, 480, [from, to], move || {
+        let project = crate::missing_media::playable(worker.store.home(), &project);
+        crate::cloud_media::for_export_checked(&worker, &project)
+    })
+    .await?
+    .map_err(failed)?;
+    made.put_if_object("start", json!(from as f64 / fps));
+    made.put_if_object("end", json!(to as f64 / fps));
+    Ok(Json(made).into_response())
+}
+
+async fn script_clip(Target(app, id): Target, body: Body) -> Reply {
+    let (sound, most) = clip_kind(&body)?;
+    let number = body.u32("cut_in")?;
+    let asked = match number {
+        Some(_) => None,
+        None => Some(stretch(&body, sound, most)?),
+    };
+    let script = rough_cut(&app, &id, body.boolean("captions")?.unwrap_or(true)).await?;
+    let length = script.length();
+    let (start, end) = match (asked, number) {
+        (Some((start, end)), _) => (
+            script.on_cut(start * 1000.0),
+            script.on_cut(end * 1000.0).min(length),
+        ),
+        (None, number) => script
+            .around(number.unwrap_or(0) as usize, most * 1000.0)
+            .ok_or_else(|| bad("there's no cut-in of that number with words in it"))?,
+    };
+    if start >= length {
+        return Err(too_late("script", length / 1000.0));
+    }
+    bad_if(end <= start, "that's too short a stretch to show")?;
+    let from = script.frame_at(start);
+    let to = script.frame_at(end).max(from + 1);
+    let fps = script.project.fps();
+    let shown = script.script(start, end);
+    let mut made = cut(&app, sound, 720, [from, to], move || Ok(script.project))
+        .await?
+        .map_err(preview_failed)?;
+    made.put_if_object("start", json!(tenths(start)));
+    made.put_if_object("end", json!(tenths(end)));
+    made.put_if_object("seconds", json!(tenths((to - from) as f64 * 1000.0 / fps)));
+    made.put_if_object("script", json!(shown));
+    Ok(Json(made).into_response())
+}
+
+/// Frames `range` of the project `ready` gives, as a file with its short side `size` that a link gets for an hour. One
+/// at a time, and none beside an export. Refused (`ApiError`), or why it couldn't be made.
+async fn cut(
+    app: &Arc<App>,
+    sound: bool,
+    size: u32,
+    range: [i64; 2],
+    ready: impl FnOnce() -> Result<edit_core::Project, String> + Send + 'static,
+) -> ApiResult<Result<Value, String>> {
     let _turn =
         app.bots.making.try_lock().map_err(|_| {
             bad("another clip is being made on this computer: ask again in a moment")
@@ -787,8 +917,8 @@ async fn clip(Target(app, id): Target, body: Body) -> Reply {
     }
     let options = ExportOptions {
         format: if sound { Format::Mp3 } else { Format::H264 },
-        size: Some(480),
-        range: Some([from, to]),
+        size: Some(size),
+        range: Some(range),
         quality: Quality::Balanced,
         audio: true,
         loudness: None,
@@ -796,8 +926,7 @@ async fn clip(Target(app, id): Target, body: Body) -> Reply {
     };
     let name = if sound { "clip.mp3" } else { "clip.mp4" };
     let (_guard, cancel) = crate::stop::CancelOnDrop::pair();
-    let worker = Arc::clone(&app);
-    let project = Arc::clone(&live.project);
+    let worker = Arc::clone(app);
     let made = tokio::time::timeout(
         CLIP_WAIT,
         blocking(move || -> Result<(tempfile::TempDir, u64), String> {
@@ -805,8 +934,7 @@ async fn clip(Target(app, id): Target, body: Body) -> Reply {
                 .prefix("edit-clip-")
                 .tempdir()
                 .or_message()?;
-            let project = crate::missing_media::playable(worker.store.home(), &project);
-            let project = crate::cloud_media::for_export_checked(&worker, &project)?;
+            let project = ready()?;
             let plan = edit_engine::render::export_plan(&project, &options)?;
             let out = dir.path().join(name);
             edit_engine::media::as_background(|| {
@@ -828,17 +956,15 @@ async fn clip(Target(app, id): Target, body: Body) -> Reply {
     )
     .await
     .map_err(|_| failed("the clip took too long to make: ask for a shorter one"))??;
-    let (dir, bytes) = made.map_err(failed)?;
-    let ticket = app.bots.keep(dir, name).map_err(failed)?;
-    Ok(Json(json!({
-        "file": format!("{ticket}/{name}"),
-        "kind": if sound { "audio" } else { "video" },
-        "bytes": bytes,
-        "start": from as f64 / fps,
-        "end": to as f64 / fps,
-        "expires_in": TICKET_MS / 1000,
+    Ok(made.and_then(|(dir, bytes)| {
+        let ticket = app.bots.keep(dir, name)?;
+        Ok(json!({
+            "file": format!("{ticket}/{name}"),
+            "kind": if sound { "audio" } else { "video" },
+            "bytes": bytes,
+            "expires_in": TICKET_MS / 1000,
+        }))
     }))
-    .into_response())
 }
 
 // ------------------------------------------------------------------------------------------------ problems
@@ -1786,6 +1912,116 @@ mod tests {
         assert_eq!(
             ask("bot", Method::GET, "/files/guess/clip.mp4", true).await,
             StatusCode::NOT_FOUND
+        );
+    }
+
+    /// What a bot is answered through the door: the status, and the body.
+    async fn through_the_door(
+        app: &Arc<App>,
+        method: Method,
+        path: &str,
+        body: Value,
+    ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+        let request = axum::extract::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", "Bearer bot")
+            .header("content-type", "application/json")
+            .header("x-edit-device", crate::accounts::machine_id())
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let answer = crate::tunnel::door_router(Arc::clone(app))
+            .oneshot(request)
+            .await
+            .unwrap();
+        let (head, body) = answer.into_parts();
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        (head.status, head.headers, bytes.to_vec())
+    }
+
+    /// Only edits had clips, so a script's opening couldn't be sent to anyone without opening Edit (#323).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_script_is_seen_and_heard_as_its_review_link_plays_it() {
+        if let Err(error) = edit_engine::render::new_renderer(64, 64) {
+            eprintln!("skipped: no GPU here ({error})");
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        app.accounts
+            .signed_in_for_tests(&["use", "scripts.interrogation"], false);
+        app.tunnel.trust_bot_for_tests("bot", "person-test", false);
+        let dir =
+            crate::script::store::script_dir(&crate::script::data_of(&app), "a1b2c3d4").unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = json!({
+            "id": "a1b2c3d4", "title": "Case", "status": "ready", "revision": 1,
+            "clips": [
+                {"id": "f1", "startMs": 1_000, "endMs": 3_000},
+                {"id": "n1", "kind": "cut-in", "startMs": 0, "endMs": 3_000, "narration": "Five words said in two."},
+            ],
+            "words": [{"id": "w1", "text": "Hello.", "startMs": 1_200, "endMs": 1_600}],
+        });
+        std::fs::write(dir.join("script.json"), script.to_string()).unwrap();
+        let clip = "/api/bots/scripts/a1b2c3d4/clip";
+        let gone =
+            through_the_door(&app, Method::POST, clip, json!({ "start": 0, "end": 4 })).await;
+        assert_eq!(gone.0, StatusCode::BAD_REQUEST);
+        assert!(String::from_utf8_lossy(&gone.2).contains("preview isn't"));
+
+        let made = edit_engine::util::ffmpeg_command()
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:s=854x480:r=30",
+            ])
+            .args([
+                "-f", "lavfi", "-i", "sine", "-t", "4", "-pix_fmt", "yuv420p",
+            ])
+            .arg(dir.join("proxy.mp4"))
+            .status();
+        assert!(made.unwrap().success());
+        for asked in [json!({ "start": 0, "end": 60 }), json!({ "cut_in": 1 })] {
+            let (status, _, bytes) = through_the_door(&app, Method::POST, clip, asked).await;
+            let answer: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            // Two seconds of footage, and one of the card for two of the clock.
+            assert_eq!(answer["end"], 4.0);
+            assert_eq!(answer["seconds"], 3.0);
+            assert_eq!(answer["script"][0]["footage"], "0:01–0:03");
+            assert_eq!(answer["script"][1]["words"], "Five words said in two.");
+            let file = app.bots.found(&format!("/files/{}", answer.text("file")));
+            let (_held, file) = file.unwrap();
+            let found = crate::script::media::streams(&file).await.unwrap();
+            assert!(found.video && found.audio);
+            assert!((found.duration_ms - 3_000.0).abs() < 100.0, "{found:?}");
+        }
+        let frame = "/api/bots/scripts/a1b2c3d4/frame?at=";
+        let shown = |at: &'static str| {
+            let app = Arc::clone(&app);
+            async move { through_the_door(&app, Method::GET, &format!("{frame}{at}"), json!({})).await }
+        };
+        let (status, headers, footage) = shown("1").await;
+        assert_eq!(
+            (status, headers["x-edit-length"].to_str().unwrap()),
+            (StatusCode::OK, "4.00")
+        );
+        assert_ne!(footage, shown("3").await.2, "then the card");
+        assert_eq!(shown("4").await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            through_the_door(&app, Method::POST, clip, json!({ "cut_in": 2 }))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        app.accounts.signed_in_for_tests(&["use"], false);
+        assert_eq!(
+            shown("1").await.0,
+            StatusCode::FORBIDDEN,
+            "a script they may not see"
         );
     }
 

@@ -290,7 +290,8 @@ pub(crate) fn can_compose(
                 if shake_active || glitch.amount != 0.0 || !grade_supported(grade) {
                     return false;
                 }
-                if !blur.is_off() && blur.style != BlurStyle::Gaussian {
+                if !blur.is_off() && !matches!(blur.style, BlurStyle::Gaussian | BlurStyle::Smooth)
+                {
                     return false;
                 }
             }
@@ -360,6 +361,8 @@ pub(crate) struct CpuCompositor {
     /// Precomputed vignette falloff in Q12 (`0..=4096`).
     vignette_falloff: Vec<u16>,
     grade_curves: Option<GradeCurves>,
+    scale_row: Vec<u8>,
+    scale_x_taps: Vec<(u16, u16)>,
     blur_tmp_a: Vec<f32>,
     blur_tmp_b: Vec<f32>,
     blur_src: Vec<u8>,
@@ -378,6 +381,8 @@ impl CpuCompositor {
             vignette_key: None,
             vignette_falloff: Vec::new(),
             grade_curves: None,
+            scale_row: Vec::new(),
+            scale_x_taps: Vec::new(),
             blur_tmp_a: Vec::new(),
             blur_tmp_b: Vec::new(),
             blur_src: Vec::new(),
@@ -462,7 +467,17 @@ impl CpuCompositor {
                     if *stacked {
                         blend_stacked_video(out, w, h, src, transform, *opacity, crop);
                     } else {
-                        blend_video(out, w, h, src, transform, *opacity, crop);
+                        blend_video(
+                            out,
+                            w,
+                            h,
+                            src,
+                            transform,
+                            *opacity,
+                            crop,
+                            &mut self.scale_row,
+                            &mut self.scale_x_taps,
+                        );
                     }
                 }
                 Layer::Text { opacity, .. } => {
@@ -473,10 +488,10 @@ impl CpuCompositor {
                     let key = text_cache_key(layer);
                     if let Some(sprite) = self.sprites.get_mut(&key) {
                         sprite.last_used = self.clock;
-                        blend_sprite(out, w, h, sprite);
+                        blend_sprite(out, w, h, sprite, 1.0);
                     } else {
                         let sprite = self.rasterize_text(layer)?;
-                        blend_sprite(out, w, h, &sprite);
+                        blend_sprite(out, w, h, &sprite, 1.0);
                         self.insert_sprite(key, sprite);
                     }
                 }
@@ -1152,6 +1167,144 @@ fn sample_plane_bilinear(plane: &[u8], sw: usize, sh: usize, fx: f32, fy: f32) -
     (top * (256 - wy) + bot * wy + 128) >> 8
 }
 
+/// Horizontal bilinear resampling from an L1-resident `src_row` using pre-validated
+/// `(x0, wx)` taps (all `x0 < src_row.len()` and `x0 + 1 < src_row.len()` when `wx > 0`).
+#[inline]
+#[allow(clippy::indexing_slicing)]
+fn scale_row_horiz(
+    src_row: &[u8],
+    dst_slice: &mut [u8],
+    taps: &[(u16, u16)],
+    op_i: i32,
+    inv_i: i32,
+) {
+    let n = src_row.len();
+    if n == 0 || dst_slice.len() != taps.len() {
+        return;
+    }
+    let last = n - 1;
+    if op_i >= 256 {
+        for (dst, &(x0_u16, wx_u16)) in dst_slice.iter_mut().zip(taps.iter()) {
+            let x0 = usize::from(x0_u16).min(last);
+            let x1 = (x0 + 1).min(last);
+            let wx = i32::from(wx_u16);
+            let p0 = i32::from(src_row[x0]);
+            let p1 = i32::from(src_row[x1]);
+            *dst = ((p0 * (256 - wx) + p1 * wx + 128) >> 8) as u8;
+        }
+    } else {
+        for (dst, &(x0_u16, wx_u16)) in dst_slice.iter_mut().zip(taps.iter()) {
+            let x0 = usize::from(x0_u16).min(last);
+            let x1 = (x0 + 1).min(last);
+            let wx = i32::from(wx_u16);
+            let p0 = i32::from(src_row[x0]);
+            let p1 = i32::from(src_row[x1]);
+            let sv = (p0 * (256 - wx) + p1 * wx + 128) >> 8;
+            *dst = ((sv * op_i + i32::from(*dst) * inv_i + 128) >> 8) as u8;
+        }
+    }
+}
+
+/// Separable 2-pass bilinear scale+blend of a single 8-bit plane (`sw x sh` -> `w x h`).
+/// Step 1 vertically blends the two source rows sequentially (auto-vectorized) into `row_tmp`;
+/// Step 2 horizontally resamples from L1-resident `row_tmp` with zero per-pixel float math.
+#[allow(clippy::too_many_arguments)]
+fn scale_blend_plane(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    dst: &mut [u8],
+    w: usize,
+    h: usize,
+    pl: &Placement,
+    chroma: bool,
+    op_i: i32,
+    inv_i: i32,
+    row_tmp: &mut Vec<u8>,
+    x_taps: &mut Vec<(u16, u16)>,
+) {
+    let (dx0_bound, dx1_bound, dy0_bound, dy1_bound) = if chroma {
+        (
+            pl.dx0 / 2,
+            pl.dx1.div_ceil(2).min(w),
+            pl.dy0 / 2,
+            pl.dy1.div_ceil(2).min(h),
+        )
+    } else {
+        (pl.dx0, pl.dx1.min(w), pl.dy0, pl.dy1.min(h))
+    };
+    if dx1_bound <= dx0_bound || dy1_bound <= dy0_bound || sw == 0 || sh == 0 {
+        return;
+    }
+    x_taps.clear();
+    let mut active_dx0 = dx1_bound;
+    let mut active_dx1 = dx0_bound;
+    for dx in dx0_bound..dx1_bound {
+        let px_center = if chroma {
+            dx as f32 * 2.0 + 1.0
+        } else {
+            dx as f32 + 0.5
+        };
+        let u = pl.u0 + ((px_center - pl.left) * pl.inv_w) * pl.du;
+        if !(0.0..=1.0).contains(&u) {
+            continue;
+        }
+        if active_dx0 == dx1_bound {
+            active_dx0 = dx;
+        }
+        active_dx1 = dx + 1;
+        let fx = (u * sw as f32 - 0.5).clamp(0.0, sw.saturating_sub(1) as f32);
+        let x0 = fx as usize;
+        let wx = ((fx - x0 as f32) * 256.0) as u16;
+        x_taps.push((x0.min(u16::MAX as usize) as u16, wx));
+    }
+    if x_taps.is_empty() || active_dx1 <= active_dx0 || x_taps.len() != active_dx1 - active_dx0 {
+        return;
+    }
+    row_tmp.resize(sw, 0);
+    let last_y = sh.saturating_sub(1);
+    for dy in dy0_bound..dy1_bound {
+        let py_center = if chroma {
+            dy as f32 * 2.0 + 1.0
+        } else {
+            dy as f32 + 0.5
+        };
+        let v = pl.v0 + ((py_center - pl.top) * pl.inv_h) * pl.dv;
+        if !(0.0..=1.0).contains(&v) {
+            continue;
+        }
+        let fy = (v * sh as f32 - 0.5).clamp(0.0, last_y as f32);
+        let y0 = fy as usize;
+        let y1 = (y0 + 1).min(last_y);
+        let wy = ((fy - y0 as f32) * 256.0) as i32;
+        let (Some(r0), Some(dst_row)) = (
+            src.get(y0 * sw..(y0 + 1) * sw),
+            dst.get_mut(dy * w + active_dx0..dy * w + active_dx1),
+        ) else {
+            continue;
+        };
+        let src_line: &[u8] = if y0 == y1 || wy == 0 {
+            r0
+        } else if wy >= 256 {
+            let Some(r1) = src.get(y1 * sw..(y1 + 1) * sw) else {
+                continue;
+            };
+            r1
+        } else {
+            let Some(r1) = src.get(y1 * sw..(y1 + 1) * sw) else {
+                continue;
+            };
+            let inv_wy = 256 - wy;
+            for ((out_b, &a), &b) in row_tmp.iter_mut().zip(r0.iter()).zip(r1.iter()) {
+                *out_b = ((i32::from(a) * inv_wy + i32::from(b) * wy + 128) >> 8) as u8;
+            }
+            row_tmp.as_slice()
+        };
+        scale_row_horiz(src_line, dst_row, x_taps, op_i, inv_i);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn blend_video(
     out: &mut [u8],
     w: usize,
@@ -1160,6 +1313,8 @@ fn blend_video(
     transform: &Transform,
     opacity: f32,
     crop: &Crop,
+    scale_row: &mut Vec<u8>,
+    scale_x_taps: &mut Vec<(u16, u16)>,
 ) {
     let Some(pl) = compute_placement(w, h, src.width, src.height, transform, crop) else {
         return;
@@ -1207,141 +1362,49 @@ fn blend_video(
             }
             return;
         }
-        // General scaled/positioned YUV420 layer with precomputed X taps (zero per-pixel float math).
-        let x_luma: Vec<(usize, usize, usize, i32)> = (pl.dx0..pl.dx1)
-            .filter_map(|dx| {
-                let u = pl.u0 + ((dx as f32 + 0.5 - pl.left) * pl.inv_w) * pl.du;
-                if !(0.0..=1.0).contains(&u) {
-                    return None;
-                }
-                let fx = (u * sw as f32 - 0.5).clamp(0.0, sw.saturating_sub(1) as f32);
-                let x0 = fx as usize;
-                let x1 = (x0 + 1).min(sw.saturating_sub(1));
-                let wx = ((fx - x0 as f32) * 256.0) as i32;
-                Some((dx, x0, x1, wx))
-            })
-            .collect();
-        for dy in pl.dy0..pl.dy1 {
-            let v = pl.v0 + ((dy as f32 + 0.5 - pl.top) * pl.inv_h) * pl.dv;
-            if !(0.0..=1.0).contains(&v) {
-                continue;
-            }
-            let fy = (v * sh as f32 - 0.5).clamp(0.0, sh.saturating_sub(1) as f32);
-            let y0 = fy as usize;
-            let y1 = (y0 + 1).min(sh.saturating_sub(1));
-            let wy = ((fy - y0 as f32) * 256.0) as i32;
-            let inv_wy = 256 - wy;
-            let (Some(r0), Some(r1), Some(dst_row)) = (
-                sy.get(y0 * sw..(y0 + 1) * sw),
-                sy.get(y1 * sw..(y1 + 1) * sw),
-                y_out.get_mut(dy * w..(dy + 1) * w),
-            ) else {
-                continue;
-            };
-            if op_i >= 256 {
-                for &(dx, x0, x1, wx) in &x_luma {
-                    let inv_wx = 256 - wx;
-                    let p00 = i32::from(r0.get(x0).copied().unwrap_or(0));
-                    let p10 = i32::from(r0.get(x1).copied().unwrap_or(0));
-                    let p01 = i32::from(r1.get(x0).copied().unwrap_or(0));
-                    let p11 = i32::from(r1.get(x1).copied().unwrap_or(0));
-                    let top = (p00 * inv_wx + p10 * wx + 128) >> 8;
-                    let bot = (p01 * inv_wx + p11 * wx + 128) >> 8;
-                    let sv_y = (top * inv_wy + bot * wy + 128) >> 8;
-                    if let Some(slot) = dst_row.get_mut(dx) {
-                        *slot = sv_y.clamp(0, 255) as u8;
-                    }
-                }
-            } else {
-                for &(dx, x0, x1, wx) in &x_luma {
-                    let inv_wx = 256 - wx;
-                    let p00 = i32::from(r0.get(x0).copied().unwrap_or(0));
-                    let p10 = i32::from(r0.get(x1).copied().unwrap_or(0));
-                    let p01 = i32::from(r1.get(x0).copied().unwrap_or(0));
-                    let p11 = i32::from(r1.get(x1).copied().unwrap_or(0));
-                    let top = (p00 * inv_wx + p10 * wx + 128) >> 8;
-                    let bot = (p01 * inv_wx + p11 * wx + 128) >> 8;
-                    let sv_y = (top * inv_wy + bot * wy + 128) >> 8;
-                    if let Some(slot) = dst_row.get_mut(dx) {
-                        *slot = ((sv_y * op_i + i32::from(*slot) * inv_i + 128) >> 8).clamp(0, 255)
-                            as u8;
-                    }
-                }
-            }
-        }
-        let cdy0 = pl.dy0 / 2;
-        let cdy1 = pl.dy1.div_ceil(2).min(uvh);
-        let cdx0 = pl.dx0 / 2;
-        let cdx1 = pl.dx1.div_ceil(2).min(uvw);
-        let x_chroma: Vec<(usize, usize, usize, i32)> = (cdx0..cdx1)
-            .filter_map(|cdx| {
-                let u = pl.u0 + ((cdx as f32 * 2.0 + 1.0 - pl.left) * pl.inv_w) * pl.du;
-                if !(0.0..=1.0).contains(&u) {
-                    return None;
-                }
-                let fx = (u * suvw as f32 - 0.5).clamp(0.0, suvw.saturating_sub(1) as f32);
-                let x0 = fx as usize;
-                let x1 = (x0 + 1).min(suvw.saturating_sub(1));
-                let wx = ((fx - x0 as f32) * 256.0) as i32;
-                Some((cdx, x0, x1, wx))
-            })
-            .collect();
-        for cdy in cdy0..cdy1 {
-            let v = pl.v0 + ((cdy as f32 * 2.0 + 1.0 - pl.top) * pl.inv_h) * pl.dv;
-            if !(0.0..=1.0).contains(&v) {
-                continue;
-            }
-            let fy = (v * suvh as f32 - 0.5).clamp(0.0, suvh.saturating_sub(1) as f32);
-            let y0 = fy as usize;
-            let y1 = (y0 + 1).min(suvh.saturating_sub(1));
-            let wy = ((fy - y0 as f32) * 256.0) as i32;
-            let inv_wy = 256 - wy;
-            let (Some(ur0), Some(ur1), Some(vr0), Some(vr1), Some(du_row), Some(dv_row)) = (
-                su.get(y0 * suvw..(y0 + 1) * suvw),
-                su.get(y1 * suvw..(y1 + 1) * suvw),
-                sv.get(y0 * suvw..(y0 + 1) * suvw),
-                sv.get(y1 * suvw..(y1 + 1) * suvw),
-                u_out.get_mut(cdy * uvw..(cdy + 1) * uvw),
-                v_out.get_mut(cdy * uvw..(cdy + 1) * uvw),
-            ) else {
-                continue;
-            };
-            for &(cdx, x0, x1, wx) in &x_chroma {
-                let inv_wx = 256 - wx;
-                let u_top = (i32::from(ur0.get(x0).copied().unwrap_or(128)) * inv_wx
-                    + i32::from(ur0.get(x1).copied().unwrap_or(128)) * wx
-                    + 128)
-                    >> 8;
-                let u_bot = (i32::from(ur1.get(x0).copied().unwrap_or(128)) * inv_wx
-                    + i32::from(ur1.get(x1).copied().unwrap_or(128)) * wx
-                    + 128)
-                    >> 8;
-                let su_v = (u_top * inv_wy + u_bot * wy + 128) >> 8;
-                let v_top = (i32::from(vr0.get(x0).copied().unwrap_or(128)) * inv_wx
-                    + i32::from(vr0.get(x1).copied().unwrap_or(128)) * wx
-                    + 128)
-                    >> 8;
-                let v_bot = (i32::from(vr1.get(x0).copied().unwrap_or(128)) * inv_wx
-                    + i32::from(vr1.get(x1).copied().unwrap_or(128)) * wx
-                    + 128)
-                    >> 8;
-                let sv_v = (v_top * inv_wy + v_bot * wy + 128) >> 8;
-                if let Some(slot) = du_row.get_mut(cdx) {
-                    *slot = if op_i >= 256 {
-                        su_v.clamp(0, 255) as u8
-                    } else {
-                        ((su_v * op_i + i32::from(*slot) * inv_i + 128) >> 8).clamp(0, 255) as u8
-                    };
-                }
-                if let Some(slot) = dv_row.get_mut(cdx) {
-                    *slot = if op_i >= 256 {
-                        sv_v.clamp(0, 255) as u8
-                    } else {
-                        ((sv_v * op_i + i32::from(*slot) * inv_i + 128) >> 8).clamp(0, 255) as u8
-                    };
-                }
-            }
-        }
+        // Separable 2-pass YUV420 scaling (fast AVX2/NEON vertical blend + L1 horizontal taps).
+        scale_blend_plane(
+            sy,
+            sw,
+            sh,
+            y_out,
+            w,
+            h,
+            &pl,
+            false,
+            op_i,
+            inv_i,
+            scale_row,
+            scale_x_taps,
+        );
+        scale_blend_plane(
+            su,
+            suvw,
+            suvh,
+            u_out,
+            uvw,
+            uvh,
+            &pl,
+            true,
+            op_i,
+            inv_i,
+            scale_row,
+            scale_x_taps,
+        );
+        scale_blend_plane(
+            sv,
+            suvw,
+            suvh,
+            v_out,
+            uvw,
+            uvh,
+            &pl,
+            true,
+            op_i,
+            inv_i,
+            scale_row,
+            scale_x_taps,
+        );
         return;
     }
 
@@ -1856,10 +1919,12 @@ fn blend_stacked_video(
     }
 }
 
-fn blend_sprite(out: &mut [u8], w: usize, h: usize, sprite: &TextSprite) {
-    if sprite.w == 0 || sprite.h == 0 {
+fn blend_sprite(out: &mut [u8], w: usize, h: usize, sprite: &TextSprite, opacity: f32) {
+    if sprite.w == 0 || sprite.h == 0 || opacity <= 0.0 {
         return;
     }
+    let op_i = (opacity.clamp(0.0, 1.0) * 256.0).round() as i32;
+    let full_op = op_i >= 256;
     let y_len = w * h;
     let uvw = w / 2;
     let uv_len = uvw * (h / 2);
@@ -1876,16 +1941,29 @@ fn blend_sprite(out: &mut [u8], w: usize, h: usize, sprite: &TextSprite) {
         ) else {
             continue;
         };
-        for (d, (&yo, &a)) in dst_row.iter_mut().zip(sy_row.iter().zip(sa_row.iter())) {
-            if a == 0 {
-                continue;
+        if full_op {
+            for (d, (&yo, &a)) in dst_row.iter_mut().zip(sy_row.iter().zip(sa_row.iter())) {
+                if a == 0 {
+                    continue;
+                }
+                if a == 255 {
+                    *d = (16 + i32::from(yo)).clamp(0, 255) as u8;
+                } else {
+                    let bg = (i32::from(*d) - 16).max(0);
+                    let inv = 255 - i32::from(a);
+                    *d = (16 + i32::from(yo) + ((bg * inv + 127) / 255)).clamp(0, 255) as u8;
+                }
             }
-            if a == 255 {
-                *d = (16 + i32::from(yo)).clamp(0, 255) as u8;
-            } else {
+        } else {
+            for (d, (&yo, &a)) in dst_row.iter_mut().zip(sy_row.iter().zip(sa_row.iter())) {
+                if a == 0 {
+                    continue;
+                }
+                let eff_a = (i32::from(a) * op_i + 128) >> 8;
+                let eff_yo = (i32::from(yo) * op_i + 128) >> 8;
                 let bg = (i32::from(*d) - 16).max(0);
-                let inv = 255 - i32::from(a);
-                *d = (16 + i32::from(yo) + ((bg * inv + 127) / 255)).clamp(0, 255) as u8;
+                let inv = 255 - eff_a;
+                *d = (16 + eff_yo + ((bg * inv + 127) / 255)).clamp(0, 255) as u8;
             }
         }
     }
@@ -1906,30 +1984,34 @@ fn blend_sprite(out: &mut [u8], w: usize, h: usize, sprite: &TextSprite) {
         ) else {
             continue;
         };
-        for i in 0..suvw {
-            let a = sa_row.get(i).copied().unwrap_or(0);
+        for ((((&a, &uo), &vo), du), dv) in sa_row
+            .iter()
+            .zip(su_row.iter())
+            .zip(sv_row.iter())
+            .zip(du_row.iter_mut())
+            .zip(dv_row.iter_mut())
+        {
             if a == 0 {
                 continue;
             }
-            let uo = i32::from(su_row.get(i).copied().unwrap_or(0));
-            let vo = i32::from(sv_row.get(i).copied().unwrap_or(0));
-            if a == 255 {
-                if let Some(d) = du_row.get_mut(i) {
-                    *d = (128 + uo).clamp(0, 255) as u8;
-                }
-                if let Some(d) = dv_row.get_mut(i) {
-                    *d = (128 + vo).clamp(0, 255) as u8;
-                }
+            let uo = i32::from(uo);
+            let vo = i32::from(vo);
+            if full_op && a == 255 {
+                *du = (128 + uo).clamp(0, 255) as u8;
+                *dv = (128 + vo).clamp(0, 255) as u8;
             } else {
-                let inv = 255 - i32::from(a);
-                if let Some(d) = du_row.get_mut(i) {
-                    let bg = i32::from(*d) - 128;
-                    *d = (128 + uo + ((bg * inv + 127) / 255)).clamp(0, 255) as u8;
-                }
-                if let Some(d) = dv_row.get_mut(i) {
-                    let bg = i32::from(*d) - 128;
-                    *d = (128 + vo + ((bg * inv + 127) / 255)).clamp(0, 255) as u8;
-                }
+                let eff_a = if full_op {
+                    i32::from(a)
+                } else {
+                    (i32::from(a) * op_i + 128) >> 8
+                };
+                let eff_uo = if full_op { uo } else { (uo * op_i + 128) >> 8 };
+                let eff_vo = if full_op { vo } else { (vo * op_i + 128) >> 8 };
+                let inv = 255 - eff_a;
+                let bg_u = i32::from(*du) - 128;
+                let bg_v = i32::from(*dv) - 128;
+                *du = (128 + eff_uo + ((bg_u * inv + 127) / 255)).clamp(0, 255) as u8;
+                *dv = (128 + eff_vo + ((bg_v * inv + 127) / 255)).clamp(0, 255) as u8;
             }
         }
     }
@@ -1984,13 +2066,10 @@ fn blur_plane(
     }
     let rect = blur.shape == BlurShape::Rect;
     let corner = 0.2 * hw.min(hh);
-    let cover_at = |x: usize, y: usize| -> f32 {
-        if whole {
-            return opacity;
-        }
+    let edge_distance = |x: usize, y: usize| -> f32 {
         let dx = (x as f32 + 0.5 - cx).abs();
         let dy = (y as f32 + 0.5 - cy).abs();
-        let d = if rect {
+        if rect {
             let ax = dx - hw + corner;
             let ay = dy - hh + corner;
             let outside = ax.max(0.0).hypot(ay.max(0.0));
@@ -2005,9 +2084,99 @@ fn blur_plane(
             } else {
                 k0 * (k0 - 1.0) / k1
             }
-        };
+        }
+    };
+    let cover_at = |x: usize, y: usize| -> f32 {
+        if whole {
+            return opacity;
+        }
+        let d = edge_distance(x, y);
         opacity * (1.0 - smoothstep(0.0, feather, d))
     };
+
+    // Border-inward 16-ring harmonic smooth fill (exact match to `region_blur.wgsl` smooth fill).
+    if blur.style == BlurStyle::Smooth && !whole {
+        let full_h = ph as f32 / scale;
+        let sigma = (full_h / 540.0 * 3.0).clamp(2.0, 8.0) * scale;
+        let pad = (sigma * 1.5).max(4.0 * scale);
+        let eps = (hw.min(hh) * 0.12).max(4.0 * scale);
+        let eps2 = eps * eps;
+        let sample_rad = (sigma * 1.5).round().clamp(1.0, 12.0) as isize;
+        let mut ring_x = [0.0f32; 16];
+        let mut ring_y = [0.0f32; 16];
+        let mut ring_v = [0.0f32; 16];
+        for i in 0..16 {
+            let ang = i as f32 * (std::f32::consts::TAU / 16.0);
+            let (dir_x, dir_y) = (ang.cos(), ang.sin());
+            let (hx, hy) = (hw.max(1.0) + pad, hh.max(1.0) + pad);
+            let (rx, ry) = if rect {
+                let s = (hx / dir_x.abs().max(1e-4)).min(hy / dir_y.abs().max(1e-4));
+                (dir_x * s, dir_y * s)
+            } else {
+                (dir_x * hx, dir_y * hy)
+            };
+            let px = (cx + rx).clamp(1.0, (pw.saturating_sub(1)) as f32);
+            let py = (cy + ry).clamp(1.0, (ph.saturating_sub(1)) as f32);
+            // Local Gaussian-weighted pre-blur around the clean outer ring sample point.
+            let ix = px.round() as isize;
+            let iy = py.round() as isize;
+            let mut sum = 0.0f32;
+            let mut wsum = 0.0f32;
+            let inv_2s2 = 0.5 / (sigma * sigma).max(0.25);
+            for oy in -sample_rad..=sample_rad {
+                let sy = (iy + oy).clamp(0, ph.saturating_sub(1) as isize) as usize;
+                let wy = (-(oy * oy) as f32 * inv_2s2).exp();
+                let row_off = sy * pw;
+                for ox in -sample_rad..=sample_rad {
+                    let sx = (ix + ox).clamp(0, pw.saturating_sub(1) as isize) as usize;
+                    let w = wy * (-(ox * ox) as f32 * inv_2s2).exp();
+                    sum += f32::from(plane.get(row_off + sx).copied().unwrap_or(0)) * w;
+                    wsum += w;
+                }
+            }
+            if let (Some(rx_s), Some(ry_s), Some(rv_s)) =
+                (ring_x.get_mut(i), ring_y.get_mut(i), ring_v.get_mut(i))
+            {
+                *rx_s = px;
+                *ry_s = py;
+                *rv_s = if wsum > 0.0 { sum / wsum } else { 0.0 };
+            }
+        }
+        for y in y0..y1 {
+            let fy = y as f32 + 0.5;
+            let row_off = y * pw;
+            let Some(dst_row) = plane.get_mut(row_off + x0..row_off + x1) else {
+                continue;
+            };
+            for (offset, slot) in dst_row.iter_mut().enumerate() {
+                let x = x0 + offset;
+                let d = edge_distance(x, y);
+                if d >= feather {
+                    continue;
+                }
+                let t = (d / feather).clamp(0.0, 1.0);
+                let c = 0.5 + 0.5 * (std::f32::consts::PI * t).cos();
+                let cover = opacity * c * c.sqrt();
+                if cover <= 0.0 {
+                    continue;
+                }
+                let fx = x as f32 + 0.5;
+                let mut sum = 0.0f32;
+                let mut wsum = 0.0f32;
+                for ((&rx, &ry), &rv) in ring_x.iter().zip(ring_y.iter()).zip(ring_v.iter()) {
+                    let dx = rx - fx;
+                    let dy = ry - fy;
+                    let w = 1.0 / (dx * dx + dy * dy + eps2);
+                    sum += rv * w;
+                    wsum += w;
+                }
+                let fill = sum / wsum.max(1e-6);
+                let base = f32::from(*slot);
+                *slot = (base + (fill - base) * cover).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        return;
+    }
 
     if blur.mosaic > 0.0 {
         let block = (blur.mosaic * scale).max(1.0);
@@ -2429,5 +2598,103 @@ mod tests {
             / (cpu_out.len() - y_len) as f64;
         assert!(mae_y < 1.5, "stacked luma MAE too high: {mae_y:.3}");
         assert!(mae_uv < 1.5, "stacked chroma MAE too high: {mae_uv:.3}");
+    }
+
+    #[test]
+    fn cpu_compositor_matches_gpu_renderer_on_scaled_video_smooth_blur_and_fading_text() {
+        let (w, h) = (320, 180);
+        let (sw, sh) = (212, 120); // ~1.5x upscale like 720p -> 1080p
+        let mut clips = HashMap::new();
+        clips.insert(
+            "v1".to_owned(),
+            CpuFrame {
+                width: sw,
+                height: sh,
+                order: Order::Yuv420,
+                pixels: make_yuv420_gradient(sw, sh),
+            },
+        );
+        let scene = Scene {
+            width: w,
+            height: h,
+            layers: vec![
+                Layer::Video {
+                    clip: "v1".into(),
+                    media: "m1".into(),
+                    source_time: 0.0,
+                    transform: Transform {
+                        x: -24.0,
+                        y: 12.0,
+                        scale: 1.2,
+                        ..Transform::default()
+                    },
+                    opacity: 1.0,
+                    crop: Crop::default(),
+                    frame: None,
+                    blend: BlendMode::Normal,
+                    stacked: false,
+                    media_size: [sw, sh],
+                    masks: Vec::new(),
+                },
+                Layer::Adjustment {
+                    grade: Grade::default(),
+                    shake: Default::default(),
+                    glitch: Default::default(),
+                    blur: Blur {
+                        radius: 20.0,
+                        x: 20.0,
+                        y: -10.0,
+                        width: 70.0,
+                        height: 50.0,
+                        feather: 12.0,
+                        shape: BlurShape::Ellipse,
+                        style: BlurStyle::Smooth,
+                        mosaic: 0.0,
+                        purpose: None,
+                    },
+                    opacity: 1.0,
+                },
+                Layer::Text {
+                    clip: "t1".into(),
+                    text: "FADING CAPTION".into(),
+                    style: TextStyle::default(),
+                    transform: Transform {
+                        x: 0.0,
+                        y: 45.0,
+                        ..Transform::default()
+                    },
+                    animation: TextAnimation::default(),
+                    local_frame: 0.0,
+                    opacity: 0.5,
+                    shown_glyphs: None,
+                },
+            ],
+        };
+        assert!(can_compose(&scene, &clips, w, h, false));
+        let mut cpu = CpuCompositor::new(w, h);
+        let mut cpu_out = Vec::new();
+        cpu.compose(&scene, &clips, &mut cpu_out).unwrap();
+        let gpu_out = gpu_render_yuv420(&scene, &clips);
+        let y_len = (w * h) as usize;
+        let mae_y: f64 = cpu_out[..y_len]
+            .iter()
+            .zip(&gpu_out[..y_len])
+            .map(|(&a, &b)| f64::from(a.abs_diff(b)))
+            .sum::<f64>()
+            / y_len as f64;
+        let mae_uv: f64 = cpu_out[y_len..]
+            .iter()
+            .zip(&gpu_out[y_len..])
+            .map(|(&a, &b)| f64::from(a.abs_diff(b)))
+            .sum::<f64>()
+            / (cpu_out.len() - y_len) as f64;
+        assert!(
+            mae_y < 1.5,
+            "scaled+smooth+fade luma MAE too high: {mae_y:.3}"
+        );
+        assert!(
+            mae_uv < 1.5,
+            "scaled+smooth+fade chroma MAE too high: {mae_uv:.3}"
+        );
     }
 }

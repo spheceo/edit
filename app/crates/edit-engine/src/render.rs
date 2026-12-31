@@ -270,16 +270,15 @@ pub enum Order {
 }
 
 /// Whether an export's decoder can hand over `path`'s frames as the 4:2:0
-/// they are (`Order::Yuv420`): off a Mac, video that is 8-bit 4:2:0 BT.709 TV
-/// range already, so FFmpeg converts nothing and the GPU's RGBA is what its
-/// own was. Anything else (BT.601 or untagged, full range, 10-bit or HDR)
-/// stays FFmpeg's to convert, as before: brought to BT.709 first it came out
-/// 34-50 dB from that. A cloud original is probed by its first excerpt (a
-/// stream copy of it); one with none isn't probed. Once per file.
+/// they are (`Order::Yuv420`): video that is 8-bit 4:2:0 BT.709 TV range
+/// without track rotation, so neither FFmpeg nor AVAssetReader converts to
+/// BGRA, unmodified frames can pass straight through without touching the GPU,
+/// and composited frames upload 2.67x less data (`Renderer::upload_video_yuv420`).
+/// Anything else (BT.601 or untagged, full range, 10-bit/HDR, or rotated)
+/// stays BGRA, as before: brought to BT.709 first it came out 34-50 dB from
+/// that. A cloud original is probed by its first excerpt (a stream copy of it);
+/// one with none isn't probed. Once per file.
 fn yuv420_source(path: &Path) -> bool {
-    if cfg!(target_os = "macos") {
-        return false;
-    }
     static PROBED: std::sync::OnceLock<Mutex<HashMap<PathBuf, bool>>> = std::sync::OnceLock::new();
     let probed = PROBED.get_or_init(Default::default);
     if let Some(known) = probed.lock().get(path) {
@@ -298,6 +297,7 @@ fn yuv420_source(path: &Path) -> bool {
                 video.pix_fmt.as_deref() == Some("yuv420p")
                     && video.color_space.as_deref() == Some("bt709")
                     && matches!(video.color_range.as_deref(), Some("tv") | None)
+                    && video.rotation.unwrap_or(0) % 360 == 0
             })
         })
     });
@@ -1165,8 +1165,12 @@ impl VideoReader {
             use decode_stats as stats;
             if self.native.is_none() {
                 let started = Instant::now();
-                let opened =
-                    crate::mac_media::Reader::open(&self.source.key.path, self.width, self.height);
+                let opened = crate::mac_media::Reader::open_order(
+                    &self.source.key.path,
+                    self.width,
+                    self.height,
+                    self.source.key.order,
+                );
                 if opened.is_err() {
                     refused::remember(&self.source.key.path);
                 }
@@ -5092,6 +5096,7 @@ fn decoder(
     out: mpsc::SyncSender<Result<Decoded, String>>,
     recycle: mpsc::Receiver<Pixels>,
     device: wgpu::Device,
+    allow_staging: bool,
 ) {
     let mut current: Option<(String, VideoReader)> = None;
     let mut spare: Vec<Vec<u8>> = Vec::new();
@@ -5114,9 +5119,10 @@ fn decoder(
             }
         }
         let key = &job.source.key;
-        // BGRA only: a Mac's reader turns BGRA into RGBA in place, reading
-        // back what it wrote, and mapped memory is only ever written.
-        let stage = key.order == Order::Bgra && Renderer::staged_fits(key.width);
+        // BGRA only (and never in CPU compositor mode, which needs host-readable
+        // `Pixels::Bytes` for every clip): a Mac's reader turns BGRA into RGBA in
+        // place, reading back what it wrote, and mapped memory is only ever written.
+        let stage = allow_staging && key.order == Order::Bgra && Renderer::staged_fits(key.width);
         let decoded = if stage {
             let buffer = staging(&device, &mut staged, job.source.bytes() as u64);
             let changed = match buffer.slice(..).get_mapped_range_mut() {
@@ -5575,7 +5581,9 @@ fn render_frames_watched(
             let decoders = crate::util::decoders();
             let device = device.clone();
             scope.spawn(move || {
-                crate::util::with_decoders(decoders, || decoder(job_rx, out_tx, recycle_rx, device))
+                crate::util::with_decoders(decoders, || {
+                    decoder(job_rx, out_tx, recycle_rx, device, !cpu_mode)
+                })
             });
             job_senders.push(job_tx);
             outputs.push(out_rx);
@@ -6449,7 +6457,6 @@ mod tests {
     /// Footage already in BT.709 TV-range 4:2:0 is decoded as it is and made
     /// RGBA on the GPU, and comes out the picture FFmpeg's RGBA was; other
     /// footage, and footage scaled to the frame, keeps FFmpeg's RGBA.
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn footage_decoded_as_420_is_ffmpegs_picture() {
         let dir = temp_dir("decode420");

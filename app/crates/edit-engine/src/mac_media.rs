@@ -107,6 +107,7 @@ unsafe extern "C" {
         path: *const c_char,
         width: u32,
         height: u32,
+        planar: i32,
         error: *mut c_char,
         capacity: usize,
     ) -> *mut c_void;
@@ -668,6 +669,10 @@ unsafe impl Send for Reader {}
 
 impl Reader {
     pub fn open(path: &Path, width: u32, height: u32) -> Result<Self, String> {
+        Self::open_order(path, width, height, Order::Bgra)
+    }
+
+    pub fn open_order(path: &Path, width: u32, height: u32, order: Order) -> Result<Self, String> {
         let path = path_string(path)?;
         let mut error = [0; 1024];
         // The bridge retains the handle until Drop; the path is copied during open.
@@ -676,6 +681,7 @@ impl Reader {
                 path.as_ptr(),
                 width,
                 height,
+                i32::from(order == Order::Yuv420),
                 error.as_mut_ptr(),
                 error.len(),
             )

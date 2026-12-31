@@ -85,7 +85,25 @@ fn peak_bytes(who: i32) -> f64 {
     }
 }
 
+struct BenchLog;
+
+impl edit_engine::log::Sink for BenchLog {
+    fn log(&self, level: edit_engine::log::Level, area: &str, message: String) {
+        eprintln!("[{}:{}] {message}", level.name(), area);
+    }
+
+    fn record(&self, area: &str, name: &str, took: std::time::Duration, failure: Option<&str>) {
+        match failure {
+            Some(why) => eprintln!("[span:{area}] {name} failed in {:.3}s: {why}", took.as_secs_f64()),
+            None => eprintln!("[span:{area}] {name} {:.3}s", took.as_secs_f64()),
+        }
+    }
+}
+
 fn main() {
+    if std::env::var_os("BENCH_LOG").is_some() {
+        edit_engine::log::use_sink(Box::new(BenchLog));
+    }
     let mut args = std::env::args().skip(1);
     let project_path = PathBuf::from(args.next().expect("project.json"));
     let out = PathBuf::from(args.next().expect("out dir"));

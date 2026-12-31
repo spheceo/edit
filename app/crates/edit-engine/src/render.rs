@@ -5665,6 +5665,7 @@ fn render_frames_watched(
             let mut gpu_synced: HashSet<String> = HashSet::new();
             let mut cpu_comp =
                 cpu_mode.then(|| crate::cpu_compose::CpuCompositor::new(width, height));
+            let mut gpu_reasons: HashMap<&'static str, u64> = HashMap::new();
             let (mut cpu_frames, mut passthrough_frames, mut gpu_frames) = (0u64, 0u64, 0u64);
             let mut last_report = Instant::now();
             // Where the compositor waited: on the planner, the decoders, the encoder.
@@ -5887,22 +5888,27 @@ fn render_frames_watched(
                 // Tier 1: Native CPU BT.709 YUV420 compositor when running on CPU-only / software Vulkan.
                 if !sent_cpu {
                     if let Some(comp) = cpu_comp.as_mut() {
-                        if crate::cpu_compose::can_compose(
+                        match crate::cpu_compose::fallback_reason(
                             &planned.scene,
                             &cpu_clips,
                             width,
                             height,
                             framed,
                         ) {
-                            let mut out_buf = cpu_free.try_recv().unwrap_or_default();
-                            comp.compose(&planned.scene, &cpu_clips, &mut out_buf)?;
-                            let waiting = Instant::now();
-                            readback_tx
-                                .send(OutFrame::Cpu(planned.frame, out_buf))
-                                .map_err(|_| "the encoder stopped".to_owned())?;
-                            on_encode += waiting.elapsed();
-                            cpu_frames += 1;
-                            sent_cpu = true;
+                            None => {
+                                let mut out_buf = cpu_free.try_recv().unwrap_or_default();
+                                comp.compose(&planned.scene, &cpu_clips, &mut out_buf)?;
+                                let waiting = Instant::now();
+                                readback_tx
+                                    .send(OutFrame::Cpu(planned.frame, out_buf))
+                                    .map_err(|_| "the encoder stopped".to_owned())?;
+                                on_encode += waiting.elapsed();
+                                cpu_frames += 1;
+                                sent_cpu = true;
+                            }
+                            Some(reason) => {
+                                *gpu_reasons.entry(reason).or_insert(0) += 1;
+                            }
                         }
                     }
                 }
@@ -5969,6 +5975,15 @@ fn render_frames_watched(
                     crate::log::human(on_encode),
                 ),
             );
+            if let Some(comp) = cpu_comp.as_ref() {
+                crate::log::info(
+                    "export",
+                    format!(
+                        "cpu_compose breakdown: {} | gpu_fallbacks={gpu_reasons:?}",
+                        comp.stats.summary()
+                    ),
+                );
+            }
             Ok(())
         })();
         drop(readback_tx);

@@ -53,6 +53,11 @@ fn options(case: &str) -> ExportOptions {
         options.hardware = false;
         options.encoder = Some(edit_engine::export::EncoderProfile::SwX264);
     }
+    if let Ok(sec) = std::env::var("BENCH_SECONDS") {
+        if let Ok(s) = sec.parse::<f64>() {
+            options.range = Some([0, (s * 30.0).round().max(1.0) as i64]);
+        }
+    }
     options
 }
 

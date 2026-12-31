@@ -5,8 +5,8 @@
  * Every chunk of one export comes from one profile, so they join without
  * re-encoding. The two hardware ones are this machine's own (a Mac's media
  * engine, an NVIDIA card): their chunks stay on the machine that made them.
- * `SwX264` is Edit's bundled FFmpeg's libx264 at fixed settings
- * ([`SW_X264_PRESET`], two threads), the same on every machine, so chunks made
+ * `SwX264` is Edit's bundled FFmpeg's libx264 at fixed settings for each
+ * export (its software preset and two threads), the same on every machine, so chunks made
  * on any mix of machines join into one file.
  */
 export type EncoderProfile = "hw-videotoolbox" | "hw-nvenc" | "sw-x264";

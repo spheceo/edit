@@ -1082,25 +1082,37 @@ async fn fetch_models(app: &Arc<App>) -> Result<Catalog, String> {
 
 /// The models route: the menu's rows, Edit's default for an edit's turn, what each chat's latest turn ran on.
 pub async fn models(app: &Arc<App>, refresh: bool) -> Result<Value, String> {
-    let found = claude_models(app, refresh).await?;
+    let (found, (opencode, codex)) =
+        tokio::join!(claude_models(app, refresh), optional_status(app));
+    let opencode = opencode.is_true("ready");
+    let codex = codex.is_true("ready");
+    // Independent installations. A missing Claude Code must neither hide a ready
+    // provider nor seed the Claude cache with a substitute catalog.
+    let (provider, listed, fetched_ms) = match found {
+        Ok(found) => ("claude", found.models, found.fetched_ms),
+        Err(_) if opencode => ("opencode", Vec::new(), now_ms()),
+        Err(_) if codex => ("codex", Vec::new(), now_ms()),
+        Err(error) => return Err(error),
+    };
     let choice = app.agent.choice();
     let model = choice.project_model("").id;
-    let mut rows = models::rows(&found.models);
-    rows.extend(models::unlisted_rows(&found.models));
-    let (opencode, codex) = optional_status(app).await;
-    if opencode.is_true("ready") {
+    let mut rows = models::rows(&listed);
+    if provider == "claude" {
+        rows.extend(models::unlisted_rows(&listed));
+    }
+    if opencode {
         rows.extend(models::opencode_rows());
     }
-    if codex.is_true("ready") {
+    if codex {
         rows.extend(models::codex_rows());
     }
     Ok(json!({
-        "models": claude::catalog(&found.models),
+        "models": claude::catalog(&listed),
         "rows": rows,
         "default": { "model": model, "name": models::name_of(model), "effort": choice.edit_effort },
         "used": app.agent.turns_used().iter().map(models::use_json).collect::<Vec<_>>(),
-        "fetched_ms": found.fetched_ms,
-        "provider": "claude",
+        "fetched_ms": fetched_ms,
+        "provider": provider,
     }))
 }
 

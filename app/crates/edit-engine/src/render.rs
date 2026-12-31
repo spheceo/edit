@@ -4068,7 +4068,7 @@ fn join_chunks(
             Err(error) => crate::log::warn(
                 "export",
                 format!(
-                    "the chunks couldn't be joined a second at a time ({error}); joining them frame by frame"
+                    "the chunks couldn't be joined with a reserved index ({error}). Moving the index after joining"
                 ),
             ),
         }
@@ -4076,11 +4076,13 @@ fn join_chunks(
     join(options, list, sound, chapters, output, Join::Chunks(None))
 }
 
-/// Room for an MP4's index at the front, in bytes: per frame its size, its
-/// order and a keyframe mark (16), per second its sound packets and both
-/// tracks' chunk entries (256, ~2x what AAC at 48 kHz takes), and the rest.
+/// Space for an MP4 index. With Edit's FFmpeg, each second has a few chunks
+/// per track. In the fallback every picture can start a chunk on both tracks.
+/// Include 64-bit offsets and sample-to-chunk tables as well as the picture
+/// sizes, order and sync samples. Allow 256 bytes per second for 48 kHz AAC.
 pub fn index_room(frames: i64, seconds: f64) -> u64 {
-    frames.max(0) as u64 * 16 + (seconds.max(0.0) * 256.0) as u64 + 128 * 1024
+    let per_frame = if crate::util::bundled() { 16 } else { 64 };
+    frames.max(0) as u64 * per_frame + (seconds.max(0.0) * 256.0) as u64 + 128 * 1024
 }
 
 /// Audio that's heard (unmuted, from media with sound) and overlaps frames `[start, end)`.
@@ -4336,8 +4338,30 @@ pub fn sound_key(
 
 enum Join {
     Picture,
-    /// Keep room for the index while appending fragments, or do a plain concat.
+    /// Keep room for the index while appending samples, or do a plain concat.
     Chunks(Option<u64>),
+}
+
+/// Write media once, with room for its index up front and an edit list for
+/// B-frame lead and AAC priming. Only use one-second hybrid fragments with
+/// the FFmpeg we ship. System FFmpeg 7.1 can leave just the first readable.
+/// Keep its normal packet order: with -chunk_duration the concat reader on
+/// a later export can hit an audio packet past the cut before the last picture.
+pub fn growing_mp4_args(room: u64) -> Vec<String> {
+    let mut args = Vec::new();
+    if crate::util::bundled() {
+        args.extend(
+            [
+                "-movflags",
+                "+hybrid_fragmented",
+                "-frag_duration",
+                "1000000",
+            ]
+            .map(str::to_owned),
+        );
+    }
+    args.extend(["-moov_size", &room.to_string(), "-use_editlist", "1"].map(str::to_owned));
+    args
 }
 
 /// Copy picture, sound and chapters without re-encoding. A concat list can
@@ -4395,21 +4419,7 @@ fn join(
         command.args(["-tag:v", "hvc1"]);
     }
     if let Join::Chunks(Some(room)) = layout {
-        // Written as one-second fragments (each track's samples together in
-        // each), made one plain index at the end in the `room` kept at the
-        // front: `faststart` can't go with it. The edit list kept, as the
-        // plain join keeps it, or a picture with B-frames starts late against
-        // its sound (0.1 s, three frames).
-        command.args([
-            "-movflags",
-            "+hybrid_fragmented",
-            "-frag_duration",
-            "1000000",
-            "-moov_size",
-            &room.to_string(),
-            "-use_editlist",
-            "1",
-        ]);
+        command.args(growing_mp4_args(room));
     } else if chunks || matches!(options.format, Format::H264 | Format::Hevc) {
         command.args(["-movflags", "+faststart"]);
     }
@@ -7242,6 +7252,9 @@ mod tests {
             crate::chunks::frames_indexed(&beside).unwrap(),
             chunks * frames
         );
+        // A complete sample table alone doesn't prove a player can read the packets.
+        let packets = crate::probe::packets(&beside, "v:0", crate::probe::PROBE_LIMIT).unwrap();
+        assert_eq!(packets.len(), usize::try_from(chunks * frames).unwrap());
         // Most of it was there before the last chunk was, and none of that changed.
         let head = usize::try_from(room).unwrap() + 64 * 1024;
         assert!(
@@ -7423,14 +7436,19 @@ mod tests {
             "{}",
             duration(&two, "a:0")
         );
-        // Laid out a second at a time, its index at the front (`join_chunks`):
-        // ~a chunk a second a track (128 here: a few more where chunks join),
-        // where frame by frame the picture had 3000.
+        // Both layouts must be ready to play from the front. Edit's bundled
+        // FFmpeg groups a second at a time. The system fallback interleaves
+        // by frame, with one sound chunk per picture, give or take priming.
         let (front, chunks) = layout(&two);
         assert!(front, "the index is at the front");
         assert_eq!(chunks.len(), 2, "{chunks:?}");
+        let expected = if crate::util::bundled() {
+            90..200
+        } else {
+            2990..3010
+        };
         assert!(
-            chunks.iter().all(|&count| (90..200).contains(&count)),
+            chunks.iter().all(|count| expected.contains(count)),
             "{chunks:?}"
         );
         // Trim exactly the first chunk. Trimming only one cut can move an

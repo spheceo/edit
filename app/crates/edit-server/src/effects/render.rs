@@ -11,7 +11,7 @@
 //! - **WebKit** (`browser::webkit`), for the pages `webkit_draws` selects. On Linux, a page with no WebGL
 //!   (`chunks::software`) draws on the GPU in the card's turn and on the CPU in a software turn. GStreamer decodes
 //!   footage on the CPU (gst-libav). On a Mac the helper makes the video itself on
-//!   VideoToolbox (`encode`, plain first, stacked again only when a frame came out see-through), elsewhere it writes
+//!   VideoToolbox (`encode`, keeping alpha from the start when the edit already records it), elsewhere it writes
 //!   straight RGBA frames into FFmpeg's input pipe;
 //! - **Chrome**, for pages `webkit_draws` leaves there, or when WebKit is unavailable or fails.
 //!
@@ -61,6 +61,9 @@ const TELL_AFTER: u32 = 4;
 pub const CLEAR_ALPHA_LUMA: u32 = 18;
 /// In a render page's address: its pictures are named as they're drawn (`prints`), and may be read from it (`pixels`).
 pub const NAMED: &str = "named";
+/// A map draws on one page, without naming WebGL pictures. Between views
+/// of the map, a page showing just a canvas can still hand over its pixels.
+pub const MAP_CANVAS: &str = "map-canvas";
 /// The profile prefix of the Chromes renders are drawn in.
 const PROFILE: &str = "edit-effect-render-";
 
@@ -184,6 +187,16 @@ impl Running {
             return pace.drawn;
         }
         self.pieces.lock().values().sum::<u64>().min(pace.frames)
+    }
+
+    /// The same live pace and published count for status and the agent's wait.
+    pub(crate) fn visible_progress(&self, app: &App) -> Option<(Pace, u64)> {
+        if self.interrupted(app) {
+            return None;
+        }
+        let pace = self.pace();
+        let saved = self.saved(&pace);
+        Some((pace, saved))
     }
 
     pub(crate) fn progress(&self, now: u64, paused: bool) -> Value {
@@ -1624,17 +1637,19 @@ fn in_browser(
     // WebGL's pictures have no names, and one asked for again was wrong: all of it is drawn.
     let base = (!map && !render.replacing() && chunks::needs_no_card(&dir))
         .then(|| prints::base(&app.effects, &app.store, &render.project, &dir, frame));
-    let named = if map {
-        String::new()
-    } else {
-        format!("&{NAMED}")
-    };
     let load = |page: &Page| {
         static PAGE: AtomicU64 = AtomicU64::new(0);
         let nth = PAGE.fetch_add(1, Ordering::Relaxed);
         let token = format!("{}-{nth}-{}", crate::files::now_ms(), render.key);
+        let capture = if !map {
+            format!("&{NAMED}")
+        } else if page.webkit().is_none() {
+            format!("&{MAP_CANVAS}")
+        } else {
+            String::new()
+        };
         let url = format!(
-            "http://{}{}{ENTRY}?render={token}{patience}{named}",
+            "http://{}{}{ENTRY}?render={token}{patience}{capture}",
             look::page_host(app),
             app.effects.address_of(&render.project, &render.name)
         );
@@ -1702,6 +1717,15 @@ fn in_browser(
         }
         Ok(spare)
     };
+    let (rate, had_alpha) = app.store.get(&render.project).map_or_else(
+        || ("30".to_owned(), false),
+        |live| {
+            (
+                Frame::rate_arg(&live.project),
+                kept_alpha(&live.project.media, &render.name, &render.key),
+            )
+        },
+    );
     chunks::Capture {
         app,
         render,
@@ -1711,18 +1735,24 @@ fn in_browser(
         out,
         count,
         waits,
-        rate: rate_arg(app, &render.project),
+        rate,
+        had_alpha,
         base,
         another: (!map).then_some(&another),
     }
     .run()
 }
 
-/// The project's rate as FFmpeg reads it.
-fn rate_arg(app: &App, project: &str) -> String {
-    app.store
-        .get(project)
-        .map_or_else(|| "30".to_owned(), |live| Frame::rate_arg(&live.project))
+/// A fresh worker may have the edit but no movies or local prints. For the
+/// same version, keep transparency from the start even if it first appears
+/// minutes into the page. Never infer opacity from a prior render.
+fn kept_alpha(media: &[edit_core::Media], name: &str, key: &str) -> bool {
+    media.iter().any(|m| {
+        m.stacked_alpha
+            && m.kind == edit_core::MediaKind::Video
+            && m.effect.as_deref() == Some(name)
+            && m.effect_key.as_deref() == Some(key)
+    })
 }
 
 /// The frames in `dir` made into the render's H.264 at `out`.
@@ -2153,15 +2183,13 @@ pub fn under_way(app: &App) -> Vec<Value> {
         .renders
         .all()
         .into_iter()
-        .filter(|r| !r.interrupted(app))
-        .map(|r| {
-            let pace = r.pace();
-            let saved = r.saved(&pace);
-            json!({
+        .filter_map(|r| {
+            let (pace, saved) = r.visible_progress(app)?;
+            Some(json!({
                 "project": r.project, "effect": r.name, "engine": *r.engine.lock(),
                 "drawn": saved, "frames": pace.frames, "holding": r.held(), "eta_s": pace.left_s,
                 "run_id": r.run_id, "version": r.key, "reason": r.reason,
-            })
+            }))
         })
         .collect()
 }
@@ -2174,6 +2202,27 @@ pub fn engine_of(page: &Page) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clean_worker_can_keep_alpha_only_for_the_same_page_and_code() {
+        let mut film: edit_core::Media = serde_json::from_value(serde_json::json!({
+            "id": "m1", "name": "Card", "path": "absent.mp4",
+            "kind": "video", "duration": 60, "effect": "card",
+            "effect_key": "d9930d295683", "stacked_alpha": true
+        }))
+        .unwrap();
+        let known = |m: &edit_core::Media, name: &str, key: &str| {
+            kept_alpha(std::slice::from_ref(m), name, key)
+        };
+        assert!(known(&film, "card", "d9930d295683"));
+        assert!(!known(&film, "other", "d9930d295683"));
+        assert!(!known(&film, "card", "changed"));
+        film.stacked_alpha = false;
+        assert!(!known(&film, "card", "d9930d295683"));
+        film.stacked_alpha = true;
+        film.effect_key = None;
+        assert!(!known(&film, "card", "d9930d295683"));
+    }
 
     #[test]
     fn a_map_with_canvas_shadows_draws_in_chrome() {

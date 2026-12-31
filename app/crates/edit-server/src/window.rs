@@ -204,6 +204,16 @@ impl Window {
         self.state.lock().attached()
     }
 
+    /// An unattended script can leave previews for the next open. A Linux
+    /// desktop can already be connected before its first viewer arrives.
+    pub(crate) fn can_defer_previews(&self) -> bool {
+        if self.has_viewers() {
+            return false;
+        }
+        let state = self.state.lock();
+        !state.attached() && state.desktop.as_ref().is_none_or(|send| send.is_closed())
+    }
+
     /// Brings Edit's window to the front, if there is one.
     pub fn focus(&self) {
         let mut state = self.state.lock();
@@ -425,8 +435,10 @@ mod tests {
     #[test]
     fn repeated_opens_reuse_only_a_connected_desktop() {
         let window = Window::default();
+        assert!(window.can_defer_previews());
         assert!(!window.open("/p/first"));
         let mut desktop = window.desktop();
+        assert!(!window.can_defer_previews());
         for path in ["/p/first", "/p/first", "/p/next"] {
             assert!(window.open(path));
             assert!(matches!(desktop.has_changed(), Ok(true)));
@@ -434,6 +446,11 @@ mod tests {
         }
         assert!(!window.attached()); // No native notification or quit handler.
         drop(desktop);
+        assert!(window.can_defer_previews());
+        let viewer = window.viewer();
+        assert!(!window.can_defer_previews());
+        drop(viewer);
+        assert!(window.can_defer_previews());
         assert!(!window.open("/p/next"));
     }
 
@@ -447,6 +464,7 @@ mod tests {
         };
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(window.attached());
+        assert!(!window.can_defer_previews());
         window.focus();
         let answer = polling.await.unwrap();
         assert!(answer.focus);

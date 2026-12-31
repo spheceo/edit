@@ -500,21 +500,26 @@ struct Edit {
 async fn edit_of(client: &Client, query: &str) -> Res<Edit> {
     let project = client.resolve_project(query).await?;
     let live = client
-        .get(&format!("/api/projects/{}", encode(&project.id)))
+        .get(&format!("/api/projects/{}?timing=1", encode(&project.id)))
         .await?;
-    let settings = live.get("project").get("settings");
+    let timeline = live.get("project");
+    let settings = timeline.get("settings");
     let fps = settings.number("fps").unwrap_or(30.0).max(1.0)
         * if settings.flag("ntsc") {
             1000.0 / 1001.0
         } else {
             1.0
         };
-    let length = live
-        .get("project")
-        .items("clips")
-        .iter()
-        .map(|clip| clip.number("start").unwrap_or(0.0) + clip.number("duration").unwrap_or(0.0))
-        .fold(0.0, f64::max);
+    // Older servers ignore the query and send the whole project.
+    let length = timeline.number("duration_frames").unwrap_or_else(|| {
+        timeline
+            .items("clips")
+            .iter()
+            .map(|clip| {
+                clip.number("start").unwrap_or(0.0) + clip.number("duration").unwrap_or(0.0)
+            })
+            .fold(0.0, f64::max)
+    });
     Ok(Edit {
         project,
         fps,

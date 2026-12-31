@@ -745,6 +745,80 @@ async fn restored_operations_preview_commit_and_undo_as_one_edit() {
 }
 
 #[tokio::test]
+async fn context_continues_the_original_span_without_repeating_the_audit() {
+    let home = Home::new();
+    let client = Client::open(&home);
+    let id = client.new_project("Many rows").await;
+    client
+        .app
+        .store
+        .update(&id, "test", |p| {
+            for i in 0..600 {
+                p.clips.push(
+                    serde_json::from_value(json!({
+                        "id": format!("test-{i}"), "track": p.tracks[i%2].id,
+                        "type": "solid", "start": (i/2)*30, "duration": 30,
+                        "name": "中".repeat(75)
+                    }))
+                    .unwrap(),
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    let read = "get_edit_context";
+    let first: Value =
+        serde_json::from_str(&ok(&client, &id, read, json!({"start": 1, "end": 295})).await)
+            .unwrap();
+    assert!(first.get("audit").is_some());
+    let mut rows = first["clips"].as_array().unwrap().clone();
+    let ticket = first["next_clip_page"].clone();
+    assert!(ticket.is_object());
+    let mut page = ticket.clone();
+    let mut count = 0;
+    while !page.is_null() {
+        let response = ok(&client, &id, read, json!({"clip_page": page})).await;
+        assert!(response.len() <= 36_000);
+        let next: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(next["rev"], first["rev"]);
+        assert!(next.get("audit").is_none());
+        let more = next["clips"].as_array().unwrap();
+        assert!(!more.is_empty());
+        rows.extend_from_slice(more);
+        page = next["next_clip_page"].clone();
+        count += 1;
+        assert!(count <= 10);
+    }
+    assert!(count >= 2);
+    assert_eq!(rows.len(), 588);
+    for (i, row) in rows.iter().enumerate() {
+        assert!(row
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("test-{} ", i + 2)));
+    }
+    for invalid in [
+        json!({"clip_page": {}}),
+        json!({"clip_page": ticket, "start": 0}),
+    ] {
+        assert!(refused(&client, &id, read, invalid)
+            .await
+            .contains("clip_page"));
+    }
+    client
+        .app
+        .store
+        .update(&id, "test", |p| {
+            p.clips.pop();
+            Ok(())
+        })
+        .unwrap();
+    assert!(refused(&client, &id, read, json!({"clip_page": ticket}))
+        .await
+        .contains("out of date"));
+}
+
+#[tokio::test]
 async fn a_plan_saves_whole_or_not_at_all() {
     let home = Home::new();
     let client = Client::open(&home);

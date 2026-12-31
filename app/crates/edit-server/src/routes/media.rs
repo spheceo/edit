@@ -1,7 +1,7 @@
 //! Media in and out (routes.ts, missing_media.ts, footage_ready.ts, media_tools.ts's library): imports, streamed
 //! uploads, each file's previews and analysis, the window's sources, footage that isn't here, and the sound library.
 //!
-//!   POST /api/projects/{id}/import                     {paths, place?, origin?} → {rev, added, errors, project}
+//!   POST /api/projects/{id}/import                     {paths, place?, origin?, defer_previews?} → {rev, added, errors, project}
 //!   POST /api/projects/{id}/upload?name=&size=&origin=&chat= (the file, streamed) → {rev, added, project[, file]}
 //!   GET  /api/projects/{id}/media-status               {media: {id: status + stamps}}
 //!   GET  /api/projects/{id}/media/{media}/{kind}       proxy, audio, light, thumbs, peaks, transcript (ranges), frames
@@ -70,10 +70,12 @@ async fn import_media(Target(app, id): Target, body: Body) -> Reply {
         }
     };
     let place = body.boolean("place")?.unwrap_or(false);
+    let defer_previews = body.boolean("defer_previews")?.unwrap_or(false);
     let origin = body.string("origin")?.unwrap_or_default();
     bad_if(paths.is_empty(), "no paths")?;
     let answer = blocking(move || {
-        let imported = import::import_paths(&app, &id, &paths, place, &origin).map_err(bad)?;
+        let imported =
+            import::import_disk(&app, &id, &paths, place, &origin, defer_previews).map_err(bad)?;
         let live = app.store.get(&id);
         // What the person added, for the agent's context (uploads.rs).
         let dir = app.store.uploads_dir(&id);

@@ -250,23 +250,8 @@ impl Making {
             } else {
                 args.extend(["-map", "0:v:0"].map(String::from));
             }
-            args.extend(
-                [
-                    "-map_chapters",
-                    "-1",
-                    "-c:v",
-                    "copy",
-                    "-movflags",
-                    "+hybrid_fragmented",
-                    "-frag_duration",
-                    "1000000",
-                    "-moov_size",
-                    &room_of(one).to_string(),
-                    "-use_editlist",
-                    "1",
-                ]
-                .map(String::from),
-            );
+            args.extend(["-map_chapters", "-1", "-c:v", "copy"].map(String::from));
+            args.extend(edit_engine::render::growing_mp4_args(room_of(one)));
             args.push(self.growing.to_string_lossy().into_owned());
             super::run_tool(args, &self.stop, TOOL_MOST)
                 .await

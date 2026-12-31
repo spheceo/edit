@@ -18,6 +18,8 @@ export type TeamTurn<Image = unknown> = {
   failed?: boolean;
   /** The pictures the person gave with the message. */
   images?: Image[];
+  /** What they had changed by hand before sending it, as Claude is told (the server's thumbnails/by_hand.rs). */
+  byHand?: string;
 };
 
 export type TeamRun = {

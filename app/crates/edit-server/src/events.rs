@@ -384,6 +384,10 @@ impl Feed {
             return;
         };
         let why = notice.why.as_deref().unwrap_or("?");
+        // A clean that was stopped ends its row as failed.
+        if kind == "clean" && why.starts_with("cancelled") {
+            return;
+        }
         let failed = notice.state == State::Failed;
         let text = if failed {
             format!("{what} failed: {why}")
@@ -446,7 +450,7 @@ impl Feed {
 }
 
 /// A job table row's kind as the stream names it, and what it is in a word or two (events.ts `JOB_KINDS`, `JOB_WORDS`).
-fn job_words(kind: &str) -> Option<(&'static str, &'static str)> {
+pub(crate) fn job_words(kind: &str) -> Option<(&'static str, &'static str)> {
     Some(match kind {
         "export" => ("export", "the export"),
         "share" => ("review", "the share"),
@@ -458,6 +462,7 @@ fn job_words(kind: &str) -> Option<(&'static str, &'static str)> {
         "case" => ("import", "an import"),
         "footage" => ("import", "footage from Drive"),
         "media" => ("media", "missing footage"),
+        "clean" => ("clean", "cleaning its footage"),
         "drive" => ("upload", "the upload to Drive"),
         _ => return None,
     })

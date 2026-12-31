@@ -55,6 +55,7 @@ use crate::exports::{self, ExportRecord, Extra};
 use crate::files::{now_ms, write_atomic};
 use crate::in_language::{in_language, language_name, path_in};
 use crate::jobs::{self, Job, Resume, Resumers, Settled, State};
+use crate::mcp::tools::results::TYPING_WRONG;
 use crate::review_notes::{self, all as notes_of, is_root};
 use crate::store::Live;
 use crate::App;
@@ -811,15 +812,52 @@ pub fn languages_of(asked: &Value) -> Option<Vec<String>> {
     (!codes.is_empty()).then_some(codes)
 }
 
+/// A file as it is now: its path, size and time, so an approval of it never covers another made over it.
+fn file_mark(path: &Path) -> Option<String> {
+    let (bytes, stamp) = full_identity(path)?;
+    Some(format!("{bytes}|{stamp}|{}", path.display()))
+}
+
+/// The file the last share stopped at for its typing, and why, while that file is what would be shared now: the
+/// person is asked about it, and their yes lets that one file through. `path` is the export picked, `timeline` the
+/// edit as it is. Six reports in an evening had no way to say the typing was fine (#317 to #322).
+fn typing_refused(last: &Job, path: Option<&str>, timeline: &str) -> Option<(String, String)> {
+    if last.state != State::Failed {
+        return None;
+    }
+    let mark = ["typingRefused", "typingApproved"]
+        .into_iter()
+        .find_map(|name| last.args.owned_string(name))?;
+    let file = mark.splitn(3, '|').nth(2)?;
+    let wanted = match path {
+        Some(path) => path == file,
+        None => last.args.string("sourceTimeline") == Some(timeline),
+    };
+    if !wanted || file_mark(Path::new(file)).as_deref() != Some(mark.as_str()) {
+        return None;
+    }
+    let why = last
+        .error
+        .as_deref()
+        .filter(|error| error.starts_with(TYPING_WRONG))
+        .and_then(|error| error.split(". ").next())
+        .unwrap_or(TYPING_WRONG);
+    Some((
+        mark.clone(),
+        format!("{why}. Listen to the typing in the file."),
+    ))
+}
+
 /// Before making a review link, check the *whole* timeline, including sections untouched this turn.
 /// A warning is advisory: a deliberate exception is valid for this edit, export and set of findings only.
 async fn inspection(
     app: &Arc<App>,
     live: &Live,
     export: Option<&ExportRecord>,
+    refused: Option<String>,
     reviewed: Option<&str>,
 ) -> Result<Option<Sharing>, String> {
-    let mut lines = Vec::new();
+    let mut lines: Vec<String> = refused.into_iter().collect();
     let file = export.map(|e| (&e.path, e.finished_ms, e.bytes));
     if export.is_some_and(|e| {
         e.timeline.as_deref() != Some(exports::timeline_hash(&live.project).as_str())
@@ -914,7 +952,15 @@ pub async fn share(
     } else {
         None
     };
-    if let Some(check) = inspection(app, &live, chosen.as_ref(), reviewed).await? {
+    let refused = share_job(app, project).and_then(|last| {
+        typing_refused(
+            &last,
+            chosen.as_ref().map(|export| export.path.as_str()),
+            &exports::timeline_hash(&live.project),
+        )
+    });
+    let (approved, why) = refused.unzip();
+    if let Some(check) = inspection(app, &live, chosen.as_ref(), why, reviewed).await? {
         return Ok(check);
     }
     let mut args = match source {
@@ -944,6 +990,9 @@ pub async fn share(
     }
     if !args.contains_key("into") && next_share(app, project).1 {
         args.put("replace", true);
+    }
+    if let Some(file) = approved {
+        args.put("typingApproved", file);
     }
     args.put(
         "inspected",
@@ -1221,7 +1270,7 @@ async fn run_share(app: &Arc<App>, project: &str) -> Result<Published, String> {
                     || message.starts_with("no such project")
                     || message == STALE
                     || message.starts_with("The edit changed before export")
-                    || message.starts_with("The review file is missing typing audio")
+                    || message.starts_with(TYPING_WRONG)
                     || message.starts_with("the review copy came out wrong");
                 if !person && kind.is_none_or(crate::failure::waits_by_itself) {
                     let drawing = ready::still_rendering(message);
@@ -1576,7 +1625,7 @@ async fn export_step(
                 .is_some_and(|hash| hash != crate::wyhash::hash(live.json.as_bytes()))
             {
                 if let Some(Sharing::Check { message, .. }) =
-                    inspection(app, &live, None, None).await?
+                    inspection(app, &live, None, None, None).await?
                 {
                     return Err(format!(
                         "The edit changed before export. Check the new cut and share again.\
@@ -2713,6 +2762,18 @@ async fn published_before(app: &App, project: &str, id: &str) -> Option<(String,
 
 // ── The review copy and its check ──
 
+/// An older review key may now hold a different render of the same
+/// timeline. Check before signing a link or downloading several GB.
+pub(crate) fn check_archive_size(expected: Option<u64>, size: u64) -> Result<(), String> {
+    crate::reject_if(size == 0, "the archived export was empty")?;
+    if let Some(bytes) = expected.filter(|bytes| *bytes != size) {
+        return Err(format!(
+            "the archived file is {size} bytes but this export is {bytes} bytes"
+        ));
+    }
+    Ok(())
+}
+
 /// Restore into an isolated staging folder. The download verifies its own
 /// object size, but the export record must agree too. A render finishing
 /// at this address during the download must not be overwritten or removed.
@@ -2731,14 +2792,19 @@ async fn restore_export(app: &App, record: &ExportRecord, path: &Path) -> Result
     let temp = tempfile::NamedTempFile::new_in(dir.path())
         .or_message()?
         .into_temp_path();
-    app.cloud.download(key, &temp, None).await.or_message()?;
+    let object = app
+        .cloud
+        .head(key)
+        .await
+        .or_message()?
+        .ok_or("the archived export is missing")?;
+    check_archive_size(record.bytes, object.size)?;
+    app.cloud
+        .download_object(key, &temp, object, None)
+        .await
+        .or_message()?;
     let size = tokio::fs::metadata(&temp).await.or_message()?.len();
-    crate::reject_if(size == 0, "the archived export was empty")?;
-    if let Some(bytes) = record.bytes.filter(|bytes| *bytes != size) {
-        return Err(format!(
-            "the archived export came back {size} bytes, not {bytes}"
-        ));
-    }
+    check_archive_size(record.bytes, size)?;
     temp.persist_noclobber(path)
         .map_err(|e| format!("could not restore {}: {e}", path.display()))?;
     Ok(size)
@@ -2766,7 +2832,10 @@ async fn good_copy(
     let project = &edit.id;
     make_copy(app, project, language, exported, copy, edit.fps(), stop).await?;
     // A copy made ahead still needs this check, including when it passed the length check on another run.
-    if !crate::checks::sounds::typing_spans(&checks::view::View::new(edit)).is_empty() {
+    let mark = file_mark(exported);
+    let approved = mark.is_some() && args_of(app, project)?.owned_string("typingApproved") == mark;
+    if !approved && !crate::checks::sounds::typing_spans(&checks::view::View::new(edit)).is_empty()
+    {
         app.reviews.say(project, "checking typing sounds");
         let worker = app.clone();
         let edit = edit.clone();
@@ -2784,7 +2853,13 @@ async fn good_copy(
             }),
         )
         .await??;
-        checked?;
+        if let Err(why) = checked {
+            if why.starts_with(TYPING_WRONG) {
+                app.jobs
+                    .patch(&share_key(project), one("typingRefused", json!(mark)));
+            }
+            return Err(why);
+        }
     }
     app.reviews.halted(project)
 }
@@ -4742,6 +4817,40 @@ pub async fn review_target(app: &App, input: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #317 to #322: a finished file stopped for its typing had no way through, however sure the person was.
+    #[test]
+    fn a_file_stopped_for_its_typing_can_be_approved_while_it_is_the_same_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("a | finished.mp4");
+        std::fs::write(&file, b"finished").unwrap();
+        let path = file.to_str().unwrap();
+        let mark = file_mark(&file).unwrap();
+        let job = |state: &str, args: Value, error: &str| -> Job {
+            serde_json::from_value(
+                json!({"key":"share:p1","args":args,"state":state,"error":error}),
+            )
+            .unwrap()
+        };
+        let why = format!("{TYPING_WRONG} in 1 section(s), starting at 0:29. Listen to them.");
+        let args = json!({"typingRefused":mark,"sourceTimeline":"cut"});
+        let last = job("failed", args.clone(), &why);
+        let (approved, said) = typing_refused(&last, Some(path), "newer cut").unwrap();
+        assert_eq!(approved, mark);
+        assert!(
+            said.contains("starting at 0:29. Listen to the typing"),
+            "{said}"
+        );
+        // A plain share of the same edit is of that file too; of another cut, or another file, isn't.
+        assert!(typing_refused(&last, None, "cut").is_some());
+        assert!(typing_refused(&last, None, "newer cut").is_none());
+        assert!(typing_refused(&last, Some("/other.mp4"), "cut").is_none());
+        assert!(typing_refused(&job("done", args, ""), Some(path), "cut").is_none());
+        assert!(typing_refused(&job("failed", json!({}), &why), Some(path), "cut").is_none());
+        // Made again in the same place, it's checked again.
+        std::fs::write(&file, b"exported again").unwrap();
+        assert!(typing_refused(&last, Some(path), "cut").is_none());
+    }
 
     #[test]
     fn footage_backed_up_during_a_share_is_not_an_edit() {

@@ -11,7 +11,8 @@
 // each says who wrote it at its end the way Kanban's do, and Kanban shows it as theirs.
 //
 // Everything named (a list, a label, a person, a checklist item) is found before anything is written, so a wrong name
-// changes nothing. Nothing is ever deleted: a card put away is archived.
+// changes nothing. Nothing is ever deleted: a card put away is archived, and only a link can be taken
+// off a card, never a file uploaded to it.
 
 import { placeOf } from "@edit/types/cards";
 
@@ -428,6 +429,14 @@ export async function changeCard(on: On, given: Given): Promise<Given> {
     let into = (called === null ? checklists[0] : checklists.find((one) => listKey(one.name) === listKey(called)))?.id;
     if (into === undefined) steps.push({ does: `checklist ${quoted(called ?? "Checklist")} added`, run: async () => (into = (await trello<Named>(on, "POST", "checklists", {}, { idCard: card.id, name: called ?? "Checklist", pos: "bottom" })).id) });
     for (const item of more) steps.push({ does: `item ${quoted(item)} added`, run: () => trello(on, "POST", `checklists/${into}/checkItems`, {}, { name: item, pos: "bottom" }) });
+  }
+  const bare = (url: string) => url.replace(/\/+$/u, "");
+  for (const wanted of new Set(many(given, "detach"))) {
+    const found = (card.attachments ?? []).filter((one) => one.id === wanted || bare(one.url ?? "") === bare(wanted));
+    if (found.length === 0) throw new KanbanError(404, `${wanted} isn't attached to the card. read_kanban has what is, under attached.`);
+    // A link can be put back; an uploaded file would be gone for good.
+    if (found.some((one) => one.isUpload !== false)) throw new KanbanError(400, `${wanted} is a file uploaded to the card, and only links can be taken off here. The person can delete it on the card: ${cardAt(board, card)}`);
+    for (const one of found) steps.push({ does: `${one.url ?? wanted} taken off`, run: () => trello(on, "DELETE", `cards/${card.id}/attachments/${one.id}`) });
   }
   steps.push(...extras(on, person, given, card.id, attach));
 

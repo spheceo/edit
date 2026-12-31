@@ -370,6 +370,31 @@ describe("its tools", () => {
     expect((await use("share_for_review", { work })).refused).toContain("No playable preview.");
   });
 
+  it("lists a script's proposed rewrites and answers only the ones still waiting", async () => {
+    const work = "script:words-306";
+    const path = "/api/script/scripts/words-306";
+    const proposal = (id: string) => ({ id, cutIn: `c-${id}`, before: "He was driving.", after: "He was in the car.", at: clock });
+    let script: Json = { id: "words-306", status: "ready", title: "Words", revision: 7, proposals: [proposal("p1"), proposal("p2")] };
+    answers["GET " + path] = () => script;
+    answers["GET " + path + "/chat"] = () => [];
+    answers["POST " + path + "/proposals"] = ({ body }) => (script = { ...script, revision: 8, proposals: script.proposals.filter((one: Json) => !body.proposals.includes(one.id)) });
+    const decide = use.bind(null, "answer_proposals");
+    const answer = (proposals: string[], say = "accept") => decide({ work, proposals, answer: say });
+    const sent = () => asked.filter((one) => one.path === path + "/proposals").map((one) => one.body);
+    expect(await use("get_status", { work })).toMatchObject({ proposals: 2, answer_with: "answer_proposals", pending_proposals: [{ id: "p1", before: "He was driving.", after: "He was in the car." }, { id: "p2" }] });
+    // An Edit from before this says so, never that the person lacks permission.
+    expect((await answer(["p1"])).refused).toContain("too old");
+    for (const host of [MINI, BOOK]) answers[`${host} GET /api/bots/computer`] = () => ({ ...live(20), resolves: true });
+    expect((await answer(["p1", "gone"])).refused).toContain("aren't waiting");
+    expect((await answer([])).refused).toContain("ids");
+    expect(sent()).toEqual([]);
+    expect(await answer(["p1"])).toMatchObject({ accepted: 1, still_waiting: 1 });
+    expect(await answer(["p2"], "reject")).toMatchObject({ rejected: 1, still_waiting: 0 });
+    expect(sent()).toEqual([{ revision: 7, proposals: ["p1"], accept: true }, { revision: 8, proposals: ["p2"], accept: false }]);
+    expect(await use("get_status", { work })).not.toHaveProperty("pending_proposals");
+    expect((await use("answer_proposals", { work: `edit:${PROJECT}`, proposals: ["p1"], answer: "accept" })).refused).toContain("Only a script");
+  });
+
   it("reports the import before a Kanban script starts writing, including delays, retries and decisions", async () => {
     const id = "script-1";
     clock = Date.now();
@@ -679,6 +704,19 @@ describe("its tools", () => {
     expect(await use("get_status", { work: `edit:${PROJECT}` })).toMatchObject({ state: "retrying", problems: [{ why: "the network is down", retries_at: "2026-12-22T12:01:00.000Z" }], last_reply: { text: "Laid out." } });
   });
 
+  it("read a long reply whole, and count what one read can't carry", async () => {
+    answers[`GET /api/host/projects/${PROJECT}/state`] = () => state();
+    const long = "a".repeat(9_000);
+    answers[`GET /api/host/projects/${PROJECT}/chat`] = () => ({ messages: [{ at: clock, who: "agent", text: "b".repeat(55_000) }, { at: clock, who: "person", text: "Audit it" }, { at: clock, who: "agent", text: long }] });
+    const read = await use("read_conversation", { work: `edit:${PROJECT}` });
+    expect(read.messages.map((one: Json) => one.text)).toEqual(["Audit it", long]);
+    expect(read.earlier).toBe(1);
+    expect((await use("get_status", { work: `edit:${PROJECT}` })).last_reply).toMatchObject({ cut: true, rest: "read_conversation has the whole reply" });
+    // One reply longer than a read still comes whole.
+    answers[`GET /api/host/projects/${PROJECT}/chat`] = () => ({ messages: [{ at: clock, who: "agent", text: "c".repeat(80_000) }] });
+    expect((await use("read_conversation", { work: `edit:${PROJECT}` })).messages[0].text).toHaveLength(80_000);
+  });
+
   it("show frames as pictures and clips as links through this server", async () => {
     answers[`GET /api/host/projects/${PROJECT}/state`] = () => state();
     answers[`GET /api/bots/projects/${PROJECT}/frame`] = () => new Response(new Uint8Array([1, 2, 3]), { headers: { "content-type": "image/jpeg", "x-edit-length": "90.0" } });
@@ -692,6 +730,61 @@ describe("its tools", () => {
     expect([file.status, file.headers.get("content-range"), file.headers.get("set-cookie")]).toEqual([206, "bytes=0-4", null]);
     expect(asked.at(-1)?.headers.get("authorization")).toBeNull();
     for (const path of ["/files/evil/x/clip.mp4", `/files/00000000000000aa/${ticket}/../../api/projects`, `/files/00000000000000aa/${ticket}/project.json`]) expect((await bots(new Request(`https://edit.spheceo.com${path}`), new URL(`https://edit.spheceo.com${path}`), env, send)).status).toBe(404);
+  });
+
+  it("show a script as its review link plays it: a stretch, or a cut-in with the footage before it", async () => {
+    const work = "script:words-306";
+    const path = "/api/bots/scripts/words-306";
+    answers["GET /api/script/scripts/words-306"] = () => ({ id: "words-306", status: "ready", title: "Words" });
+    const shown = [{ at: 0, footage: "10:27–10:31" }, { at: 4.5, cut_in: 1, words: "He said he was home." }];
+    answers[`POST ${path}/clip`] = () => ({ file: `${"t".repeat(43)}/clip.mp4`, kind: "video", bytes: 1_000_000, start: 0, end: 60, seconds: 52, script: shown });
+    answers[`GET ${path}/frame`] = () => new Response(new Uint8Array([1, 2, 3]), { headers: { "content-type": "image/jpeg", "x-edit-length": "900.0" } });
+    // An Edit from before this says so, never that the person lacks permission.
+    for (const [name, asks] of [["get_clip", { start: 0, end: 60 }], ["get_frames", { at: [5] }]] as const) expect((await use(name, { work, ...asks })).refused).toContain("too old");
+    for (const host of [MINI, BOOK]) answers[`${host} GET /api/bots/computer`] = () => ({ ...live(20), plays_scripts: true });
+    const clip = await use("get_clip", { work, start: 0, end: 60 });
+    expect(clip).toMatchObject({ seconds: 52, script: shown });
+    expect(clip.url).toContain("/clip.mp4");
+    expect(asked.at(-1)).toMatchObject({ path: `${path}/clip`, body: { start: 0, end: 60, kind: "video", captions: true, cut_ins: true } });
+    await use("get_clip", { work, cut_in: 3, captions: false });
+    expect(asked.at(-1)?.body).toEqual({ cut_in: 3, kind: "video", captions: false, cut_ins: true });
+    await use("get_clip", { work, start: 0, end: 120, cut_ins: false });
+    expect(asked.at(-1)?.body).toEqual({ start: 0, end: 120, kind: "video", captions: true, cut_ins: false });
+    expect(await use("get_frames", { work, at: [5] })).toEqual([{ type: "text", text: "At 5 s of 900.0 s" }, { type: "image", data: "AQID", mimeType: "image/jpeg" }]);
+    expect((await use("get_clip", { work, start: 0 })).refused).toContain("cut-in");
+    expect((await use("get_clip", { work: `edit:${PROJECT}`, cut_in: 1 })).refused).toContain("Only a script");
+    expect((await use("get_frames", { work: "idea:words-306", at: [5] })).refused).toContain("no pictures");
+  });
+
+  // Asked for the cut-ins without the footage, a bot could only cut videos of them.
+  it("read a script as text: its cut-ins' words and the footage's timestamps", async () => {
+    const work = "script:words-306";
+    answers["GET /api/script/scripts/words-306"] = () => ({ id: "words-306", status: "ready", title: "Words" });
+    answers["GET /api/host/scripts/words-306/outline"] = () => ({ title: "Words", items: [
+      { kind: "cut-in", narration: "" },
+      { kind: "clip", range: "10:27–10:31", durationMs: 4000, words: "I was home." },
+      { kind: "cut-in", narration: "He said he was home.", proposal: { id: "p1", after: "He claimed he was home." } },
+      { kind: "clip", durationMs: 2000, words: "Yes." },
+    ] });
+    expect(await use("read_script", { work })).toEqual({ work, title: "Words", script: [{ footage: "10:27–10:31" }, { cut_in: 2, words: "He said he was home.", proposed: "He claimed he was home." }, { footage: "2 s" }] });
+    expect((await use("read_script", { work, said: true })).script[0]).toEqual({ footage: "10:27–10:31", said: "I was home." });
+    expect((await use("read_script", { work: `edit:${PROJECT}` })).refused).toContain("isn't a script");
+  });
+
+  it("review an edit: its timeline, and its shots and sound up close", async () => {
+    const work = `edit:${PROJECT}`;
+    const path = `/api/bots/projects/${PROJECT}`;
+    answers[`GET /api/host/projects/${PROJECT}/state`] = () => state();
+    const timeline = { length: 60, start: 10, end: 60, rows: [{ id: "c9", kind: "sound_effect", at: 9.6, lands_on: { at: 10, starts_off: -0.4 } }], problems: [] };
+    answers[`GET ${path}/timeline`] = () => timeline;
+    answers[`POST ${path}/look`] = () => ({ text: "1. 0.0–4.0s", pictures: [{ data: "AQID", mime: "image/jpeg" }] });
+    expect((await use("get_timeline", { work })).refused).toContain("too old");
+    for (const host of [MINI, BOOK]) answers[`${host} GET /api/bots/computer`] = () => ({ ...live(20), reviews_edits: true });
+    expect(await use("get_timeline", { work, start: 10, only: ["music", "sound_effect"] })).toEqual(timeline);
+    expect(asked.at(-1)?.path).toContain(`${path}/timeline`);
+    expect(await use("look_closely", { work, look: "shots", start: 0, end: 60 })).toEqual([{ type: "text", text: "1. 0.0–4.0s" }, { type: "image", data: "AQID", mimeType: "image/jpeg" }]);
+    expect(asked.at(-1)).toMatchObject({ path: `${path}/look`, body: { kind: "shots", start: 0, end: 60 } });
+    expect((await use("get_timeline", { work: "script:words-306" })).refused).toContain("Only edits");
   });
 
   it("move work: stopped and let go there, taken here, with what was queued", async () => {
@@ -723,6 +816,16 @@ describe("its tools", () => {
     expect((await use("start_work", { kind: "edit", instructions: "x", computer: "Mac mini", channel: "bodycam" })).refused).toContain("can't be reached");
     devices = devices.map((one) => ({ ...one, online: false }));
     expect((await use("list_channels")).refused).toContain("None of your computers is online");
+  });
+
+  it("say the bot is on another account, not that computers are offline, when it has none (#307)", async () => {
+    devices = [];
+    expect((await use("list_computers")).note).toContain("has no computers");
+    for (const [name, given] of [["list_channels", {}], ["list_work", {}], ["get_status", { work: `edit:${PROJECT}` }], ["start_work", { kind: "edit", instructions: "x", computer: "Mac mini", channel: "bodycam" }]] as const) {
+      const { refused } = await use(name, given);
+      expect(refused, name).toContain("connect it again, choosing the account");
+      expect(refused, name).not.toContain("None of your computers is online");
+    }
   });
 });
 

@@ -209,6 +209,16 @@ fn bring(app: &Arc<App>, data: &Path, id: &str, path: &Path) -> bool {
     true
 }
 
+/// A script's preview as a file or address to read, with what's in it: this computer's, else the stream of the cloud's
+/// (the whole of one can be gigabytes, for a stretch of a minute). `None` when there's neither.
+pub async fn preview(app: &App, data: &Path, id: &str) -> Result<Option<Value>, String> {
+    let path = store::proxy_path(&store::script_dir(data, id).map_err(|error| error.message)?);
+    if path.is_file() {
+        return describe(&path).await.map(Some);
+    }
+    stream(app, data, id).await
+}
+
 /// Each of `srcs` as the file the window's player reads instead, for the scripts `readable` lets this person see.
 pub async fn sources(app: &Arc<App>, srcs: &[String], readable: impl Fn(&str) -> bool) -> Value {
     let data = super::data_of(app);

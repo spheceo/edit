@@ -7,6 +7,11 @@
 //! its project's frames, its export. At `RENDER` or `SHARE` it's said in the log and on the feed (`stalled`), which
 //! tells the person's bots (bots.rs), and again every `AGAIN` while it lasts. It stops nothing: slow isn't stuck, and
 //! the renderer, the exports and the uploads each have their own ends. A paused project's work is never a stall.
+//!
+//! Work that failed and is tried again by itself is nothing to tell at first: most of it gets through. A disk that
+//! stays full or a sign-in nobody renews is tried again for as long as it takes, though, and was never told. A job
+//! that has waited `RETRIES` minutes in all between its tries is said the same way. One that waits its turn, or a
+//! share that waits for graphics (looked at above), isn't one of those.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,13 +19,18 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use crate::events::Severity;
+use crate::events::{job_words, Severity};
+use crate::jobs::{Job, State};
 use crate::App;
 
 const LOOK: Duration = Duration::from_secs(60);
 /// Looks in a row with no new frame, a minute apart.
 const RENDER: u32 = 12;
 const SHARE: u32 = 15;
+/// Into the third wait (`failure::PASSING_WAITS`).
+const RETRIES: u32 = 20;
+/// A try that has gone on this long is getting somewhere.
+const UNDER_WAY: u32 = 10;
 const AGAIN: u32 = 60;
 
 /// One piece of work as last looked at.
@@ -127,8 +137,51 @@ impl Watch {
                 );
             }
         }
+        for job in app.jobs.matching(Job::live) {
+            let Some((text, minutes)) = self.retried(&job, app.agent.paused(&job.project)) else {
+                continue;
+            };
+            tell(app, &job.project, &job.kind, &text, minutes, None);
+        }
+        let jobs = app.jobs.snapshot();
+        live.extend(jobs.iter().filter(|job| job.live()).flat_map(retry_keys));
         self.0.retain(|key, _| live.contains(key));
     }
+
+    /// One more look at `job`: what to tell of it now, and how many minutes it has waited between its tries. Those are
+    /// counted over all of them (a try fails in seconds, and clears its row's reason and count as it starts), and from
+    /// nothing again once one has gone on for `UNDER_WAY`.
+    fn retried(&mut self, job: &Job, paused: bool) -> Option<(String, u32)> {
+        let [key, on] = retry_keys(job);
+        let running = job.state == State::Running;
+        let on = self.0.entry(on).or_default();
+        if on.look(0, job.state.name(), running, UNDER_WAY) {
+            self.0.remove(&key);
+        }
+        let (_, what) = job_words(&job.kind)?;
+        let (at, why) = (job.retry_at?, job.why.as_deref()?);
+        let expected = crate::jobs::UNSEEN.contains(&job.kind.as_str())
+            || crate::failure::our_queue(why)
+            || crate::effects::ready::still_rendering(why);
+        if running || job.project.is_empty() || expected {
+            return None;
+        }
+        let seen = self.0.entry(key).or_default();
+        if !seen.look(0, "", !paused, RETRIES) {
+            return None;
+        }
+        let (minutes, why) = (seen.still, why.trim_end_matches('.'));
+        let at = crate::events::clock(at);
+        Some((
+            format!("{what} still hasn't got through after {minutes} minutes of trying again: {why}. Edit tries again by itself at {at}."),
+            minutes,
+        ))
+    }
+}
+
+/// What a job's waits and its runs are counted under.
+fn retry_keys(job: &Job) -> [String; 2] {
+    ["retry", "on"].map(|of| format!("{of}:{}", job.key))
 }
 
 /// Says that `project`'s work stands still, in the log and on the feed.
@@ -189,6 +242,51 @@ mod tests {
         assert!(seen.look(4_000, "", true, RENDER), "and again an hour on");
         assert!(!seen.look(4_080, "", true, RENDER));
         assert_eq!(seen.still, 0);
+    }
+
+    /// A clean waited hours for room on a full disk, trying again by itself, and nobody was told.
+    #[test]
+    fn work_that_keeps_failing_is_told_and_a_wait_in_line_isnt() {
+        let job = |kind: &str, state: &str, why: Option<&str>| -> Job {
+            let at = why.map(|_| 5);
+            serde_json::from_value(
+                json!({"key": format!("{kind}:p1"), "kind": kind, "project": "p1",
+                "state": state, "retry_at": at, "why": why}),
+            )
+            .unwrap()
+        };
+        let full = job("clean", "waiting", Some("not enough disk space."));
+        let trying = job("clean", "running", None);
+        let mut watch = Watch::default();
+        let mut told = Vec::new();
+        // Four minutes' wait, then a try that fails within the minute.
+        for minute in 1..=30 {
+            let now = if minute % 5 == 0 { &trying } else { &full };
+            if let Some((text, _)) = watch.retried(now, false) {
+                told.push((minute, text));
+            }
+        }
+        let [(24, text)] = told.as_slice() else {
+            panic!("{told:?}");
+        };
+        assert!(text.starts_with("cleaning its footage still hasn't got through after 20 minutes of trying again: not enough disk space. Edit"), "{text}");
+        // One that gets going is begun again from nothing.
+        for _ in 0..=UNDER_WAY {
+            assert!(watch.retried(&trying, false).is_none());
+        }
+        assert!(!watch.0.contains_key("retry:clean:p1"));
+        for quiet in [
+            job("share", "waiting", Some("2 graphics are still rendering")),
+            job("archive", "waiting", Some("not enough disk space")),
+            job("turn", "waiting", None),
+        ] {
+            for _ in 0..90 {
+                assert!(watch.retried(&quiet, false).is_none(), "{}", quiet.kind);
+            }
+        }
+        for _ in 0..90 {
+            assert!(watch.retried(&full, true).is_none(), "paused");
+        }
     }
 
     #[test]

@@ -461,8 +461,8 @@ mod tests {
         }
     }
 
-    // Simulate the same edit and one shared preview on the historical Mac
-    // profiles. Sparse files exercise the real ledger without writing GB.
+    // Simulate an edit, its working copy, a piece and finished watermark previews
+    // on the historical Mac profiles. Sparse files exercise the real ledger.
     #[test]
     fn historical_disk_profiles_settle_in_two_stages() {
         use super::super::{Cleaner, Context, DAY, IN_WORK_MS, LET_GO_MS};
@@ -491,7 +491,15 @@ mod tests {
             .unwrap();
             let proxy = ctx.cache.join("cloud/proxies/youtube/clip.mp4");
             let piece = ctx.cache.join("cloud/pieces/v3/youtube/clip/joined/01.mp4");
-            for (path, bytes) in [(&proxy, 2 * GB), (&piece, GB)] {
+            let preview = ctx.cache.join("clean-preview/p1").join(crate::ids::uuid());
+            let before = preview.join("before.mp4");
+            let after = preview.join("after.mp4");
+            for (path, bytes) in [
+                (&proxy, 2 * GB),
+                (&piece, GB),
+                (&before, GB / 2),
+                (&after, GB / 2),
+            ] {
                 std::fs::create_dir_all(path.parent().unwrap()).unwrap();
                 let file = std::fs::File::create(path).unwrap();
                 file.set_len(bytes).unwrap();
@@ -502,8 +510,8 @@ mod tests {
             let collect = |age| cleaner.pass(&ctx, &Limits::default(), start + age).0.bytes;
             assert_eq!(collect(IN_WORK_MS - 1), 0, "{machine}");
             let first = collect(IN_WORK_MS);
-            assert_eq!(first, GB, "{machine}");
-            assert!(proxy.exists() && !piece.exists());
+            assert_eq!(first, 2 * GB, "{machine}");
+            assert!(proxy.exists() && !piece.exists() && !before.exists() && !after.exists());
             assert_eq!(collect(LET_GO_MS - 1), 0, "{machine}");
             let second = collect(LET_GO_MS);
             assert_eq!(second, 2 * GB, "{machine}");

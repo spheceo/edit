@@ -223,6 +223,12 @@ fn links_misaligned(view: &View, issues: &mut Vec<Value>) {
 /// it have separate jobs. When checking the cut we need the layers *below* the effect.
 type Shot<'a> = (i64, i64, Option<&'a Clip>);
 fn shots<'a>(view: &View<'a>, underlying: bool) -> Vec<Shot<'a>> {
+    shots_of(view, |clip| {
+        !underlying || !super::transitions::is_one(view, clip)
+    })
+}
+
+fn shots_of<'a>(view: &View<'a>, counts: impl Fn(&Clip) -> bool) -> Vec<Shot<'a>> {
     let (width, height) = view.frame();
     let fills = |clip: &Clip| {
         let ClipContent::Video {
@@ -253,11 +259,7 @@ fn shots<'a>(view: &View<'a>, underlying: bool) -> Vec<Shot<'a>> {
     events.entry(0).or_default();
     events.entry(view.total).or_default();
     for (i, clip) in view.shown().enumerate() {
-        if !clip.overlaps(0, view.total)
-            || clip.duration <= 0
-            || !fills(clip)
-            || (underlying && super::transitions::is_one(view, clip))
-        {
+        if !clip.overlaps(0, view.total) || clip.duration <= 0 || !fills(clip) || !counts(clip) {
             continue;
         }
         let key = (view.level(clip), i);
@@ -312,22 +314,32 @@ fn changed(view: &View, before: &Clip, after: &Clip, at: i64) -> bool {
     }
 }
 
+/// The shots up while `fx` plays, and the one before it.
+fn beside<'r, 'a>(runs: &'r [Shot<'a>], fx: &Clip) -> &'r [Shot<'a>] {
+    let start = runs
+        .partition_point(|(_, to, _)| *to < fx.start)
+        .saturating_sub(1);
+    let stop = runs.partition_point(|(from, _, _)| *from <= fx.end() + 1);
+    runs.get(start..stop).unwrap_or_default()
+}
+
 pub(super) fn check_transitions(view: &View, effects: &[&Clip], issues: &mut Vec<Value>) {
     if effects.is_empty() {
         return;
     }
     let runs = shots(view, true);
+    // Our own graphics fill the frame but can be see-through (captions, key lines), with the real cut under them.
+    let footage = shots_of(view, |clip| {
+        !super::transitions::is_one(view, clip)
+            && view.media(clip).is_none_or(|media| media.effect.is_none())
+    });
     for fx in effects {
         // A fade in from or out to black (including the opening dip) needs no second picture.
         if fx.start <= 0 || fx.end() >= view.total || name(fx).eq_ignore_ascii_case("Opening dip") {
             continue;
         }
         let at = fx.start + fx.duration / 2;
-        let start = runs
-            .partition_point(|(_, to, _)| *to < fx.start)
-            .saturating_sub(1);
-        let stop = runs.partition_point(|(from, _, _)| *from <= fx.end() + 1);
-        let around = runs.get(start..stop).unwrap_or_default();
+        let around = beside(&runs, fx);
         // A one- or two-frame gap or sliver between shots is still a glitch under a transition.
         if let Some((frame, _, _)) = around.iter().find(|(from, to, _)| {
             *from > 0 && *to < view.total && *from <= fx.end() && *to >= fx.start && to - from <= 2
@@ -336,12 +348,18 @@ pub(super) fn check_transitions(view: &View, effects: &[&Clip], issues: &mut Vec
                 "fix":"A stray frame or gap shows through this transition. Trim the shots to meet on one cut and check it with the sound."}));
             continue;
         }
-        let cut = around.windows(2).any(|pair| match pair {
-            [(_, _, Some(a)), (frame, _, Some(b))] if (fx.start..=fx.end()).contains(frame) => {
-                changed(view, a, b, *frame)
-            }
-            _ => false,
-        });
+        let cuts = |shots: &[Shot]| {
+            shots.windows(2).any(|pair| match pair {
+                [(_, _, before), (frame, _, after)] if (fx.start..=fx.end()).contains(frame) => {
+                    // A picture that comes or goes (a card over a smaller shot) is a change too.
+                    before
+                        .zip(*after)
+                        .is_none_or(|(before, after)| changed(view, before, after, *frame))
+                }
+                _ => false,
+            })
+        };
+        let cut = cuts(around) || cuts(beside(&footage, fx));
         // If there is no picture either side (title over black), a transition may be intentional.
         if !cut
             && around

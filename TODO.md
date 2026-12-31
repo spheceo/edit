@@ -18,6 +18,7 @@ Two lists: what's broken for the team, then what makes Edit faster, lighter or c
 
 ## Performance
 
+- **Check automatic cleanup on a team Mac.** Measure what stays after a project finishes, after six hours and after five and nine idle days. Compare Settings → Storage with space actually freed. Reopen the project and check playback and repeat downloads, including a clean with several earlier versions and an import with no cloud copy.
 - **The Dec 25 speed work, still to try on real projects.** Each was measured in a container or on made footage.
   1. *Copying a video's unchanged parts inside R2* when it's shared again: only a mock has answered it, and it needs the relay a nightly deploys.
   2. *Downloads in eight pieces* (`cloud.rs`): on a real R2 link. A public file on mandalorian's line came at 3.9 MB/s over one connection, 3.0 over eight and 4.8 over sixteen, with other work running: no clear gain. Go back to one request if R2 says the same.

@@ -33,7 +33,7 @@ use axum::{Json, Router};
 use serde_json::{json, Map, Value};
 
 use crate::http::body::Body;
-use crate::http::error::{bad, bad_query, not_found, ApiResult};
+use crate::http::error::{bad, bad_query, not_found, ApiError, ApiResult};
 use crate::reviews::{self, Share, Sharing};
 use crate::App;
 
@@ -189,12 +189,14 @@ async fn export_in_cloud(Target(app, id): Target, uri: Uri) -> Reply {
     if name.is_empty() {
         return Err(bad("name: the export's file name, or path: its path"));
     }
+    let expected = record.as_ref().and_then(|record| record.bytes);
     let key = record
         .and_then(|record| record.cloud_key)
         .unwrap_or_else(|| format!("edit/exports/{id}/{name}"));
     let Some(there) = app.cloud.head(&key).await.ok().flatten() else {
         return Err(not_found(format!("{name} isn't in the cloud yet")));
     };
+    reviews::check_archive_size(expected, there.size).map_err(ApiError::conflict)?;
     let url = app
         .cloud
         .presign(&key, crate::cloud::Verb::Get, None, false)

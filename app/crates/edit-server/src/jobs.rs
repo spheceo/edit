@@ -54,7 +54,7 @@ const STEPS_KEPT: usize = 30;
 /// The same failure, word for word, this many times in a row: a refusal that's the same every time.
 const SAME_TIMES: u64 = 4;
 /// Work nobody is shown: never failed by the count, it goes on waiting its half hour.
-const UNSEEN: [&str; 3] = ["archive", "full", "upload"];
+pub(crate) const UNSEEN: [&str; 3] = ["archive", "full", "upload"];
 /// How long a planned restart's note counts.
 const PLANNED_MS: u64 = 5 * 60_000;
 /// Work chunked jobs have done before their time left is measured.

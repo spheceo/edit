@@ -403,6 +403,7 @@ async fn build_once(
     );
     let found = found?;
     let script = reuse::picked(app, job, dir, script).await?;
+    let script = reuse::with_videos(app, job, script, true).await?;
     let peaks = peaks_of(dir, &script, job).await?;
     let names = or_stopped(job, super::names::of(app, dir, &script, Some(&found))).await?;
     let told = if brought.writer.is_empty() {
@@ -732,6 +733,8 @@ pub(crate) async fn revise(
         chat::asked(dir, said, false, &[]);
     }
     let script = reuse::picked(app, job, dir, script).await?;
+    // A pass of Edit's own has no tools to read a reused case with, so it's given what the build was.
+    let script = reuse::with_videos(app, job, script, asked.own).await?;
     if asked.own {
         return turn(app, job, dir, &script, asked, &earlier, None).await;
     }

@@ -1604,15 +1604,32 @@ pub async fn translate_edit(call: ToolCall) -> Answer {
         .unwrap_or_default();
     let (app, id) = (Arc::clone(&call.app), call.project.clone());
     let language = code.clone();
-    let work = tokio::spawn(async move { translate(&app, &id, &language).await });
+    let mut work = tokio::spawn({
+        let (app, id) = (Arc::clone(&app), id.clone());
+        async move { translate(&app, &id, &language).await }
+    });
     let wait = *TOOL_WAIT_FOR.lock();
-    match tokio::time::timeout(wait, work).await {
+    match tokio::time::timeout(wait, &mut work).await {
         Ok(Ok(done)) => Ok(text(said(&done?))),
         Ok(Err(error)) => Err(format!("it crashed ({error}); this is a bug in Edit").into()),
-        Err(_) => Ok(text(format!(
-            "{} is still being made and carries on by itself (its takes are kept as each is spoken); the page shows how far it is and says when it's ready. Call translate_edit again later to see what's left.",
-            language_name(&code)
-        ))),
+        Err(_) => {
+            let language = language_name(&code);
+            let said = format!(
+                "{language} is still being made and carries on by itself (its takes are kept as each is spoken); the page shows how far it is and says when it's ready. Call translate_edit again later to see what's left."
+            );
+            // Nobody waits on it now, so its failing is said as its being ready is.
+            tokio::spawn(async move {
+                let Ok(Err(error)) = work.await else { return };
+                let name = app.feed.named(&id).name;
+                app.platform.window.notify(crate::window::Notice {
+                    key: format!("language:{id}:{code}:failed"),
+                    title: format!("{language} couldn't be finished"),
+                    body: crate::window::notices::line(&format!("{name}: {error}")),
+                    path: format!("/p/{id}"),
+                });
+            });
+            Ok(text(said))
+        }
     }
 }
 

@@ -19,6 +19,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use edit_core::{ClipContent, MediaKind, Project};
+use edit_engine::find_sound::{find, Placed};
 use edit_engine::mix::{self, RATE};
 use edit_engine::screen_text::{self, Seen};
 
@@ -372,35 +373,6 @@ fn heard(solo: &[f32], mix: &[f32]) -> Heard {
     Heard::Over(loudest, over)
 }
 
-/// How much of a clip's sound is in a file's, against how much of everything else is (1: as in the mix, 0: not there);
-/// `None` when it can't be told.
-fn in_file(file: &[f32], solo: &[f32], mix: &[f32], gain: f64) -> Option<f64> {
-    let rest: Vec<f32> = mix.iter().zip(solo).map(|(mix, solo)| mix - solo).collect();
-    let (ss, rr, sr) = (dot(solo, solo), dot(&rest, &rest), dot(solo, &rest));
-    let (fs, fr) = (dot(file, solo), dot(file, &rest));
-    if ss <= 0.0 {
-        return None;
-    }
-    let alone = rr <= ss * 1e-6;
-    let (own, others) = if alone {
-        (fs / ss, gain)
-    } else {
-        let det = ss * rr - sr * sr;
-        // Its sound is the rest's too (the same file twice): nothing tells them apart.
-        if det < ss * rr * 0.02 {
-            return None;
-        }
-        ((fs * rr - fr * sr) / det, (fr * ss - fs * sr) / det)
-    };
-    // What neither explains: a sound far under it can't be told from an encoder's noise.
-    let left = dot(file, file) - own * fs - others * fr;
-    if ss * gain * gain < left.max(0.0) * 1e-4 {
-        return None;
-    }
-    let level = if others > gain * 0.3 { others } else { gain };
-    (level > 0.0).then_some(own / level)
-}
-
 /// Whether the file is silent wherever `solo` plays.
 fn silent_there(file: &[f32], solo: &[f32]) -> bool {
     file.chunks(MOMENT)
@@ -610,10 +582,12 @@ fn mixed(
 }
 
 struct Recording {
+    /// The file's own, from where it was asked for.
+    read: Vec<f32>,
+    /// The same moved onto the mix's clock.
     samples: Vec<f32>,
     gain: f64,
     alike: f64,
-    offset: i64,
 }
 
 impl Recording {
@@ -639,26 +613,38 @@ impl Recording {
             0.
         };
         Ok(Self {
+            read,
             samples,
             gain,
             alike,
-            offset,
         })
     }
-    fn share(&self, range: std::ops::Range<usize>, solo: &[f32], mix: &[f32]) -> Option<f64> {
-        let file = self.samples.get(range.clone())?;
-        let mix = mix.get(range)?;
-        if silent_there(file, solo) {
-            Some(0.)
-        } else if self.alike > 0.2 {
-            in_file(file, solo, mix, self.gain)
+    /// How much louder than the mix the file is. The fit reads low where one of its sounds sits a few
+    /// milliseconds off the mix's, and their energies don't.
+    fn louder(&self, mix: &[f32]) -> f64 {
+        let whole = dot(mix, mix);
+        if whole > 0. {
+            self.gain.max((dot(&self.read, &self.read) / whole).sqrt())
         } else {
-            None
+            0.
+        }
+    }
+
+    /// Where `solo`, one of the sounds of `mix`, is in the file.
+    fn find(&self, solo: &[f32], mix: &[f32]) -> Placed {
+        if silent_there(&self.read, solo) {
+            Placed::Missing
+        } else {
+            find(&self.read, solo, self.louder(mix))
         }
     }
 }
 
-/// Before publishing, compare every stretch of typing against the actual review audio. Use
+/// How `review_typing`'s refusal starts. The same file shared again asks the person instead (`reviews::share`).
+pub(crate) const TYPING_WRONG: &str =
+    "The review file is missing typing audio or plays it out of time";
+
+/// Before publishing, look for every stretch of typing in the actual review audio. Use
 /// the same source levels, fades and mutes as the export. A voice or music can keep a file
 /// loud when just the keys have disappeared. Unrelated sections need no decoding.
 pub(crate) fn review_typing(
@@ -704,20 +690,14 @@ pub(crate) fn review_typing(
             {
                 let mix = mixed(project, &segments, start, seconds, stop)?;
                 let recording = Recording::compare(path, start, seconds, &mix)?;
-                let late = recording.alike > 0.2
-                    && recording.offset.unsigned_abs() > u64::try_from(RATE / 20).unwrap_or(0);
-                // A match at the beginning cannot vouch for the last word.
-                let lost = solo.chunks(5 * MOMENT).enumerate().any(|(n, sound)| {
-                    let a = n * 5 * MOMENT;
-                    let slice = a..a + sound.len();
-                    sound
-                        .chunks(MOMENT)
-                        .any(|part| db(power(part)) >= SILENT_DB)
-                        && recording
-                            .share(slice, sound, &mix)
-                            .is_some_and(|level| level < 0.25)
-                });
-                if late || lost {
+                let wrong = match recording.find(&solo, &mix) {
+                    Placed::Unsure => false,
+                    Placed::Missing => true,
+                    Placed::There { late, cut, .. } => {
+                        cut || late.unsigned_abs() > u64::try_from(RATE / 20).unwrap_or(0)
+                    }
+                };
+                if wrong {
                     missing.push(edit_formats::time::clock(start));
                 }
             }
@@ -729,7 +709,7 @@ pub(crate) fn review_typing(
     } else {
         let n = missing.len();
         missing.truncate(6);
-        Err(format!("The review file is missing typing audio or plays it out of time in {n} section(s), starting at {}. Check the typing sounds and export again before sharing.",missing.join(", ")))
+        Err(format!("{TYPING_WRONG} in {n} section(s), starting at {}. Listen to them in the file. If something is wrong, fix the typing sounds and export again. If it sounds right, share this same file again to approve it.",missing.join(", ")))
     }
 }
 
@@ -840,12 +820,17 @@ fn listen(
                     format!("heard: {level}, {} dB over the rest at best", fixed(over, 0))
                 };
                 if let Some(recording)=&from_file{
-                    let share=recording.share(0..solo.len(),&solo,&mix);
-                    said.push_str(&match share {
-                        None => "; whether it's in the file can't be told".to_owned(),
-                        Some(share) if share < 0.25 => "; NOT IN THE FILE".to_owned(),
-                        Some(share) if share < 0.7 => format!("; in the file, {} dB quieter than on the timeline", fixed(-20.0 * share.log10(), 0)),
-                        Some(_) => "; in the file".to_owned(),
+                    said.push_str(&match recording.find(&solo, &mix) {
+                        Placed::Unsure => "; whether it's in the file can't be told".to_owned(),
+                        Placed::Missing => "; NOT IN THE FILE".to_owned(),
+                        Placed::There { level, .. } => {
+                            let share = level / recording.louder(&mix).max(1e-9);
+                            if share < 0.7 {
+                                format!("; in the file, {} dB quieter than on the timeline", fixed(-20.0 * share.log10(), 0))
+                            } else {
+                                "; in the file".to_owned()
+                            }
+                        }
                     });
                 }
                 said
@@ -859,38 +844,6 @@ fn listen(
     })
 }
 
-/// The stretch written as a file, to be heard.
-fn write_sound(samples: &[f32], path: &Path) -> Result<(), String> {
-    use std::io::Write as _;
-    let mut child = edit_engine::util::quiet_ffmpeg()
-        .args(["-y"])
-        .args([
-            "-f",
-            "f32le",
-            "-ac",
-            "2",
-            "-ar",
-            &RATE.to_string(),
-            "-i",
-            "-",
-        ])
-        .arg(path)
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("ffmpeg: {error}"))?;
-    let bytes = edit_engine::pcm::bytes(samples);
-    let fed = child
-        .stdin
-        .take()
-        .ok_or("ffmpeg took no sound")?
-        .write_all(&bytes);
-    let done = child.wait().or_message()?;
-    if !done.success() || fed.is_err() {
-        return Err("the stretch couldn't be written to be heard".to_owned());
-    }
-    Ok(())
-}
-
 /// What's said in the stretch, as the transcriber hears the finished sound.
 async fn words_in(app: &Arc<App>, samples: Vec<f32>, start: f64) -> Result<String, String> {
     let dir = tempfile::Builder::new()
@@ -898,8 +851,11 @@ async fn words_in(app: &Arc<App>, samples: Vec<f32>, start: f64) -> Result<Strin
         .tempdir()
         .or_message()?;
     let (sound, target) = (dir.path().join("mix.wav"), dir.path().join("heard.json"));
+    // Written here, not by FFmpeg: the one Edit ships can't read "-", so no mix was ever heard outside dev (#310).
+    let ears: [Vec<f32>; 2] =
+        [0, 1].map(|ear| samples.iter().skip(ear).step_by(2).copied().collect());
     let file = sound.clone();
-    blocking(move || write_sound(&samples, &file)).await?;
+    blocking(move || std::fs::write(file, crate::effect_sound::wav(&ears)).or_message()).await?;
     crate::transcribe::transcribe_file(app, &sound.to_string_lossy(), &target, &[], false)
         .await
         .map_err(|error| error.message().to_owned())?;
@@ -1157,6 +1113,10 @@ mod tests {
         let correct = save("good.wav", &sum(&bed, &tone(1670., 0.12, 2., 0., 1.9)));
         let partly = save("partial.wav", &sum(&bed, &tone(1670., 0.12, 2., 0., 1.)));
         review_typing(&p, &correct, &stop).unwrap();
+        // The louder sound 21 ms early: the keys are where they belong (#317 to #322).
+        let early = moved(&bed, 1025, bed.len());
+        let early = save("early.wav", &sum(&early, &tone(1670., 0.12, 2., 0., 1.9)));
+        review_typing(&p, &early, &stop).unwrap();
         for path in [bed_path, partly] {
             let why = review_typing(&p, &path, &stop).unwrap_err();
             assert!(why.contains("0:00"), "{why}");
@@ -1191,17 +1151,16 @@ mod tests {
         let file = |sound: &[f32]| {
             let mut out = vec![0.0; 2048];
             out.extend(sound.iter().map(|one| one * 0.5));
+            out.truncate(mix.len());
             out
         };
-        for (file, there) in [(file(&mix), true), (file(&bed), false)] {
-            let late = lag(&file, &mix);
-            assert_eq!(late, 1024);
-            let file = moved(&file, late, mix.len());
-            let gain = dot(&file, &mix) / dot(&mix, &mix);
-            let share = in_file(&file, &typing, &mix, gain).unwrap();
-            assert_eq!(share > 0.7, there, "{share}");
-            assert_eq!(share < 0.25, !there, "{share}");
-        }
+        assert_eq!(lag(&file(&mix), &mix), 1024);
+        let found = find(&file(&mix), &typing, 0.5);
+        assert!(
+            matches!(found, Placed::There { late: 1024, cut: false, level } if (level - 0.5).abs() < 0.1),
+            "{found:?}"
+        );
+        assert_eq!(find(&file(&bed), &typing, 0.5), Placed::Missing);
         // The only sound there, and the file has none of it.
         let quiet = vec![0.0; mix.len()];
         assert!(silent_there(&quiet, &typing) && !silent_there(&mix, &typing));

@@ -693,6 +693,41 @@ fn known_hash(
         .map(|one| one.hex.clone())
 }
 
+/// A Drive or YouTube download can enter Edit as a disk import, filed by
+/// hash instead of video ID. Reuse that import's fingerprint without reading
+/// the video again. The smaller export master cannot stand in for the input.
+pub(crate) fn imported_downloads<'a>(
+    home: &Path,
+    originals: &BTreeMap<String, LocalOriginal>,
+    paths: impl Iterator<Item = &'a str>,
+) -> HashMap<String, String> {
+    let hashes = std::cell::OnceCell::new();
+    paths
+        .filter_map(|path| {
+            let hashes = hashes.get_or_init(|| read_hashes(&home.join("hashes.json")));
+            let block = hashes.get(path)?;
+            let file = Path::new(path);
+            let meta = file.symlink_metadata().ok()?;
+            if !meta.is_file()
+                || block.hex.len() != 64
+                || !block.hex.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return None;
+            }
+            let hex = known_hash(hashes, file, &meta)?;
+            let raw = original_key(&hex, file.file_name()?.to_str()?);
+            let key = if originals.contains_key(&raw) {
+                raw
+            } else if originals.contains_key(&masters::master_key(&raw)) {
+                masters::source_key(&raw)
+            } else {
+                return None;
+            };
+            Some((path.to_owned(), key))
+        })
+        .collect()
+}
+
 /// A file's SHA-256 (blocking), remembered by its size, times and inode in `<home>/hashes.json`.
 pub fn sha256_file(app: &App, path: &Path) -> Result<String, String> {
     use std::io::Read;

@@ -262,6 +262,7 @@ pub async fn source(app: &App, id: &str, dir: &Path) -> Result<(Value, bool), St
         "duration": info.child("duration"),
         "views": info.child("view_count"),
         "description": info.child("description"),
+        "chapters": info.child("chapters"),
         "lines": lines,
         "comments": comments,
     });

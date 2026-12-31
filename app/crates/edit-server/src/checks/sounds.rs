@@ -31,6 +31,7 @@ pub const HIT_PLAY: f64 = 1.8;
 const LATE_HIT: f64 = 0.2;
 /// The waveform byte at -50 dBFS: at or below it a sound plays nothing anyone hears.
 const SILENT_BYTE: u8 = 14;
+const SILENT_DB: f64 = -50.0;
 
 pattern!(
     HIT_NAME,
@@ -57,6 +58,11 @@ pattern!(TYPING, r"(?i)typ(ing|ewriter)");
 /// Whether a sound's names say it's one moment (a whoosh, a hit), not a bed.
 pub fn is_moment(named: &str) -> bool {
     MOMENT.is(named)
+}
+
+/// Whether a sound builds up to where it ends. A whoosh doesn't: it passes over a cut.
+pub fn is_riser(named: &str) -> bool {
+    RISER_NAME.is(named) && !named.to_lowercase().contains("whoosh")
 }
 
 pub fn is_typing(named: &str) -> bool {
@@ -132,8 +138,12 @@ fn transitions<'a>(view: &'a View<'a>) -> impl Iterator<Item = &'a Clip> + 'a {
 
 /// Transitions and pop-ups with no sound of their own.
 fn unheard(view: &View, issues: &mut Vec<Value>) {
+    // Typing that starts near a cut belongs to its line, never to the transition: it has a hit of its own that
+    // was read as the swoosh's, out of time (47 and 39 false flags on two edits, #310, #315).
     let heard: Vec<_> = placed(view)
-        .filter(|(clip, _)| !is_narration(clip) && !view.is_music(clip))
+        .filter(|(clip, _)| {
+            !is_narration(clip) && !view.is_music(clip) && !typing_sound(view, clip)
+        })
         .collect();
     let effects: Vec<_> = transitions(view).collect();
     super::picture::check_transitions(view, &effects, issues);
@@ -782,6 +792,13 @@ pub fn typing_off(view: &View) -> Vec<Value> {
                 .collect();
             coverage.extend(uncovered(clip.start, end, muted));
         }
+        // A title typed a word at a time, with a sound cut to each word: every one is in its place (#315).
+        if cues
+            .iter()
+            .any(|word| (clip.start - word.from).abs() <= 1 && clip.end() <= word.to + 2)
+        {
+            continue;
+        }
         let Some(line) = line_for(view, &lines, clip) else {
             let under = lines
                 .iter()
@@ -860,6 +877,13 @@ pub fn silent(app: &App, view: &View, only: Option<&[String]>) -> Vec<Value> {
             continue;
         };
         if loudest > SILENT_BYTE {
+            continue;
+        }
+        // The waveform is made at 4 kHz: a watch's ticks (-4 dB) are above what it hears, and read -69 dB (#315).
+        // The file itself has the last word.
+        let itself =
+            crate::mcp::tools::footage::levels(std::path::Path::new(&media.path), from, to - from);
+        if itself.is_ok_and(|(_, peak)| peak > SILENT_DB) {
             continue;
         }
         let loud = |byte: &u8| *byte > SILENT_BYTE;

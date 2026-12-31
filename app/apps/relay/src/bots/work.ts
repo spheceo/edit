@@ -3,7 +3,7 @@
 
 import { isCard } from "@edit/types/cards";
 import { quietImport } from "@edit/types/script";
-import { ask, computersOf, forNew, Missing, NONE_ONLINE, onlineOf, pick, reach, Refused, slug, type Ctx, type Row } from "./computers";
+import { ask, computersOf, forNew, Missing, noneOnline, onlineOf, pick, reach, Refused, slug, type Ctx, type Row } from "./computers";
 import { livePortCtx } from "../db/port-kit";
 import { answerOf } from "../db/ports";
 import type { Listed } from "../devices";
@@ -112,7 +112,7 @@ async function holderOf(ctx: Ctx, work: Work, seen: Seen | undefined): Promise<s
 export async function where(ctx: Ctx, work: Work, named: string | null): Promise<{ seen: Seen | null; away: Away | null }> {
   const all = await computersOf(ctx);
   const online = all.filter((one) => one.online !== false);
-  if (online.length === 0) throw new Refused(NONE_ONLINE);
+  if (online.length === 0) throw noneOnline(all);
   const asked = named === null ? online : [pick(named, online)];
   const silent: Away[] = [];
   const found: Seen[] = [];
@@ -212,6 +212,28 @@ export interface Said {
   who: "person" | "agent" | "edit";
   text: string;
   at: string | null;
+}
+
+/** The latest reply in a status: its start when it's long, saying where the rest is. */
+const lastReply = (one: Said | null | undefined) =>
+  one ? { text: cut(one.text, 2_000), at: one.at, ...(one.text.length > 2_000 ? { cut: true, rest: "read_conversation has the whole reply" } : {}) } : null;
+
+/** The most text one read of a conversation carries, in characters. */
+const MOST_READ = 60_000;
+
+/**
+ * The latest `last` messages, whole, as many as fit in one read; the newest always comes, however long. `earlier`
+ * counts the ones before them (#308: replies came back cut, with nothing saying so).
+ */
+export function latest(all: Said[], last: number): { messages: Said[]; earlier: number } {
+  let from = all.length, room = MOST_READ;
+  while (from > 0 && all.length - from < last) {
+    const size = all[from - 1]!.text.length;
+    if (from < all.length && size > room) break;
+    room -= size;
+    from -= 1;
+  }
+  return { messages: all.slice(from), earlier: from };
 }
 
 /** What each kind of work calls the person in its conversation. */
@@ -420,7 +442,7 @@ export async function status(ctx: Ctx, work: Work, seen: Seen): Promise<Status> 
     else if (shared && !problems.length && !waiting.length && !agent?.queued) state = "completed";
     else state = "idle";
     const last = said.filter((one) => one.who === "agent").at(-1);
-    return { ...base, name: row.name, state, doing, ...(rows(row.progress).length === 0 ? {} : { progress: rows(row.progress).map(({ at, ...one }) => ({ ...one, at: when(at) })) }), queued_messages: agent?.queued ?? 0, problems, ...(earlier.length ? { earlier_failures: earlier } : {}), waiting_on: waiting, ...(asks === null ? {} : { asks, answer_with: "send_message" }), questions, review_link: review, ...(review === null || full === null ? {} : { full_quality: full }), last_reply: last ? { text: cut(last.text, 2_000), at: last.at } : null };
+    return { ...base, name: row.name, state, doing, ...(rows(row.progress).length === 0 ? {} : { progress: rows(row.progress).map(({ at, ...one }) => ({ ...one, at: when(at) })) }), queued_messages: agent?.queued ?? 0, problems, ...(earlier.length ? { earlier_failures: earlier } : {}), waiting_on: waiting, ...(asks === null ? {} : { asks, answer_with: "send_message" }), questions, review_link: review, ...(review === null || full === null ? {} : { full_quality: full }), last_reply: lastReply(last) };
   }
   if (work.kind === "script") {
     const stage = text(row, "status");
@@ -444,8 +466,9 @@ export async function status(ctx: Ctx, work: Work, seen: Seen): Promise<Status> 
       ...importing,
       ...((stage === "writing" && inner(row, "sharing") === null) || importingScript(stage) ? null : scriptShare(row)),
       review_link: text(review, "url"),
-      proposals: Array.isArray(row.proposals) ? row.proposals.length : 0,
-      last_reply: last ? { text: cut(last.text, 2_000), at: last.at } : null,
+      proposals: rows(row.proposals).length,
+      ...(rows(row.proposals).length === 0 ? {} : { pending_proposals: rows(row.proposals).map((one) => ({ id: one.id, before: one.before, after: one.after, at: when(one.at) })), answer_with: "answer_proposals" }),
+      last_reply: lastReply(last),
     };
   }
   const page = doc(work, row);
@@ -459,6 +482,6 @@ export async function status(ctx: Ctx, work: Work, seen: Seen): Promise<Status> 
     doing: state === "running" ? [text(run, "step") ?? "working"] : [],
     problems: state !== "running" && text(run, "error") !== null ? [{ why: text(run, "error") }] : [],
     ...(work.kind === "idea" ? { titles: rows(page.titles).map((one) => one.text), summary: text(page, "summary"), thumbnail_guide: text(page, "thumbnailGuide"), notes: text(page, "notes") } : { has_picture: inner(page, "render") !== null || rows(inner(page, "design")?.layers).length > 0 }),
-    last_reply: said ? { text: cut(said.text, 2_000), at: said.at } : null,
+    last_reply: lastReply(said),
   };
 }

@@ -242,7 +242,7 @@ impl Change<'_> {
     }
 }
 
-fn kind_of(layer: &Value) -> &str {
+pub(super) fn kind_of(layer: &Value) -> &str {
     layer.text("kind")
 }
 
@@ -623,7 +623,7 @@ fn whole(value: f64) -> String {
     format!("{}", value.round() as i64)
 }
 
-fn js_text(value: &Value) -> String {
+pub(super) fn js_text(value: &Value) -> String {
     match value {
         Value::Number(number) => number
             .as_f64()
@@ -872,6 +872,7 @@ pub fn make_version(thumb: &mut Thumbnail, by: &str) -> ThumbVersion {
             }
         }
         super::review::renamed(thumb, None, Some(&first.id));
+        super::by_hand::follow(thumb, None, Some(&first.id));
         versions.push(first);
     }
     let made = ThumbVersion {
@@ -935,6 +936,7 @@ pub fn remove_version(thumb: &mut Thumbnail, wanted: &str) -> Result<Removed, St
     if thumb.final_version.as_deref() == Some(removed.id.as_str()) {
         thumb.final_version = thumb.active_version.clone();
     }
+    super::by_hand::forget(thumb, &removed.id);
     // Its open comments are settled with it (kept, as every settled one is).
     for comment in thumb.comments.iter_mut().flatten() {
         if comment.version.as_deref() == Some(removed.id.as_str()) && comment.settled.is_none() {
@@ -968,6 +970,7 @@ pub fn remove_version(thumb: &mut Thumbnail, wanted: &str) -> Result<Removed, St
         }
         if only.is_some() {
             super::review::renamed(thumb, only.as_deref(), None);
+            super::by_hand::follow(thumb, only.as_deref(), None);
         }
         thumb.versions = None;
         thumb.active_version = None;

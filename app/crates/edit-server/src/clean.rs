@@ -1321,8 +1321,8 @@ pub fn verify_project_media(
             }
             return Err(format!("{} has no cleaned copy yet", original.name));
         };
-        let before = local_original_path(app, &original)?;
-        let after = local_original_path(app, copy)?;
+        let before = bring_original(app, &original, &|| false, &|_| ())?;
+        let after = bring_original(app, copy, &|| false, &|_| ())?;
         let sheet = app
             .store
             .cache_dir()
@@ -1386,7 +1386,7 @@ pub fn preview_project_clean(
             clock(original.duration)
         ));
     }
-    let input = local_original_path(app, original)?;
+    let input = bring_original(app, original, &|| false, &|_| ())?;
     validate_guidance(args, &targets)?;
     let state = read_state(app, &input);
     let options = merge_options(state.as_ref().and_then(|s| s.settings(id)), args);
@@ -1566,7 +1566,7 @@ pub fn state_path_of(app: &App, media: &Media) -> String {
         .map_or_else(|| media.path.clone(), |p| p.to_string_lossy().into_owned())
 }
 
-pub fn local_original_path(app: &App, media: &Media) -> Result<String, String> {
+fn local_original_path(app: &App, media: &Media) -> Result<String, String> {
     if let Some(path) = recording(app, media)? {
         return Ok(path.to_string_lossy().into_owned());
     }
@@ -1584,6 +1584,55 @@ pub fn local_original_path(app: &App, media: &Media) -> Result<String, String> {
         "{}'s original isn't on this computer yet, and fetching it needs Edit's cloud connection",
         media.name
     ))
+}
+
+/// `media`'s original on this computer, brought down from the cloud when it's only there (#316: a clean asked for on
+/// a computer that hadn't kept the original failed for good). `said` is told of a download; it ends with the file
+/// here, a failure that says whether to try again, or `stopped`, and what came down is gone on from the next time.
+/// Blocking.
+pub fn bring_original(
+    app: &App,
+    media: &Media,
+    stopped: &dyn Fn() -> bool,
+    said: &dyn Fn(&str),
+) -> Result<String, String> {
+    let missing = match local_original_path(app, media) {
+        Ok(path) => return Ok(path),
+        Err(missing) => missing,
+    };
+    let Some(cloud) = media
+        .cloud
+        .as_ref()
+        .filter(|cloud| crate::cloud::valid_key(&cloud.original))
+    else {
+        return Err(missing);
+    };
+    let runtime = tokio::runtime::Handle::try_current()
+        .ok()
+        .or_else(|| app.effects.runtime());
+    let Some(runtime) = runtime.filter(|_| {
+        app.cloud.enabled() && !crate::cloud_media::local_first::master_coming(app, &cloud.original)
+    }) else {
+        return Err(missing);
+    };
+    said(&format!(
+        "fetching {}'s original from the cloud",
+        media.name
+    ));
+    crate::cache_cleanup::import_room(app, cloud.size)?;
+    let local = crate::cloud_media::local_path(app.media.cache(), &cloud.original);
+    runtime.block_on(async {
+        let stop = async {
+            while !stopped() {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        };
+        tokio::select! {
+            fetched = crate::cloud_media::fetch_key(app, &cloud.original, &local) => fetched,
+            () = stop => Err("cancelled".to_owned()),
+        }
+    })?;
+    local_original_path(app, media)
 }
 
 /// What a detection of one footage found (`ProjectDetectSummary`).
@@ -1700,7 +1749,9 @@ pub fn detect_project_media(
                     "percent": (at * 100) / count.max(1),
                 })),
             );
-            let source = local_original_path(app, media)?;
+            let source = bring_original(app, media, &stopped, &|why| {
+                app.jobs.step(&key, why, Map::new())
+            })?;
             let said = Mutex::new(-1_i64);
             let played_ranges = inspection_ranges(&live.project, &media.id, force);
             let scope = played_ranges.as_deref();
@@ -3319,6 +3370,10 @@ pub fn clean_project_media(
         wait_for_masters(app, project_id, &mut targets, &aborted, &|why| {
             run.step(why, Map::new())
         });
+        // Before its turn: a download never keeps another clean waiting.
+        for one in targets.iter().filter(|one| !done.contains(&one.id)) {
+            bring_original(app, one, &aborted, &|why| run.step(why, Map::new()))?;
+        }
         if let Some(ahead) = app.cleans.ahead() {
             run.step(
                 &format!("waiting for the clean of {ahead} to end"),
@@ -3377,7 +3432,7 @@ pub fn clean_project_media(
                 break;
             };
             let total = before + queue.len();
-            let src = local_original_path(app, &original)?;
+            let src = bring_original(app, &original, &aborted, &|why| run.step(why, Map::new()))?;
             let prev_state = read_state(app, &src);
             let merged = options_of(&plan, &original.id);
             if ticket.is_some() {

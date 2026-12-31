@@ -83,7 +83,8 @@ export function drawThumbnail(context: Context, design: Design, surfaces: Surfac
   context.restore();
 }
 
-function drawLayer(context: Context, layer: Layer, surfaces: Surfaces, width: number, height: number): void {
+/** One layer alone, on whatever is there already: the page draws only the one being changed again. */
+export function drawLayer(context: Context, layer: Layer, surfaces: Surfaces, width: number, height: number): void {
   // Each layer drawn on a canvas of its own (its adjustments and shadow need one), then put down at its opacity.
   const own = surfaces.canvas(width, height);
   const ownContext = own.getContext("2d") as Context | null;

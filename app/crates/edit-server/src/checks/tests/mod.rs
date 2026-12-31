@@ -1509,3 +1509,117 @@ fn title_word_cues_keep_the_whole_sound_through_the_last_word_across_repeated_pa
     assert_eq!(fit_typing(&mut fragments, &waves), 0);
     assert_eq!(edit.kinds("typing_sound_missing").len(), 7);
 }
+
+/// #315: a title typed a word at a time, a sound cut to each, read as eight sounds out of time.
+#[test]
+fn a_sound_for_each_word_of_a_title_is_in_time() {
+    let mut edit = typing();
+    edit.remove("line").remove("snd");
+    edit.media(
+        "title",
+        "video",
+        "cutin-key-lines",
+        10.0,
+        json!({"effect":"cutin-key-lines","has_audio":false,"typing":[[1.0,1.06],[1.4,1.46],[1.7,1.76]]}),
+    )
+    .clip("video", "card", "v2", (0, 200), json!({"media":"title"}));
+    for (id, start) in [("w1", 30), ("w2", 42), ("w3", 51)] {
+        edit.clip(
+            "audio",
+            id,
+            "a1",
+            (start, 3),
+            json!({"media":"tw","source_in":0.4,"name":"Title typing"}),
+        );
+    }
+    assert!(edit.kinds("typing_sound_off").is_empty());
+    assert!(edit.kinds("typing_sound_missing").is_empty());
+    edit.set("w2", json!({"start":36}));
+    assert_eq!(edit.kinds("typing_sound_off").len(), 1);
+}
+
+/// #310, #315: 47 and 39 swooshes were "mistimed" because the typewriter started beside them.
+#[test]
+fn typing_beside_a_transition_is_not_its_sound() {
+    let mut edit = Edit::new("bodycam");
+    edit.clip("video", "left", "v1", (0, 300), json!({"media":"m1"}))
+        .clip(
+            "video",
+            "right",
+            "v1",
+            (300, 300),
+            json!({"media":"m1","source_in":60.0}),
+        )
+        .clip("solid", "fx", "v3", (295, 10), json!({"name":"Light leak"}))
+        .media(
+            "keys",
+            "audio",
+            "Writing on keyboard Sound Effect [Typing].m4a",
+            18.0,
+            json!({"markers":[{"name":"hit","time":5.0}]}),
+        )
+        .clip(
+            "audio",
+            "typing",
+            "a2",
+            (305, 45),
+            json!({"media":"keys","source_in":2.5}),
+        );
+    assert!(edit.kinds("transition_sound_glitch").is_empty());
+    // Nor does it stand in for the swoosh that isn't there.
+    assert_eq!(of(&edit.kinds("silent_transition"), "at"), [300]);
+    edit.media(
+        "swoosh",
+        "audio",
+        "Swoosh Transition 28.wav",
+        0.8,
+        json!({"markers":[{"name":"hit","time":0.4}]}),
+    )
+    .clip("audio", "sound", "a1", (288, 24), json!({"media":"swoosh"}));
+    assert!(edit.kinds("silent_transition").is_empty());
+    assert!(edit.kinds("transition_sound_glitch").is_empty());
+    // The swoosh's own hit cut off is still told.
+    edit.set("sound", json!({"duration":6}));
+    assert_eq!(of(&edit.kinds("transition_sound_glitch"), "at"), [300]);
+}
+
+/// #310: captions drawn over the whole edit hid the cut under them from the check.
+#[test]
+fn a_cut_under_a_see_through_graphic_is_a_cut() {
+    let mut edit = Edit::new("bodycam");
+    edit.clip("video", "left", "v1", (0, 300), json!({"media":"m1"}))
+        .clip(
+            "video",
+            "right",
+            "v1",
+            (300, 300),
+            json!({"media":"m1","source_in":60.0}),
+        )
+        .clip("solid", "fx", "v3", (295, 10), json!({"name":"Light leak"}))
+        .media(
+            "words",
+            "video",
+            "intro-captions.mov",
+            20.0,
+            json!({"effect":"intro-captions"}),
+        )
+        .clip(
+            "video",
+            "captions",
+            "v2",
+            (0, 600),
+            json!({"media":"words"}),
+        );
+    assert!(edit.kinds("transition_without_cut").is_empty());
+    edit.set("right", json!({"source_in":10.0}));
+    assert_eq!(of(&edit.kinds("transition_without_cut"), "at"), [300]);
+    // A card coming in on it is a change of picture too, over shots too small to fill the frame.
+    for shot in ["left", "right"] {
+        edit.set(
+            shot,
+            json!({"transform":{"x":0.0,"y":0.0,"scale":0.8,"rotation":0.0}}),
+        );
+    }
+    edit.set("captions", json!({"start":300,"duration":300}));
+    assert!(edit.kinds("transition_without_cut").is_empty());
+}

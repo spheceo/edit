@@ -236,6 +236,12 @@ fn another_channels_subtitles_under_ours_are_flagged_until_theyre_off_the_frame(
     assert_eq!(edit.seen(&file, "source_mark_blurred").len(), 1);
     edit.set("b", json!({"name":"Face"}));
     assert!(edit.seen(&file, "source_mark_blurred").is_empty());
+    // What identifies someone is hidden on purpose, and a blur of the whole frame is a backdrop (#310).
+    edit.set("b", json!({"name":"House number blur"}));
+    assert!(edit.seen(&file, "source_mark_blurred").is_empty());
+    let mut edit = base();
+    edit.blur("b", (0, 300), json!({ "radius": 26.0, "x": 0.0, "y": 0.0, "width": 1920.0, "height": 1080.0, "purpose": "label" }), "Key line blur");
+    assert!(edit.seen(&file, "source_mark_blurred").is_empty());
     // A timestamp and a credit aren't subtitles.
     for line in file.text.values_mut() {
         line.remove(0);

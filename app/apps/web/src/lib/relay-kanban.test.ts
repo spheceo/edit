@@ -252,6 +252,18 @@ describe("changing a card", () => {
     ]);
   });
 
+  // A link attached by mistake had to be taken off by hand (#324).
+  it("takes a link off by its address or id, and never an uploaded file", async () => {
+    const card = trello.cards[0];
+    Object.assign(card, { attachments: [{ id: id(70), url: "https://example.com/a", isUpload: false }, { id: id(71), url: "https://example.com/b", isUpload: false }, { id: id(72), url: "https://trello.com/1/cards/x/final.png", isUpload: true }] });
+    expect((await changeCard(as("cases"), { card: LINK, detach: ["https://example.com/a/", id(71)] })).changed).toEqual(["https://example.com/a taken off", "https://example.com/b taken off"]);
+    const gone = [id(70), id(71)].map((one) => ({ method: "DELETE", path: `cards/${id(20)}/attachments/${one}`, body: undefined }));
+    expect(wrote).toEqual(gone);
+    await expect(changeCard(as("cases"), { card: LINK, comment: "hi", detach: [id(72)] })).rejects.toThrow("only links can be taken off");
+    await expect(changeCard(as("cases"), { card: LINK, comment: "hi", detach: ["https://example.com/c"] })).rejects.toThrow("isn't attached");
+    expect(wrote).toEqual(gone);
+  });
+
   it("takes the description off when it's given empty, and leaves it alone when it isn't given", async () => {
     expect((await changeCard(as("cases"), { card: LINK, description: "" })).changed).toEqual(["description taken off"]);
     await changeCard(as("cases"), { card: LINK, done: true });

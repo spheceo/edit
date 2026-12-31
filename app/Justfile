@@ -291,7 +291,7 @@ nightly *args:
     echo "  https://github.com/spheceo/edit/actions/workflows/release.yml"
 
 # Edit's Rust server on :7700 (built again and restarted on a Rust change) plus Vite with hot reload on :5173. Over Tailscale, open http://<machine>:5173 (redirects to HTTPS).
-dev: wasm web-install firecrawl
+dev: _prune-builds wasm web-install firecrawl
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p apps/web/dist
@@ -309,7 +309,7 @@ dev: wasm web-install firecrawl
     bun run --cwd apps/web dev
 
 # The dev server alone (:7700), as `just dev` runs it, for when Vite is already up or the server's loop went away
-dev-server *args:
+dev-server *args: _prune-builds
     #!/usr/bin/env bash
     set -euo pipefail
     source scripts/dev-env.sh
@@ -361,13 +361,17 @@ check-engine:
     # The server's tests and the window's (built on the server) are check-server's, so this never compiles the server.
     cargo test {{rust_crates}} --exclude edit-server --exclude edit-window -- --nocapture
 
+# Prune only this checkout's obsolete Linux builds, once per invocation.
+_prune-builds:
+    @if [ "$(uname)" = Linux ] && command -v python3 >/dev/null; then python3 scripts/prune_builds.py; fi
+
 # Run selected integration suites in the shared server test program, e.g. just test-server s6a s6b s6c.
-test-server +suites:
+test-server +suites: _prune-builds
     @bun scripts/server-tests.ts --only "$@"
 
 # Link the server integration suites once, then run each in its own process. `all` runs both CI
 # parts locally. `tests` keeps Cargo's separate binaries available for comparison and debugging.
-check-server part="all":
+check-server part="all": _prune-builds
     #!/usr/bin/env bash
     set -euo pipefail
     test=(cargo test --no-fail-fast)

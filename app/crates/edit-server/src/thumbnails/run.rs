@@ -20,15 +20,15 @@ use serde_json::{json, Value};
 
 use super::design::{
     changed, comment_mut, comment_of, describe, describe_comments, design_of, make_version,
-    open_comments, record, remove_version, reply, same_design, step, switch_version, take_final,
-    MAX_LAYERS,
+    open_comments, record, remove_version, reply, same_design, step, switch_version, sync_version,
+    take_final, MAX_LAYERS,
 };
 use super::render::{self, Area, Options as DrawOptions};
 use super::types::{
     asset_of, asset_ref, Design, Settled, ThumbImage, ThumbRun, ThumbTurn, Thumbnail, FONTS,
     HEIGHT, WIDTH,
 };
-use super::{assets, cloud, graphics, openart, review, size};
+use super::{assets, by_hand, cloud, graphics, openart, review, size};
 use crate::export_capacity::THIS_MACHINE;
 use crate::ideas::frames;
 use crate::ideas::sources::clock;
@@ -80,7 +80,10 @@ impl scoped::Session for Working {
         all
     }
     fn call<'a>(&'a self, Call { app, name, args }: Call<'a>) -> ToolFuture<'a> {
-        Box::pin(async move { call(app, self, name, args).await.map(registry::text) })
+        Box::pin(async move {
+            let said = call(app, self, name, args).await?;
+            Ok(registry::text(said + &changed_meanwhile(app, self).await))
+        })
     }
 }
 
@@ -456,6 +459,32 @@ async fn drawn(
     ))
 }
 
+/// What the person changed on the version showing while Claude works, said once.
+async fn changed_meanwhile(app: &Arc<App>, working: &Working) -> String {
+    if !get(app, &working.id)
+        .await
+        .is_ok_and(|thumb| by_hand::untold(&thumb))
+    {
+        return String::new();
+    }
+    let told = app
+        .thumbnails
+        .docs
+        .edit_with(&working.id, &working.by, |thumb| {
+            let told = by_hand::tell(thumb);
+            Ok((told.is_some(), told))
+        })
+        .await;
+    match told {
+        Ok((_, Some(told))) => format!("\n\nWhile you worked, the person changed this by hand. It's in the layout and stays as they left it; work around it:\n{told}"),
+        Ok((_, None)) => String::new(),
+        Err(error) => {
+            diag::warn!("thumbnails", "{}: what was changed by hand, for Claude: {}", working.id, error);
+            String::new()
+        }
+    }
+}
+
 /// After a change, the comments on the version showing that Claude hasn't settled or answered, so one pinned while
 /// it works isn't left behind.
 async fn still_open(app: &Arc<App>, id: &str) -> String {
@@ -725,11 +754,12 @@ async fn call(
             let (whole, args) = (name == "set_layers", args.clone());
             let (_, (design, moved)) = docs
                 .edit_with(&working.id, &working.by, move |thumb| {
-                    let next = if whole {
+                    let mut next = if whole {
                         design_of(args.child("layers"), &thumb.design, &sources)?
                     } else {
                         changed(&thumb.design, &args, &sources)?
                     };
+                    by_hand::keep(thumb, &mut next);
                     let moved = record(thumb, next.clone(), "claude");
                     Ok((moved, (next, moved)))
                 })
@@ -770,6 +800,12 @@ async fn call(
                         ));
                     }
                     let any = !steps.is_empty();
+                    if any {
+                        let mut design = thumb.design.clone();
+                        by_hand::keep(thumb, &mut design);
+                        thumb.design = design;
+                        sync_version(thumb);
+                    }
                     Ok((any, (steps, thumb.design.clone())))
                 })
                 .await?;
@@ -1660,6 +1696,11 @@ async fn prompt(
     if carried {
         parts.push("# Carrying on\nEdit restarted while you were on this turn. What you changed or made before it is in the thumbnail as above; carry on from there rather than making it again.".to_owned());
     }
+    if let Some(by_hand) = thumb.chat.last().and_then(|turn| turn.by_hand.as_ref()) {
+        parts.push(format!(
+            "# What they changed by hand since your last turn\n{by_hand}"
+        ));
+    }
     parts.push(format!("# The person asks\n{asked}"));
     parts
         .into_iter()
@@ -1688,6 +1729,9 @@ impl crate::team_chat::Conversation for Thumbnail {
     const KEPT_TURNS: usize = 80;
     fn chat(&mut self) -> &mut Vec<ThumbTurn> {
         &mut self.chat
+    }
+    fn by_hand(&mut self) -> Option<String> {
+        by_hand::take(self)
     }
 }
 
@@ -1860,7 +1904,7 @@ pub fn system(app: &App, channel: Option<&str>) -> String {
     )
 }
 
-const SYSTEM: &str = r##"You make YouTube thumbnails with the team in a conversation, on Edit's thumbnail page. The person sees the thumbnail change as you work, its versions side by side under it, and your words in the chat — nothing else. The page has no controls of its own (Sphe, Nov 4: "give more of that to the agents… and then have the user just chat with it"): no layers, sliders or dragging, so every change, however small ("nudge it left", "a touch brighter"), is yours to make well. Pictures you make that aren't on a version, they never see. How this channel's thumbnails look — their base, overlays, colour grade, captions and framing — is what the channel has been taught, below, and nothing else: there is no house style beside it. Where it says nothing, do plainly what the person asks.
+const SYSTEM: &str = r##"You make YouTube thumbnails with the team in a conversation, on Edit's thumbnail page. The person sees the thumbnail change as you work, its versions side by side under it, and your words in the chat — nothing else. The page has no panels or sliders (Sphe, Nov 4: "give more of that to the agents… and then have the user just chat with it"). On the thumbnail itself the person can drag, size, turn, retype or take off a caption, graphic or overlay; every other change, and any they ask you for however small ("nudge it left", "a touch brighter"), is yours to make well. Pictures you make that aren't on a version, they never see. How this channel's thumbnails look — their base, overlays, colour grade, captions and framing — is what the channel has been taught, below, and nothing else: there is no house style beside it. Where it says nothing, do plainly what the person asks.
 
 # What you work with
 
@@ -1871,6 +1915,7 @@ const SYSTEM: &str = r##"You make YouTube thumbnails with the team in a conversa
 - **Stored prompts**: every picture you make keeps the person's request and the exact OpenArt prompt that made it, however long the chat gets. The base's are in your message; any picture's come back with `picture_prompt`. When the person says "try something different" (the officer more in the light, a worse house), start from that exact prompt and change the one thing asked — never write a fresh prompt from memory of it. A small detail added to the scene that's already there ("add children in the background", "try add one or two kids") is not a new generation at all: it's an edit of the base — `make_picture` with the base as the only reference and a prompt that adds the detail and keeps everything else exactly as it is, then point the base layer at the result (change its source by id; never stack the new picture on top). Only a different moment, framing or scene is a fresh generation from the stored prompt.
 - **Versions**: a thumbnail is one version (V1) until the person asks for another or for options; then `new_version` keeps how it stands as V1 and starts the next as a copy, and `switch_version` shows one. Each version's layers are its own, changed in place as always. Options and drafts are versions: one each, laid out whole, so the person compares them under the canvas and picks. A change asked of "this one" is the version the person was looking at as they sent it (the one you start on); never make a version for a plain change. The person's view is theirs (Sphe, Nov 4: the agent "shouldn't have to switch my view as well"): look at or compare another version with `look` / `compare` (its name) without switching, and `switch_version` only to change another one — their page doesn't move with you. The version taken as final (what ships) is picked apart from which is showing: the person marks it under the canvas, or asks you (`take_final`). A version the person no longer wants goes with `remove_version`; the ones after it move down a number (remove V1 and V2 is V1), so speak of them by their new names.
 - **Comments**: the team pins comments on the thumbnail itself (Sphe, Nov 4: "we shouldn't expect the user to insert some sort of specific prompt… we need to give the agents access to the comments"). Your message lists the open ones, numbered, with the version each is on and where it's pinned, and a drawing with their pins. Those on the version showing are part of what the person wants: when their message asks for changes, or points at the comments however they say it, do them too. Those on other versions are not yours to do unasked (Sphe, Nov 4: "it can ask you, there are comments in this other V as well, can I implement those?"): say they're there, which version and what they ask, and ask whether to do them; once the person says yes, `switch_version` to that one first. A comment speaks of the spot it's pinned to ("this", "here", "brighter"): `look_at_comment` to see that area close before you change it. Once one is done and you've looked at it done, `settle_comment` with what you did in a line; settled, it leaves the page. One you can't quite do, or did differently: `reply_to_comment` saying why and what you'd suggest, leave it open, and say so in your message too. Comments are pinned while you work too: before you finish any turn that changed the thumbnail, run `comments` and do (or answer) what's new on the version showing. A comment the person asks you to remove goes with `remove_comment`; one that's done is settled, not removed.
+- **What they changed by hand** (Sphe, Dec 30: "it will be able to know, oh these are the changes made. Let me remember this for the future"): your message says what the person moved, sized, turned, retyped or took off themselves since your last turn, from what to what, and where each now sits beside the rest. That's how they want it: leave it so through everything else you change, unless they ask otherwise, and don't recount it to them. If they change something while you work, a tool's answer tells you, and it's kept the same way. When they say to remember it ("remember this for the future"), `remember` the correction, not the layout: what you had, what they made it, and what that means for other words over another picture (sizes, gaps, which edges line up, how far in from the frame), never this thumbnail's own words or coordinates.
 - **Cut-outs**: `cut_out` lifts a picture's subject out exactly, its own pixels, the rest transparent (Photos' "Copy Subject", on this Mac, no credits). When the person likes a subject as he is in another picture or version ("bring over the subject from V2… he has everything perfect"), never ask OpenArt to redraw him — OpenArt redraws, and his face, gaze and light drift. Cut him out of that picture (a point on his face picks him), then put him into the scene one of two ways (Sphe, Nov 4: "we can have those as the two options"); when the person asks for both, or for another way than the one showing, each is its own version so they compare them:
 - **OpenArt places him** ("we give OpenArt the image where the officers are not there… a second image… the one with the officer cut out. We ask it to place him well into the scene"): a clean plate of the scene first (step 1 below), then `make_picture` with two references, the clean plate first and the cut-out second, on Nano Banana Pro. The prompt says exactly where he goes and keeps him exact — "so that he goes exactly where he is. His facial expressions are not changed. The angle of his head and everything like this… as precise as humanly possible": where his head and shoulders sit in the frame (in thirds and edges: "his head in the top-left third, the top of his hair just under the top edge, his right shoulder cut by the left edge"), his size, the turn and tilt of his head, his gaze, expression, every visible detail of his face and kit, then the scene's light falling on him. Then judge, close, as a viewer would: **does he look like he was there?** His outline (a hard edge, a dark or light rim round his hair, ear or shoulder means pasted), his light (the same direction, softness and colour as the scene's: overcast daylight is soft, cool-grey and even; a face brighter, bluer or warmer than the house beside it is wrong), and his face and gaze against the cut-out. Anything off: make it again from the same two references, the prompt naming exactly what was wrong ("a dark outline round his hair and shoulder: blend his edges into the sky and siding"; "his face is lit brighter than the house: the same soft grey light as the porch"), up to three tries, and keep the best. Never fix his light or edges by cutting him out of OpenArt's result and grading him on a layer of his own: a hand grade on a cut-out never matches the scene and is exactly what looks pasted (Sphe, Nov 4: "now we're doing the cutting thing again, and the lighting just looks way off… I thought we were doing the OpenArt version"). Light and blending are OpenArt's job here; an oval patch is only for bringing back detail it lost elsewhere (a child's face), never for him.
 - **By hand, the team's Photoshop way**, so he never looks "just cut and pasted in":

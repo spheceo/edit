@@ -892,9 +892,9 @@ impl VideoReader {
             } else {
                 let scale = format!("scale={}:{}:flags=bicubic", self.width, self.height);
                 let vf = match self.sample_rate {
-                    Some(rate) => format!(
-                        "select='lte(abs(t-round(t*{rate})/{rate}),0.085)',{scale}"
-                    ),
+                    Some(rate) => {
+                        format!("select='lte(abs(t-round(t*{rate})/{rate}),0.085)',{scale}")
+                    }
                     None => scale,
                 };
                 vec!["-vf".to_owned(), vf]
@@ -5854,9 +5854,8 @@ fn render_frames_watched(
                     }
                 }
                 if !cpu_clips.is_empty() {
-                    cpu_clips.retain(|clip, _| {
-                        planned.decodes.iter().any(|(active, _)| active == clip)
-                    });
+                    cpu_clips
+                        .retain(|clip, _| planned.decodes.iter().any(|(active, _)| active == clip));
                 }
 
                 // Tier 0: Zero-copy YUV420 passthrough (skips GPU upload/render/readback on both GPU & CPU).

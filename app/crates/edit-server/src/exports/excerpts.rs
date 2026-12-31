@@ -291,12 +291,10 @@ fn ensure(cell: &Cell, stop: &AtomicBool) -> Option<()> {
     let gate = gate(&cell.path);
     let _guard = crate::keyed_locks::file_turn(&gate, Some(stop))?;
     let to = usable(&cell.path, cell, stop).or_else(|| {
-        if stop.load(Ordering::Acquire)
-            || {
-                let dir = cell.path.ancestors().find(|p| p.is_dir())?;
-                crate::cache_cleanup::free_bytes(dir) < crate::cache_cleanup::reserve_for(dir)
-            }
-        {
+        if stop.load(Ordering::Acquire) || {
+            let dir = cell.path.ancestors().find(|p| p.is_dir())?;
+            crate::cache_cleanup::free_bytes(dir) < crate::cache_cleanup::reserve_for(dir)
+        } {
             return None;
         }
         cut(cell, stop)

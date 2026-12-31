@@ -154,10 +154,7 @@ fn yuv709_len(w: u32, h: u32) -> usize {
 
 #[inline]
 fn is_identity_transform(t: &Transform) -> bool {
-    t.x.abs() < 1e-4
-        && t.y.abs() < 1e-4
-        && (t.scale - 1.0).abs() < 1e-4
-        && t.rotation.abs() < 1e-4
+    t.x.abs() < 1e-4 && t.y.abs() < 1e-4 && (t.scale - 1.0).abs() < 1e-4 && t.rotation.abs() < 1e-4
 }
 
 /// True when `scene` is strictly a single unmodified full-frame opaque video layer
@@ -577,8 +574,12 @@ impl CpuCompositor {
         for cy in 0..uvh {
             let py0 = t + cy * 2;
             let py1 = py0 + 1;
-            let row0 = px.get(py0 * row_bytes..(py0 + 1) * row_bytes).unwrap_or(&[]);
-            let row1 = px.get(py1 * row_bytes..(py1 + 1) * row_bytes).unwrap_or(&[]);
+            let row0 = px
+                .get(py0 * row_bytes..(py0 + 1) * row_bytes)
+                .unwrap_or(&[]);
+            let row1 = px
+                .get(py1 * row_bytes..(py1 + 1) * row_bytes)
+                .unwrap_or(&[]);
             for cx in 0..uvw {
                 let px0 = (l + cx * 2) * 4;
                 let p00 = row0.get(px0..px0 + 4).unwrap_or(&[0, 0, 0, 0]);
@@ -605,7 +606,8 @@ impl CpuCompositor {
                     sb += pb;
                     sa += i32::from(pa);
                 }
-                let (_, uo, vo) = premult_rgb_to_yuv_off((sr + 2) >> 2, (sg + 2) >> 2, (sb + 2) >> 2);
+                let (_, uo, vo) =
+                    premult_rgb_to_yuv_off((sr + 2) >> 2, (sg + 2) >> 2, (sb + 2) >> 2);
                 let uvi = cy * uvw + cx;
                 if let Some(slot) = u_off.get_mut(uvi) {
                     *slot = uo;
@@ -690,9 +692,8 @@ impl CpuCompositor {
             return;
         }
         let tbl = tables();
-        let has_vignette = g.vignette != 0.0
-            || g.focus_exposure != 0.0
-            || g.vignette_saturation != 0.0;
+        let has_vignette =
+            g.vignette != 0.0 || g.focus_exposure != 0.0 || g.vignette_saturation != 0.0;
         if has_vignette {
             let key = VignetteKey {
                 w: self.width,
@@ -718,7 +719,9 @@ impl CpuCompositor {
                         let uv_x = (x as f32 + 0.5) * inv_w;
                         let dx = ((uv_x - 0.5) * aspect - g.vignette_x) / vig_aspect;
                         let r = (dx * dx + dy2).sqrt() / denom;
-                        *slot = (smoothstep(0.35, 1.0, r) * 4096.0).round().clamp(0.0, 4096.0) as u16;
+                        *slot = (smoothstep(0.35, 1.0, r) * 4096.0)
+                            .round()
+                            .clamp(0.0, 4096.0) as u16;
                     }
                 }
                 self.vignette_key = Some(key);
@@ -996,7 +999,10 @@ fn text_cache_key(layer: &Layer) -> u64 {
         opacity.to_bits().hash(&mut h);
         let reveal = match animation.preset {
             TextPreset::None | TextPreset::Word | TextPreset::Words => 0.0,
-            _ => animation.duration.max(1.0) + animation.stagger.max(0.0) * text.chars().count() as f32,
+            _ => {
+                animation.duration.max(1.0)
+                    + animation.stagger.max(0.0) * text.chars().count() as f32
+            }
         };
         let settled = style
             .leader
@@ -1182,10 +1188,7 @@ fn blend_video(
         };
         let (y_out, uv_rest) = out.split_at_mut(y_len);
         let (u_out, v_out) = uv_rest.split_at_mut(uv_len);
-        let exact = sw == w
-            && sh == h
-            && is_identity_transform(transform)
-            && crop.is_none();
+        let exact = sw == w && sh == h && is_identity_transform(transform) && crop.is_none();
         if exact {
             if op_i >= 256 {
                 y_out.copy_from_slice(sy);
@@ -1367,7 +1370,22 @@ fn blend_video(
         {
             let (srow0, srow1) = src_pair.split_at(w * 4);
             let (yrow0, yrow1) = y_pair.split_at_mut(w);
-            for ((((([s00, s01, s02, s03, s04, s05, s06, s07], [s10, s11, s12, s13, s14, s15, s16, s17]), [y00, y01]), [y10, y11]), u_slot), v_slot) in srow0
+            for (
+                (
+                    (
+                        (
+                            (
+                                [s00, s01, s02, s03, s04, s05, s06, s07],
+                                [s10, s11, s12, s13, s14, s15, s16, s17],
+                            ),
+                            [y00, y01],
+                        ),
+                        [y10, y11],
+                    ),
+                    u_slot,
+                ),
+                v_slot,
+            ) in srow0
                 .as_chunks::<8>()
                 .0
                 .iter()
@@ -1420,10 +1438,10 @@ fn blend_video(
                         *v_slot = uv_v.clamp(0, 255) as u8;
                     } else {
                         let inv = 255 - ma;
-                        *u_slot = ((uv_u * ma + i32::from(*u_slot) * inv + 127) / 255)
-                            .clamp(0, 255) as u8;
-                        *v_slot = ((uv_v * ma + i32::from(*v_slot) * inv + 127) / 255)
-                            .clamp(0, 255) as u8;
+                        *u_slot = ((uv_u * ma + i32::from(*u_slot) * inv + 127) / 255).clamp(0, 255)
+                            as u8;
+                        *v_slot = ((uv_v * ma + i32::from(*v_slot) * inv + 127) / 255).clamp(0, 255)
+                            as u8;
                     }
                 }
             }
@@ -1594,7 +1612,8 @@ fn blend_stacked_video(
         let (Some(sy_top), Some(sy_bot)) = (sy.get(..sw * hh), sy.get(sw * hh..sw * 2 * hh)) else {
             return;
         };
-        let (Some(su_top), Some(sv_top)) = (su.get(..suvw * shh_uv), sv.get(..suvw * shh_uv)) else {
+        let (Some(su_top), Some(sv_top)) = (su.get(..suvw * shh_uv), sv.get(..suvw * shh_uv))
+        else {
             return;
         };
         let (y_out, uv_rest) = out.split_at_mut(y_len);
@@ -1637,12 +1656,9 @@ fn blend_stacked_video(
                     .zip(u_row.iter_mut())
                     .zip(v_row.iter_mut())
                 {
-                    let ya = (i32::from(*a00)
-                        + i32::from(*a01)
-                        + i32::from(*a10)
-                        + i32::from(*a11)
-                        + 2)
-                        >> 2;
+                    let ya =
+                        (i32::from(*a00) + i32::from(*a01) + i32::from(*a10) + i32::from(*a11) + 2)
+                            >> 2;
                     if ya <= 16 {
                         continue;
                     }
@@ -1655,10 +1671,14 @@ fn blend_stacked_video(
                     let eff_a = (a * op_i + 128) >> 8;
                     let inv = 256 - eff_a;
                     let res_u = 128
-                        + (((i32::from(fg_u) - 128) * op_i + (i32::from(*u_slot) - 128) * inv + 128)
+                        + (((i32::from(fg_u) - 128) * op_i
+                            + (i32::from(*u_slot) - 128) * inv
+                            + 128)
                             >> 8);
                     let res_v = 128
-                        + (((i32::from(fg_v) - 128) * op_i + (i32::from(*v_slot) - 128) * inv + 128)
+                        + (((i32::from(fg_v) - 128) * op_i
+                            + (i32::from(*v_slot) - 128) * inv
+                            + 128)
                             >> 8);
                     *u_slot = res_u.clamp(0, 255) as u8;
                     *v_slot = res_v.clamp(0, 255) as u8;
@@ -1823,11 +1843,13 @@ fn blend_stacked_video(
                 let uvi = cdy * uvw + cdx;
                 if let Some(slot) = u_out.get_mut(uvi) {
                     let bg = i32::from(*slot) - 128;
-                    *slot = (128 + ((i32::from(uo) * op_i + bg * inv + 127) / 255)).clamp(0, 255) as u8;
+                    *slot =
+                        (128 + ((i32::from(uo) * op_i + bg * inv + 127) / 255)).clamp(0, 255) as u8;
                 }
                 if let Some(slot) = v_out.get_mut(uvi) {
                     let bg = i32::from(*slot) - 128;
-                    *slot = (128 + ((i32::from(vo) * op_i + bg * inv + 127) / 255)).clamp(0, 255) as u8;
+                    *slot =
+                        (128 + ((i32::from(vo) * op_i + bg * inv + 127) / 255)).clamp(0, 255) as u8;
                 }
             }
         }
@@ -1937,10 +1959,26 @@ fn blur_plane(
     let hh = blur.height * scale * 0.5;
     let whole = hw <= 0.0 || hh <= 0.0;
     let feather = blur.feather.max(1.0) * scale;
-    let x0 = if whole { 0 } else { (cx - hw - feather).floor().clamp(0.0, pw as f32) as usize };
-    let y0 = if whole { 0 } else { (cy - hh - feather).floor().clamp(0.0, ph as f32) as usize };
-    let x1 = if whole { pw } else { (cx + hw + feather).ceil().clamp(0.0, pw as f32) as usize };
-    let y1 = if whole { ph } else { (cy + hh + feather).ceil().clamp(0.0, ph as f32) as usize };
+    let x0 = if whole {
+        0
+    } else {
+        (cx - hw - feather).floor().clamp(0.0, pw as f32) as usize
+    };
+    let y0 = if whole {
+        0
+    } else {
+        (cy - hh - feather).floor().clamp(0.0, ph as f32) as usize
+    };
+    let x1 = if whole {
+        pw
+    } else {
+        (cx + hw + feather).ceil().clamp(0.0, pw as f32) as usize
+    };
+    let y1 = if whole {
+        ph
+    } else {
+        (cy + hh + feather).ceil().clamp(0.0, ph as f32) as usize
+    };
     if x1 <= x0 || y1 <= y0 {
         return;
     }
@@ -2033,10 +2071,12 @@ fn blur_plane(
         for rx in 0..rw {
             let mut sum = 0.0f32;
             for j in 0..q {
-                let py = (sy0 + (ry * q + j) as isize).clamp(0, ph.saturating_sub(1) as isize) as usize;
+                let py =
+                    (sy0 + (ry * q + j) as isize).clamp(0, ph.saturating_sub(1) as isize) as usize;
                 let row_off = py * pw;
                 for i in 0..q {
-                    let px = (sx0 + (rx * q + i) as isize).clamp(0, pw.saturating_sub(1) as isize) as usize;
+                    let px = (sx0 + (rx * q + i) as isize).clamp(0, pw.saturating_sub(1) as isize)
+                        as usize;
                     sum += f32::from(plane.get(row_off + px).copied().unwrap_or(0));
                 }
             }
@@ -2051,7 +2091,8 @@ fn blur_plane(
         for rx in 0..rw {
             let mut acc = 0.0f32;
             for (ki, &kv) in kernel.iter().enumerate() {
-                let ix = (rx as isize + ki as isize - n as isize).clamp(0, rw.saturating_sub(1) as isize) as usize;
+                let ix = (rx as isize + ki as isize - n as isize)
+                    .clamp(0, rw.saturating_sub(1) as isize) as usize;
                 acc += tmp_a.get(row + ix).copied().unwrap_or(0.0) * kv;
             }
             if let Some(slot) = tmp_b.get_mut(row + rx) {
@@ -2065,7 +2106,8 @@ fn blur_plane(
         for rx in 0..rw {
             let mut acc = 0.0f32;
             for (ki, &kv) in kernel.iter().enumerate() {
-                let iy = (ry as isize + ki as isize - n as isize).clamp(0, rh.saturating_sub(1) as isize) as usize;
+                let iy = (ry as isize + ki as isize - n as isize)
+                    .clamp(0, rh.saturating_sub(1) as isize) as usize;
                 acc += tmp_b.get(iy * rw + rx).copied().unwrap_or(0.0) * kv;
             }
             if let Some(slot) = tmp_a.get_mut(row + rx) {
@@ -2075,7 +2117,8 @@ fn blur_plane(
     }
     // Bilinear upsample + feather blend back into plane.
     for y in y0..y1 {
-        let fy = ((y as f32 - sy0 as f32 + 0.5) / q as f32 - 0.5).clamp(0.0, rh.saturating_sub(1) as f32);
+        let fy = ((y as f32 - sy0 as f32 + 0.5) / q as f32 - 0.5)
+            .clamp(0.0, rh.saturating_sub(1) as f32);
         let ry0 = fy as usize;
         let ry1 = (ry0 + 1).min(rh.saturating_sub(1));
         let wy = fy - ry0 as f32;
@@ -2085,7 +2128,8 @@ fn blur_plane(
             if c <= 0.0 {
                 continue;
             }
-            let fx = ((x as f32 - sx0 as f32 + 0.5) / q as f32 - 0.5).clamp(0.0, rw.saturating_sub(1) as f32);
+            let fx = ((x as f32 - sx0 as f32 + 0.5) / q as f32 - 0.5)
+                .clamp(0.0, rw.saturating_sub(1) as f32);
             let rx0 = fx as usize;
             let rx1 = (rx0 + 1).min(rw.saturating_sub(1));
             let wx = fx - rx0 as f32;
@@ -2093,8 +2137,8 @@ fn blur_plane(
             let p10 = tmp_a.get(ry0 * rw + rx1).copied().unwrap_or(0.0);
             let p01 = tmp_a.get(ry1 * rw + rx0).copied().unwrap_or(0.0);
             let p11 = tmp_a.get(ry1 * rw + rx1).copied().unwrap_or(0.0);
-            let blurred = (p00 * (1.0 - wx) + p10 * wx) * (1.0 - wy)
-                + (p01 * (1.0 - wx) + p11 * wx) * wy;
+            let blurred =
+                (p00 * (1.0 - wx) + p10 * wx) * (1.0 - wy) + (p01 * (1.0 - wx) + p11 * wx) * wy;
             if let Some(slot) = plane.get_mut(row_off + x) {
                 let b = f32::from(*slot);
                 *slot = (b + (blurred - b) * c).round().clamp(0.0, 255.0) as u8;
@@ -2141,19 +2185,26 @@ mod tests {
         let mut r = crate::render::new_renderer(scene.width, scene.height).unwrap();
         for (id, frame) in clips {
             match frame.order {
-                Order::Yuv420 => r.upload_video_yuv420(id, frame.width, frame.height, &frame.pixels),
-                Order::Rgba | Order::Bgra => {
-                    r.upload_video(id, frame.width, frame.height, &frame.pixels, frame.order == Order::Bgra)
+                Order::Yuv420 => {
+                    r.upload_video_yuv420(id, frame.width, frame.height, &frame.pixels)
                 }
+                Order::Rgba | Order::Bgra => r.upload_video(
+                    id,
+                    frame.width,
+                    frame.height,
+                    &frame.pixels,
+                    frame.order == Order::Bgra,
+                ),
             }
         }
         r.render(scene);
         let buf = r.yuv420_buffer();
         let sub = r.copy_output_yuv420_to(&buf);
         let (tx, rx) = std::sync::mpsc::channel();
-        buf.slice(..).map_async(edit_render::wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
+        buf.slice(..)
+            .map_async(edit_render::wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
         let _ = r.device().poll(edit_render::wgpu::PollType::Wait {
             submission_index: Some(sub),
             timeout: Some(std::time::Duration::from_secs(5)),

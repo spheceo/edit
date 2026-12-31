@@ -346,7 +346,15 @@ mod tests {
     #[test]
     fn the_cache_starts_making_room_at_ten_percent_free_with_a_bounded_reserve() {
         let gb = 1_000_000_000;
-        for (capacity, target) in [(0, 15), (32, 6), (64, 12), (128, 15), (245, 24), (512, 30), (1000, 30)] {
+        for (capacity, target) in [
+            (0, 15),
+            (32, 6),
+            (64, 12),
+            (128, 15),
+            (245, 24),
+            (512, 30),
+            (1000, 30),
+        ] {
             assert_eq!(retention_floor(capacity * gb) / gb, target);
         }
         assert_eq!(retention_floor(245_100_000_000), 24_510_000_000);

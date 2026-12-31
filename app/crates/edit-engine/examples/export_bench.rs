@@ -98,6 +98,22 @@ impl edit_engine::log::Sink for BenchLog {
             None => eprintln!("[span:{area}] {name} {:.3}s", took.as_secs_f64()),
         }
     }
+
+    fn span(
+        &self,
+        area: &str,
+        name: &str,
+        _subject: &str,
+        took: std::time::Duration,
+        failure: Option<&str>,
+        attrs: Option<String>,
+    ) {
+        match (failure, attrs) {
+            (Some(why), _) => eprintln!("[span:{area}] {name} failed in {:.3}s: {why}", took.as_secs_f64()),
+            (None, Some(a)) => eprintln!("[span:{area}] {name} {:.3}s {a}", took.as_secs_f64()),
+            (None, None) => eprintln!("[span:{area}] {name} {:.3}s", took.as_secs_f64()),
+        }
+    }
 }
 
 fn main() {

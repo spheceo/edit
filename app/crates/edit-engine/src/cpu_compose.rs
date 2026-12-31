@@ -33,13 +33,15 @@ pub(crate) struct CpuFrame {
 
 /// Precomputed BT.709 + sRGB/linear lookup tables (initialized once per process).
 struct Tables {
-    y_to_f: [f32; 256],
-    cr_to_r: [f32; 256],
-    cb_to_b: [f32; 256],
-    cb_to_g: [f32; 256],
-    cr_to_g: [f32; 256],
     srgb_to_lin: [f32; 256],
-    lin_to_srgb: [f32; 4097],
+    /// Fixed-point Q10 YUV709 -> 8-bit sRGB tables: `(y_q10[y] + cr_r_q10[cr] + 512) >> 10` in `0..=255`.
+    y_q10: [i32; 256],
+    cr_r_q10: [i32; 256],
+    cb_b_q10: [i32; 256],
+    cb_g_q10: [i32; 256],
+    cr_g_q10: [i32; 256],
+    /// TV-range stacked-alpha `ya` (16..=235) -> `0..=256` blend weight.
+    alpha_219: [i32; 256],
 }
 
 fn tables() -> &'static Tables {
@@ -48,31 +50,37 @@ fn tables() -> &'static Tables {
         const KR: f32 = 0.2126;
         const KB: f32 = 0.0722;
         const KG: f32 = 1.0 - KR - KB;
-        let mut y_to_f = [0.0; 256];
-        let mut cr_to_r = [0.0; 256];
-        let mut cb_to_b = [0.0; 256];
-        let mut cb_to_g = [0.0; 256];
-        let mut cr_to_g = [0.0; 256];
         let mut srgb_to_lin = [0.0; 256];
+        let mut y_q10 = [0i32; 256];
+        let mut cr_r_q10 = [0i32; 256];
+        let mut cb_b_q10 = [0i32; 256];
+        let mut cb_g_q10 = [0i32; 256];
+        let mut cr_g_q10 = [0i32; 256];
+        let mut alpha_219 = [0i32; 256];
         for i in 0..256 {
             let v = i as f32;
-            if let Some(slot) = y_to_f.get_mut(i) {
-                *slot = (v - 16.0) / 219.0;
-            }
+            let yf = (v - 16.0) / 219.0;
             let c = (v - 128.0) / 224.0;
             let dr = 2.0 * (1.0 - KR) * c;
             let db = 2.0 * (1.0 - KB) * c;
-            if let Some(slot) = cr_to_r.get_mut(i) {
-                *slot = dr;
+            let scale = 255.0 * 1024.0;
+            if let Some(slot) = y_q10.get_mut(i) {
+                *slot = (yf * scale).round() as i32;
             }
-            if let Some(slot) = cb_to_b.get_mut(i) {
-                *slot = db;
+            if let Some(slot) = cr_r_q10.get_mut(i) {
+                *slot = (dr * scale).round() as i32;
             }
-            if let Some(slot) = cr_to_g.get_mut(i) {
-                *slot = -KR * dr / KG;
+            if let Some(slot) = cb_b_q10.get_mut(i) {
+                *slot = (db * scale).round() as i32;
             }
-            if let Some(slot) = cb_to_g.get_mut(i) {
-                *slot = -KB * db / KG;
+            if let Some(slot) = cr_g_q10.get_mut(i) {
+                *slot = (-KR * dr / KG * scale).round() as i32;
+            }
+            if let Some(slot) = cb_g_q10.get_mut(i) {
+                *slot = (-KB * db / KG * scale).round() as i32;
+            }
+            if let Some(slot) = alpha_219.get_mut(i) {
+                *slot = ((i as i32 - 16).clamp(0, 219) * 256 + 109) / 219;
             }
             let s = v / 255.0;
             let lin = if s <= 0.04045 {
@@ -84,60 +92,34 @@ fn tables() -> &'static Tables {
                 *slot = lin;
             }
         }
-        let mut lin_to_srgb = [0.0; 4097];
-        for i in 0..=4096 {
-            let l = i as f32 / 4096.0;
-            let s = if l <= 0.0031308 {
-                l * 12.92
-            } else {
-                1.055 * l.powf(1.0 / 2.4) - 0.055
-            };
-            if let Some(slot) = lin_to_srgb.get_mut(i) {
-                *slot = s;
-            }
-        }
         Tables {
-            y_to_f,
-            cr_to_r,
-            cb_to_b,
-            cb_to_g,
-            cr_to_g,
             srgb_to_lin,
-            lin_to_srgb,
+            y_q10,
+            cr_r_q10,
+            cb_b_q10,
+            cb_g_q10,
+            cr_g_q10,
+            alpha_219,
         }
     })
 }
 
-#[inline]
-fn srgb_to_lin_f(c: f32, lut: &[f32; 256]) -> f32 {
-    if c <= 0.0 {
-        return 0.0;
-    }
-    if c >= 1.0 {
-        return 1.0;
-    }
-    let idx = c * 255.0;
-    let i = idx as usize;
-    let frac = idx - i as f32;
-    let a = lut.get(i).copied().unwrap_or(1.0);
-    let b = lut.get(i + 1).copied().unwrap_or(a);
-    a + (b - a) * frac
+/// Safe zero-bounds-check lookup into a 256-entry LUT indexed by `u8`.
+#[inline(always)]
+#[allow(clippy::indexing_slicing)]
+fn lut256<T: Copy>(lut: &[T; 256], index: u8) -> T {
+    lut[usize::from(index)]
 }
 
 #[inline]
-fn lin_to_srgb_f(c: f32, lut: &[f32; 4097]) -> f32 {
+fn lin_to_srgb_exact(c: f32) -> f32 {
     if c <= 0.0 {
-        return 0.0;
+        0.0
+    } else if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
     }
-    if c >= 1.0 {
-        return 1.055 * c.powf(1.0 / 2.4) - 0.055;
-    }
-    let idx = c * 4096.0;
-    let i = idx as usize;
-    let frac = idx - i as f32;
-    let a = lut.get(i).copied().unwrap_or(1.0);
-    let b = lut.get(i + 1).copied().unwrap_or(a);
-    a + (b - a) * frac
 }
 
 /// BT.709 TV-range Y, U, V from 8-bit sRGB `[r, g, b]`.
@@ -350,6 +332,26 @@ struct VignetteKey {
     aspect: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GradeCurveKey {
+    exposure: u32,
+    temperature: u32,
+    contrast: u32,
+    focus_exposure: u32,
+    fade: u32,
+    opacity: u32,
+    folded: bool,
+}
+
+/// Cached per-channel Q12 transfer curves (sRGB->linear->exposure*temp->sRGB->contrast,
+/// optionally folding fade+opacity when saturation==0 and no vignette is active).
+struct GradeCurves {
+    key: GradeCurveKey,
+    /// `[bucket][channel 0..3][input 0..256]` in Q12 (`0..=4096` for 0.0..=1.0).
+    /// When `focus_exposure == 0`, only bucket 0 is populated; otherwise 32 falloff buckets.
+    luts: Vec<[[i32; 256]; 3]>,
+}
+
 /// Stateful CPU compositor owned by one export lane.
 pub(crate) struct CpuCompositor {
     width: u32,
@@ -358,7 +360,9 @@ pub(crate) struct CpuCompositor {
     sprites: HashMap<u64, TextSprite>,
     clock: u64,
     vignette_key: Option<VignetteKey>,
-    vignette_falloff: Vec<f32>,
+    /// Precomputed vignette falloff in Q12 (`0..=4096`).
+    vignette_falloff: Vec<u16>,
+    grade_curves: Option<GradeCurves>,
     blur_tmp_a: Vec<f32>,
     blur_tmp_b: Vec<f32>,
     blur_src: Vec<u8>,
@@ -376,6 +380,7 @@ impl CpuCompositor {
             clock: 0,
             vignette_key: None,
             vignette_falloff: Vec::new(),
+            grade_curves: None,
             blur_tmp_a: Vec::new(),
             blur_tmp_b: Vec::new(),
             blur_src: Vec::new(),
@@ -698,140 +703,271 @@ impl CpuCompositor {
                 aspect: g.vignette_aspect.to_bits(),
             };
             if self.vignette_key != Some(key) {
-                self.vignette_falloff.resize(y_len, 0.0);
+                self.vignette_falloff.resize(y_len, 0);
                 let aspect = self.width as f32 / self.height as f32;
                 let half_diag = (aspect * aspect + 1.0).sqrt() * 0.5;
                 let denom = (half_diag * g.vignette_size.max(1e-4)).max(1e-6);
                 let vig_aspect = g.vignette_aspect.max(1e-4);
                 let inv_w = 1.0 / self.width as f32;
                 let inv_h = 1.0 / self.height as f32;
-                for y in 0..h {
+                for (y, row) in self.vignette_falloff.chunks_exact_mut(w).enumerate() {
                     let uv_y = (y as f32 + 0.5) * inv_h;
                     let dy = (uv_y - 0.5) - g.vignette_y;
-                    let row_off = y * w;
-                    for x in 0..w {
+                    let dy2 = dy * dy;
+                    for (x, slot) in row.iter_mut().enumerate() {
                         let uv_x = (x as f32 + 0.5) * inv_w;
                         let dx = ((uv_x - 0.5) * aspect - g.vignette_x) / vig_aspect;
-                        let r = (dx * dx + dy * dy).sqrt() / denom;
-                        let f = smoothstep(0.35, 1.0, r);
-                        if let Some(slot) = self.vignette_falloff.get_mut(row_off + x) {
-                            *slot = f;
-                        }
+                        let r = (dx * dx + dy2).sqrt() / denom;
+                        *slot = (smoothstep(0.35, 1.0, r) * 4096.0).round().clamp(0.0, 4096.0) as u16;
                     }
                 }
                 self.vignette_key = Some(key);
             }
         }
 
-        let temp_r = 1.0 + 0.18 * g.temperature;
-        let temp_g = 1.0 + 0.02 * g.temperature;
-        let temp_b = 1.0 - 0.18 * g.temperature;
-        let base_exp_mul = g.exposure.exp2();
-        let contrast_mul = 1.0 + g.contrast;
-        let fade = g.fade;
         let op = opacity.clamp(0.0, 1.0);
+        let folded = !has_vignette && g.saturation == 0.0;
+        let has_focus = g.focus_exposure != 0.0;
+        let curve_key = GradeCurveKey {
+            exposure: g.exposure.to_bits(),
+            temperature: g.temperature.to_bits(),
+            contrast: g.contrast.to_bits(),
+            focus_exposure: g.focus_exposure.to_bits(),
+            fade: g.fade.to_bits(),
+            opacity: op.to_bits(),
+            folded,
+        };
+        if self.grade_curves.as_ref().map(|c| c.key) != Some(curve_key) {
+            let temps = [
+                1.0 + 0.18 * g.temperature,
+                1.0 + 0.02 * g.temperature,
+                1.0 - 0.18 * g.temperature,
+            ];
+            let contrast_mul = 1.0 + g.contrast;
+            let fade = g.fade;
+            let buckets = if has_focus { 32usize } else { 1usize };
+            let mut luts = Vec::with_capacity(buckets);
+            for b in 0..buckets {
+                let falloff = if has_focus {
+                    b as f32 / (buckets - 1) as f32
+                } else {
+                    0.0
+                };
+                let exp_mul = (g.exposure + g.focus_exposure * (1.0 - falloff)).exp2();
+                let mut rgb_lut = [[0i32; 256]; 3];
+                for (lut, &temp) in rgb_lut.iter_mut().zip(&temps) {
+                    for (i, slot) in lut.iter_mut().enumerate() {
+                        let base = i as f32 / 255.0;
+                        let lin = lut256(&tbl.srgb_to_lin, i as u8) * exp_mul * temp;
+                        let mut s = lin_to_srgb_exact(lin.max(0.0));
+                        s = (s - 0.5) * contrast_mul + 0.5;
+                        if folded {
+                            if fade > 0.0 {
+                                s = s + ((0.07 + s * 0.82) - s) * fade;
+                            }
+                            s = s.max(0.0);
+                            if op < 1.0 {
+                                s = base + (s - base) * op;
+                            }
+                            s = s.clamp(0.0, 1.0);
+                        }
+                        *slot = (s * 4096.0).round() as i32;
+                    }
+                }
+                luts.push(rgb_lut);
+            }
+            self.grade_curves = Some(GradeCurves {
+                key: curve_key,
+                luts,
+            });
+        }
+        let Some(curves) = self.grade_curves.as_ref() else {
+            return;
+        };
 
         let (y_plane, uv_rest) = out.split_at_mut(y_len);
         let (u_plane, v_plane) = uv_rest.split_at_mut(uv_len);
 
-        let grade_pixel = |yv: u8, cb: u8, cr: u8, falloff: f32| -> (f32, f32, f32) {
-            let yf = tbl.y_to_f.get(usize::from(yv)).copied().unwrap_or(0.0);
-            let dr = tbl.cr_to_r.get(usize::from(cr)).copied().unwrap_or(0.0);
-            let db = tbl.cb_to_b.get(usize::from(cb)).copied().unwrap_or(0.0);
-            let dg = tbl.cb_to_g.get(usize::from(cb)).copied().unwrap_or(0.0)
-                + tbl.cr_to_g.get(usize::from(cr)).copied().unwrap_or(0.0);
-            let br = (yf + dr).clamp(0.0, 1.0);
-            let bg = (yf + dg).clamp(0.0, 1.0);
-            let bb = (yf + db).clamp(0.0, 1.0);
-
-            let exp_mul = if g.focus_exposure != 0.0 {
-                (g.exposure + g.focus_exposure * (1.0 - falloff)).exp2()
-            } else {
-                base_exp_mul
+        // Fast path: no vignette and no saturation change — every channel is a direct 256-entry LUT.
+        if folded {
+            let Some([r_lut, g_lut, b_lut]) = curves.luts.first() else {
+                return;
             };
-            let lr = srgb_to_lin_f(br, &tbl.srgb_to_lin) * exp_mul * temp_r;
-            let lg = srgb_to_lin_f(bg, &tbl.srgb_to_lin) * exp_mul * temp_g;
-            let lb = srgb_to_lin_f(bb, &tbl.srgb_to_lin) * exp_mul * temp_b;
-
-            let mut sr = lin_to_srgb_f(lr.max(0.0), &tbl.lin_to_srgb);
-            let mut sg = lin_to_srgb_f(lg.max(0.0), &tbl.lin_to_srgb);
-            let mut sb = lin_to_srgb_f(lb.max(0.0), &tbl.lin_to_srgb);
-
-            sr = (sr - 0.5) * contrast_mul + 0.5;
-            sg = (sg - 0.5) * contrast_mul + 0.5;
-            sb = (sb - 0.5) * contrast_mul + 0.5;
-
-            let luma = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
-            let sat = (1.0 + g.saturation + g.vignette_saturation * falloff).max(0.0);
-            sr = luma + (sr - luma) * sat;
-            sg = luma + (sg - luma) * sat;
-            sb = luma + (sb - luma) * sat;
-
-            if g.vignette != 0.0 {
-                let vm = 1.0 - g.vignette * falloff;
-                sr *= vm;
-                sg *= vm;
-                sb *= vm;
-            }
-            if fade > 0.0 {
-                sr = sr + ((0.07 + sr * 0.82) - sr) * fade;
-                sg = sg + ((0.07 + sg * 0.82) - sg) * fade;
-                sb = sb + ((0.07 + sb * 0.82) - sb) * fade;
-            }
-            sr = sr.max(0.0);
-            sg = sg.max(0.0);
-            sb = sb.max(0.0);
-            if op < 1.0 {
-                sr = br + (sr - br) * op;
-                sg = bg + (sg - bg) * op;
-                sb = bb + (sb - bb) * op;
-            }
-            (sr.clamp(0.0, 1.0), sg.clamp(0.0, 1.0), sb.clamp(0.0, 1.0))
-        };
-
-        for cy in 0..uvh {
-            let y0 = cy * 2;
-            let y1 = y0 + 1;
-            let row0_off = y0 * w;
-            let row1_off = y1 * w;
-            let uv_row_off = cy * uvw;
-            for cx in 0..uvw {
-                let uvi = uv_row_off + cx;
-                let cb = u_plane.get(uvi).copied().unwrap_or(128);
-                let cr = v_plane.get(uvi).copied().unwrap_or(128);
-                let x0 = cx * 2;
-                let idxs = [row0_off + x0, row0_off + x0 + 1, row1_off + x0, row1_off + x0 + 1];
-                let (mut ar, mut ag, mut ab) = (0.0f32, 0.0f32, 0.0f32);
-                for &idx in &idxs {
-                    let yv = y_plane.get(idx).copied().unwrap_or(16);
-                    let falloff = if has_vignette {
-                        self.vignette_falloff.get(idx).copied().unwrap_or(0.0)
-                    } else {
-                        0.0
-                    };
-                    let (r, g_c, b) = grade_pixel(yv, cb, cr, falloff);
-                    let l = 0.2126 * r + 0.7152 * g_c + 0.0722 * b;
-                    if let Some(slot) = y_plane.get_mut(idx) {
-                        *slot = (16.0 + 219.0 * l).round().clamp(0.0, 255.0) as u8;
+            for ((y_pair, u_row), v_row) in y_plane
+                .chunks_exact_mut(w * 2)
+                .zip(u_plane.chunks_exact_mut(uvw))
+                .zip(v_plane.chunks_exact_mut(uvw))
+            {
+                let (row0, row1) = y_pair.split_at_mut(w);
+                for ((([y00, y01], [y10, y11]), u_slot), v_slot) in row0
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(row1.as_chunks_mut::<2>().0.iter_mut())
+                    .zip(u_row.iter_mut())
+                    .zip(v_row.iter_mut())
+                {
+                    let cb = *u_slot;
+                    let cr = *v_slot;
+                    let dr = lut256(&tbl.cr_r_q10, cr) + 512;
+                    let dg = lut256(&tbl.cb_g_q10, cb) + lut256(&tbl.cr_g_q10, cr) + 512;
+                    let db = lut256(&tbl.cb_b_q10, cb) + 512;
+                    let (mut ar, mut ag, mut ab) = (0i32, 0i32, 0i32);
+                    for px in [y00, y01, y10, y11] {
+                        let yq = lut256(&tbl.y_q10, *px);
+                        let ri = ((yq + dr) >> 10).clamp(0, 255) as u8;
+                        let gi = ((yq + dg) >> 10).clamp(0, 255) as u8;
+                        let bi = ((yq + db) >> 10).clamp(0, 255) as u8;
+                        let sr = lut256(r_lut, ri);
+                        let sg = lut256(g_lut, gi);
+                        let sb = lut256(b_lut, bi);
+                        // BT.709 Y = 16 + 219 * (0.2126*r + 0.7152*g + 0.0722*b), r/g/b in Q12.
+                        // (219 * 256) = 56064; * 0.2126 = 11919, 0.7152 = 40097, 0.0722 = 4048.
+                        let y_out = 16 + ((11919 * sr + 40097 * sg + 4048 * sb + 524_288) >> 20);
+                        *px = y_out.clamp(0, 255) as u8;
+                        ar += sr;
+                        ag += sg;
+                        ab += sb;
                     }
-                    ar += r;
-                    ag += g_c;
-                    ab += b;
+                    // Mean RGB in Q12 = (ar + 2) >> 2.
+                    let mr = (ar + 2) >> 2;
+                    let mg = (ag + 2) >> 2;
+                    let mb = (ab + 2) >> 2;
+                    let u_out = 128 + ((-6570 * mr - 22104 * mg + 28674 * mb + 524_288) >> 20);
+                    let v_out = 128 + ((28674 * mr - 26046 * mg - 2628 * mb + 524_288) >> 20);
+                    *u_slot = u_out.clamp(0, 255) as u8;
+                    *v_slot = v_out.clamp(0, 255) as u8;
                 }
-                let mr = ar * 0.25;
-                let mg = ag * 0.25;
-                let mb = ab * 0.25;
-                let ml = 0.2126 * mr + 0.7152 * mg + 0.0722 * mb;
-                if let Some(slot) = u_plane.get_mut(uvi) {
-                    *slot = (128.0 + 224.0 * (mb - ml) / (2.0 * (1.0 - 0.0722)))
-                        .round()
-                        .clamp(0.0, 255.0) as u8;
+            }
+            return;
+        }
+
+        // General integer LUT path (saturation, vignette, focus_exposure, fade, opacity).
+        let base_sat_q10 = ((1.0 + g.saturation) * 1024.0).round() as i32;
+        let vig_sat_q10 = (g.vignette_saturation * 1024.0).round() as i32;
+        let vig_q12 = (g.vignette * 4096.0).round() as i32;
+        let fade_q10 = (g.fade.clamp(0.0, 1.0) * 1024.0).round() as i32;
+        let has_fade = g.fade > 0.0;
+        let op_q10 = (op * 1024.0).round() as i32;
+        let has_op = op < 1.0;
+        let has_vig_dim = g.vignette != 0.0;
+        let has_vig_sat = g.vignette_saturation != 0.0;
+        let fade_const = (0.07 * 4096.0) as i32; // 287 in Q12
+
+        for (cy, ((y_pair, u_row), v_row)) in y_plane
+            .chunks_exact_mut(w * 2)
+            .zip(u_plane.chunks_exact_mut(uvw))
+            .zip(v_plane.chunks_exact_mut(uvw))
+            .enumerate()
+        {
+            let (row0, row1) = y_pair.split_at_mut(w);
+            let vig_row0 = if has_vignette {
+                self.vignette_falloff.get(cy * 2 * w..cy * 2 * w + w)
+            } else {
+                None
+            };
+            let vig_row1 = if has_vignette {
+                self.vignette_falloff
+                    .get((cy * 2 + 1) * w..(cy * 2 + 1) * w + w)
+            } else {
+                None
+            };
+            for (cx, ((([y00, y01], [y10, y11]), u_slot), v_slot)) in row0
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(row1.as_chunks_mut::<2>().0.iter_mut())
+                .zip(u_row.iter_mut())
+                .zip(v_row.iter_mut())
+                .enumerate()
+            {
+                let cb = *u_slot;
+                let cr = *v_slot;
+                let dr = lut256(&tbl.cr_r_q10, cr) + 512;
+                let dg = lut256(&tbl.cb_g_q10, cb) + lut256(&tbl.cr_g_q10, cr) + 512;
+                let db = lut256(&tbl.cb_b_q10, cb) + 512;
+                let x0 = cx * 2;
+                let f_vals = match (vig_row0, vig_row1) {
+                    (Some(vr0), Some(vr1)) => [
+                        i32::from(vr0.get(x0).copied().unwrap_or(0)),
+                        i32::from(vr0.get(x0 + 1).copied().unwrap_or(0)),
+                        i32::from(vr1.get(x0).copied().unwrap_or(0)),
+                        i32::from(vr1.get(x0 + 1).copied().unwrap_or(0)),
+                    ],
+                    _ => [0; 4],
+                };
+                let (mut ar, mut ag, mut ab) = (0i32, 0i32, 0i32);
+                let pxs = [y00, y01, y10, y11];
+                let Some(default_lut) = curves.luts.first() else {
+                    return;
+                };
+                for (px, falloff) in pxs.into_iter().zip(f_vals) {
+                    let yq = lut256(&tbl.y_q10, *px);
+                    let ri = ((yq + dr) >> 10).clamp(0, 255) as u8;
+                    let gi = ((yq + dg) >> 10).clamp(0, 255) as u8;
+                    let bi = ((yq + db) >> 10).clamp(0, 255) as u8;
+                    let bucket = if has_focus {
+                        ((falloff * 31 + 2048) >> 12).clamp(0, 31) as usize
+                    } else {
+                        0
+                    };
+                    let [r_lut, g_lut, b_lut] = curves.luts.get(bucket).unwrap_or(default_lut);
+                    let mut sr = lut256(r_lut, ri);
+                    let mut sg = lut256(g_lut, gi);
+                    let mut sb = lut256(b_lut, bi);
+
+                    let sat = if has_vig_sat {
+                        (base_sat_q10 + ((vig_sat_q10 * falloff + 2048) >> 12)).max(0)
+                    } else {
+                        base_sat_q10.max(0)
+                    };
+                    if sat != 1024 {
+                        let luma = (218 * sr + 732 * sg + 74 * sb + 512) >> 10;
+                        sr = luma + (((sr - luma) * sat + 512) >> 10);
+                        sg = luma + (((sg - luma) * sat + 512) >> 10);
+                        sb = luma + (((sb - luma) * sat + 512) >> 10);
+                    }
+                    if has_vig_dim {
+                        let vm = 4096 - ((vig_q12 * falloff + 2048) >> 12);
+                        sr = (sr * vm + 2048) >> 12;
+                        sg = (sg * vm + 2048) >> 12;
+                        sb = (sb * vm + 2048) >> 12;
+                    }
+                    if has_fade {
+                        let fr = fade_const + ((sr * 840 + 512) >> 10);
+                        let fg = fade_const + ((sg * 840 + 512) >> 10);
+                        let fb = fade_const + ((sb * 840 + 512) >> 10);
+                        sr += ((fr - sr) * fade_q10 + 512) >> 10;
+                        sg += ((fg - sg) * fade_q10 + 512) >> 10;
+                        sb += ((fb - sb) * fade_q10 + 512) >> 10;
+                    }
+                    sr = sr.max(0);
+                    sg = sg.max(0);
+                    sb = sb.max(0);
+                    if has_op {
+                        let br = (i32::from(ri) * 4096 + 127) / 255;
+                        let bg = (i32::from(gi) * 4096 + 127) / 255;
+                        let bb = (i32::from(bi) * 4096 + 127) / 255;
+                        sr = br + (((sr - br) * op_q10 + 512) >> 10);
+                        sg = bg + (((sg - bg) * op_q10 + 512) >> 10);
+                        sb = bb + (((sb - bb) * op_q10 + 512) >> 10);
+                    }
+                    sr = sr.clamp(0, 4096);
+                    sg = sg.clamp(0, 4096);
+                    sb = sb.clamp(0, 4096);
+                    let y_out = 16 + ((11919 * sr + 40097 * sg + 4048 * sb + 524_288) >> 20);
+                    *px = y_out.clamp(0, 255) as u8;
+                    ar += sr;
+                    ag += sg;
+                    ab += sb;
                 }
-                if let Some(slot) = v_plane.get_mut(uvi) {
-                    *slot = (128.0 + 224.0 * (mr - ml) / (2.0 * (1.0 - 0.2126)))
-                        .round()
-                        .clamp(0.0, 255.0) as u8;
-                }
+                let mr = (ar + 2) >> 2;
+                let mg = (ag + 2) >> 2;
+                let mb = (ab + 2) >> 2;
+                let u_out = 128 + ((-6570 * mr - 22104 * mg + 28674 * mb + 524_288) >> 20);
+                let v_out = 128 + ((28674 * mr - 26046 * mg - 2628 * mb + 524_288) >> 20);
+                *u_slot = u_out.clamp(0, 255) as u8;
+                *v_slot = v_out.clamp(0, 255) as u8;
             }
         }
     }
@@ -1068,27 +1204,65 @@ fn blend_video(
             }
             return;
         }
-        // General scaled/positioned YUV420 layer.
+        // General scaled/positioned YUV420 layer with precomputed X taps (zero per-pixel float math).
+        let x_luma: Vec<(usize, usize, usize, i32)> = (pl.dx0..pl.dx1)
+            .filter_map(|dx| {
+                let u = pl.u0 + ((dx as f32 + 0.5 - pl.left) * pl.inv_w) * pl.du;
+                if !(0.0..=1.0).contains(&u) {
+                    return None;
+                }
+                let fx = (u * sw as f32 - 0.5).clamp(0.0, sw.saturating_sub(1) as f32);
+                let x0 = fx as usize;
+                let x1 = (x0 + 1).min(sw.saturating_sub(1));
+                let wx = ((fx - x0 as f32) * 256.0) as i32;
+                Some((dx, x0, x1, wx))
+            })
+            .collect();
         for dy in pl.dy0..pl.dy1 {
             let v = pl.v0 + ((dy as f32 + 0.5 - pl.top) * pl.inv_h) * pl.dv;
             if !(0.0..=1.0).contains(&v) {
                 continue;
             }
-            let fy = v * sh as f32 - 0.5;
-            let row_off = dy * w;
-            for dx in pl.dx0..pl.dx1 {
-                let u = pl.u0 + ((dx as f32 + 0.5 - pl.left) * pl.inv_w) * pl.du;
-                if !(0.0..=1.0).contains(&u) {
-                    continue;
+            let fy = (v * sh as f32 - 0.5).clamp(0.0, sh.saturating_sub(1) as f32);
+            let y0 = fy as usize;
+            let y1 = (y0 + 1).min(sh.saturating_sub(1));
+            let wy = ((fy - y0 as f32) * 256.0) as i32;
+            let inv_wy = 256 - wy;
+            let (Some(r0), Some(r1), Some(dst_row)) = (
+                sy.get(y0 * sw..(y0 + 1) * sw),
+                sy.get(y1 * sw..(y1 + 1) * sw),
+                y_out.get_mut(dy * w..(dy + 1) * w),
+            ) else {
+                continue;
+            };
+            if op_i >= 256 {
+                for &(dx, x0, x1, wx) in &x_luma {
+                    let inv_wx = 256 - wx;
+                    let p00 = i32::from(r0.get(x0).copied().unwrap_or(0));
+                    let p10 = i32::from(r0.get(x1).copied().unwrap_or(0));
+                    let p01 = i32::from(r1.get(x0).copied().unwrap_or(0));
+                    let p11 = i32::from(r1.get(x1).copied().unwrap_or(0));
+                    let top = (p00 * inv_wx + p10 * wx + 128) >> 8;
+                    let bot = (p01 * inv_wx + p11 * wx + 128) >> 8;
+                    let sv_y = (top * inv_wy + bot * wy + 128) >> 8;
+                    if let Some(slot) = dst_row.get_mut(dx) {
+                        *slot = sv_y.clamp(0, 255) as u8;
+                    }
                 }
-                let fx = u * sw as f32 - 0.5;
-                let sv_y = sample_plane_bilinear(sy, sw, sh, fx, fy);
-                if let Some(slot) = y_out.get_mut(row_off + dx) {
-                    *slot = if op_i >= 256 {
-                        sv_y.clamp(0, 255) as u8
-                    } else {
-                        ((sv_y * op_i + i32::from(*slot) * inv_i + 128) >> 8).clamp(0, 255) as u8
-                    };
+            } else {
+                for &(dx, x0, x1, wx) in &x_luma {
+                    let inv_wx = 256 - wx;
+                    let p00 = i32::from(r0.get(x0).copied().unwrap_or(0));
+                    let p10 = i32::from(r0.get(x1).copied().unwrap_or(0));
+                    let p01 = i32::from(r1.get(x0).copied().unwrap_or(0));
+                    let p11 = i32::from(r1.get(x1).copied().unwrap_or(0));
+                    let top = (p00 * inv_wx + p10 * wx + 128) >> 8;
+                    let bot = (p01 * inv_wx + p11 * wx + 128) >> 8;
+                    let sv_y = (top * inv_wy + bot * wy + 128) >> 8;
+                    if let Some(slot) = dst_row.get_mut(dx) {
+                        *slot = ((sv_y * op_i + i32::from(*slot) * inv_i + 128) >> 8).clamp(0, 255)
+                            as u8;
+                    }
                 }
             }
         }
@@ -1096,29 +1270,67 @@ fn blend_video(
         let cdy1 = pl.dy1.div_ceil(2).min(uvh);
         let cdx0 = pl.dx0 / 2;
         let cdx1 = pl.dx1.div_ceil(2).min(uvw);
+        let x_chroma: Vec<(usize, usize, usize, i32)> = (cdx0..cdx1)
+            .filter_map(|cdx| {
+                let u = pl.u0 + ((cdx as f32 * 2.0 + 1.0 - pl.left) * pl.inv_w) * pl.du;
+                if !(0.0..=1.0).contains(&u) {
+                    return None;
+                }
+                let fx = (u * suvw as f32 - 0.5).clamp(0.0, suvw.saturating_sub(1) as f32);
+                let x0 = fx as usize;
+                let x1 = (x0 + 1).min(suvw.saturating_sub(1));
+                let wx = ((fx - x0 as f32) * 256.0) as i32;
+                Some((cdx, x0, x1, wx))
+            })
+            .collect();
         for cdy in cdy0..cdy1 {
             let v = pl.v0 + ((cdy as f32 * 2.0 + 1.0 - pl.top) * pl.inv_h) * pl.dv;
             if !(0.0..=1.0).contains(&v) {
                 continue;
             }
-            let fy = v * suvh as f32 - 0.5;
-            let row_off = cdy * uvw;
-            for cdx in cdx0..cdx1 {
-                let u = pl.u0 + ((cdx as f32 * 2.0 + 1.0 - pl.left) * pl.inv_w) * pl.du;
-                if !(0.0..=1.0).contains(&u) {
-                    continue;
-                }
-                let fx = u * suvw as f32 - 0.5;
-                let su_v = sample_plane_bilinear(su, suvw, suvh, fx, fy);
-                let sv_v = sample_plane_bilinear(sv, suvw, suvh, fx, fy);
-                if let Some(slot) = u_out.get_mut(row_off + cdx) {
+            let fy = (v * suvh as f32 - 0.5).clamp(0.0, suvh.saturating_sub(1) as f32);
+            let y0 = fy as usize;
+            let y1 = (y0 + 1).min(suvh.saturating_sub(1));
+            let wy = ((fy - y0 as f32) * 256.0) as i32;
+            let inv_wy = 256 - wy;
+            let (Some(ur0), Some(ur1), Some(vr0), Some(vr1), Some(du_row), Some(dv_row)) = (
+                su.get(y0 * suvw..(y0 + 1) * suvw),
+                su.get(y1 * suvw..(y1 + 1) * suvw),
+                sv.get(y0 * suvw..(y0 + 1) * suvw),
+                sv.get(y1 * suvw..(y1 + 1) * suvw),
+                u_out.get_mut(cdy * uvw..(cdy + 1) * uvw),
+                v_out.get_mut(cdy * uvw..(cdy + 1) * uvw),
+            ) else {
+                continue;
+            };
+            for &(cdx, x0, x1, wx) in &x_chroma {
+                let inv_wx = 256 - wx;
+                let u_top = (i32::from(ur0.get(x0).copied().unwrap_or(128)) * inv_wx
+                    + i32::from(ur0.get(x1).copied().unwrap_or(128)) * wx
+                    + 128)
+                    >> 8;
+                let u_bot = (i32::from(ur1.get(x0).copied().unwrap_or(128)) * inv_wx
+                    + i32::from(ur1.get(x1).copied().unwrap_or(128)) * wx
+                    + 128)
+                    >> 8;
+                let su_v = (u_top * inv_wy + u_bot * wy + 128) >> 8;
+                let v_top = (i32::from(vr0.get(x0).copied().unwrap_or(128)) * inv_wx
+                    + i32::from(vr0.get(x1).copied().unwrap_or(128)) * wx
+                    + 128)
+                    >> 8;
+                let v_bot = (i32::from(vr1.get(x0).copied().unwrap_or(128)) * inv_wx
+                    + i32::from(vr1.get(x1).copied().unwrap_or(128)) * wx
+                    + 128)
+                    >> 8;
+                let sv_v = (v_top * inv_wy + v_bot * wy + 128) >> 8;
+                if let Some(slot) = du_row.get_mut(cdx) {
                     *slot = if op_i >= 256 {
                         su_v.clamp(0, 255) as u8
                     } else {
                         ((su_v * op_i + i32::from(*slot) * inv_i + 128) >> 8).clamp(0, 255) as u8
                     };
                 }
-                if let Some(slot) = v_out.get_mut(row_off + cdx) {
+                if let Some(slot) = dv_row.get_mut(cdx) {
                     *slot = if op_i >= 256 {
                         sv_v.clamp(0, 255) as u8
                     } else {
@@ -1134,6 +1346,91 @@ fn blend_video(
     let sw = src.width as usize;
     let sh = src.height as usize;
     let is_bgra = src.order == Order::Bgra;
+    let (y_out, uv_rest) = out.split_at_mut(y_len);
+    let (u_out, v_out) = uv_rest.split_at_mut(uv_len);
+
+    // Fast 1:1 BGRA/RGBA -> BT.709 YUV420 path (1080p BT.601/untagged video and 1080p stills).
+    let exact_rgb = sw == w
+        && sh == h
+        && is_identity_transform(transform)
+        && crop.is_none()
+        && src.pixels.len() >= w * h * 4;
+    if exact_rgb {
+        let Some(src_bytes) = src.pixels.get(..w * h * 4) else {
+            return;
+        };
+        for (((src_pair, y_pair), u_row), v_row) in src_bytes
+            .chunks_exact(w * 8)
+            .zip(y_out.chunks_exact_mut(w * 2))
+            .zip(u_out.chunks_exact_mut(uvw))
+            .zip(v_out.chunks_exact_mut(uvw))
+        {
+            let (srow0, srow1) = src_pair.split_at(w * 4);
+            let (yrow0, yrow1) = y_pair.split_at_mut(w);
+            for ((((([s00, s01, s02, s03, s04, s05, s06, s07], [s10, s11, s12, s13, s14, s15, s16, s17]), [y00, y01]), [y10, y11]), u_slot), v_slot) in srow0
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(srow1.as_chunks::<8>().0.iter())
+                .zip(yrow0.as_chunks_mut::<2>().0.iter_mut())
+                .zip(yrow1.as_chunks_mut::<2>().0.iter_mut())
+                .zip(u_row.iter_mut())
+                .zip(v_row.iter_mut())
+            {
+                let px = [
+                    [*s00, *s01, *s02, *s03],
+                    [*s04, *s05, *s06, *s07],
+                    [*s10, *s11, *s12, *s13],
+                    [*s14, *s15, *s16, *s17],
+                ];
+                let mut sr = 0i32;
+                let mut sg = 0i32;
+                let mut sb = 0i32;
+                let mut sa = 0i32;
+                let dst_y = [y00, y01, y10, y11];
+                for ([p0, p1, p2, p3], slot) in px.into_iter().zip(dst_y) {
+                    let (r, g, b, a) = if is_bgra {
+                        (i32::from(p2), i32::from(p1), i32::from(p0), i32::from(p3))
+                    } else {
+                        (i32::from(p0), i32::from(p1), i32::from(p2), i32::from(p3))
+                    };
+                    let eff_a = (a * op_i + 128) >> 8;
+                    if eff_a >= 255 {
+                        let yv = 16 + ((11966 * r + 40255 * g + 4064 * b + 32768) >> 16);
+                        *slot = yv.clamp(0, 255) as u8;
+                    } else if eff_a > 0 {
+                        let yv = 16 + ((11966 * r + 40255 * g + 4064 * b + 32768) >> 16);
+                        *slot = ((yv * eff_a + i32::from(*slot) * (255 - eff_a) + 127) / 255)
+                            .clamp(0, 255) as u8;
+                    }
+                    sr += r;
+                    sg += g;
+                    sb += b;
+                    sa += eff_a;
+                }
+                if sa > 0 {
+                    let mr = sr >> 2;
+                    let mg = sg >> 2;
+                    let mb = sb >> 2;
+                    let ma = sa >> 2;
+                    let uv_u = 128 + ((-6596 * mr - 22191 * mg + 28787 * mb + 32768) >> 16);
+                    let uv_v = 128 + ((28787 * mr - 26149 * mg - 2638 * mb + 32768) >> 16);
+                    if ma >= 255 {
+                        *u_slot = uv_u.clamp(0, 255) as u8;
+                        *v_slot = uv_v.clamp(0, 255) as u8;
+                    } else {
+                        let inv = 255 - ma;
+                        *u_slot = ((uv_u * ma + i32::from(*u_slot) * inv + 127) / 255)
+                            .clamp(0, 255) as u8;
+                        *v_slot = ((uv_v * ma + i32::from(*v_slot) * inv + 127) / 255)
+                            .clamp(0, 255) as u8;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     let sample_rgba = |fx: f32, fy: f32| -> (i32, i32, i32, i32) {
         let x = fx.clamp(0.0, (sw.saturating_sub(1)) as f32);
         let y = fy.clamp(0.0, (sh.saturating_sub(1)) as f32);
@@ -1175,8 +1472,6 @@ fn blend_video(
         (lerp(0), lerp(1), lerp(2), lerp(3))
     };
 
-    let (y_out, uv_rest) = out.split_at_mut(y_len);
-    let (u_out, v_out) = uv_rest.split_at_mut(uv_len);
     let cdy0 = pl.dy0 / 2;
     let cdy1 = pl.dy1.div_ceil(2).min(uvh);
     let cdx0 = pl.dx0 / 2;
@@ -1308,6 +1603,7 @@ fn blend_stacked_video(
         let exact = sw == w && hh == h && is_identity_transform(transform) && crop.is_none();
         if exact {
             // Fast 1:1 stacked-alpha YUV420 blend (most motion graphics!).
+            let alpha_lut = &tables().alpha_219;
             for (d, (&fg_y, &ya)) in y_out.iter_mut().zip(sy_top.iter().zip(sy_bot.iter())) {
                 if ya <= 16 {
                     continue;
@@ -1316,52 +1612,56 @@ fn blend_stacked_video(
                     *d = fg_y;
                     continue;
                 }
-                let a = ((i32::from(ya) - 16).clamp(0, 219) * 256 + 109) / 219;
+                let a = lut256(alpha_lut, ya);
                 let eff_a = (a * op_i + 128) >> 8;
                 let fg_off = (i32::from(fg_y) - 16).max(0);
                 let bg_off = (i32::from(*d) - 16).max(0);
                 let res = 16 + (((fg_off * op_i) + bg_off * (256 - eff_a) + 128) >> 8);
                 *d = res.clamp(0, 255) as u8;
             }
-            for cy in 0..uvh {
-                let row_a0 = cy * 2 * w;
-                let row_a1 = row_a0 + w;
-                let uv_row = cy * uvw;
-                for cx in 0..uvw {
-                    let x0 = cx * 2;
-                    let a00 = i32::from(sy_bot.get(row_a0 + x0).copied().unwrap_or(16));
-                    let a01 = i32::from(sy_bot.get(row_a0 + x0 + 1).copied().unwrap_or(16));
-                    let a10 = i32::from(sy_bot.get(row_a1 + x0).copied().unwrap_or(16));
-                    let a11 = i32::from(sy_bot.get(row_a1 + x0 + 1).copied().unwrap_or(16));
-                    let ya = (a00 + a01 + a10 + a11 + 2) >> 2;
+            for ((((a_pair, fg_u_row), fg_v_row), u_row), v_row) in sy_bot
+                .chunks_exact(w * 2)
+                .zip(su_top.chunks_exact(uvw))
+                .zip(sv_top.chunks_exact(uvw))
+                .zip(u_out.chunks_exact_mut(uvw))
+                .zip(v_out.chunks_exact_mut(uvw))
+            {
+                let (a_row0, a_row1) = a_pair.split_at(w);
+                for ((((([a00, a01], [a10, a11]), &fg_u), &fg_v), u_slot), v_slot) in a_row0
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(a_row1.as_chunks::<2>().0.iter())
+                    .zip(fg_u_row.iter())
+                    .zip(fg_v_row.iter())
+                    .zip(u_row.iter_mut())
+                    .zip(v_row.iter_mut())
+                {
+                    let ya = (i32::from(*a00)
+                        + i32::from(*a01)
+                        + i32::from(*a10)
+                        + i32::from(*a11)
+                        + 2)
+                        >> 2;
                     if ya <= 16 {
                         continue;
                     }
-                    let uvi = uv_row + cx;
-                    let fg_u = su_top.get(uvi).copied().unwrap_or(128);
-                    let fg_v = sv_top.get(uvi).copied().unwrap_or(128);
                     if ya >= 235 && op_i >= 256 {
-                        if let Some(slot) = u_out.get_mut(uvi) {
-                            *slot = fg_u;
-                        }
-                        if let Some(slot) = v_out.get_mut(uvi) {
-                            *slot = fg_v;
-                        }
+                        *u_slot = fg_u;
+                        *v_slot = fg_v;
                         continue;
                     }
-                    let a = ((ya - 16).clamp(0, 219) * 256 + 109) / 219;
+                    let a = lut256(alpha_lut, ya.clamp(0, 255) as u8);
                     let eff_a = (a * op_i + 128) >> 8;
                     let inv = 256 - eff_a;
-                    if let Some(slot) = u_out.get_mut(uvi) {
-                        let res =
-                            128 + (((i32::from(fg_u) - 128) * op_i + (i32::from(*slot) - 128) * inv + 128) >> 8);
-                        *slot = res.clamp(0, 255) as u8;
-                    }
-                    if let Some(slot) = v_out.get_mut(uvi) {
-                        let res =
-                            128 + (((i32::from(fg_v) - 128) * op_i + (i32::from(*slot) - 128) * inv + 128) >> 8);
-                        *slot = res.clamp(0, 255) as u8;
-                    }
+                    let res_u = 128
+                        + (((i32::from(fg_u) - 128) * op_i + (i32::from(*u_slot) - 128) * inv + 128)
+                            >> 8);
+                    let res_v = 128
+                        + (((i32::from(fg_v) - 128) * op_i + (i32::from(*v_slot) - 128) * inv + 128)
+                            >> 8);
+                    *u_slot = res_u.clamp(0, 255) as u8;
+                    *v_slot = res_v.clamp(0, 255) as u8;
                 }
             }
             return;

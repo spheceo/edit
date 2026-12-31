@@ -15,6 +15,7 @@ mod behind;
 pub mod censor;
 pub mod chunks;
 pub mod clean;
+pub(crate) mod cpu_compose;
 pub mod effect;
 pub mod excerpts;
 pub mod export;

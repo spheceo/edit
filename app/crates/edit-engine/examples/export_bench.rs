@@ -49,6 +49,10 @@ fn options(case: &str) -> ExportOptions {
     if std::env::var_os("BENCH_REFERENCE").is_some() {
         options.format = edit_engine::export::Format::Prores;
     }
+    if std::env::var_os("BENCH_CPU").is_some() {
+        options.hardware = false;
+        options.encoder = Some(edit_engine::export::EncoderProfile::SwX264);
+    }
     options
 }
 

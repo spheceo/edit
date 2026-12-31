@@ -5293,6 +5293,13 @@ struct Readback {
     mapped: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
 }
 
+/// A frame ready for the encoder thread: either an in-flight GPU readback or
+/// a CPU-composed/passthrough YUV420p frame.
+enum OutFrame {
+    Gpu(Readback),
+    Cpu(i64, Vec<u8>),
+}
+
 /// The next item from an export worker. Its sender closing ends the stream,
 /// and Stop releases the receiver even while the sender is inside a media call.
 fn receive_frame<T>(rx: &mpsc::Receiver<T>, cancel: &AtomicBool) -> Result<Option<T>, String> {
@@ -5513,6 +5520,11 @@ fn render_frames_watched(
     let device = renderer.device().clone();
     let row = renderer.output_row_bytes() as usize;
     let yuv420 = sink.take_yuv420(width, height);
+    let framed = sink.framing().is_some();
+    let cpu_mode = yuv420
+        && !framed
+        && (device.adapter_info().device_type == wgpu::DeviceType::Cpu
+            || std::env::var_os("EDIT_CPU_COMPOSITOR").is_some());
     let buffers: Vec<wgpu::Buffer> = (0..READBACKS)
         .map(|_| {
             if yuv420 {
@@ -5555,45 +5567,57 @@ fn render_frames_watched(
         for slot in 0..READBACKS {
             let _ = free_tx.send(slot);
         }
-        let (readback_tx, readbacks) = mpsc::sync_channel::<Readback>(READBACKS);
+        let (readback_tx, readbacks) = mpsc::sync_channel::<OutFrame>(READBACKS);
+        let (cpu_free_tx, cpu_free) = mpsc::channel::<Vec<u8>>();
         let buffers = &buffers;
         // The writer and chunk closer share the render's Stop signal.
         let encoder = scope.spawn(move || {
             crate::util::with_decoders(decoders, || {
                 let mut written = 0;
-                while let Some(readback) = receive_frame(&readbacks, cancel)? {
-                    let buffer = buffers.get(readback.slot).ok_or("no readback buffer")?;
-                    let mapped = readback.mapped;
-                    loop {
-                        // A GPU map arrives after its submission or Stop ends the wait.
-                        crate::util::check_cancel()?;
-                        match mapped.try_recv() {
-                            Ok(result) => {
-                                result.map_err(|error| format!("GPU readback failed: {error}"))?;
+                while let Some(next) = receive_frame(&readbacks, cancel)? {
+                    match next {
+                        OutFrame::Gpu(readback) => {
+                            let buffer = buffers.get(readback.slot).ok_or("no readback buffer")?;
+                            let mapped = readback.mapped;
+                            loop {
+                                // A GPU map arrives after its submission or Stop ends the wait.
+                                crate::util::check_cancel()?;
+                                match mapped.try_recv() {
+                                    Ok(result) => {
+                                        result.map_err(|error| {
+                                            format!("GPU readback failed: {error}")
+                                        })?;
+                                        break;
+                                    }
+                                    Err(mpsc::TryRecvError::Empty) => {
+                                        let _ = device.poll(wgpu::PollType::Wait {
+                                            submission_index: Some(readback.submission.clone()),
+                                            timeout: Some(Duration::from_secs(1)),
+                                        });
+                                    }
+                                    Err(mpsc::TryRecvError::Disconnected) => {
+                                        return Err("GPU readback was dropped".to_owned());
+                                    }
+                                }
+                            }
+                            let view = buffer
+                                .slice(..)
+                                .get_mapped_range()
+                                .map_err(|error| format!("GPU readback failed: {error}"))?;
+                            let wrote = sink.write(readback.frame, &view, row);
+                            drop(view);
+                            buffer.unmap();
+                            wrote?;
+                            written += 1;
+                            if free_tx.send(readback.slot).is_err() {
                                 break;
                             }
-                            Err(mpsc::TryRecvError::Empty) => {
-                                let _ = device.poll(wgpu::PollType::Wait {
-                                    submission_index: Some(readback.submission.clone()),
-                                    timeout: Some(Duration::from_secs(1)),
-                                });
-                            }
-                            Err(mpsc::TryRecvError::Disconnected) => {
-                                return Err("GPU readback was dropped".to_owned());
-                            }
                         }
-                    }
-                    let view = buffer
-                        .slice(..)
-                        .get_mapped_range()
-                        .map_err(|error| format!("GPU readback failed: {error}"))?;
-                    let wrote = sink.write(readback.frame, &view, row);
-                    drop(view);
-                    buffer.unmap();
-                    wrote?;
-                    written += 1;
-                    if free_tx.send(readback.slot).is_err() {
-                        break;
+                        OutFrame::Cpu(frame, pixels) => {
+                            sink.write(frame, &pixels, row)?;
+                            written += 1;
+                            let _ = cpu_free_tx.send(pixels);
+                        }
                     }
                 }
                 crate::util::check_cancel()?;
@@ -5604,6 +5628,11 @@ fn render_frames_watched(
             let mut inline_pool = ReaderPool::new(4, 2);
             let mut inline: HashMap<String, VideoReader> = HashMap::new();
             let mut scratch = Vec::new();
+            let mut cpu_clips: HashMap<String, crate::cpu_compose::CpuFrame> = HashMap::new();
+            let mut gpu_synced: HashSet<String> = HashSet::new();
+            let mut cpu_comp =
+                cpu_mode.then(|| crate::cpu_compose::CpuCompositor::new(width, height));
+            let (mut cpu_frames, mut passthrough_frames, mut gpu_frames) = (0u64, 0u64, 0u64);
             let mut last_report = Instant::now();
             // Where the compositor waited: on the planner, the decoders, the encoder.
             let (mut on_plan, mut on_decode, mut on_encode) =
@@ -5662,7 +5691,12 @@ fn render_frames_watched(
                     chunk_frames += 1;
                 }
                 crate::util::check_cancel_flag(cancel)?;
-                feed_peaks(&mut renderer, project, &planned.scene, cache);
+                let passthrough = if yuv420 && !framed {
+                    crate::cpu_compose::passthrough_clip(&planned.scene, width, height, framed)
+                } else {
+                    None
+                };
+                let hold_cpu = cpu_mode || passthrough.is_some();
                 for (clip, decode) in &planned.decodes {
                     match decode {
                         Decode::Worker(index) => {
@@ -5676,16 +5710,36 @@ fn render_frames_watched(
                             }
                             match decoded.pixels {
                                 Some(Pixels::Bytes(pixels)) => {
-                                    upload(
-                                        &mut renderer,
-                                        clip,
-                                        decoded.width,
-                                        decoded.height,
-                                        &pixels,
-                                        decoded.order,
-                                    );
-                                    if let Some(recycle) = recyclers.get(*index) {
-                                        let _ = recycle.send(Pixels::Bytes(pixels));
+                                    if hold_cpu {
+                                        let prev = cpu_clips.insert(
+                                            clip.clone(),
+                                            crate::cpu_compose::CpuFrame {
+                                                width: decoded.width,
+                                                height: decoded.height,
+                                                order: decoded.order,
+                                                pixels,
+                                            },
+                                        );
+                                        gpu_synced.remove(clip);
+                                        if let (Some(old), Some(recycle)) =
+                                            (prev, recyclers.get(*index))
+                                        {
+                                            let _ = recycle.send(Pixels::Bytes(old.pixels));
+                                        }
+                                    } else {
+                                        upload(
+                                            &mut renderer,
+                                            clip,
+                                            decoded.width,
+                                            decoded.height,
+                                            &pixels,
+                                            decoded.order,
+                                        );
+                                        cpu_clips.remove(clip);
+                                        gpu_synced.insert(clip.clone());
+                                        if let Some(recycle) = recyclers.get(*index) {
+                                            let _ = recycle.send(Pixels::Bytes(pixels));
+                                        }
                                     }
                                 }
                                 Some(Pixels::Staged(buffer)) => {
@@ -5696,6 +5750,8 @@ fn render_frames_watched(
                                         &buffer,
                                         decoded.order == Order::Bgra,
                                     );
+                                    cpu_clips.remove(clip);
+                                    gpu_synced.insert(clip.clone());
                                     // Mapped again once the GPU has copied it: back to its decoder.
                                     if let Some(recycle) = recyclers.get(*index).cloned() {
                                         let back = buffer.clone();
@@ -5716,16 +5772,36 @@ fn render_frames_watched(
                             let reader = inline
                                 .entry(clip.clone())
                                 .or_insert_with(|| inline_pool.take(source, *time));
-                            scratch.resize(source.bytes(), 0);
-                            reader.frame_into(*time, &mut scratch, false)?;
-                            upload(
-                                &mut renderer,
-                                clip,
-                                source.key.width,
-                                source.key.height,
-                                &scratch,
-                                source.key.order,
-                            );
+                            if hold_cpu {
+                                let mut buf = cpu_clips
+                                    .remove(clip)
+                                    .map_or_else(Vec::new, |old| old.pixels);
+                                buf.resize(source.bytes(), 0);
+                                reader.frame_into(*time, &mut buf, false)?;
+                                cpu_clips.insert(
+                                    clip.clone(),
+                                    crate::cpu_compose::CpuFrame {
+                                        width: source.key.width,
+                                        height: source.key.height,
+                                        order: source.key.order,
+                                        pixels: buf,
+                                    },
+                                );
+                                gpu_synced.remove(clip);
+                            } else {
+                                scratch.resize(source.bytes(), 0);
+                                reader.frame_into(*time, &mut scratch, false)?;
+                                upload(
+                                    &mut renderer,
+                                    clip,
+                                    source.key.width,
+                                    source.key.height,
+                                    &scratch,
+                                    source.key.order,
+                                );
+                                cpu_clips.remove(clip);
+                                gpu_synced.insert(clip.clone());
+                            }
                         }
                         Decode::Missing(error) => return Err(error.clone()),
                     }
@@ -5744,30 +5820,105 @@ fn render_frames_watched(
                         inline_pool.put(reader);
                     }
                 }
-                renderer.render(&planned.scene);
-                let waiting = Instant::now();
-                let slot = receive_frame(&free, cancel)?.ok_or("the encoder stopped")?;
-                on_encode += waiting.elapsed();
-                let buffer = buffers.get(slot).ok_or("no readback buffer")?;
-                let submission = if yuv420 {
-                    renderer.copy_output_yuv420_to(buffer)
-                } else {
-                    renderer.copy_output_to(buffer)
-                };
-                let (mapped_tx, mapped) = mpsc::channel();
-                buffer
-                    .slice(..)
-                    .map_async(wgpu::MapMode::Read, move |result| {
-                        let _ = mapped_tx.send(result);
+                if !cpu_clips.is_empty() {
+                    cpu_clips.retain(|clip, _| {
+                        planned.decodes.iter().any(|(active, _)| active == clip)
                     });
-                readback_tx
-                    .send(Readback {
-                        frame: planned.frame,
-                        slot,
-                        submission,
-                        mapped,
-                    })
-                    .map_err(|_| "the encoder stopped".to_owned())?;
+                }
+
+                // Tier 0: Zero-copy YUV420 passthrough (skips GPU upload/render/readback on both GPU & CPU).
+                let yuv_bytes = (width as usize * height as usize * 3) / 2;
+                let mut sent_cpu = false;
+                if let Some(clip_id) = passthrough {
+                    if let Some(src) = cpu_clips.get(clip_id) {
+                        if src.order == Order::Yuv420
+                            && src.width == width
+                            && src.height == height
+                            && src.pixels.len() >= yuv_bytes
+                        {
+                            if let Some(slice) = src.pixels.get(..yuv_bytes) {
+                                let mut out_buf = cpu_free.try_recv().unwrap_or_default();
+                                out_buf.resize(yuv_bytes, 0);
+                                out_buf.copy_from_slice(slice);
+                                let waiting = Instant::now();
+                                readback_tx
+                                    .send(OutFrame::Cpu(planned.frame, out_buf))
+                                    .map_err(|_| "the encoder stopped".to_owned())?;
+                                on_encode += waiting.elapsed();
+                                passthrough_frames += 1;
+                                sent_cpu = true;
+                            }
+                        }
+                    }
+                }
+
+                // Tier 1: Native CPU BT.709 YUV420 compositor when running on CPU-only / software Vulkan.
+                if !sent_cpu {
+                    if let Some(comp) = cpu_comp.as_mut() {
+                        if crate::cpu_compose::can_compose(
+                            &planned.scene,
+                            &cpu_clips,
+                            width,
+                            height,
+                            framed,
+                        ) {
+                            let mut out_buf = cpu_free.try_recv().unwrap_or_default();
+                            comp.compose(&planned.scene, &cpu_clips, &mut out_buf)?;
+                            let waiting = Instant::now();
+                            readback_tx
+                                .send(OutFrame::Cpu(planned.frame, out_buf))
+                                .map_err(|_| "the encoder stopped".to_owned())?;
+                            on_encode += waiting.elapsed();
+                            cpu_frames += 1;
+                            sent_cpu = true;
+                        }
+                    }
+                }
+
+                // GPU / fallback path: sync any held CPU clip frames into wgpu before rendering.
+                if !sent_cpu {
+                    for (clip, _) in &planned.decodes {
+                        if !gpu_synced.contains(clip) {
+                            if let Some(src) = cpu_clips.get(clip) {
+                                upload(
+                                    &mut renderer,
+                                    clip,
+                                    src.width,
+                                    src.height,
+                                    &src.pixels,
+                                    src.order,
+                                );
+                                gpu_synced.insert(clip.clone());
+                            }
+                        }
+                    }
+                    feed_peaks(&mut renderer, project, &planned.scene, cache);
+                    renderer.render(&planned.scene);
+                    let waiting = Instant::now();
+                    let slot = receive_frame(&free, cancel)?.ok_or("the encoder stopped")?;
+                    on_encode += waiting.elapsed();
+                    let buffer = buffers.get(slot).ok_or("no readback buffer")?;
+                    let submission = if yuv420 {
+                        renderer.copy_output_yuv420_to(buffer)
+                    } else {
+                        renderer.copy_output_to(buffer)
+                    };
+                    let (mapped_tx, mapped) = mpsc::channel();
+                    buffer
+                        .slice(..)
+                        .map_async(wgpu::MapMode::Read, move |result| {
+                            let _ = mapped_tx.send(result);
+                        });
+                    readback_tx
+                        .send(OutFrame::Gpu(Readback {
+                            frame: planned.frame,
+                            slot,
+                            submission,
+                            mapped,
+                        }))
+                        .map_err(|_| "the encoder stopped".to_owned())?;
+                    gpu_frames += 1;
+                }
                 done += 1;
                 if last_report.elapsed() > Duration::from_millis(200) {
                     last_report = Instant::now();
@@ -5779,7 +5930,7 @@ fn render_frames_watched(
             crate::log::info(
                 "export",
                 format!(
-                    "{done} frames composited in {}; waited {} on planning, {} on decoding, {} on encoding",
+                    "{done} frames composited in {} (passthrough={passthrough_frames}, cpu={cpu_frames}, gpu={gpu_frames}); waited {} on planning, {} on decoding, {} on encoding",
                     crate::log::human(started.elapsed()),
                     crate::log::human(on_plan),
                     crate::log::human(on_decode),

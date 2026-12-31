@@ -147,10 +147,10 @@ pub(crate) fn turned_away() {
     STRAIGHT_REFUSED.lock().refused(Instant::now());
 }
 
-/// A direct refusal. A bot check is YouTube saying so outright, not a burst's stray 403 or 429 (two of those within
-/// the cooldown start it, Dec 19's restart): it cools down at once.
+/// A direct refusal. A bot check or a rate limit is YouTube saying so outright, not a burst's stray 403 or 429 (two of
+/// those within the cooldown start it, Dec 19's restart): it cools down at once.
 pub(crate) fn turned_away_by(error: &str) {
-    if !crate::patterns::matches(re!(r"(?i)not a bot"), error) {
+    if !crate::patterns::matches(re!(r"(?i)not a bot"), error) && !rate_limited(error) {
         return turned_away();
     }
     let mut refusals = STRAIGHT_REFUSED.lock();
@@ -378,10 +378,16 @@ pub(crate) fn gone(stderr: &str) -> bool {
 }
 
 pub(crate) fn refused(stderr: &str) -> bool {
-    crate::patterns::matches(
-        re!(r"(?i)not a bot|HTTP Error 403|HTTP Error 429|page needs to be reloaded"),
-        stderr,
-    )
+    rate_limited(stderr)
+        || crate::patterns::matches(
+            re!(r"(?i)not a bot|HTTP Error 403|HTTP Error 429|page needs to be reloaded"),
+            stderr,
+        )
+}
+
+/// YouTube saying it was asked too often, never that the video is gone.
+pub(crate) fn rate_limited(said: &str) -> bool {
+    crate::failure::YOUTUBE_LIMIT.is_match(said)
 }
 
 /// Asks YouTube about `target` with yt-dlp `args`, through the proxy first, then straight (sparing of this machine's
@@ -1162,6 +1168,8 @@ pub(crate) async fn timed_words(app: &App, id: &str) -> Option<Transcript> {
 mod tests {
     use super::*;
 
+    const RATE_LIMITED: &str = "[youtube] bbbbbbbbbbb: Video unavailable. This content isn't available, try again later. The current session has been rate-limited by YouTube for up to an hour.";
+
     #[test]
     fn temporary_failures_retry_but_missing_videos_and_stop_do_not() {
         for message in [
@@ -1172,6 +1180,7 @@ mod tests {
             "Read timed out",
             "HTTP Error 429: Too Many Requests",
             "Video unavailable. Sign in to confirm you’re not a bot",
+            RATE_LIMITED,
         ] {
             assert!(
                 Unanswered {

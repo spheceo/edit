@@ -326,8 +326,11 @@ impl ScriptMode {
             (proxy_here && away.is_none() && !self.sync.same_as_here(data, &id, "proxy.mp4"))
                 .then(|| preview_line(&self.sync.footage_state(data, &id, "proxy.mp4"), now_ms()));
         let shared_at = store::shared_at(&script);
+        let readiness = ready::of(&script);
         let fields = store::object(&mut script);
         fields.put("status", json!(state));
+        // What keeps it from being ready to edit, for the assistants that follow it (relay's bots/work.ts).
+        fields.put_value("readiness", readiness);
         fields.insert("importStatus".to_owned(), import_status);
         fields.insert(
             "proxyPath".to_owned(),

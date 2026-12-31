@@ -402,6 +402,20 @@ export function scriptShare(row: Row) {
   return { state: "working" as const, doing, progress: [{ stage, percent, started_at: when(active.startedAt) }], problems: [] };
 }
 
+/** A script's footage that didn't come in, written or not: why, and when Edit tries it again or what brings it in. */
+function missingFootage(row: Row): Row[] {
+  return rows(row.missing).map((one) => {
+    const retries_at = one.asked === true ? null : when(one.nextAt);
+    return {
+      what: "footage",
+      why: `${text(one, "title") ?? "A recording"} didn't come in: ${text(one, "error") ?? "no reason given"}`,
+      link: text(one, "url"),
+      retries_at,
+      ...(retries_at === null ? { fix: "Edit stopped trying by itself. send_message with its link, or another copy's, brings it in." } : {}),
+    };
+  });
+}
+
 /** Where a work stands: what it's doing, what it waits on, when Edit tries again, what it asks, what it last said. */
 export async function status(ctx: Ctx, work: Work, seen: Seen): Promise<Status> {
   const { computer, row } = seen;
@@ -454,17 +468,21 @@ export async function status(ctx: Ctx, work: Work, seen: Seen): Promise<Status> 
     const asks = stage === "needs_choice" ? text(inner(row, "decision"), "summary") ?? "Choose how to continue the import in Edit." : null;
     const error = text(row, "error");
     const review = inner(row, "review");
+    const share = (stage === "writing" && inner(row, "sharing") === null) || importingScript(stage) ? null : scriptShare(row);
+    const footage = missingFootage(row);
+    const readiness = inner(row, "readiness");
     return {
       ...base,
       name: row.title,
-      state: seen.running ? "working" : row.stoppedAt ? "paused" : asks ? "needs_answer" : stage === "error" || stage === "failed" || error !== null ? "failed" : "idle",
+      state: seen.running ? "working" : row.stoppedAt ? "paused" : asks ? "needs_answer" : stage === "error" || stage === "failed" || error !== null ? "failed" : footage.some((one) => one.retries_at !== null) ? "retrying" : "idle",
       stage,
       ...(asks ? { asks } : {}),
       ...(editOf(row) === null ? {} : { edit: editOf(row) }),
       doing: seen.running ? [text(row, "stage") ?? "writing"] : [],
-      problems: error === null ? [] : [{ why: error }],
       ...importing,
-      ...((stage === "writing" && inner(row, "sharing") === null) || importingScript(stage) ? null : scriptShare(row)),
+      ...share,
+      problems: [...(share?.problems ?? importing?.problems ?? (error === null ? [] : [{ why: error }])), ...footage],
+      ...(readiness?.state === "attention" ? { not_ready: readiness.reasons } : {}),
       review_link: text(review, "url"),
       proposals: rows(row.proposals).length,
       ...(rows(row.proposals).length === 0 ? {} : { pending_proposals: rows(row.proposals).map((one) => ({ id: one.id, before: one.before, after: one.after, at: when(one.at) })), answer_with: "answer_proposals" }),

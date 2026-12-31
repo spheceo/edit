@@ -701,8 +701,8 @@ export function Editor({ script, onChange, onBack }: { script: Script; onChange:
             <MissingCloud
               items={script.missing!.map((one) => ({ id: one.id, name: one.title, ...(one.asked === true ? { asked: true } : {}) }))}
               noun={script.sourceKind === "compilation" ? "video" : "recording"}
-              without={(it) => `Write without ${it}`}
-              outcome={(it) => `the script is written without ${it} for now. ${it === "it" ? "It stays" : "They stay"} listed as left out, and you can add ${it} to the script later like any footage.`}
+              without={(it) => (cueCount > 0 ? `Leave ${it} out` : `Write without ${it}`)}
+              outcome={(it) => `the script ${cueCount > 0 ? "stays" : "is written"} without ${it} for now. ${it === "it" ? "It stays" : "They stay"} listed as left out, and you can add ${it} to the script later like any footage.`}
               onRetry={() => resumeImport(script.id, { kind: "retry_missing" }).catch((cause: unknown) => setError(message(cause)))}
               onWithout={async (ids) => {
                 try {

@@ -360,6 +360,34 @@ describe("its tools", () => {
     expect(await status()).toMatchObject({ computer: "Mac mini", state: "idle", review_link: null });
   });
 
+  it("says which footage a written script lacks, when it's tried again and what keeps the script from being ready", async () => {
+    const work = "script:words-326";
+    const path = "/api/script/scripts/words-326";
+    const link = "https://www.youtube.com/watch?v=bbbbbbbbbbb";
+    const lacks = { id: "1", title: "The park", url: link, error: "YouTube is limiting downloads for now.", tries: 1, nextAt: clock + 60_000 };
+    const ready = { id: "words-326", title: "Words", status: "ready", readiness: { state: "attention", reasons: ["The park has no footage."] } };
+    let script: Json = { ...ready, missing: [lacks] };
+    answers["GET " + path] = () => script;
+    answers["GET " + path + "/chat"] = () => [];
+    const status = use.bind(null, "get_status", { work });
+    const why = "The park didn't come in: YouTube is limiting downloads for now.";
+    const coming = await status();
+    expect(coming).toMatchObject({ state: "retrying", not_ready: ["The park has no footage."], problems: [{ what: "footage", why, link, retries_at: new Date(clock + 60_000).toISOString() }] });
+    expect(coming.problems[0]).not.toHaveProperty("fix");
+    // Only a person can bring it in now: no time is promised.
+    script = { ...ready, missing: [{ ...lacks, asked: true }] };
+    expect(await status()).toMatchObject({ state: "idle", problems: [{ why, link, retries_at: null, fix: expect.stringContaining("send_message") }] });
+    // A share's own state never hides it.
+    script = { ...script, sharing: { stage: "uploading the footage", startedAt: clock } };
+    expect(await status()).toMatchObject({ state: "working", problems: [{ why }] });
+    script = { ...script, sharing: null, shareFailed: { at: clock, error: "Publish failed." } };
+    expect(await status()).toMatchObject({ state: "failed", problems: [{ why: "Publish failed." }, { why }] });
+    script = { ...ready, readiness: { state: "ready", reasons: [] } };
+    const whole = await status();
+    expect(whole).toMatchObject({ state: "idle", problems: [] });
+    expect(whole).not.toHaveProperty("not_ready");
+  });
+
   it("never promises a script review when its computer returns no progress or an error", async () => {
     const work = "script:missing";
     const path = "/api/script/scripts/missing";

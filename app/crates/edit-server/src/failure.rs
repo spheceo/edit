@@ -134,6 +134,12 @@ crate::re!(
     /// FFmpeg's word for a file it can't read: counted toward the same failure in a row.
     pub static INVALID_DATA = r"(?i)Invalid data found"
 );
+crate::re!(
+    /// YouTube turning away an address or a sign-in that asked too often, for up to an hour. It opens as a deleted
+    /// video's message does ("Video unavailable. This content isn't available, try again later. The current session has
+    /// been rate-limited by YouTube"), and was taken for one: an import gave up on the first try (#326).
+    pub static YOUTUBE_LIMIT = r"(?i)rate.limited by YouTube|content isn.t available, try again later"
+);
 const QUEUE_WAIT_MS: u64 = 60_000;
 
 /// Whether `words` are Edit's own queue saying not yet.
@@ -151,7 +157,8 @@ pub fn surely(failure: &Failure) -> Option<Kind> {
 
 /// The kind words are known to say (a job keeps only the words).
 pub fn surely_words(words: &str) -> Option<Kind> {
-    if OUR_QUEUE.is_match(words) {
+    // YouTube's rate limit is neither a plan's allowance used up nor a video that's gone (#326).
+    if OUR_QUEUE.is_match(words) || YOUTUBE_LIMIT.is_match(words) {
         Some(Kind::Passing)
     } else if SAME_EVERY_TIME.is_match(words) {
         Some(Kind::Broken)
@@ -298,6 +305,11 @@ mod tests {
         );
         assert_eq!(kind_of(&"This video is private".into()), Kind::Person);
         assert_eq!(kind_of(&"insufficient credits".into()), Kind::Quota);
+        assert_eq!(kind_of(&"Video unavailable".into()), Kind::Person);
+        assert_eq!(
+            kind_of(&"Video unavailable. This content isn't available, try again later. The current session has been rate-limited by YouTube for up to an hour.".into()),
+            Kind::Passing
+        );
         assert_eq!(kind_of(&"Sign in to Edit to go on.".into()), Kind::Signin);
         assert_eq!(
             kind_of(&"the excerpt comes out the wrong length every time".into()),

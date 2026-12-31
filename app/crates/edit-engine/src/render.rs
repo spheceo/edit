@@ -569,6 +569,9 @@ pub(crate) struct VideoReader {
     next: Option<(PathBuf, std::thread::JoinHandle<Option<VideoReader>>)>,
     /// A read failed: never put back in a pool, so the next asks a fresh reader (`ReaderPool::put`).
     failed: bool,
+    /// Optional low-rate analysis grid (Hz, e.g. 1.0 for text or 2.0 for faces):
+    /// lets FFmpeg drop frames far from grid timestamps before scaling and BGRA conversion.
+    sample_rate: Option<f64>,
 }
 
 impl VideoReader {
@@ -591,6 +594,23 @@ impl VideoReader {
                 30.0
             },
         })
+    }
+
+    /// Like [`analysis_at`], but tells FFmpeg to select only frames near `sample_rate`
+    /// grid points (`k / sample_rate`) before scaling and BGRA conversion. Preserves
+    /// both nearest-PTS neighbors around every grid timestamp for any rate >= 12 fps.
+    pub(crate) fn analysis_sampled(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: f64,
+        sample_rate: f64,
+    ) -> Self {
+        let mut reader = Self::analysis_at(path, width, height, fps);
+        if sample_rate.is_finite() && sample_rate > 0.0 && sample_rate <= 5.0 {
+            reader.sample_rate = Some(sample_rate);
+        }
+        reader
     }
 
     pub(crate) fn open(source: Source) -> Self {
@@ -634,6 +654,7 @@ impl VideoReader {
             broken: Vec::new(),
             next: None,
             failed: false,
+            sample_rate: None,
         }
     }
 
@@ -869,10 +890,14 @@ impl VideoReader {
             .args(if self.source.key.order == Order::Yuv420 {
                 Vec::new()
             } else {
-                vec![
-                    "-vf".to_owned(),
-                    format!("scale={}:{}:flags=bicubic", self.width, self.height),
-                ]
+                let scale = format!("scale={}:{}:flags=bicubic", self.width, self.height);
+                let vf = match self.sample_rate {
+                    Some(rate) => format!(
+                        "select='lte(abs(t-round(t*{rate})/{rate}),0.085)',{scale}"
+                    ),
+                    None => scale,
+                };
+                vec!["-vf".to_owned(), vf]
             })
             .args([
                 "-fps_mode",

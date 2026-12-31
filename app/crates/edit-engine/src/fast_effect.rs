@@ -227,6 +227,17 @@ impl FastEffect {
                         }
                         _ => [0.0, 0.0],
                     };
+                    let reveal = match animation.preset {
+                        TextPreset::None | TextPreset::Word | TextPreset::Words => 0.0,
+                        _ => {
+                            animation.duration.max(1.0)
+                                + animation.stagger.max(0.0) * text.chars().count() as f32
+                        }
+                    };
+                    let settled = style
+                        .leader
+                        .as_ref()
+                        .map_or(reveal, |l| l.draw + l.fade.max(reveal));
                     layers.push(Layer::Text {
                         clip: format!("fast-{index}"),
                         text: if style.uppercase {
@@ -241,7 +252,7 @@ impl FastEffect {
                             ..*transform
                         },
                         animation: *animation,
-                        local_frame: (since * self.fps) as f32,
+                        local_frame: ((since * self.fps) as f32).min(settled),
                         opacity,
                         shown_glyphs: None,
                     });
@@ -287,8 +298,9 @@ fn draw_frames(
     mut frame: impl FnMut(u64, &[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
     let first = frames.next().ok_or("no frames to draw")?;
+    let mut prev_scene = effect.scene_at(first);
     renderer.set_see_through(effect.stacked());
-    renderer.render(&effect.scene_at(first));
+    renderer.render(&prev_scene);
     let (width, height) = renderer.picture_size();
     let padded = renderer.output_row_bytes() as usize;
     let row = width as usize * 4;
@@ -296,14 +308,17 @@ fn draw_frames(
     let mut flights: std::collections::VecDeque<Flight> =
         std::collections::VecDeque::with_capacity(IN_FLIGHT);
     let size = row * height as usize;
-    // Rows padded for the copy (a width not a multiple of 64) are packed here.
-    let mut pixels = if padded == row {
-        Vec::new()
-    } else {
-        vec![0_u8; size]
-    };
+    // Rows padded for the copy (a width not a multiple of 64) are packed here;
+    // also retains the last landed frame when consecutive static frames are skipped.
+    let mut pixels = vec![0_u8; size];
+    let mut last_landed_ready = false;
+    type FrameSink<'a> = &'a mut dyn FnMut(u64, &[u8]) -> Result<(), String>;
     let device = renderer.device().clone();
-    let mut land = |flight: Flight, pixels: &mut Vec<u8>| -> Result<(), String> {
+    let land = |flight: Flight,
+                pixels: &mut Vec<u8>,
+                keep: bool,
+                frame: FrameSink<'_>|
+     -> Result<(), String> {
         let buffer = buffers.get(flight.slot).ok_or("no readback buffer")?;
         let waited = Instant::now();
         loop {
@@ -335,12 +350,11 @@ fn draw_frames(
             .get_mapped_range()
             .map_err(|error| format!("GPU readback failed: {error}"))?;
         let landed = if padded == row {
-            // Tight already: handed on from the mapped memory itself (8 MB a
-            // 1080p frame not copied once more).
-            frame(
-                flight.frame,
-                view.get(..size).ok_or("GPU readback came back short")?,
-            )
+            let tight = view.get(..size).ok_or("GPU readback came back short")?;
+            if keep {
+                pixels.copy_from_slice(tight);
+            }
+            frame(flight.frame, tight)
         } else {
             for (into, from) in pixels.chunks_exact_mut(row).zip(view.chunks(padded)) {
                 into.copy_from_slice(from.get(..row).ok_or("GPU readback came back short")?);
@@ -351,15 +365,13 @@ fn draw_frames(
         buffer.unmap();
         landed
     };
-    for index in std::iter::once(first).chain(frames) {
-        if index != first {
-            renderer.render(&effect.scene_at(index));
-        }
-        let slot = index as usize % IN_FLIGHT;
-        if flights.len() == IN_FLIGHT {
-            let oldest = flights.pop_front().ok_or("no frame in flight")?;
-            land(oldest, &mut pixels)?;
-        }
+    let mut rendered_count = 0usize;
+    let submit = |index: u64,
+                  slot: usize,
+                  renderer: &mut Renderer,
+                  buffers: &[wgpu::Buffer],
+                  flights: &mut std::collections::VecDeque<Flight>|
+     -> Result<(), String> {
         let buffer = buffers.get(slot).ok_or("no readback buffer")?;
         let submission = renderer.copy_output_to(buffer);
         let (sent, mapped) = mpsc::channel();
@@ -374,9 +386,41 @@ fn draw_frames(
             submission,
             mapped,
         });
+        Ok(())
+    };
+    submit(first, 0, renderer, &buffers, &mut flights)?;
+    rendered_count += 1;
+
+    for index in frames {
+        let scene = effect.scene_at(index);
+        if scene == prev_scene {
+            // Identical settled frame: drain any in-flight GPU work once to capture
+            // its pixels, then reuse them directly without rendering or reading back again.
+            while let Some(oldest) = flights.pop_front() {
+                let keep = flights.is_empty();
+                land(oldest, &mut pixels, keep, &mut frame)?;
+                if keep {
+                    last_landed_ready = true;
+                }
+            }
+            if last_landed_ready {
+                frame(index, pixels.as_slice())?;
+                continue;
+            }
+        }
+        prev_scene = scene;
+        last_landed_ready = false;
+        if flights.len() == IN_FLIGHT {
+            let oldest = flights.pop_front().ok_or("no frame in flight")?;
+            land(oldest, &mut pixels, false, &mut frame)?;
+        }
+        renderer.render(&prev_scene);
+        let slot = rendered_count % IN_FLIGHT;
+        submit(index, slot, renderer, &buffers, &mut flights)?;
+        rendered_count += 1;
     }
     while let Some(flight) = flights.pop_front() {
-        land(flight, &mut pixels)?;
+        land(flight, &mut pixels, false, &mut frame)?;
     }
     Ok(())
 }

@@ -78,7 +78,8 @@ impl Scan {
         let parts = indexes.len().div_ceil(self.batch).clamp(1, 3);
         let read = |part: &[i64]| -> Result<Frames<T>, String> {
             util::background_thread();
-            let mut reader = VideoReader::analysis_at(&decode, wide, high, self.reader_fps);
+            let mut reader =
+                VideoReader::analysis_sampled(&decode, wide, high, self.reader_fps, self.rate);
             let mut out = Frames::new();
             for &i in part {
                 let bgra = reader.frame_at(i as f64 / self.rate)?;
@@ -137,5 +138,53 @@ mod tests {
             last
         );
         Ok(())
+    }
+
+    #[test]
+    fn sampled_analysis_reader_matches_full_reader_byte_for_byte() {
+        let dir = std::env::temp_dir().join(format!(
+            "edit-sampled-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("sample.mp4");
+        let Ok(status) = util::ffmpeg_command()
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=160x90:r=30:d=3",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&path)
+            .status()
+        else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        if !status.success() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        for (rate, indexes) in [(1.0, vec![0, 1, 2]), (2.0, vec![0, 1, 2, 3, 4, 5])] {
+            let mut full = VideoReader::analysis_at(&path, 80, 44, 30.0);
+            let mut sampled = VideoReader::analysis_sampled(&path, 80, 44, 30.0, rate);
+            for i in indexes {
+                let t = i as f64 / rate;
+                let a = full.frame_at(t).unwrap().to_vec();
+                let b = sampled.frame_at(t).unwrap().to_vec();
+                assert_eq!(a, b, "mismatch at rate={rate} t={t}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -636,6 +636,74 @@ pub fn with_decoders<T>(decoders: Option<std::sync::Arc<Decoders>>, work: impl F
     work()
 }
 
+/// Memory available to this process for sizing export and analysis workers.
+/// On Linux sysinfo can describe a much larger host than the worker sees.
+pub(crate) fn total_memory_bytes() -> Option<usize> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut bytes: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        let answer = unsafe {
+            libc::sysctlbyname(
+                c"hw.memsize".as_ptr(),
+                (&mut bytes as *mut u64).cast::<libc::c_void>(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        return (answer == 0).then_some(bytes as usize);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut info = std::mem::MaybeUninit::<libc::sysinfo>::uninit();
+        let answer = unsafe { libc::sysinfo(info.as_mut_ptr()) };
+        if answer != 0 {
+            return None;
+        }
+        let info = unsafe { info.assume_init() };
+        let host = info.totalram.saturating_mul(u64::from(info.mem_unit));
+        let membership = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+        let capacity = memory_limit(host, Path::new("/sys/fs/cgroup"), &membership, |_, _| {});
+        return usize::try_from(capacity).ok();
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// The smallest cgroup v2 limit from the worker to its visible root.
+/// The server also samples each group's current pressure on this walk.
+#[cfg(target_os = "linux")]
+pub fn memory_limit(
+    host: u64,
+    root: &Path,
+    membership: &str,
+    mut visit: impl FnMut(&Path, Option<u64>),
+) -> u64 {
+    let Some(path) = membership.lines().find_map(|s| s.strip_prefix("0::/")) else {
+        return host;
+    };
+    if !Path::new(path)
+        .components()
+        .all(|p| matches!(p, std::path::Component::Normal(_)))
+    {
+        return host;
+    }
+    let mut capacity = host;
+    let dir = root.join(path);
+    for ancestor in dir.ancestors().take_while(|a| a.starts_with(root)) {
+        let limit = std::fs::read_to_string(ancestor.join("memory.max"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .filter(|&limit| limit > 0);
+        visit(ancestor, limit);
+        if let Some(limit) = limit {
+            capacity = capacity.min(limit);
+        }
+    }
+    capacity
+}
+
 /// How the allocator the program chose gives freed memory back (`use_give_back`): Edit's addon sets mimalloc's on
 /// Linux (edit-native lib.rs), where `malloc_trim` alone reached none of Rust's memory (Sphe's prod Linux Edit held
 /// 9.5 GB after blurring, Nov 22).

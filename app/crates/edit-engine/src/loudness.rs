@@ -135,37 +135,6 @@ fn remember(key: String, blocks: Arc<Blocks>) {
     }
 }
 
-/// The computer's whole memory, where the OS says it; None where neither call exists.
-pub(crate) fn total_memory_bytes() -> Option<usize> {
-    #[cfg(target_os = "macos")]
-    {
-        let mut bytes: u64 = 0;
-        let mut len = std::mem::size_of::<u64>();
-        let answer = unsafe {
-            libc::sysctlbyname(
-                c"hw.memsize".as_ptr(),
-                (&mut bytes as *mut u64).cast::<libc::c_void>(),
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        return (answer == 0).then_some(bytes as usize);
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let mut info = std::mem::MaybeUninit::<libc::sysinfo>::uninit();
-        let answer = unsafe { libc::sysinfo(info.as_mut_ptr()) };
-        if answer != 0 {
-            return None;
-        }
-        let info = unsafe { info.assume_init() };
-        return Some((info.totalram as usize).saturating_mul(info.mem_unit as usize));
-    }
-    #[allow(unreachable_code)]
-    None
-}
-
 /// The most decodes side by side. Each decode's memory is the file's own, outside this cache's small cap:
 /// on an 8 GB Mac three at once ended in `Cannot allocate memory` (#178), so small machines measure one at a time.
 fn workers_wanted(files: usize, memory: Option<usize>) -> usize {
@@ -185,7 +154,7 @@ pub fn prepare(paths: &[PathBuf]) {
     paths.sort();
     paths.dedup();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let workers = workers_wanted(paths.len(), total_memory_bytes());
+    let workers = workers_wanted(paths.len(), crate::util::total_memory_bytes());
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| loop {

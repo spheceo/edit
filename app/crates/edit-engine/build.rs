@@ -38,6 +38,7 @@ fn main() {
         "../edit-core/src/eval.rs",
         "src/render.rs",
         "src/cpu_compose.rs",
+        "src/cpu_compose",
         "src/nut.rs",
         "src/export.rs",
         "src/pipe_writer.rs",

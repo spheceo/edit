@@ -163,7 +163,7 @@ pub fn linux_reading(meminfo: &str, psi: &str) -> Option<Reading> {
 #[cfg(target_os = "linux")]
 mod cgroup {
     use super::{linux_reading, pressure, Reading};
-    use std::path::{Component, Path};
+    use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     // App::open sizes the scheduler on the blocking pool. Refresh the capacity
@@ -192,19 +192,15 @@ mod cgroup {
         Some(result)
     }
 
-    fn apply(r: &mut Reading, dir: &Path) {
+    fn apply(r: &mut Reading, dir: &Path, limit: Option<u64>) {
         // Groups without a hard cap can still be throttled at memory.high.
         // Trust their measured stalls, not a guessed amount of free memory.
         r.pressure = r
             .pressure
             .max(pressure(None, &file(dir.join("memory.pressure"))));
-        let Ok(limit) = file(dir.join("memory.max")).trim().parse::<u64>() else {
+        let Some(limit) = limit else {
             return;
         };
-        if limit == 0 {
-            return;
-        }
-        r.total_bytes = r.total_bytes.min(limit);
         r.available_bytes = r.available_bytes.min(limit);
         let Ok(used) = file(dir.join("memory.current")).trim().parse::<u64>() else {
             return;
@@ -227,19 +223,10 @@ mod cgroup {
     }
 
     pub(super) fn bounded(mut r: Reading, root: &Path, membership: &str) -> Reading {
-        let Some(path) = membership.lines().find_map(|s| s.strip_prefix("0::/")) else {
-            return r;
-        };
-        if !Path::new(path)
-            .components()
-            .all(|p| matches!(p, Component::Normal(_)))
-        {
-            return r;
-        }
-        let dir = root.join(path);
-        for ancestor in dir.ancestors().take_while(|a| a.starts_with(root)) {
-            apply(&mut r, ancestor);
-        }
+        r.total_bytes =
+            edit_engine::util::memory_limit(r.total_bytes, root, membership, |dir, limit| {
+                apply(&mut r, dir, limit);
+            });
         r
     }
 }

@@ -227,24 +227,15 @@ impl FastEffect {
                         }
                         _ => [0.0, 0.0],
                     };
-                    let reveal = match animation.preset {
-                        TextPreset::None | TextPreset::Word | TextPreset::Words => 0.0,
-                        _ => {
-                            animation.duration.max(1.0)
-                                + animation.stagger.max(0.0) * text.chars().count() as f32
-                        }
+                    let text = if style.uppercase {
+                        edit_core::capitals(text)
+                    } else {
+                        text.clone()
                     };
-                    let settled = style
-                        .leader
-                        .as_ref()
-                        .map_or(reveal, |l| l.draw + l.fade.max(reveal));
+                    let settled = edit_render::text_settled_at(animation, &text, style);
                     layers.push(Layer::Text {
                         clip: format!("fast-{index}"),
-                        text: if style.uppercase {
-                            edit_core::capitals(text)
-                        } else {
-                            text.clone()
-                        },
+                        text,
                         style: (**style).clone(),
                         transform: Transform {
                             x: transform.x + away[0],
@@ -311,7 +302,6 @@ fn draw_frames(
     // Rows padded for the copy (a width not a multiple of 64) are packed here;
     // also retains the last landed frame when consecutive static frames are skipped.
     let mut pixels = vec![0_u8; size];
-    let mut last_landed_ready = false;
     type FrameSink<'a> = &'a mut dyn FnMut(u64, &[u8]) -> Result<(), String>;
     let device = renderer.device().clone();
     let land = |flight: Flight,
@@ -365,7 +355,6 @@ fn draw_frames(
         buffer.unmap();
         landed
     };
-    let mut rendered_count = 0usize;
     let submit = |index: u64,
                   slot: usize,
                   renderer: &mut Renderer,
@@ -389,27 +378,20 @@ fn draw_frames(
         Ok(())
     };
     submit(first, 0, renderer, &buffers, &mut flights)?;
-    rendered_count += 1;
+    let mut rendered_count = 1usize;
 
     for index in frames {
         let scene = effect.scene_at(index);
         if scene == prev_scene {
-            // Identical settled frame: drain any in-flight GPU work once to capture
-            // its pixels, then reuse them directly without rendering or reading back again.
+            // Every changed scene queues a draw. The first repeat lands
+            // it, and later repeats still have those pixels.
             while let Some(oldest) = flights.pop_front() {
-                let keep = flights.is_empty();
-                land(oldest, &mut pixels, keep, &mut frame)?;
-                if keep {
-                    last_landed_ready = true;
-                }
+                land(oldest, &mut pixels, flights.is_empty(), &mut frame)?;
             }
-            if last_landed_ready {
-                frame(index, pixels.as_slice())?;
-                continue;
-            }
+            frame(index, pixels.as_slice())?;
+            continue;
         }
         prev_scene = scene;
-        last_landed_ready = false;
         if flights.len() == IN_FLIGHT {
             let oldest = flights.pop_front().ok_or("no frame in flight")?;
             land(oldest, &mut pixels, false, &mut frame)?;

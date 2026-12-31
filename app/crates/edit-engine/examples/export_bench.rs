@@ -1,9 +1,11 @@
 //! Exports a project the ways the team does and says what each took: wall seconds, CPU
 //! seconds (this process and the FFmpegs it ran) and peak memory. A measurement for the
-//! resource climb, not a test: `cargo run -p edit-engine --release --example export_bench --
+//! resource climb, not a test: `cargo run -p edit-engine --profile nightly --example export_bench --
 //! <project.json> <out dir> [case…]`. Media paths in the project are relative to its folder.
 //! Every case starts with no chunks kept, as a first export does. `BENCH_LANES=2` draws two chunks at once whatever
-//! the computer (`edit_engine::lanes`).
+//! the computer (`edit_engine::lanes`). `BENCH_SECONDS` limits the case to its first seconds,
+//! `BENCH_LOG` prints the renderer and timings. `BENCH_CPU` requests software H.264.
+//! To measure a machine without a GPU, also select a software Vulkan driver.
 
 // A measurement run by hand or by the climb: a bad input should stop it loudly.
 #![allow(
@@ -20,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-fn options(case: &str) -> ExportOptions {
+fn options(case: &str, fps: f64) -> ExportOptions {
     let mut options = ExportOptions {
         size: Some(1080),
         hardware: true,
@@ -54,9 +56,12 @@ fn options(case: &str) -> ExportOptions {
         options.encoder = Some(edit_engine::export::EncoderProfile::SwX264);
     }
     if let Ok(sec) = std::env::var("BENCH_SECONDS") {
-        if let Ok(s) = sec.parse::<f64>() {
-            options.range = Some([0, (s * 30.0).round().max(1.0) as i64]);
-        }
+        let seconds: f64 = sec.parse().expect("BENCH_SECONDS must be a number");
+        assert!(
+            seconds.is_finite() && seconds > 0.0,
+            "BENCH_SECONDS must be positive"
+        );
+        options.range = Some([0, (seconds * fps).round().max(1.0) as i64]);
     }
     options
 }
@@ -151,7 +156,7 @@ fn main() {
     let out = out.canonicalize().unwrap();
     let cache = out.join("cache");
     for case in &cases {
-        let options = options(case);
+        let options = options(case, project.fps());
         let plan = edit_engine::export::plan(&options, &project, true).unwrap();
         std::fs::remove_dir_all(&cache).ok();
         std::fs::create_dir_all(&cache).unwrap();

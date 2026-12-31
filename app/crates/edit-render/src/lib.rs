@@ -1067,6 +1067,9 @@ impl Renderer {
         uniforms: &LayerUniforms,
         blend: BlendMode,
     ) {
+        if let Some(bounds) = &mut pass.title_bounds {
+            bounds.include(uniforms);
+        }
         let offset = pass.push(self, uniforms);
         let pipeline = match blend {
             BlendMode::Normal => &self.over_pipeline,
@@ -1086,6 +1089,11 @@ impl Renderer {
 
     /// Composites `scene` into the internal output. Present or read it back afterwards.
     pub fn render(&mut self, scene: &Scene) {
+        self.composite(scene);
+    }
+
+    /// Returns the final pass's scissor when everything outside it is transparent.
+    fn composite(&mut self, scene: &Scene) -> Option<[u32; 4]> {
         if (scene.width, scene.height) != (self.width, self.height) {
             self.resize(scene.width, scene.height);
         }
@@ -1115,10 +1123,23 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("edit frame"),
             });
+        // A caption on transparency may cover only a few lines. The CPU
+        // exporter asks for one such sprite whenever the words change.
+        // Track the actual quads (including shadows, labels and leader
+        // lines), so the final shader can leave the rest of the frame clear.
+        let titles = self.see_through.is_some()
+            && scene
+                .layers
+                .iter()
+                .all(|layer| matches!(layer, Layer::Text { .. }));
         let mut pass = Composition {
             encoder,
             next: 0,
             current: 0,
+            title_bounds: titles.then_some(TitleBounds {
+                min: [self.width, self.height],
+                max: [0, 0],
+            }),
         };
 
         let base = if self.see_through.is_some() {
@@ -1676,14 +1697,16 @@ impl Renderer {
         };
         let group = self.bind(&self.accum(pass.current).view);
         let offset = pass.push(self, &[0_u8; 16]);
-        draw(
+        let bounds = pass.title_bounds.and_then(TitleBounds::scissor);
+        draw_within(
             &mut pass.encoder,
             &present,
             &self.output.view,
             &group,
             offset,
             3,
-            Some(wgpu::Color::BLACK),
+            Some(base),
+            bounds,
         );
         self.queue.submit([pass.encoder.finish()]);
         #[cfg(not(target_arch = "wasm32"))]
@@ -1692,12 +1715,15 @@ impl Renderer {
         }
 
         let frame = self.frame_counter;
-        self.texts
-            .retain(|_, slot| frame - slot.last_used < TEXT_TTL);
+        // A sprite request can be seconds of footage apart from the next.
+        // Keep animated lettering, without keeping hundreds of old captions.
+        let ttl = if titles { 1 } else { TEXT_TTL };
+        self.texts.retain(|_, slot| frame - slot.last_used < ttl);
         self.videos.retain(|key, _| scene.layers.iter().any(|layer| matches!(layer, Layer::Video { clip, media, .. } if key == clip || key == media)));
         let videos = &self.videos;
         self.masked_videos.retain(|key, _| videos.contains_key(key));
         self.video_planes.retain(|key, _| videos.contains_key(key));
+        bounds
     }
 
     /// Letterbox the rendered picture into an acquired drawable. The caller
@@ -1775,8 +1801,12 @@ impl Renderer {
     /// (RGBA8 rows padded to wgpu's copy alignment).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn output_row_bytes(&self) -> u32 {
-        (self.picture_size().0 * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
+        Self::row_bytes(self.picture_size().0)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn row_bytes(width: u32) -> u32 {
+        (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
     }
 
     /// A buffer `copy_output_to` can fill (map it to read the picture).
@@ -1796,6 +1826,15 @@ impl Renderer {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn copy_output_to(&self, buffer: &wgpu::Buffer) -> wgpu::SubmissionIndex {
         let (width, height) = self.picture_size();
+        self.copy_region_to(buffer, [0, 0, width, height])
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn copy_region_to(
+        &self,
+        buffer: &wgpu::Buffer,
+        [x, y, width, height]: [u32; 4],
+    ) -> wgpu::SubmissionIndex {
         let texture = match &self.framer {
             Some(framer) => framer.pack(&self.device, &self.queue),
             None => &self.output.texture,
@@ -1809,14 +1848,14 @@ impl Renderer {
             wgpu::TexelCopyTextureInfo {
                 texture,
                 mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
+                origin: wgpu::Origin3d { x, y, z: 0 },
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
                 buffer,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(self.output_row_bytes()),
+                    bytes_per_row: Some(Self::row_bytes(width)),
                     rows_per_image: Some(height),
                 },
             },
@@ -1954,7 +1993,32 @@ impl Renderer {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn read_output(&mut self) -> Result<Vec<u8>, String> {
         let (width, height) = self.picture_size();
-        let padded = self.output_row_bytes();
+        self.read_region([0, 0, width, height])
+    }
+
+    /// Draw a transparent title and copy just its rectangle (x, y, width, height)
+    /// as packed RGBA. Start on a whole chroma cell so the export can blend
+    /// directly into 4:2:0. Other scenes and reframed pictures use the full output.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn render_sprite(&mut self, scene: &Scene) -> Result<([u32; 4], Vec<u8>), String> {
+        let bounds = self.composite(scene);
+        let (width, height) = self.picture_size();
+        let rect = match bounds.filter(|_| self.framer.is_none()) {
+            Some([x, y, w, h]) => {
+                let (left, top) = (x & !1, y & !1);
+                let right = (x + w).next_multiple_of(2).min(width);
+                let bottom = (y + h).next_multiple_of(2).min(height);
+                [left, top, right - left, bottom - top]
+            }
+            None => [0, 0, width, height],
+        };
+        Ok((rect, self.read_region(rect)?))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_region(&mut self, rect: [u32; 4]) -> Result<Vec<u8>, String> {
+        let [_, _, width, height] = rect;
+        let padded = Self::row_bytes(width);
         let buffer = match &self.readback {
             Some(buffer) => buffer.clone(),
             None => {
@@ -1963,14 +2027,18 @@ impl Renderer {
                 buffer
             }
         };
-        self.copy_output_to(&buffer);
-        let slice = buffer.slice(..);
+        let submission = self.copy_region_to(&buffer, rect);
+        let slice = buffer.slice(..u64::from(padded) * u64::from(height));
         let (sender, receiver) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
         });
+        // Other export lanes can still be submitting draws on this device.
         self.device
-            .poll(wgpu::PollType::wait_indefinitely())
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })
             .map_err(|error| format!("GPU readback failed: {error}"))?;
         receiver
             .recv()
@@ -2021,7 +2089,7 @@ impl Renderer {
         } else {
             local_frame
         };
-        let animating = text_animating(animation, local_frame, text);
+        let animating = local_frame < text_revealed_at(animation, text);
         let shadow = style
             .shadow
             .map(|shadow| ((shadow.blur / 2.0 + shadow.size / 2.0) * scale).max(0.5));
@@ -2746,14 +2814,30 @@ fn typed_glyphs(animation: &edit_core::TextAnimation, local_frame: f32) -> usize
     }
 }
 
-fn text_animating(animation: &edit_core::TextAnimation, local_frame: f32, text: &str) -> bool {
+/// The first frame we can safely reuse for a still title. The callout line
+/// draws before the box and glyphs appear. Even a zero-length fade starts
+/// transparent on its first frame, just as in the draw pass.
+pub fn text_settled_at(
+    animation: &edit_core::TextAnimation,
+    text: &str,
+    style: &edit_core::TextStyle,
+) -> f32 {
+    let reveal = text_revealed_at(animation, text);
+    style.leader.as_deref().map_or(reveal, |leader| {
+        let line = leader.draw.max(1e-3);
+        line.max(leader.draw + leader.fade.max(1e-3).max(reveal))
+    })
+}
+
+fn text_revealed_at(animation: &edit_core::TextAnimation, text: &str) -> f32 {
     use edit_core::TextPreset;
+    let duration = animation.duration.max(1.0);
     match animation.preset {
-        TextPreset::None => false,
-        TextPreset::Fade => local_frame < animation.duration,
+        TextPreset::None | TextPreset::Word | TextPreset::Words => 0.0,
+        TextPreset::Fade => duration,
         _ => {
             let glyphs = text.chars().filter(|ch| !ch.is_whitespace()).count() as f32;
-            local_frame < animation.stagger.max(0.0) * glyphs + animation.duration
+            animation.stagger.max(0.0) * glyphs + duration
         }
     }
 }
@@ -2786,6 +2870,49 @@ struct Composition {
     encoder: wgpu::CommandEncoder,
     next: u64,
     current: usize,
+    title_bounds: Option<TitleBounds>,
+}
+
+struct TitleBounds {
+    min: [u32; 2],
+    max: [u32; 2],
+}
+
+impl TitleBounds {
+    fn include(&mut self, quad: &LayerUniforms) {
+        // Same rotation and screen origin as layer.wgsl. Leave a texel
+        // around the quad for the final pass's texture filtering.
+        let [w, h] = quad.size.map(f32::abs);
+        let (s, c) = quad.rotation.sin_cos();
+        let [x, y] = quad.center;
+        let [hw, hh] = quad.half_canvas;
+        let extend = |min: &mut u32, max: &mut u32, half: f32, offset: f32, span: f32| {
+            let centre = half + offset;
+            let radius = 0.5 * span + 1.0;
+            *min = (*min).min((centre - radius).floor() as u32);
+            *max = (*max).max(((centre + radius).ceil() as u32).min((2.0 * half) as u32));
+        };
+        extend(
+            &mut self.min[0],
+            &mut self.max[0],
+            hw,
+            x,
+            c.abs() * w + s.abs() * h,
+        );
+        extend(
+            &mut self.min[1],
+            &mut self.max[1],
+            hh,
+            y,
+            s.abs() * w + c.abs() * h,
+        );
+    }
+
+    fn scissor(self) -> Option<[u32; 4]> {
+        let [left, top] = self.min;
+        let [right, bottom] = self.max;
+        (right > left && bottom > top).then(|| [left, top, right - left, bottom - top])
+    }
 }
 
 impl Composition {

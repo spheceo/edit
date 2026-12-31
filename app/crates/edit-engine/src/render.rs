@@ -263,46 +263,35 @@ pub enum Order {
     /// The video decoder's and encoder's own order: no conversion on the CPU
     /// (the renderer samples a BGRA texture the same as an RGBA one).
     Bgra,
-    /// BT.709 TV-range 4:2:0 planes, as the source holds them: an export's
-    /// decoder off a Mac, for footage already in it (`yuv420_source`), turned
-    /// into RGBA on the GPU (`Renderer::upload_video_yuv420`).
+    /// Native BT.709 TV-range planes for export. FFmpeg and the Mac reader
+    /// both supply these for matching footage (see `yuv420_source`).
     Yuv420,
 }
 
-/// Whether an export's decoder can hand over `path`'s frames as the 4:2:0
-/// they are (`Order::Yuv420`): video that is 8-bit 4:2:0 BT.709 TV range
-/// without track rotation, so neither FFmpeg nor AVAssetReader converts to
-/// BGRA, unmodified frames can pass straight through without touching the GPU,
-/// and composited frames upload 2.67x less data (`Renderer::upload_video_yuv420`).
-/// Anything else (BT.601 or untagged, full range, 10-bit/HDR, or rotated)
-/// stays BGRA, as before: brought to BT.709 first it came out 34-50 dB from
-/// that. A cloud original is probed by its first excerpt (a stream copy of it);
-/// one with none isn't probed. Once per file.
-fn yuv420_source(path: &Path) -> bool {
-    static PROBED: std::sync::OnceLock<Mutex<HashMap<PathBuf, bool>>> = std::sync::OnceLock::new();
-    let probed = PROBED.get_or_init(Default::default);
-    if let Some(known) = probed.lock().get(path) {
-        return *known;
-    }
+/// Native dimensions if the first footage stream can pass through as
+/// limited-range BT.709. The export caches this decision in its sources,
+/// so replacing a file or downloading its first excerpt takes effect on
+/// the next export. Probe a stream-copied excerpt instead of a remote URL.
+fn yuv420_source(path: &Path) -> Option<(u32, u32)> {
+    let excerpt;
     let file = if crate::util::is_url(path) {
-        crate::excerpts::of(path)
-            .and_then(|excerpts| excerpts.first().map(|excerpt| excerpt.path.clone()))
-            .filter(|file| file.is_file())
+        excerpt = crate::excerpts::of(path)?;
+        &excerpt.first()?.path
     } else {
-        Some(path.to_path_buf())
+        path
     };
-    let fits = file.is_some_and(|file| {
-        crate::probe::info(&file).is_ok_and(|info| {
-            info.selected("v:0").is_some_and(|video| {
-                video.pix_fmt.as_deref() == Some("yuv420p")
-                    && video.color_space.as_deref() == Some("bt709")
-                    && matches!(video.color_range.as_deref(), Some("tv") | None)
-                    && video.rotation.unwrap_or(0) % 360 == 0
-            })
-        })
-    });
-    probed.lock().insert(path.to_path_buf(), fits);
-    fits
+    let info = crate::probe::info(file).ok()?;
+    let video = info.first(crate::probe::Kind::Video)?;
+    let (width, height) = (video.width?, video.height?);
+    (width.is_multiple_of(2)
+        && height.is_multiple_of(2)
+        && video.pix_fmt.as_deref() == Some("yuv420p")
+        && video.color_space.as_deref() == Some("bt709")
+        && matches!(video.color_range.as_deref(), Some("tv") | None)
+        && matches!(video.color_transfer.as_deref(), Some("bt709") | None)
+        && matches!(video.color_primaries.as_deref(), Some("bt709") | None)
+        && video.rotation.unwrap_or(0) % 360 == 0)
+        .then_some((width, height))
 }
 
 /// How an export's decoder hands over `media` decoded at `size`: as the
@@ -318,7 +307,7 @@ fn decode_order(media: &Media, path: &Path, size: (u32, u32)) -> Order {
     };
     if media.kind == edit_core::MediaKind::Video
         && size == (media.width, native_height)
-        && yuv420_source(path)
+        && yuv420_source(path) == Some(size)
     {
         Order::Yuv420
     } else {
@@ -596,9 +585,8 @@ impl VideoReader {
         })
     }
 
-    /// Like [`analysis_at`], but tells FFmpeg to select only frames near `sample_rate`
-    /// grid points (`k / sample_rate`) before scaling and BGRA conversion. Preserves
-    /// both nearest-PTS neighbors around every grid timestamp for any rate >= 12 fps.
+    /// Select frames near each scan time before spending work on resizing
+    /// and BGRA conversion. Sparse footage retries without the filter.
     pub(crate) fn analysis_sampled(
         path: &Path,
         width: u32,
@@ -893,7 +881,8 @@ impl VideoReader {
                 let scale = format!("scale={}:{}:flags=bicubic", self.width, self.height);
                 let vf = match self.sample_rate {
                     Some(rate) => {
-                        format!("select='lte(abs(t-round(t*{rate})/{rate}),0.085)',{scale}")
+                        // Keep the first picture even if every timestamp misses the grid.
+                        format!("select='not(n)+lte(abs(t-round(t*{rate})/{rate}),{SAMPLE_WINDOW})',{scale}")
                     }
                     None => scale,
                 };
@@ -1207,7 +1196,20 @@ impl VideoReader {
     }
 
     fn read_ffmpeg(&mut self, time: f64) -> Result<(), String> {
-        self.read_ffmpeg_with_limit(time, PICTURE_WAIT)
+        self.read_ffmpeg_with_limit(time, PICTURE_WAIT)?;
+        if let Some(rate) = self.sample_rate {
+            // A nearer picture cannot have been dropped if the whole
+            // interval of possible matches lies in the selection window.
+            let grid = (time * rate).round() / rate;
+            let radius =
+                (time - grid).abs() + (time - self.picture(time).pts.unwrap_or(time)).abs();
+            if radius >= SAMPLE_WINDOW - 1e-6 {
+                self.sample_rate = None;
+                self.stop();
+                self.read_ffmpeg_with_limit(time, PICTURE_WAIT)?;
+            }
+        }
+        Ok(())
     }
 
     fn read_ffmpeg_with_limit(&mut self, time: f64, limit: Duration) -> Result<(), String> {
@@ -1341,6 +1343,7 @@ impl VideoReader {
     }
 }
 
+const SAMPLE_WINDOW: f64 = 0.085;
 const PICTURE_WAIT: Duration = Duration::from_secs(10);
 
 // Report only the media id to the caller, never the reader address.
@@ -3969,7 +3972,10 @@ fn chunk_settings(
     if let Some(framed) = framing(project, options, plan) {
         key.push_str(&format!("|{:?}", framed.fill));
     }
-    key.push_str(&format!("|{}", settings.profile.key()));
+    key.push_str(&format!(
+        "|{}",
+        settings.profile.key(settings.software_preset)
+    ));
     key
 }
 
@@ -4668,9 +4674,11 @@ fn native_options(
     {
         return Ok(None);
     }
+    let bitrate = crate::export::video_bitrate(options, plan, project.fps())?;
     Ok(Some(WriterOptions {
         hevc: options.format == Format::Hevc,
-        bitrate: crate::export::video_bitrate(options, plan, project.fps())?,
+        bitrate,
+        software_preset: options.software_preset(bitrate),
         key_interval: options.key_interval(f64::from(project.settings.fps)),
         finished: true,
         faststart: alone,
@@ -5552,10 +5560,7 @@ fn render_frames_watched(
     let row = renderer.output_row_bytes() as usize;
     let yuv420 = sink.take_yuv420(width, height);
     let framed = sink.framing().is_some();
-    let cpu_mode = yuv420
-        && !framed
-        && (device.adapter_info().device_type == wgpu::DeviceType::Cpu
-            || std::env::var_os("EDIT_CPU_COMPOSITOR").is_some());
+    let cpu_mode = yuv420 && !framed && device.adapter_info().device_type == wgpu::DeviceType::Cpu;
     let buffers: Vec<wgpu::Buffer> = (0..READBACKS)
         .map(|_| {
             if yuv420 {
@@ -5614,7 +5619,7 @@ fn render_frames_watched(
                             let mapped = readback.mapped;
                             loop {
                                 // A GPU map arrives after its submission or Stop ends the wait.
-                                crate::util::check_cancel()?;
+                                crate::util::check_cancel_flag(cancel)?;
                                 match mapped.try_recv() {
                                     Ok(result) => {
                                         result.map_err(|error| {
@@ -5726,7 +5731,7 @@ fn render_frames_watched(
                 }
                 crate::util::check_cancel_flag(cancel)?;
                 let passthrough = if yuv420 && !framed {
-                    crate::cpu_compose::passthrough_clip(&planned.scene, width, height, framed)
+                    crate::cpu_compose::passthrough_clip(&planned.scene)
                 } else {
                     None
                 };
@@ -5859,62 +5864,50 @@ fn render_frames_watched(
                         .retain(|clip, _| planned.decodes.iter().any(|(active, _)| active == clip));
                 }
 
-                // Tier 0: Zero-copy YUV420 passthrough (skips GPU upload/render/readback on both GPU & CPU).
-                let yuv_bytes = (width as usize * height as usize * 3) / 2;
-                let mut sent_cpu = false;
-                if let Some(clip_id) = passthrough {
-                    if let Some(src) = cpu_clips.get(clip_id) {
-                        if src.order == Order::Yuv420
-                            && src.width == width
-                            && src.height == height
-                            && src.pixels.len() >= yuv_bytes
-                        {
-                            if let Some(slice) = src.pixels.get(..yuv_bytes) {
-                                let mut out_buf = cpu_free.try_recv().unwrap_or_default();
-                                out_buf.resize(yuv_bytes, 0);
-                                out_buf.copy_from_slice(slice);
-                                let waiting = Instant::now();
-                                readback_tx
-                                    .send(OutFrame::Cpu(planned.frame, out_buf))
-                                    .map_err(|_| "the encoder stopped".to_owned())?;
-                                on_encode += waiting.elapsed();
-                                passthrough_frames += 1;
-                                sent_cpu = true;
-                            }
+                // The encoder takes the same planes for an unchanged picture
+                // and a CPU composite. Keep the decoded bytes for repeated
+                // frames while the encoder owns its buffer.
+                let native = passthrough
+                    .and_then(|id| cpu_clips.get(id))
+                    .and_then(|src| src.native_planes(width, height));
+                let ready = if let Some(planes) = native {
+                    let mut buf = cpu_free.try_recv().unwrap_or_default();
+                    buf.clear();
+                    buf.extend_from_slice(planes);
+                    passthrough_frames += 1;
+                    Some(buf)
+                } else if let Some(comp) = cpu_comp.as_mut() {
+                    match crate::cpu_compose::fallback_reason(
+                        &planned.scene,
+                        &cpu_clips,
+                        width,
+                        height,
+                        framed,
+                    ) {
+                        None => {
+                            let mut buf = cpu_free.try_recv().unwrap_or_default();
+                            comp.compose(&planned.scene, &cpu_clips, &mut buf)?;
+                            cpu_frames += 1;
+                            Some(buf)
+                        }
+                        Some(reason) => {
+                            *gpu_reasons.entry(reason).or_insert(0) += 1;
+                            None
                         }
                     }
-                }
+                } else {
+                    None
+                };
 
-                // Tier 1: Native CPU BT.709 YUV420 compositor when running on CPU-only / software Vulkan.
-                if !sent_cpu {
-                    if let Some(comp) = cpu_comp.as_mut() {
-                        match crate::cpu_compose::fallback_reason(
-                            &planned.scene,
-                            &cpu_clips,
-                            width,
-                            height,
-                            framed,
-                        ) {
-                            None => {
-                                let mut out_buf = cpu_free.try_recv().unwrap_or_default();
-                                comp.compose(&planned.scene, &cpu_clips, &mut out_buf)?;
-                                let waiting = Instant::now();
-                                readback_tx
-                                    .send(OutFrame::Cpu(planned.frame, out_buf))
-                                    .map_err(|_| "the encoder stopped".to_owned())?;
-                                on_encode += waiting.elapsed();
-                                cpu_frames += 1;
-                                sent_cpu = true;
-                            }
-                            Some(reason) => {
-                                *gpu_reasons.entry(reason).or_insert(0) += 1;
-                            }
-                        }
-                    }
-                }
-
-                // GPU / fallback path: sync any held CPU clip frames into wgpu before rendering.
-                if !sent_cpu {
+                if let Some(buf) = ready {
+                    let waiting = Instant::now();
+                    readback_tx
+                        .send(OutFrame::Cpu(planned.frame, buf))
+                        .map_err(|_| "the encoder stopped".to_owned())?;
+                    on_encode += waiting.elapsed();
+                } else {
+                    // Upload any pictures held on the CPU before rendering
+                    // the entire scene with the shared renderer.
                     for (clip, _) in &planned.decodes {
                         if !gpu_synced.contains(clip) {
                             if let Some(src) = cpu_clips.get(clip) {
@@ -6513,8 +6506,16 @@ mod tests {
             &tagged("bt709", "pc", "yuvj420p", "bt709"),
         );
         let bare = make("bare.mp4", "640x360", "format=yuv420p");
-        assert!(yuv420_source(&bt709) && yuv420_source(&big));
-        assert!(!yuv420_source(&bt601) && !yuv420_source(&full) && !yuv420_source(&bare));
+        let hdr = make(
+            "hdr.mp4",
+            "640x360",
+            "format=yuv420p,setparams=colorspace=bt709:range=tv:color_trc=smpte2084",
+        );
+        assert_eq!(yuv420_source(&bt709), Some((640, 360)));
+        assert_eq!(yuv420_source(&big), Some((1280, 720)));
+        for path in [&bt601, &full, &bare, &hdr] {
+            assert_eq!(yuv420_source(path), None, "{}", path.display());
+        }
         let (w, h) = (640, 360);
         let mut renderer = new_renderer(w, h).unwrap();
         let scene = Scene {
@@ -6547,6 +6548,15 @@ mod tests {
             decode_order(&scaled, &big, decode_size(&scaled, w, h)),
             Order::Bgra
         );
+        // An older project can refer to a replacement with different dimensions.
+        // In that case FFmpeg must still resize before the reader unpacks it.
+        assert_eq!(
+            decode_order(&media(&big, (w, h)), &big, (w, h)),
+            Order::Bgra
+        );
+        let mut stacked = media(&bt709, (w, h / 2));
+        stacked.stacked_alpha = true;
+        assert_eq!(decode_order(&stacked, &bt709, (w, h)), Order::Yuv420);
         {
             let path = &bt709;
             let media = media(path, (w, h));

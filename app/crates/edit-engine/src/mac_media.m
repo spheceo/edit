@@ -463,19 +463,13 @@ int edit_scale(const uint8_t *source, uint32_t sw, uint32_t sh, size_t sstride,
     // for its native 420v (NV12) output so there is no YUV->BGRA conversion and
     // unmodified export frames can bypass Metal compositing altogether.
     BOOL quarter = _rotation % 2;
-    NSDictionary *settings = _planar
-        ? @{
-            (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
-            (id)kCVPixelBufferWidthKey: @(_width),
-            (id)kCVPixelBufferHeightKey: @(_height),
-            (id)kCVPixelBufferIOSurfacePropertiesKey: @{}
-        }
-        : @{
-            (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
-            (id)kCVPixelBufferWidthKey: @(quarter ? _height : _width),
-            (id)kCVPixelBufferHeightKey: @(quarter ? _width : _height),
-            (id)kCVPixelBufferIOSurfacePropertiesKey: @{}
-        };
+    OSType format = _planar ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA;
+    NSDictionary *settings = @{
+        (id)kCVPixelBufferPixelFormatTypeKey: @(format),
+        (id)kCVPixelBufferWidthKey: @(quarter ? _height : _width),
+        (id)kCVPixelBufferHeightKey: @(quarter ? _width : _height),
+        (id)kCVPixelBufferIOSurfacePropertiesKey: @{}
+    };
     _output = [[AVAssetReaderTrackOutput alloc] initWithTrack:_track outputSettings:settings];
     _output.alwaysCopiesSampleData = NO;
     if (![_reader canAddOutput:_output]) return NO;
@@ -581,7 +575,7 @@ void *edit_reader_open(const char *path, uint32_t width, uint32_t height, int pl
     @try { return edit_reader_open_unguarded(path, width, height, planar, error, capacity); } @catch (NSException *exception) { caught(exception, "edit_reader_open", error, capacity); return NULL; }
 }
 
-// Copies the frame nearest `time` into `out` (BGRA, or RGBA with `rgba`).
+// Copies the frame nearest `time` into `out` (planar 4:2:0, BGRA, or RGBA with `rgba`).
 // Returns 1, or 2 without copying when `if_changed` and it is the picture the
 // last call copied, 0 on failure or -1 when incoming PTS are stuck.
 static int edit_reader_frame_unguarded(void *handle, double time, uint8_t *out, size_t length, int rgba,
@@ -665,11 +659,16 @@ static int edit_reader_frame_unguarded(void *handle, double time, uint8_t *out, 
             }
             const uint8_t *y_src = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pixel, 0);
             size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pixel, 0);
+            const uint8_t *uv_src = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pixel, 1);
+            size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pixel, 1);
+            if (!y_src || !uv_src || y_stride < w || uv_stride < w) {
+                CVPixelBufferUnlockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly);
+                fail(error, capacity, @"Cannot read the decoded planar pixel buffer");
+                return 0;
+            }
             for (size_t row = 0; row < h; row++) {
                 memcpy(out + row * w, y_src + row * y_stride, w);
             }
-            const uint8_t *uv_src = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pixel, 1);
-            size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pixel, 1);
             size_t cw = w / 2, ch = h / 2;
             uint8_t *u_dst = out + w * h;
             uint8_t *v_dst = u_dst + cw * ch;

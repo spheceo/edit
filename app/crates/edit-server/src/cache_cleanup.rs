@@ -61,7 +61,7 @@ pub(crate) use storage::{
     room_to_go_on, usable, with_room_for, work_floor,
 };
 
-/// What Edit keeps free on the cache's disk.
+/// Working cache target on ordinary disks. Small disks use `reserve_for`.
 pub const KEEP_FREE_BYTES: u64 = 15_000_000_000;
 const MAX_CACHE_RESERVE: u64 = 30_000_000_000;
 /// The in-flight pass owns the ledger until it finishes. A second cleaner
@@ -143,9 +143,9 @@ fn writer_gone(pid: u64) -> bool {
 /// A failed statvfs also reports zero. Never use an unknown reading to
 /// accelerate export retention.
 pub(crate) fn export_shortage(home: &Path) -> u64 {
-    match free_bytes(home) {
-        0 => 0,
-        free => KEEP_FREE_BYTES.saturating_sub(free),
+    match disk_space(home) {
+        None | Some((0, _)) => 0,
+        Some((free, capacity)) => reserve(capacity).saturating_sub(free),
     }
 }
 
@@ -208,12 +208,14 @@ pub(crate) fn retention_floor(capacity: u64) -> u64 {
     (capacity / 10).clamp(KEEP_FREE_BYTES, MAX_CACHE_RESERVE)
 }
 
-/// The free-space headroom Edit aims to keep on `dir`'s disk: 15 GB on
-/// ordinary drives, or a proportional share on small (<75 GB) disks.
+/// Use the smaller working reserve for downloads and foreground writes.
+/// Only the routine retention pass aims for up to 30 GB on a large disk.
+fn reserve(capacity: u64) -> u64 {
+    retention_floor(capacity).min(KEEP_FREE_BYTES)
+}
+
 pub(crate) fn reserve_for(dir: &Path) -> u64 {
-    disk_space(dir).map_or(KEEP_FREE_BYTES, |(_, capacity)| {
-        retention_floor(capacity).min(KEEP_FREE_BYTES)
-    })
+    disk_space(dir).map_or(KEEP_FREE_BYTES, |(_, capacity)| reserve(capacity))
 }
 
 fn retention_target(cache: &Path) -> u64 {

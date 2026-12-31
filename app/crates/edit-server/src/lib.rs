@@ -476,7 +476,9 @@ impl App {
             research: research::Research::default(),
             cloud_projects,
             cloud_media: {
-                let mut media = cloud_media::CloudMedia::new();
+                let mut media = cloud_media::CloudMedia::with_reserve(cache_cleanup::reserve_for(
+                    &store.cache_dir(),
+                ));
                 media.owner = weak.clone();
                 media
             },

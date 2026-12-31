@@ -6,7 +6,7 @@
 //! every FFmpeg export does (`export::video_graph`); it encodes them with the
 //! export's encoder profile (`export::EncoderProfile`) at the bitrate it asks:
 //! NVENC, VideoToolbox through FFmpeg, or the shared libx264 at
-//! `export::SW_X264_PRESET` and two threads, which every machine (a Mac too)
+//! the export's software preset and two threads, which every machine (a Mac too)
 //! makes the same way, so the farm's chunks from any machines join.
 
 use crate::export::EncoderProfile;
@@ -21,6 +21,8 @@ use crate::render::Order;
 pub struct WriterOptions {
     pub hevc: bool,
     pub bitrate: u64,
+    /// The preset named in this export's shared chunk key.
+    pub software_preset: &'static str,
     pub key_interval: i32,
     /// A finished export (as on a Mac: kept for the same settings).
     pub finished: bool,
@@ -102,7 +104,7 @@ impl Writer {
                     "-c:v",
                     Self::encoder(options.profile, options.hevc),
                     "-preset",
-                    crate::export::SW_X264_PRESET,
+                    options.software_preset,
                     "-b:v",
                     &rate,
                     "-maxrate",
@@ -302,6 +304,7 @@ mod tests {
         let options = WriterOptions {
             hevc: false,
             bitrate: 2_000_000,
+            software_preset: "veryfast",
             key_interval: 60,
             finished: true,
             faststart: false,
@@ -390,9 +393,15 @@ mod tests {
         );
         assert_eq!(Writer::encoder(EncoderProfile::SwX264, false), "libx264");
         assert_eq!(Writer::encoder(EncoderProfile::SwX264, true), "libx265");
+        use crate::export::{ExportOptions, Format, Preset};
+        let share = ExportOptions {
+            preset: Preset::Youtube,
+            ..ExportOptions::default()
+        };
         let options = WriterOptions {
             hevc: false,
-            bitrate: 8_000_000,
+            bitrate: 8_709_120,
+            software_preset: share.software_preset(8_709_120),
             key_interval: 60,
             finished: true,
             faststart: false,
@@ -400,10 +409,26 @@ mod tests {
             profile: EncoderProfile::SwX264,
         };
         let args = Writer::codec_args(options);
-        assert!(
-            args.windows(2)
-                .any(|pair| pair == ["-preset", crate::export::SW_X264_PRESET]),
-            "{args:?}"
+        assert!(args.windows(2).any(|pair| pair == ["-preset", "superfast"]));
+        let small = share.software_preset(241_920);
+        assert_eq!(small, "veryfast");
+        assert_ne!(
+            options.profile.key(options.software_preset),
+            options.profile.key(small)
         );
+        let mut limited = share.clone();
+        limited.target_mb = Some(100.);
+        assert_eq!(limited.software_preset(options.bitrate), "veryfast");
+        let hevc_share = ExportOptions {
+            format: Format::Hevc,
+            ..share
+        };
+        let hevc = Writer::codec_args(WriterOptions {
+            hevc: true,
+            software_preset: hevc_share.software_preset(options.bitrate),
+            ..options
+        });
+        assert!(hevc.windows(2).any(|pair| pair == ["-c:v", "libx265"]));
+        assert!(hevc.windows(2).any(|pair| pair == ["-preset", "veryfast"]));
     }
 }

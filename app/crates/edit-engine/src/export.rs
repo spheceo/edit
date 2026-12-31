@@ -107,8 +107,8 @@ pub enum Preset {
 /// Every chunk of one export comes from one profile, so they join without
 /// re-encoding. The two hardware ones are this machine's own (a Mac's media
 /// engine, an NVIDIA card): their chunks stay on the machine that made them.
-/// `SwX264` is Edit's bundled FFmpeg's libx264 at fixed settings
-/// ([`SW_X264_PRESET`], two threads), the same on every machine, so chunks made
+/// `SwX264` is Edit's bundled FFmpeg's libx264 at fixed settings for each
+/// export (its software preset and two threads), the same on every machine, so chunks made
 /// on any mix of machines join into one file.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
@@ -118,12 +118,6 @@ pub enum EncoderProfile {
     HwNvenc,
     SwX264,
 }
-
-/// libx264's preset for [`EncoderProfile::SwX264`]: measured on real 1080p30
-/// YouTube High (8.7 Mbps) footage on 2 threads (`superfast` vs `veryfast`):
-/// 119.2 fps vs 62.1 fps (1.92x faster), 1.5% smaller, VMAF 98.41 vs 99.01.
-/// Changing it is changing every sw chunk (it's in their key).
-pub const SW_X264_PRESET: &str = "superfast";
 
 impl EncoderProfile {
     pub fn name(self) -> &'static str {
@@ -137,9 +131,9 @@ impl EncoderProfile {
     /// What a chunk made with it is keyed by (chunks.rs): its name, and for
     /// the shared one its preset and the x264 build that encodes it, so a
     /// machine with another FFmpeg never joins its chunks with these.
-    pub fn key(self) -> String {
+    pub fn key(self, software_preset: &str) -> String {
         match self {
-            EncoderProfile::SwX264 => format!("sw-x264/{SW_X264_PRESET}/{}", x264_build()),
+            EncoderProfile::SwX264 => format!("sw-x264/{software_preset}/{}", x264_build()),
             other => other.name().to_owned(),
         }
     }
@@ -266,6 +260,21 @@ pub struct ExportOptions {
 impl ExportOptions {
     pub(crate) fn youtube(&self) -> bool {
         self.preset == Preset::Youtube
+    }
+
+    /// The two-thread 1080p30 YouTube encode at 8.7 Mbps ran at 119 vs 62 fps
+    /// with superfast, at 98.41 vs 99.01 VMAF. Below that bitrate chroma can
+    /// suffer. Keep the original preset for small pictures, size limits and HEVC.
+    pub(crate) fn software_preset(&self, bitrate: u64) -> &'static str {
+        if self.format == Format::H264
+            && self.youtube()
+            && self.target_mb.is_none()
+            && bitrate >= 8_000_000
+        {
+            "superfast"
+        } else {
+            "veryfast"
+        }
     }
 
     /// The quality the picture is encoded at: always High for YouTube.

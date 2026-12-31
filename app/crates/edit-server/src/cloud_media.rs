@@ -158,6 +158,9 @@ pub struct CloudMedia {
     pub(crate) readiness: crate::routes::media::readiness::Progress,
     /// Bytes the whole copies coming down leave free at least (tests set 0).
     pub keep_free: AtomicU64,
+    /// Measured when the store opens. An explicit override also changes
+    /// the minimum for imports and open-project previews.
+    pub(crate) default_keep_free: u64,
 }
 
 struct Reader {
@@ -175,6 +178,10 @@ impl Default for CloudMedia {
 
 impl CloudMedia {
     pub fn new() -> Self {
+        Self::with_reserve(crate::cache_cleanup::KEEP_FREE_BYTES)
+    }
+
+    pub(crate) fn with_reserve(default_keep_free: u64) -> Self {
         let mut seed = [0u8; 32];
         if getrandom::fill(&mut seed).is_err() {
             seed = Sha256::digest(format!(
@@ -212,8 +219,13 @@ impl CloudMedia {
 
             previews: Mutex::default(),
             readiness: Default::default(),
-            keep_free: AtomicU64::new(crate::cache_cleanup::KEEP_FREE_BYTES),
+            keep_free: AtomicU64::new(default_keep_free),
+            default_keep_free,
         }
+    }
+
+    pub(crate) fn uses_disk_reserve(&self) -> bool {
+        self.keep_free.load(Ordering::Relaxed) == self.default_keep_free
     }
 
     /// The files going up now: (file, original's key, whether the original goes, proxy's key).
@@ -2490,9 +2502,7 @@ pub(crate) fn open_heartbeat(app: &App, id: &str, now: u64) {
 
 fn preview_floor(app: &App, key: &str) -> u64 {
     let floor = state(app).keep_free.load(Ordering::Relaxed);
-    if floor == crate::cache_cleanup::KEEP_FREE_BYTES
-        && state(app).previews.lock().open(key, now_ms())
-    {
+    if floor == state(app).default_keep_free && state(app).previews.lock().open(key, now_ms()) {
         crate::cache_cleanup::cache_floor()
     } else {
         floor

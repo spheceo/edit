@@ -151,38 +151,26 @@ mod tests {
         ));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("sample.mp4");
-        let Ok(status) = util::ffmpeg_command()
-            .args([
-                "-y",
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc2=s=160x90:r=30:d=3",
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-            ])
-            .arg(&path)
-            .status()
-        else {
-            let _ = std::fs::remove_dir_all(&dir);
-            return;
-        };
-        if !status.success() {
-            let _ = std::fs::remove_dir_all(&dir);
-            return;
-        }
-        for (rate, indexes) in [(1.0, vec![0, 1, 2]), (2.0, vec![0, 1, 2, 3, 4, 5])] {
-            let mut full = VideoReader::analysis_at(&path, 80, 44, 30.0);
-            let mut sampled = VideoReader::analysis_sampled(&path, 80, 44, 30.0, rate);
-            for i in indexes {
-                let t = i as f64 / rate;
-                let a = full.frame_at(t).unwrap().to_vec();
-                let b = sampled.frame_at(t).unwrap().to_vec();
-                assert_eq!(a, b, "mismatch at rate={rate} t={t}");
+        // At 3 fps the two nearest frames can both fall outside the
+        // selection window, as can happen during a gap in a variable-rate file.
+        for fps in [30, 3] {
+            let status = util::ffmpeg_command()
+                .args(["-y", "-v", "error", "-f", "lavfi", "-i"])
+                .arg(format!("testsrc2=s=160x90:r={fps}:d=3"))
+                .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            for rate in [1.0, 2.0] {
+                let mut full = VideoReader::analysis_at(&path, 80, 44, 30.0);
+                let mut sampled = VideoReader::analysis_sampled(&path, 80, 44, 30.0, rate);
+                for i in 0..(3.0 * rate) as usize {
+                    let t = i as f64 / rate;
+                    let a = full.frame_at(t).unwrap();
+                    let b = sampled.frame_at(t).unwrap();
+                    assert!(a == b, "mismatch at {fps} fps, rate={rate} t={t}");
+                }
             }
         }
         let _ = std::fs::remove_dir_all(&dir);

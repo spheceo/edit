@@ -9,7 +9,8 @@
 //! wouldn't help or would get in the way:
 //! - a Mac: one lane already keeps its media engine full. An M4 Air exported four minutes of 1080p in 32.4, 32.5 and
 //!   32.6 s with one, two and three lanes, 222 frames a second, and FFmpeg alone, only decoding and encoding, gets 226;
-//! - under 16 cores or 12 GB: a lane keeps some eight threads busy and holds under 1.5 GB;
+//! - hardware encoding under 16 cores or 12 GB. Software encoding uses two
+//!   encoder threads per lane and budgets three GiB per pipeline instead.
 //! - smooth playback's render, which stays behind the person's work;
 //! - a card with a small window to the computer (`gpu::small_window`): mandalorian's RTX 4060 has 256 MiB of it, and its
 //!   driver ran out of room there with a single lane beside other work (Dec 25), which can hang the card;
@@ -79,7 +80,7 @@ pub(crate) fn of(chunks: usize, on_card: bool) -> usize {
         wanted(Computer {
             mac: cfg!(target_os = "macos"),
             cores: std::thread::available_parallelism().map_or(1, usize::from),
-            memory: crate::loudness::total_memory_bytes(),
+            memory: crate::util::total_memory_bytes(),
             card: on_card.then(|| {
                 if crate::gpu::small_window() {
                     1

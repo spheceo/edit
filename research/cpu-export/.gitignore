@@ -1,0 +1,31 @@
+# Keep all trial copies, credentials, measurements and outputs outside Git.
+# Run from disposable copies of replay/ and inspection/ as in README.md.
+*
+!.gitignore
+!README.md
+!compact.patch
+!replay/
+!inspection/
+!results/
+!verify.py
+!replay/README.md
+!replay/*.sh
+!replay/bin/
+!replay/bin/fused/
+!replay/bin/v17/
+!replay/bin/inter/
+!replay/bin/**/*.py
+!replay/bin/**/*.rs
+!replay/bin/**/*.hpp
+!replay/bin/**/*.cpp
+!replay/bin/**/*.c
+!replay/bin/**/*.inc
+!replay/bin/**/*.js
+!replay/bin/**/*.sh
+!replay/bin/fused/reference.json
+!inspection/README.md
+!inspection/*.py
+!inspection/*.cpp
+!inspection/*.rs
+!results/*.csv
+!replay/bin/inter/COPYING

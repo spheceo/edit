@@ -7,6 +7,11 @@ workers_dev = false
 preview_urls = false
 routes = [{ pattern = "edit.spheceo.com", custom_domain = true }]
 
+# What the Worker says itself, not every request: an address here can hold a sign-in code or a ticket.
+[observability.logs]
+enabled = true
+invocation_logs = false
+
 [assets]
 directory = "dist"
 binding = "ASSETS"

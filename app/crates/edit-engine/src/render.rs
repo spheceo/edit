@@ -311,8 +311,13 @@ fn yuv420_source(path: &Path) -> bool {
 /// resolution, not the source's: sharp coloured edges 10% of a frame off
 /// FFmpeg's RGBA, by as much as 197 (Nov 8, 720p into 360p).
 fn decode_order(media: &Media, path: &Path, size: (u32, u32)) -> Order {
+    let native_height = if media.stacked_alpha {
+        media.height.saturating_mul(2)
+    } else {
+        media.height
+    };
     if media.kind == edit_core::MediaKind::Video
-        && size == (media.width, media.height)
+        && size == (media.width, native_height)
         && yuv420_source(path)
     {
         Order::Yuv420
@@ -859,11 +864,17 @@ impl VideoReader {
             )
             .arg("-i")
             .arg(&self.source.key.path)
+            .args(["-map", "0:V:0"])
+            // Order::Yuv420 is already verified to match the native dimensions and yuv420p format.
+            .args(if self.source.key.order == Order::Yuv420 {
+                Vec::new()
+            } else {
+                vec![
+                    "-vf".to_owned(),
+                    format!("scale={}:{}:flags=bicubic", self.width, self.height),
+                ]
+            })
             .args([
-                "-map",
-                "0:V:0",
-                "-vf",
-                &format!("scale={}:{}:flags=bicubic", self.width, self.height),
                 "-fps_mode",
                 "passthrough",
                 "-enc_time_base",

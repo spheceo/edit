@@ -274,7 +274,7 @@ fn its_encoding_is_effect_pages() {
     assert_eq!(
         args,
         "-filter_complex [0:v]split[c][m];[c]scale=out_color_matrix=bt709:out_range=tv,format=yuv420p[p];[m]alphaextract,scale=out_range=tv,format=yuv420p[a];[p][a]vstack=inputs=2 \
-         -c:v libx264 -preset medium -crf 17 -maxrate 26127360 -bufsize 52254720 -g 15 -bf 0 \
+         -c:v libx264 -preset veryfast -crf 17 -maxrate 26127360 -bufsize 52254720 -g 15 -bf 0 \
          -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv"
     );
     let opaque = lower_third(3840, 2160, 1.0, Some([0.0, 0.0, 0.0, 1.0]));

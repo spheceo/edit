@@ -195,10 +195,25 @@ pub(crate) fn disk_space(dir: &Path) -> Option<(u64, u64)> {
 }
 
 /// Start reclaiming when free space falls below 10% of the cache disk,
-/// bounded to 15–30 GB. The extra reserve leaves room for writes during
-/// the hour between passes.
-fn retention_floor(capacity: u64) -> u64 {
+/// bounded to 15–30 GB on ordinary drives. On small disks (<75 GB, such as a
+/// 32 GB Linux box), scale down to 20% of capacity above the active cache
+/// floor so Edit does not permanently treat half the drive as unusable.
+pub(crate) fn retention_floor(capacity: u64) -> u64 {
+    const SMALL_DISK: u64 = 75_000_000_000;
+    if capacity > 0 && capacity < SMALL_DISK {
+        return (capacity / 5)
+            .max(storage::cache_floor())
+            .min(KEEP_FREE_BYTES);
+    }
     (capacity / 10).clamp(KEEP_FREE_BYTES, MAX_CACHE_RESERVE)
+}
+
+/// The free-space headroom Edit aims to keep on `dir`'s disk: 15 GB on
+/// ordinary drives, or a proportional share on small (<75 GB) disks.
+pub(crate) fn reserve_for(dir: &Path) -> u64 {
+    disk_space(dir).map_or(KEEP_FREE_BYTES, |(_, capacity)| {
+        retention_floor(capacity).min(KEEP_FREE_BYTES)
+    })
 }
 
 fn retention_target(cache: &Path) -> u64 {

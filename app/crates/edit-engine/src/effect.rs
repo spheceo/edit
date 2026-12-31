@@ -93,7 +93,7 @@ pub fn encode_args(
         args.extend_from_slice(options);
         args.extend(["-b:v".into(), rate.to_string()]);
     } else {
-        args.extend(["-c:v", "libx264", "-preset", "medium", "-crf", "17"].map(str::to_owned));
+        args.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "17"].map(str::to_owned));
     }
     args.extend([
         "-maxrate".into(),

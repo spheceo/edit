@@ -56,11 +56,14 @@ fn wanted(on: Computer) -> usize {
     if on.mac {
         return 1;
     }
-    let memory = on.memory.map_or(1, |bytes| bytes / (6 * GB));
-    MOST.min(on.cores / 8)
-        .min(memory)
-        .min(on.card.unwrap_or(MOST))
-        .max(1)
+    if let Some(card) = on.card {
+        let memory = on.memory.map_or(1, |bytes| bytes / (6 * GB));
+        return MOST.min(on.cores / 8).min(memory).min(card).max(1);
+    }
+    // Software chunks use 2 libx264 threads each and ~1.5 GB RAM: let a 4-core / 16 GB Linux box
+    // run 2 lanes side by side instead of starving half the CPU on a single lane.
+    let memory = on.memory.map_or(1, |bytes| bytes / (4 * GB));
+    MOST.min(on.cores / 2).min(memory).max(1)
 }
 
 /// How many of `chunks` chunks are drawn at once, encoded on the card or not.
@@ -142,10 +145,11 @@ mod tests {
         assert_eq!(on(false, 32, 30, Some(3)), 3);
         assert_eq!(on(false, 32, 30, Some(0)), 1);
         assert_eq!(on(false, 32, 30, None), 4);
-        // A small cloud machine, and one of 16 threads.
-        assert_eq!(on(false, 4, 16, None), 1);
-        assert_eq!(on(false, 16, 32, None), 2);
-        assert_eq!(on(false, 32, 8, None), 1);
+        // A small 4-core / 16 GB Linux box runs 2 software lanes (4 x264 threads total).
+        assert_eq!(on(false, 4, 16, None), 2);
+        assert_eq!(on(false, 8, 16, None), 4);
+        assert_eq!(on(false, 16, 32, None), 4);
+        assert_eq!(on(false, 32, 8, None), 2);
     }
 
     #[test]

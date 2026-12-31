@@ -71,7 +71,7 @@ pub(super) fn restore(
     if crate::cache_cleanup::free_bytes(dir)
         < manifest
             .size
-            .saturating_add(crate::cache_cleanup::KEEP_FREE_BYTES)
+            .saturating_add(crate::cache_cleanup::reserve_for(dir))
     {
         return None;
     }

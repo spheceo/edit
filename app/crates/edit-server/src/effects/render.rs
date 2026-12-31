@@ -2361,7 +2361,7 @@ mod tests {
         let plain = encode_args(frame, false, None).join(" ");
         assert_eq!(
             plain,
-            "-vf scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709 -c:v libx264 -preset medium -crf 17 -maxrate 17418240 -bufsize 34836480 -g 15 -bf 0 -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv"
+            "-vf scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709 -c:v libx264 -preset veryfast -crf 17 -maxrate 17418240 -bufsize 34836480 -g 15 -bf 0 -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv"
         );
         let stacked = encode_args(
             Frame {

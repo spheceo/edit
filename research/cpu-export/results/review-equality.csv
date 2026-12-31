@@ -1,0 +1,13 @@
+method,category,control,candidate,same,control_only,candidate_only
+cpu,source_censor,18,18,18,0,0
+cpu,source_subtitles,5,5,5,0,0
+cpu,letterboxed,4,4,4,0,0
+select,source_censor,18,18,18,0,0
+select,source_subtitles,5,5,5,0,0
+select,letterboxed,4,4,4,0,0
+shared,source_censor,18,18,18,0,0
+shared,source_subtitles,5,5,5,0,0
+shared,letterboxed,4,4,4,0,0
+rolling,source_censor,18,18,18,0,0
+rolling,source_subtitles,5,5,5,0,0
+rolling,letterboxed,4,4,4,0,0

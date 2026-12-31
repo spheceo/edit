@@ -18,6 +18,8 @@ Two lists: what's broken for the team, then what makes Edit faster, lighter or c
 
 ## Performance
 
+- **Continue the [CPU export study](research/cpu-export/README.md) on isolated Linux and MacBook copies.** Compare native Share on main and on the branch before changing it. Time source acquisition, first frame, graphics, repairs, movie, review and delivery separately. Prioritize a complete long-overlay run with the actual masks (A) and the board with all map dependencies (C). Recheck the weakest pictures and audio joins, cancellation, resume, full source coverage and peak memory. Keep the offline worker and alternate inspection runtime out of release builds until quality, compatibility and licensing have been reviewed.
+
 - **Check automatic cleanup on a team Mac.** Measure what stays after a project finishes, after six hours and after five and nine idle days. Compare Settings → Storage with space actually freed. Reopen the project and check playback and repeat downloads, including a clean with several earlier versions and an import with no cloud copy.
 - **The Dec 25 speed work, still to try on real projects.** Each was measured in a container or on made footage.
   1. *Copying a video's unchanged parts inside R2* when it's shared again: only a mock has answered it, and it needs the relay a nightly deploys.

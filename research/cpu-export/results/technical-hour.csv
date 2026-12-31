@@ -1,0 +1,4 @@
+pass,scope,kept,frames,mp4_bytes,imported_assets,shots,titles,binding_s,movie_s,speed,cpu_s,plus_verification_s,peak_pss_MB,highwater_MB,plan_s,mix_s,picture_s,mux_s,max_clock_error,buffer_deficit_frames,decoded,lufs,peak_4x,max_source_mismatches,source_unchanged,remix,raw_mix_MB,product_MB,same_mp4
+1,technical-only,0,108000,1112823936,8,60,60,1.644,547.145,6.579609,1944.895,812.665,651.027,2067.284,3.754,437.1181,525.2943,16.7119,0.0,0,108000,-14.0,-1.99629,0,1,,,,
+2,technical-only,0,108000,1112823936,8,60,60,1.364,462.617,7.781815,1694.0,681.831,665.316,1379.586,5.3348,378.8833,443.2982,13.3468,0.0,0,108000,-14.0,-1.99629,0,1,1,0.0,1391.915,1
+3,technical-only,0,108000,1112823936,8,60,60,3.012,441.978,8.145202,1622.082,625.775,634.331,2197.697,4.2212,323.2226,429.141,7.779,0.0,0,108000,-14.0,-1.99629,0,1,0,1394.725,2197.443,1

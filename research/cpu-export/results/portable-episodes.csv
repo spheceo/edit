@@ -1,0 +1,3 @@
+job,baseline,mode,inputs,frames,export_s,cpu_s,export_and_checks_s,peak_MB,highwater_MB,speed,bytes,plan_s,mix_s,video_s,join_s,min_kbps,deficit_frames,audio_dbtp,windows_over_m1,guarded_blocks,max_pts_error,choices,mismatches,clock_files,ranges,sample_frames,identical_video_packets
+avx-D-3,D-full-v27,run,144,55999,486.904,1665.763,676.253,752.33,1128.325,3.83368,761407546,115.513,254.865,360.7775,9.6116,9981,0,-1.43922,0,6,0.0,54370,0,63,14,4440,4440
+avx-B-1,B-full-v25,run,48,93519,702.693,2496.535,973.764,869.277,1945.444,4.43622,1157942116,37.4167,413.6357,649.9744,12.3118,13321,0,-1.98967,0,0,0.0,103958,0,102,19,6600,6600

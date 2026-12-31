@@ -101,13 +101,14 @@ fn unpack_rows(frame: Frame, bytes: &[u8]) -> Option<Bytes> {
     let mut packed = bytes.strip_prefix(b"EGR1")?;
     let mut whole = vec![0; size];
     for row in whole.chunks_exact_mut(width * 4) {
-        let (header, rest) = packed.split_at_checked(8)?;
-        let start = usize::from(u16::from_le_bytes([header[4], header[5]]));
-        let count = usize::from(u16::from_le_bytes([header[6], header[7]]));
+        let (&colour, rest) = packed.split_first_chunk::<4>()?;
+        let (&offset, rest) = rest.split_first_chunk::<2>()?;
+        let (&length, rest) = rest.split_first_chunk::<2>()?;
+        let start = usize::from(u16::from_le_bytes(offset));
+        let count = usize::from(u16::from_le_bytes(length));
         let (pixels, next) = rest.split_at_checked(count * 4)?;
         let (left, other) = row.split_at_mut_checked(start * 4)?;
         let (part, right) = other.split_at_mut_checked(count * 4)?;
-        let colour: [u8; 4] = header[..4].try_into().ok()?;
         if colour != [0; 4] {
             for edge in [left, right] {
                 edge.as_chunks_mut::<4>().0.fill(colour);

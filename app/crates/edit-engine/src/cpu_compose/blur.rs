@@ -1,7 +1,7 @@
 //! Feathered privacy masks on each output plane. Scratch rows are reused
 //! across frames, with chroma distances measured at half resolution.
 use super::{horizontal::Horizontal, smoothstep, CpuCompositor};
-use edit_core::{Blur, BlurShape, BlurStyle};
+use edit_core::{Blur, BlurShape};
 
 impl CpuCompositor {
     pub(super) fn apply_blur(&mut self, out: &mut [u8], blur: &Blur, opacity: f32) {
@@ -68,7 +68,8 @@ fn blur_plane(
     let hw = blur.width * scale * 0.5;
     let hh = blur.height * scale * 0.5;
     let whole = hw <= 0.0 || hh <= 0.0;
-    let feather = blur.feather.max(1.0) * scale;
+    let kernel = edit_render::BlurKernel::new(blur, ph as f32 / scale);
+    let feather = kernel.feather.max(1.0) * scale;
     let x0 = if whole {
         0
     } else {
@@ -123,56 +124,52 @@ fn blur_plane(
     };
 
     // Use the 16 clean outer samples of region_blur.wgsl for a smooth fill.
-    if blur.style == BlurStyle::Smooth && !whole {
-        let full_h = ph as f32 / scale;
-        let sigma = (full_h / 540.0 * 3.0).clamp(2.0, 8.0) * scale;
+    if kernel.smooth {
+        let sigma = kernel.sigma * scale;
         let pad = (sigma * 1.5).max(4.0 * scale);
         let eps = (hw.min(hh) * 0.12).max(4.0 * scale);
         let eps2 = eps * eps;
-        let sample_rad = (sigma * 1.5).round().clamp(1.0, 12.0) as isize;
+        let step = 3.0 * sigma / kernel.taps;
+        let weights = (1..=kernel.taps as u32)
+            .map(|i| {
+                let d = i as f32 * step;
+                (d, (-d * d / (2.0 * sigma * sigma)).exp())
+            })
+            .collect::<Vec<_>>();
+        let total = 1.0 + 2.0 * weights.iter().map(|&(_, w)| w).sum::<f32>();
         let mut ring_x = [0.0f32; 16];
         let mut ring_y = [0.0f32; 16];
         let mut ring_v = [0.0f32; 16];
         for i in 0..16 {
             let ang = i as f32 * (std::f32::consts::TAU / 16.0);
             let (dir_x, dir_y) = (ang.cos(), ang.sin());
-            let (hx, hy) = (hw.max(1.0) + pad, hh.max(1.0) + pad);
+            let (hx, hy) = (hw.max(scale) + pad, hh.max(scale) + pad);
             let (rx, ry) = if rect {
                 let s = (hx / dir_x.abs().max(1e-4)).min(hy / dir_y.abs().max(1e-4));
                 (dir_x * s, dir_y * s)
             } else {
                 (dir_x * hx, dir_y * hy)
             };
-            let px = (cx + rx).clamp(1.0, (pw.max(2) - 1) as f32);
-            let py = (cy + ry).clamp(1.0, (ph.max(2) - 1) as f32);
-            // Local Gaussian-weighted pre-blur around the clean outer ring sample point.
-            let ix = px.round() as isize;
-            let iy = py.round() as isize;
-            let mut sum = 0.0f32;
-            let mut wsum = 0.0f32;
-            let inv_2s2 = 0.5 / (sigma * sigma).max(0.25);
-            for oy in -sample_rad..=sample_rad {
-                let sy = (iy + oy).clamp(0, ph.saturating_sub(1) as isize) as usize;
-                let wy = (-(oy * oy) as f32 * inv_2s2).exp();
-                let row_off = sy * pw;
-                for ox in -sample_rad..=sample_rad {
-                    let sx = (ix + ox).clamp(0, pw.saturating_sub(1) as isize) as usize;
-                    let w = wy * (-(ox * ox) as f32 * inv_2s2).exp();
-                    sum += f32::from(plane.get(row_off + sx).copied().unwrap_or(0)) * w;
-                    wsum += w;
-                }
+            let px = (cx + rx).clamp(scale, pw as f32 - scale);
+            let py = (cy + ry).clamp(scale, ph as f32 - scale);
+            // The smooth shader reads the horizontal pass at this point.
+            // Do not blur vertically into rows inside the covered region.
+            let sample =
+                |x| super::video::sample_plane_bilinear(plane, pw, ph, x - 0.5, py - 0.5) as f32;
+            let mut sum = sample(px);
+            for &(d, weight) in &weights {
+                sum += (sample(px + d) + sample(px - d)) * weight;
             }
             if let (Some(rx_s), Some(ry_s), Some(rv_s)) =
                 (ring_x.get_mut(i), ring_y.get_mut(i), ring_v.get_mut(i))
             {
                 *rx_s = px;
                 *ry_s = py;
-                *rv_s = if wsum > 0.0 { sum / wsum } else { 0.0 };
+                *rv_s = sum / total;
             }
         }
-        // Evaluate the smooth harmonic fill on a coarse grid (`step = 4` on large regions)
-        // and bilinearly upsample: harmonic surfaces are smooth so 16x fewer inverse-distance
-        // evaluations preserve <0.2/255 accuracy while cutting CPU time by ~12x.
+        // Interpolate the slowly varying fill. Evaluate feather coverage
+        // separately at every pixel, even on the coarse grid.
         let bw = x1 - x0;
         let bh = y1 - y0;
         let step: usize = if bw >= 48 && bh >= 48 {
@@ -205,8 +202,8 @@ fn blur_plane(
             }
         }
         let inv_step = 1.0 / step as f32;
-        let inner_hx = (hw - feather).max(0.0);
-        let inner_hy = (hh - feather).max(0.0);
+        let inner_hx = (hw - corner).max(0.0);
+        let inner_hy = (hh - corner).max(0.0);
         for y in y0..y1 {
             let dy_abs = (y as f32 + 0.5 - cy).abs();
             let ly = (y - y0) as f32 * inv_step;
@@ -259,33 +256,7 @@ fn blur_plane(
         return;
     }
 
-    if blur.mosaic > 0.0 {
-        let block = (blur.mosaic * scale).max(1.0);
-        src_copy.resize(plane.len(), 0);
-        src_copy.copy_from_slice(plane);
-        for y in y0..y1 {
-            let sy = (((y as f32 / block).floor() + 0.5) * block)
-                .clamp(0.0, ph.saturating_sub(1) as f32) as usize;
-            let row_off = y * pw;
-            let src_row = sy * pw;
-            for x in x0..x1 {
-                let c = cover_at(x, y);
-                if c <= 0.0 {
-                    continue;
-                }
-                let sx = (((x as f32 / block).floor() + 0.5) * block)
-                    .clamp(0.0, pw.saturating_sub(1) as f32) as usize;
-                let s = f32::from(src_copy.get(src_row + sx).copied().unwrap_or(0));
-                if let Some(slot) = plane.get_mut(row_off + x) {
-                    let b = f32::from(*slot);
-                    *slot = (b + (s - b) * c).round().clamp(0.0, 255.0) as u8;
-                }
-            }
-        }
-        return;
-    }
-
-    let sigma = (blur.radius * scale).max(0.5);
+    let sigma = (kernel.sigma * scale).max(0.5);
     let q: usize = if whole && sigma >= 28.0 {
         8
     } else if sigma >= 14.0 {
@@ -308,25 +279,13 @@ fn blur_plane(
 
     tmp_a.resize(rw * rh, 0.0);
     tmp_b.resize(rw * rh, 0.0);
-    let inv_q2 = 1.0 / (q * q) as f32;
-    for ry in 0..rh {
-        let row_dst = ry * rw;
-        for rx in 0..rw {
-            let mut sum = 0u32;
-            for j in 0..q {
-                let py =
-                    (sy0 + (ry * q + j) as isize).clamp(0, ph.saturating_sub(1) as isize) as usize;
-                let row_off = py * pw;
-                for i in 0..q {
-                    let px = (sx0 + (rx * q + i) as isize).clamp(0, pw.saturating_sub(1) as isize)
-                        as usize;
-                    sum += u32::from(plane.get(row_off + px).copied().unwrap_or(0));
-                }
-            }
-            if let Some(slot) = tmp_a.get_mut(row_dst + rx) {
-                *slot = sum as f32 * inv_q2;
-            }
-        }
+    let size = [pw, ph];
+    let start = [sx0, sy0];
+    match q {
+        8 => reduce::<8>(plane, size, start, src_copy, tmp_a, rw),
+        4 => reduce::<4>(plane, size, start, src_copy, tmp_a, rw),
+        2 => reduce::<2>(plane, size, start, src_copy, tmp_a, rw),
+        _ => reduce::<1>(plane, size, start, src_copy, tmp_a, rw),
     }
     // O(1)-per-pixel 3-pass sliding-window box blur approximating Gaussian(sig).
     let w_ideal = ((12.0 * sig * sig / 3.0) + 1.0).sqrt();
@@ -409,6 +368,41 @@ fn blur_plane(
     }
 }
 
+/// Form a grid of Q×Q averages for the blur. Extend one row at a time
+/// so the hot loop only sums fixed-size blocks, including at the edges.
+#[allow(clippy::indexing_slicing)]
+fn reduce<const Q: usize>(
+    plane: &[u8],
+    [width, height]: [usize; 2],
+    [x, y]: [isize; 2],
+    padded: &mut Vec<u8>,
+    grid: &mut [f32],
+    columns: usize,
+) {
+    let span = columns * Q;
+    let left = x.min(0).unsigned_abs().min(span);
+    let start = (x.max(0) as usize).min(width);
+    let end = left + (width - start).min(span - left);
+    padded.resize(span, 0);
+    let inv = 1.0 / (Q * Q) as f32;
+    for (row, sums) in grid.chunks_exact_mut(columns).enumerate() {
+        sums.fill(0.0);
+        for dy in 0..Q {
+            let py = (y + (row * Q + dy) as isize).clamp(0, height as isize - 1) as usize;
+            let src = &plane[py * width..(py + 1) * width];
+            padded[..left].fill(src[0]);
+            padded[left..end].copy_from_slice(&src[start..start + (end - left)]);
+            padded[end..].fill(src[width - 1]);
+            for (sum, block) in sums.iter_mut().zip(padded.as_chunks::<Q>().0) {
+                *sum += block.iter().map(|&v| u32::from(v)).sum::<u32>() as f32;
+            }
+        }
+        for sum in sums {
+            *sum *= inv;
+        }
+    }
+}
+
 /// O(1)-per-pixel horizontal running-sum box blur (`src` -> `dst`).
 #[allow(clippy::indexing_slicing)]
 fn box_blur_h(src: &[f32], dst: &mut [f32], rw: usize, rh: usize, r: usize) {
@@ -439,34 +433,28 @@ fn box_blur_h(src: &[f32], dst: &mut [f32], rw: usize, rh: usize, r: usize) {
     }
 }
 
-/// O(1)-per-pixel vertical running-sum box blur (`src` -> `dst`).
+/// Keep one running sum per column and advance the whole row together.
+/// The arithmetic order in each column is the same as in the horizontal pass.
 #[allow(clippy::indexing_slicing)]
 fn box_blur_v(src: &[f32], dst: &mut [f32], rw: usize, rh: usize, r: usize) {
-    if rw == 0 || rh == 0 || src.len() < rw * rh || dst.len() < rw * rh {
-        return;
-    }
+    let row = |y: usize| &src[y * rw..(y + 1) * rw];
     let inv = 1.0 / (2 * r + 1) as f32;
     let last = rh - 1;
-    for x in 0..rw {
-        let fv = src[x];
-        let lv = src[last * rw + x];
-        let mut acc = fv * (r + 1) as f32;
-        for j in 0..r {
-            acc += src[j.min(last) * rw + x];
+    let mut sums = row(0)
+        .iter()
+        .map(|v| v * (r + 1) as f32)
+        .collect::<Vec<_>>();
+    for j in 0..r {
+        for (sum, v) in sums.iter_mut().zip(row(j.min(last))) {
+            *sum += v;
         }
-        for y in 0..rh {
-            let bot = if y + r <= last {
-                src[(y + r) * rw + x]
-            } else {
-                lv
-            };
-            let top = if y > r { src[(y - r - 1) * rw + x] } else { fv };
-            if y > 0 {
-                acc += bot - top;
-            } else {
-                acc += bot - fv;
-            }
-            dst[y * rw + x] = acc * inv;
+    }
+    for (y, out) in dst.chunks_exact_mut(rw).enumerate() {
+        let bottom = row((y + r).min(last));
+        let top = row(y.saturating_sub(r + 1));
+        for (((sum, b), t), pixel) in sums.iter_mut().zip(bottom).zip(top).zip(out) {
+            *sum += b - t;
+            *pixel = *sum * inv;
         }
     }
 }

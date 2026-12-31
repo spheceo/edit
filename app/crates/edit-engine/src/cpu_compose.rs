@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use edit_core::{BlendMode, BlurStyle, Grade, Layer, Rgba, Scene, Transform};
+use edit_core::{BlendMode, Grade, Layer, Rgba, Scene, Transform};
 use edit_render::Renderer;
 
 use crate::render::Order;
@@ -304,9 +304,10 @@ pub(crate) fn fallback_reason(
                 if !grade_supported(grade) {
                     return Some("adj_grade_fx");
                 }
-                if !blur.is_off() && !matches!(blur.style, BlurStyle::Gaussian | BlurStyle::Smooth)
-                {
-                    return Some("adj_blur_style");
+                // Pixelated masks need the preview's prefilter. A single
+                // unfiltered sample from each block can expose source detail.
+                if blur.mosaic > 0.0 {
+                    return Some("adj_mosaic");
                 }
             }
             Layer::Waveform { .. } => return Some("waveform"),

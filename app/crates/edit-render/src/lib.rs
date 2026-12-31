@@ -129,6 +129,40 @@ fn blur_taps(sigma: f32) -> f32 {
     (3.0 * sigma / 1.5).ceil().clamp(1.0, 48.0)
 }
 
+/// Geometry shared by the preview shaders and the software export.
+pub struct BlurKernel {
+    pub smooth: bool,
+    pub sigma: f32,
+    pub feather: f32,
+    pub taps: f32,
+}
+
+impl BlurKernel {
+    pub fn new(blur: &edit_core::Blur, height: f32) -> Self {
+        let smooth = blur.style == edit_core::BlurStyle::Smooth && !blur.is_whole_frame();
+        // Smooth fills sample a lightly filtered border. A mosaic uses the
+        // average colour near the middle of each block.
+        let sigma = if smooth {
+            (height / 540.0 * 3.0).clamp(2.0, 8.0)
+        } else if blur.mosaic > 0.0 {
+            (blur.mosaic * 0.35).max(0.5)
+        } else {
+            blur.radius.max(0.5)
+        };
+        let feather = if smooth && blur.feather <= 0.0 {
+            (height / 540.0 * 16.0).max(8.0)
+        } else {
+            blur.feather.max(0.0)
+        };
+        Self {
+            smooth,
+            sigma,
+            feather,
+            taps: blur_taps(sigma),
+        }
+    }
+}
+
 const MODE_STRAIGHT: u32 = 0;
 const MODE_SOLID: u32 = 1;
 const MODE_GLOW: u32 = 2;
@@ -2586,22 +2620,12 @@ impl Renderer {
         let first_group = self.bind(sharp);
         let (width, height) = (width as f32, height as f32);
         let texel = [1.0 / width, 1.0 / height];
-        let is_smooth = blur.style == edit_core::BlurStyle::Smooth && !blur.is_whole_frame();
-        // A mosaic's block is one colour: about its average, from a blur a third its size.
-        // A smooth fill only pre-blurs the clean outer border ring slightly (matching edit-clean).
-        let sigma = if is_smooth {
-            (height / 540.0 * 3.0).clamp(2.0, 8.0)
-        } else if blur.mosaic > 0.0 {
-            (blur.mosaic * 0.35).max(0.5)
-        } else {
-            blur.radius.max(0.5)
-        };
-        let feather = if is_smooth && blur.feather <= 0.0 {
-            (height / 540.0 * 16.0).max(8.0)
-        } else {
-            blur.feather.max(0.0)
-        };
-        let taps = blur_taps(sigma);
+        let BlurKernel {
+            smooth: is_smooth,
+            sigma,
+            feather,
+            taps,
+        } = BlurKernel::new(blur, height);
         let across = BlurUniforms {
             dir: [1.0, 0.0],
             texel,

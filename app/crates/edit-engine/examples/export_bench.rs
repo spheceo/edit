@@ -3,7 +3,8 @@
 //! resource climb, not a test: `cargo run -p edit-engine --profile nightly --example export_bench --
 //! <project.json> <out dir> [case…]`. Media paths in the project are relative to its folder.
 //! Every case starts with no chunks kept, as a first export does. `BENCH_LANES=2` draws two chunks at once whatever
-//! the computer (`edit_engine::lanes`). `BENCH_SECONDS` limits the case to its first seconds,
+//! the computer (`edit_engine::lanes`). `BENCH_SECONDS=5` measures the first five seconds,
+//! or `BENCH_SECONDS=90+5` measures five seconds starting at 90 for a matched reference.
 //! `BENCH_LOG` prints the renderer and timings. `BENCH_CPU` requests software H.264.
 //! To measure a machine without a GPU, also select a software Vulkan driver.
 
@@ -56,12 +57,16 @@ fn options(case: &str, fps: f64) -> ExportOptions {
         options.encoder = Some(edit_engine::export::EncoderProfile::SwX264);
     }
     if let Ok(sec) = std::env::var("BENCH_SECONDS") {
-        let seconds: f64 = sec.parse().expect("BENCH_SECONDS must be a number");
+        let (start, length) = sec.split_once('+').unwrap_or(("0", &sec));
+        let start: f64 = start.parse().expect("invalid start in BENCH_SECONDS");
+        let seconds: f64 = length.parse().expect("invalid duration in BENCH_SECONDS");
         assert!(
-            seconds.is_finite() && seconds > 0.0,
-            "BENCH_SECONDS must be positive"
+            start.is_finite() && start >= 0.0 && seconds.is_finite() && seconds > 0.0,
+            "BENCH_SECONDS needs a nonnegative start and a positive duration"
         );
-        options.range = Some([0, (seconds * fps).round().max(1.0) as i64]);
+        let first = (start * fps).round() as i64;
+        let frames = (seconds * fps).round().max(1.0) as i64;
+        options.range = Some([first, first.saturating_add(frames)]);
     }
     options
 }

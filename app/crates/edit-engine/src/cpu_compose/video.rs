@@ -71,7 +71,7 @@ fn compute_placement(
 }
 
 #[inline]
-fn sample_plane_bilinear(plane: &[u8], sw: usize, sh: usize, fx: f32, fy: f32) -> i32 {
+pub(super) fn sample_plane_bilinear(plane: &[u8], sw: usize, sh: usize, fx: f32, fy: f32) -> i32 {
     let x = fx.clamp(0.0, (sw.saturating_sub(1)) as f32);
     let y = fy.clamp(0.0, (sh.saturating_sub(1)) as f32);
     let x0 = x as usize;

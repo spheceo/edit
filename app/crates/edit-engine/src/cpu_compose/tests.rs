@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use super::*;
-use edit_core::{Blur, BlurShape, Crop, TextAnimation, TextStyle};
+use edit_core::{Blur, BlurShape, BlurStyle, Crop, TextAnimation, TextStyle};
 
 #[test]
 fn packed_rgb_rows_match_individual_chroma_cells_through_the_first_translucent_pixel() {
@@ -248,6 +248,112 @@ fn solid_gradients_match_the_preview_in_both_directions_and_during_fades() {
     );
 }
 
+fn footage(width: u32, height: u32) -> Layer {
+    Layer::Video {
+        clip: "v".into(),
+        media: "m".into(),
+        source_time: 0.0,
+        transform: Default::default(),
+        opacity: 1.0,
+        crop: Default::default(),
+        frame: None,
+        blend: Default::default(),
+        stacked: false,
+        media_size: [width, height],
+        masks: vec![],
+    }
+}
+
+fn adjustment_with_blur(blur: Blur) -> Layer {
+    Layer::Adjustment {
+        grade: Default::default(),
+        shake: Default::default(),
+        glitch: Default::default(),
+        blur,
+        opacity: 1.0,
+    }
+}
+
+#[test]
+fn a_mosaic_uses_the_previews_prefilter_before_pixelating() {
+    let scene = Scene {
+        width: 320,
+        height: 180,
+        layers: vec![adjustment_with_blur(Blur {
+            mosaic: 32.0,
+            ..Default::default()
+        })],
+    };
+    assert_eq!(
+        fallback_reason(&scene, &HashMap::new(), 320, 180, false),
+        Some("adj_mosaic")
+    );
+}
+
+#[test]
+fn a_smooth_fill_without_a_feather_uses_the_preview_width() {
+    for (h, feather) in [(180, 8.0), (540, 16.0), (1080, 32.0)] {
+        let mut cpu = CpuCompositor::new(160, h);
+        let blur = Blur {
+            style: BlurStyle::Smooth,
+            width: 80.0,
+            height: 42.0,
+            ..Default::default()
+        };
+        let mut implicit = make_yuv420_gradient(160, h);
+        let mut explicit = implicit.clone();
+        cpu.apply_blur(&mut implicit, &blur, 1.0);
+        cpu.apply_blur(&mut explicit, &Blur { feather, ..blur }, 1.0);
+        assert!(implicit == explicit, "default feather at {h}p");
+    }
+}
+
+#[test]
+fn a_smooth_fill_samples_the_same_border_rows_as_the_preview() {
+    let (width, height) = (320, 180);
+    let mut pixels = vec![128; yuv709_len(width, height)];
+    // Fine horizontal stripes distinguish the preview's horizontal prefilter
+    // from one that also samples rows above and below the clean border.
+    for (y, row) in pixels[..320 * 180]
+        .as_chunks_mut::<320>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        row.fill(if y % 5 < 2 { 220 } else { 32 });
+    }
+    let clips = HashMap::from([(
+        "v".into(),
+        CpuFrame {
+            width,
+            height,
+            order: Order::Yuv420,
+            pixels,
+        },
+    )]);
+    let mut cpu = CpuCompositor::new(width, height);
+    for shape in [BlurShape::Ellipse, BlurShape::Rect] {
+        let scene = Scene {
+            width,
+            height,
+            layers: vec![
+                footage(width, height),
+                adjustment_with_blur(Blur {
+                    style: BlurStyle::Smooth,
+                    shape,
+                    width: 192.0,
+                    height: 96.0,
+                    x: 12.0,
+                    y: -3.0,
+                    feather: 8.0,
+                    ..Default::default()
+                }),
+            ],
+        };
+        check_picture(&mut cpu, &scene, &clips);
+    }
+}
+
 #[test]
 fn desaturation_and_moving_vignettes_match_the_preview_through_a_dissolve() {
     let (width, height) = (320, 180);
@@ -270,19 +376,7 @@ fn desaturation_and_moving_vignettes_match_the_preview_through_a_dissolve() {
             width,
             height,
             layers: vec![
-                Layer::Video {
-                    clip: "v".into(),
-                    media: "m".into(),
-                    source_time: 0.0,
-                    transform: Default::default(),
-                    opacity: 1.0,
-                    crop: Default::default(),
-                    frame: None,
-                    blend: Default::default(),
-                    stacked: false,
-                    media_size: [width, height],
-                    masks: vec![],
-                },
+                footage(width, height),
                 Layer::Adjustment {
                     grade: Grade {
                         vignette,

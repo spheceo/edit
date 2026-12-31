@@ -569,7 +569,11 @@ pub fn make_light(source: &Path, paths: &CachePaths, probe: &Probe) -> Result<()
         return std::fs::rename(&partial, &paths.light).map_err(|error| error.to_string());
     }
     // NVENC and CUDA's decode with a slot of the machine's card (gpu.rs), held while FFmpeg runs; else libx264.
-    let card = crate::gpu::take("a light preview");
+    let card = if preview_fits_nvenc(probe.width, probe.height) {
+        crate::gpu::take("a light preview")
+    } else {
+        None
+    };
     let nvenc = card.is_some();
     let mut command = crate::util::quiet_ffmpeg();
     command
@@ -621,6 +625,14 @@ fn light_output(command: &mut Command, probe: &Probe, nvenc: bool, partial: &Pat
         .args(preview_encoder(nvenc, "26", None, "1500k", "3000k"))
         .args(["-g", &gop, "-bf", "0", "-an", "-movflags", "+faststart"])
         .arg(partial);
+}
+
+/// H.264 NVENC on the RTX 4060 rejects pictures below 146×50, even
+/// when the card probe succeeded. Check the displayed dimensions after
+/// fitting the previews too, including very tall and very wide sources.
+fn preview_fits_nvenc(width: u32, height: u32) -> bool {
+    let (w, h) = (u64::from(width), u64::from(height));
+    w >= 146 && h >= 50 && w * 720 >= h * 146 && h * u64::from(PROXY_MAX_WIDTH) >= w * 50
 }
 
 /// A preview's or proxy's encoder off the Mac's native paths: NVENC where an
@@ -734,16 +746,16 @@ pub fn make_proxy(
         return std::fs::write(&paths.proxy_done, b"").map_err(|error| error.to_string());
     }
     // NVENC and CUDA's decode with a slot of the machine's card (gpu.rs), held while FFmpeg runs; else libx264.
-    let card = if video && !native {
+    let fits = preview_fits_nvenc(probe.width, probe.height);
+    let card = if video && !native && fits {
         crate::gpu::take("a proxy")
     } else {
         None
     };
     let nvenc = card.is_some();
-    let mut command = crate::util::ffmpeg_command();
+    let mut command = crate::util::quiet_ffmpeg();
     command
         .args([
-            "-hide_banner",
             "-nostats",
             "-threads",
             "2",
@@ -832,7 +844,7 @@ pub fn make_proxy(
         && probe.height.is_multiple_of(2)
         && !paths.light.exists()
         && !exporting()
-        && !crate::gpu::nvenc();
+        && (!fits || !crate::gpu::nvenc());
     let light = encode_previews(
         &mut command,
         probe,
@@ -910,8 +922,9 @@ fn encode_preview(
     let status = child.wait().map_err(|error| error.to_string())?;
     let stderr = crate::util::drained(stderr_thread);
     if !status.success() {
-        let last = crate::util::last_line(&stderr, "proxy encode failed");
-        return Err(format!("proxy: {last}"));
+        let reason =
+            crate::util::ffmpeg_said(&stderr).unwrap_or_else(|| "encode failed".to_owned());
+        return Err(format!("proxy: {reason}"));
     }
     Ok(())
 }
@@ -990,7 +1003,7 @@ pub fn make_cloud_proxy(source: &Path, probe: &Probe, out: &Path) -> Result<(), 
     #[cfg(not(target_os = "macos"))]
     let native = false;
     // NVENC and CUDA's decode with a slot of the machine's card (gpu.rs), held while FFmpeg runs; else libx264.
-    let card = if native {
+    let card = if native || !preview_fits_nvenc(probe.width, probe.height) {
         None
     } else {
         crate::gpu::take("a proxy")
@@ -1469,6 +1482,16 @@ pub fn make_peaks(source: &Path, out: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod background_tests {
     use super::*;
+
+    #[test]
+    fn tiny_or_thin_previews_use_software_even_with_a_working_card() {
+        for (w, h) in [(128, 72), (144, 256), (256, 48), (256, 1440), (4096, 100)] {
+            assert!(!preview_fits_nvenc(w, h), "{w}×{h}");
+        }
+        for (w, h) in [(146, 50), (256, 144), (1080, 1920), (3840, 2160)] {
+            assert!(preview_fits_nvenc(w, h), "{w}×{h}");
+        }
+    }
 
     #[test]
     fn a_light_preview_can_share_the_input_and_fail_without_losing_the_main_picture() {

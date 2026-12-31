@@ -14,6 +14,7 @@ const DEVICE = "mini-12345";
 const PATH = "/api/devices/" + DEVICE;
 const CODE = "/api/account/device";
 const GOOGLE = "/api/account/sign-in";
+const VISITOR = "203.0.113.9";
 
 function memory(): State {
   const values = new Map<string, unknown>();
@@ -35,11 +36,14 @@ async function setup() {
   let status = 200;
   let pending = false;
   let challenge = "";
+  let exchange: number | "unreachable" | null = null;
+  const visitors: (string | null)[] = [];
   const hostname = (await labelOf("edit", "person", DEVICE)) + ".spheceo.com";
   const mini = { machine: DEVICE, name: "Mini", hostname, kind: "desktop", model: "Macmini", online: true, persistent: true, build: "test" };
   const sleeping = { ...mini, machine: "asleep-123", hostname: (await labelOf("edit", "person", "asleep-123")) + ".spheceo.com", online: false };
   const accounts = vi.fn(async (req: Request) => {
     const fields = await req.json();
+    visitors.push(req.headers.get("cf-connecting-ip"));
     expect(fields.client_id).toBe("edit");
     if (req.url === ISSUER + "/app/device") return Response.json({ device_code: "private-code", user_code: "ABCD", verification_uri_complete: ISSUER + "/device?code=ABCD", interval: 3, expires_in: 600 });
     if (req.url === ISSUER + "/app/revoke") {
@@ -48,6 +52,8 @@ async function setup() {
     }
     expect(req.url).toBe(ISSUER + "/app/token");
     if (fields.grant_type === "authorization_code") {
+      if (exchange === "unreachable") throw new TypeError("fetch failed");
+      if (exchange) return Response.json({ error: "temporarily_unavailable" }, { status: exchange });
       if (fields.code !== "google-code") return Response.json({ error: "invalid_grant" }, { status: 400 });
       expect(fields.redirect_uri).toBe(SITE + "/auth/callback");
       expect(createHash("sha256").update(fields.code_verifier).digest("base64url")).toBe(challenge);
@@ -107,6 +113,7 @@ async function setup() {
   const ask = async (path: string, init: RequestInit = {}) => {
     const headers = new Headers(init.headers);
     if (!headers.has("origin")) headers.set("origin", SITE);
+    headers.set("cf-connecting-ip", VISITOR);
     if (cookie && !headers.has("cookie")) headers.set("cookie", cookie);
     const response = await handle(new Request(SITE + path, { ...init, headers }), env, send);
     if ((path === CODE || path === GOOGLE) && response.ok) cookie = response.headers.get("set-cookie")!.split(";")[0];
@@ -125,9 +132,9 @@ async function setup() {
     return url;
   };
   const comeBack = (fields: Record<string, string>, headers: Record<string, string> = { cookie }) =>
-    handle(new Request(SITE + "/auth/callback?" + new URLSearchParams(fields), { headers: { "sec-fetch-site": "cross-site", ...headers } }), env, send);
+    handle(new Request(SITE + "/auth/callback?" + new URLSearchParams(fields), { headers: { "sec-fetch-site": "cross-site", "cf-connecting-ip": VISITOR, ...headers } }), env, send);
   return { ask, leave, comeBack, env, send, relay, accounts, signIn, hostname, sleeping, access: () => access, cookie: () => cookie,
-    pending: (value: boolean) => { pending = value; }, directoryStatus: (value: number) => { status = value; } };
+    visitors, exchange: (value: typeof exchange) => { exchange = value; }, pending: (value: boolean) => { pending = value; }, directoryStatus: (value: number) => { status = value; } };
 }
 
 beforeEach(() => vi.useFakeTimers({ toFake: ["Date"] }));
@@ -135,7 +142,7 @@ afterEach(() => vi.useRealTimers());
 
 describe("Edit's web client", () => {
   it("serves the UI, keeps each sign-in private, throttles polls and rotates the grant", async () => {
-    const { ask, accounts, pending } = await setup();
+    const { ask, accounts, pending, visitors } = await setup();
     expect(await (await ask("/p/abc")).text()).toBe("Edit");
     expect((await ask("/api/devices")).status).toBe(401);
     const started = await ask(CODE, { method: "POST" });
@@ -161,6 +168,8 @@ describe("Edit's web client", () => {
     const out = await ask("/api/account/sign-out", { method: "POST" });
     expect(out.headers.get("set-cookie")).toContain("Max-Age=0");
     expect(accounts).toHaveBeenCalledTimes(5);
+    // The code, its polls, the renewal and the sign-out each count against the person, not the whole website.
+    expect(visitors).toEqual(Array(5).fill(VISITOR));
     expect((await ask(PATH + "/api/projects")).status).toBe(401);
   });
 
@@ -201,7 +210,7 @@ describe("Edit's web client", () => {
     expect(await problem()).toBe("Ask an admin for access to Edit.");
     const bad = (await leave()).searchParams.get("state")!;
     await comeBack({ code: "stale", state: bad });
-    expect(await problem()).toBe("That sign-in didn’t work. Try again.");
+    expect(await problem()).toBe("That sign-in expired. Try again.");
     const late = (await leave()).searchParams.get("state")!;
     vi.advanceTimersByTime(11 * 60_000);
     await comeBack({ code: "google-code", state: late });
@@ -210,6 +219,25 @@ describe("Edit's web client", () => {
       const state = (await leave(elsewhere)).searchParams.get("state")!;
       expect((await comeBack({ code: "google-code", state })).headers.get("location"), elsewhere).toBe("/");
     }
+  });
+
+  // Sphe, Dec 31: accounts refusing a burst read as a sign-in that didn't work, and nothing said which.
+  it("says whether accounts was busy or away, and keeps what it answered in the log", async () => {
+    const { ask, leave, comeBack, exchange, visitors } = await setup();
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    for (const [answer, says] of [
+      [429, "Too many sign-ins at once. Wait a minute, then try again."],
+      [500, "Accounts can’t be reached. Try again in a minute."],
+      ["unreachable", "Accounts can’t be reached. Try again in a minute."],
+    ] as const) {
+      exchange(answer);
+      const state = (await leave("/p/abc")).searchParams.get("state")!;
+      expect((await comeBack({ code: "google-code", state })).headers.get("location")).toBe("/p/abc");
+      expect(await (await ask("/api/account")).json()).toMatchObject({ signed_in: false, problem: says });
+      expect(log).toHaveBeenLastCalledWith(JSON.stringify({ route: "auth/callback", accounts: answer === "unreachable" ? 0 : answer }));
+    }
+    expect(visitors).toEqual(Array(3).fill(VISITOR));
+    log.mockRestore();
   });
 
   it("allows only the owner's production devices, even for an admin", async () => {

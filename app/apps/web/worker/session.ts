@@ -174,13 +174,16 @@ export function workOf(edits: Row[], scripts: Row[]) {
 
 export class BrowserSession {
   private directory?: { expires: number; sub: string; rows: Listed[] };
+  // The address of whoever is asking. Accounts limits how often each one asks, and counts a request that
+  // names none (the binding adds nothing) with every other such one, so theirs goes along.
+  private visitor: string | null = null;
 
   constructor(private state: State, private env: Services) {}
 
   private async post(path: string, fields: Record<string, string>) {
     return this.env.ACCOUNTS.fetch(new Request(ISSUER + path, {
       method: "POST",
-      headers: { "content-type": "application/json", "user-agent": "Edit Web (edit.spheceo.com)" },
+      headers: { "content-type": "application/json", "user-agent": "Edit Web (edit.spheceo.com)", ...(this.visitor ? { "cf-connecting-ip": this.visitor } : {}) },
       body: JSON.stringify({ client_id: "edit", ...fields }),
       redirect: "manual",
       signal: AbortSignal.timeout(10_000),
@@ -239,9 +242,14 @@ export class BrowserSession {
     const code = answer.get("code");
     if (!code) return refuse(answer.get("error_description")?.slice(0, 300) || "Sign-in was declined.");
     // The code works once, so this sign-in is over whatever the answer.
+    const response = await this.post("/app/token", { grant_type: "authorization_code", code, code_verifier: session.verifier, redirect_uri: CALLBACK }).catch(() => null);
+    if (!response?.ok) {
+      const status = response?.status ?? 0;
+      console.error(JSON.stringify({ route: "auth/callback", accounts: status }));
+      if (status === 400) return refuse("That sign-in expired. Try again.");
+      return refuse(status === 429 ? "Too many sign-ins at once. Wait a minute, then try again." : "Accounts can’t be reached. Try again in a minute.");
+    }
     try {
-      const response = await this.post("/app/token", { grant_type: "authorization_code", code, code_verifier: session.verifier, redirect_uri: CALLBACK });
-      if (!response.ok) return await refuse("That sign-in didn’t work. Try again.");
       await this.keep(issued(await response.json()));
     } catch {
       return refuse("Couldn’t finish signing in. Try again.");
@@ -256,7 +264,10 @@ export class BrowserSession {
     const answer = await this.post("/app/token", renewing
       ? { grant_type: "refresh_token", refresh_token: session.refresh }
       : { grant_type: DEVICE_GRANT, device_code: session.device });
-    if (answer.status >= 500 || answer.status === 429) throw new Error("Accounts unavailable");
+    if (answer.status >= 500 || answer.status === 429) {
+      console.error(JSON.stringify({ route: renewing ? "renew" : "device", accounts: answer.status }));
+      throw new Error("Accounts unavailable");
+    }
     const body = await answer.json();
     if (answer.ok) {
       const signed = issued(body, renewing ? session : undefined);
@@ -353,6 +364,7 @@ export class BrowserSession {
 
   fetch(request: Request): Promise<Response> {
     return this.state.blockConcurrencyWhile(async () => {
+      this.visitor = request.headers.get("cf-connecting-ip");
       try {
         return await this.handle(new URL(request.url), request);
       } catch {

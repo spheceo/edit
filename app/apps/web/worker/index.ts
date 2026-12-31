@@ -44,6 +44,11 @@ function withCookie(response: Response, id: string) {
   return new Response(response.body, { status: response.status, headers });
 }
 
+/** What the session object is asked for a request, with the address it came from. */
+function inside(request: Request, route: string, init: RequestInit = {}) {
+  return new Request("https://session/" + route, { ...init, headers: pick(request.headers, ["cf-connecting-ip"]) });
+}
+
 const read = (request: Request) => request.method === "GET" || request.method === "HEAD";
 const missing = () => json({ error: "No such Edit request." }, 404);
 const offline = () => json({ error: "The tunnel isn’t answering. Check that Edit is running on this computer." }, 502);
@@ -62,7 +67,7 @@ async function forward(request: Request, url: URL, session: Service, objectId: s
   const upgrade = request.headers.get("upgrade")?.toLowerCase() === "websocket";
   if (upgrade && target.route !== "/api/ws") return missing();
   const folder = request.method === "GET" && SCENE.exec(target.route)?.[1];
-  const result = await session.fetch(new Request("https://session/target?machine=" + target.machine + (folder ? "&folder=" + encodeURIComponent(folder) : "")));
+  const result = await session.fetch(inside(request, "target?machine=" + target.machine + (folder ? "&folder=" + encodeURIComponent(folder) : "")));
   if (!result.ok) return result;
   const { hostname, access, ticket } = await result.json();
   if (folder) {
@@ -87,7 +92,7 @@ async function preview(request: Request, url: URL, env: Env, send: typeof fetch)
   } catch {
     return missing();
   }
-  const result = await session.fetch(new Request("https://session/effect?ticket=" + ticket));
+  const result = await session.fetch(inside(request, "effect?ticket=" + ticket));
   if (!result.ok) return missing();
   const { hostname, access, machine, folder } = await result.json();
   const own = url.origin + PREVIEWS + id + "/" + ticket + "/";
@@ -152,7 +157,7 @@ async function arrive(request: Request, url: URL, env: Env) {
   const id = cookieOf(request);
   let back = "/";
   if (request.method === "GET" && id) {
-    const answer = await env.SESSIONS.get(env.SESSIONS.idFromName(id)).fetch(new Request("https://session/arrive" + url.search));
+    const answer = await env.SESSIONS.get(env.SESSIONS.idFromName(id)).fetch(inside(request, "arrive" + url.search));
     if (answer.ok) back = (await answer.json()).back;
   }
   return new Response(null, { status: 303, headers: { location: back, "cache-control": "private, no-store", "referrer-policy": "no-referrer" } });
@@ -192,11 +197,11 @@ export async function handle(request: Request, env: Env, send: typeof fetch = fe
   if (!id) return status || logout ? account() : json({ error: "Sign in to Edit." }, 401);
   const objectId = env.SESSIONS.idFromName(id);
   const session = env.SESSIONS.get(objectId);
-  const ask = (route: string) => session.fetch(new Request("https://session/" + route));
+  const ask = (route: string) => session.fetch(inside(request, route));
   try {
     if (start) {
       const answer = google
-        ? await session.fetch(new Request("https://session/leave", { method: "POST", body: JSON.stringify({ back: (await request.json().catch(() => null))?.back }) }))
+        ? await session.fetch(inside(request, "leave", { method: "POST", body: JSON.stringify({ back: (await request.json().catch(() => null))?.back }) }))
         : await ask("start");
       return answer.ok ? withCookie(answer, id) : answer;
     }

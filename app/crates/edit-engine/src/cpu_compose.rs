@@ -245,6 +245,8 @@ pub(crate) fn fallback_reason(
                 opacity,
                 frame,
                 blend,
+                stacked,
+                media_size,
                 masks,
                 ..
             } => {
@@ -263,14 +265,20 @@ pub(crate) fn fallback_reason(
                 if *blend != BlendMode::Normal {
                     return Some("video_blend");
                 }
-                if !masks.is_empty() {
-                    return Some("video_masks");
-                }
                 let Some(src) = clips.get(clip) else {
                     return Some("video_missing_clip");
                 };
                 if src.width < 2 || src.height < 2 {
                     return Some("video_tiny");
+                }
+                // Source pixels and mask coordinates must agree exactly.
+                // Keep privacy masks and special fills on the shared renderer.
+                if !masks.is_empty()
+                    && (*stacked
+                        || src.native_planes(media_size[0], media_size[1]).is_none()
+                        || !masks.iter().all(blur::can_mask))
+                {
+                    return Some("video_masks");
                 }
             }
             Layer::Text { opacity, .. } => {
@@ -308,6 +316,14 @@ pub(crate) fn fallback_reason(
                 // unfiltered sample from each block can expose source detail.
                 if blur.mosaic > 0.0 {
                     return Some("adj_mosaic");
+                }
+                if !blur.is_off()
+                    && !blur::fits(
+                        blur.is_whole_frame(),
+                        edit_render::BlurKernel::new(blur, height as f32).sigma,
+                    )
+                {
+                    return Some("adj_blur_radius");
                 }
             }
             Layer::Waveform { .. } => return Some("waveform"),
@@ -408,9 +424,7 @@ pub(crate) struct CpuCompositor {
     vignette_falloff: Vec<u16>,
     grade_curves: Option<GradeCurves>,
     scaling: video::Scaling,
-    blur_tmp_a: Vec<f32>,
-    blur_tmp_b: Vec<f32>,
-    blur_src: Vec<u8>,
+    blur: blur::Scratch,
     pub(crate) stats: CpuStats,
 }
 
@@ -426,9 +440,7 @@ impl CpuCompositor {
             vignette_falloff: Vec::new(),
             grade_curves: None,
             scaling: video::Scaling::default(),
-            blur_tmp_a: Vec::new(),
-            blur_tmp_b: Vec::new(),
-            blur_src: Vec::new(),
+            blur: blur::Scratch::default(),
             stats: CpuStats::default(),
         }
     }
@@ -476,6 +488,7 @@ impl CpuCompositor {
                     opacity,
                     crop,
                     stacked,
+                    masks,
                     ..
                 } => {
                     if *opacity <= 0.0 {
@@ -483,6 +496,14 @@ impl CpuCompositor {
                     }
                     let Some(src) = clips.get(clip) else {
                         return Err(format!("cpu compositor missing decoded clip {clip}"));
+                    };
+                    let src = if masks.is_empty() {
+                        src
+                    } else {
+                        let t0 = std::time::Instant::now();
+                        let picture = self.blur.masked(src, masks);
+                        self.stats.blur_ns += t0.elapsed().as_nanos() as u64;
+                        picture
                     };
                     if *stacked {
                         let t0 = std::time::Instant::now();
@@ -536,7 +557,8 @@ impl CpuCompositor {
                     }
                     if !blur.is_off() {
                         let t0 = std::time::Instant::now();
-                        self.apply_blur(out, blur, *opacity);
+                        self.blur
+                            .apply(out, [self.width, self.height], blur, *opacity);
                         self.stats.blur_ns += t0.elapsed().as_nanos() as u64;
                     }
                     if grade_active(grade) {

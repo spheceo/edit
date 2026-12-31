@@ -275,6 +275,128 @@ fn adjustment_with_blur(blur: Blur) -> Layer {
 }
 
 #[test]
+fn source_masks_follow_the_footage_and_leave_its_next_use_untouched() {
+    use edit_core::{BlurPurpose, MediaMask};
+    let (width, height) = (384, 216);
+    let (sw, sh) = (256, 144);
+    let mut pixels = vec![128; yuv709_len(sw, sh)];
+    // A high-contrast striped logo in the middle of the source.
+    for row in pixels[..256 * 144]
+        .as_chunks_mut::<256>()
+        .0
+        .iter_mut()
+        .skip(52)
+        .take(40)
+    {
+        for (i, pixel) in row[96..160].iter_mut().enumerate() {
+            *pixel = if i % 4 < 2 { 32 } else { 224 };
+        }
+    }
+    let clips = HashMap::from([(
+        "v".into(),
+        CpuFrame {
+            width: sw,
+            height: sh,
+            order: Order::Yuv420,
+            pixels: pixels.clone(),
+        },
+    )]);
+    let logo = MediaMask {
+        x: 0.25,
+        y: 0.25,
+        width: 0.5,
+        height: 0.5,
+        radius: 12.,
+        feather: 5.,
+        shape: BlurShape::Rect,
+        purpose: Some(BlurPurpose::Logo),
+        ..Default::default()
+    };
+    let mut scene = Scene {
+        width,
+        height,
+        layers: vec![footage(sw, sh)],
+    };
+    let mut cpu = CpuCompositor::new(width, height);
+    for masks in [
+        vec![logo],
+        vec![
+            logo,
+            MediaMask {
+                x: 0.0,
+                shape: BlurShape::Ellipse,
+                ..logo
+            },
+        ],
+    ] {
+        if let Layer::Video {
+            transform,
+            crop,
+            masks: active,
+            ..
+        } = &mut scene.layers[0]
+        {
+            *active = masks;
+            transform.x = 16.;
+            transform.y = -6.;
+            transform.scale = 1.1;
+            crop.left = 0.08;
+        }
+        check_picture(&mut cpu, &scene, &clips);
+        let mut out = Vec::new();
+        cpu.compose(&scene, &clips, &mut out).unwrap();
+        for row in out.as_chunks::<384>().0.iter().skip(94).take(16) {
+            assert!(row[192..224].iter().all(|y| y.abs_diff(128) <= 4));
+        }
+        assert_eq!(clips["v"].pixels, pixels);
+    }
+    // Even one unsupported mask sends the full scene through the preview.
+    for unsupported in [
+        MediaMask {
+            radius: f32::MAX,
+            ..logo
+        },
+        MediaMask {
+            mosaic: 12.,
+            ..logo
+        },
+        MediaMask {
+            style: BlurStyle::Smooth,
+            ..logo
+        },
+        MediaMask {
+            purpose: Some(BlurPurpose::Face),
+            ..logo
+        },
+        MediaMask {
+            purpose: None,
+            ..logo
+        },
+    ] {
+        if let Layer::Video { masks, .. } = &mut scene.layers[0] {
+            *masks = vec![logo, unsupported];
+        }
+        assert_eq!(
+            fallback_reason(&scene, &clips, width, height, false),
+            Some("video_masks")
+        );
+    }
+    if let Layer::Video {
+        media_size, masks, ..
+    } = &mut scene.layers[0]
+    {
+        *masks = vec![logo];
+        *media_size = [sw * 2, sh * 2];
+    }
+    assert_eq!(
+        fallback_reason(&scene, &clips, width, height, false),
+        Some("video_masks")
+    );
+    scene.layers[0] = footage(sw, sh);
+    check_picture(&mut cpu, &scene, &clips);
+}
+
+#[test]
 fn a_mosaic_uses_the_previews_prefilter_before_pixelating() {
     let scene = Scene {
         width: 320,
@@ -291,9 +413,29 @@ fn a_mosaic_uses_the_previews_prefilter_before_pixelating() {
 }
 
 #[test]
+fn very_wide_blurs_keep_the_previews_bounded_sample_count() {
+    for (width, radius) in [(15.0, 65.0), (0.0, 129.0), (0.0, f32::MAX)] {
+        let scene = Scene {
+            width: 320,
+            height: 180,
+            layers: vec![adjustment_with_blur(Blur {
+                width,
+                height: 24.0,
+                radius,
+                ..Default::default()
+            })],
+        };
+        assert_eq!(
+            fallback_reason(&scene, &HashMap::new(), 320, 180, false),
+            Some("adj_blur_radius")
+        );
+    }
+}
+
+#[test]
 fn a_smooth_fill_without_a_feather_uses_the_preview_width() {
     for (h, feather) in [(180, 8.0), (540, 16.0), (1080, 32.0)] {
-        let mut cpu = CpuCompositor::new(160, h);
+        let mut scratch = blur::Scratch::default();
         let blur = Blur {
             style: BlurStyle::Smooth,
             width: 80.0,
@@ -302,8 +444,8 @@ fn a_smooth_fill_without_a_feather_uses_the_preview_width() {
         };
         let mut implicit = make_yuv420_gradient(160, h);
         let mut explicit = implicit.clone();
-        cpu.apply_blur(&mut implicit, &blur, 1.0);
-        cpu.apply_blur(&mut explicit, &Blur { feather, ..blur }, 1.0);
+        scratch.apply(&mut implicit, [160, h], &blur, 1.0);
+        scratch.apply(&mut explicit, [160, h], &Blur { feather, ..blur }, 1.0);
         assert!(implicit == explicit, "default feather at {h}p");
     }
 }

@@ -1,57 +1,82 @@
 //! Feathered privacy masks on each output plane. Scratch rows are reused
 //! across frames, with chroma distances measured at half resolution.
-use super::{horizontal::Horizontal, smoothstep, CpuCompositor};
-use edit_core::{Blur, BlurShape};
+use super::{horizontal::Horizontal, smoothstep, CpuFrame};
+use edit_core::{Blur, BlurPurpose, BlurShape, BlurStyle, MediaMask};
 
-impl CpuCompositor {
-    pub(super) fn apply_blur(&mut self, out: &mut [u8], blur: &Blur, opacity: f32) {
-        let w = self.width as usize;
-        let h = self.height as usize;
+const MAX_PADDING: f32 = 48.0;
+
+fn grid_stride(whole: bool, sigma: f32) -> usize {
+    if whole && sigma >= 28.0 {
+        8
+    } else if sigma >= 14.0 {
+        4
+    } else if sigma >= 6.0 {
+        2
+    } else {
+        1
+    }
+}
+
+/// The grid needs three standard deviations on each edge. Wider kernels
+/// use the shader, which spreads a fixed number of taps over any radius.
+pub(super) fn fits(whole: bool, sigma: f32) -> bool {
+    sigma <= grid_stride(whole, sigma) as f32 * (MAX_PADDING / 3.0)
+}
+
+pub(super) fn can_mask(mask: &MediaMask) -> bool {
+    mask.purpose == Some(BlurPurpose::Logo)
+        && mask.style == BlurStyle::Gaussian
+        && mask.mosaic == 0.0
+        && mask.radius > 0.0
+        && fits(false, mask.radius)
+}
+
+/// The same buffers serve a source-space mask before placement and a
+/// canvas-space blur on an adjustment layer.
+#[derive(Default)]
+pub(super) struct Scratch {
+    masked: Option<CpuFrame>,
+    src_copy: Vec<u8>,
+    tmp_a: Vec<f32>,
+    tmp_b: Vec<f32>,
+}
+
+impl Scratch {
+    /// Work in source pixels before placement, on a copy. The same decoder
+    /// frame may be shown again after the mask has ended.
+    pub(super) fn masked(&mut self, src: &CpuFrame, masks: &[MediaMask]) -> &CpuFrame {
+        let mut pixels = self
+            .masked
+            .take()
+            .map(|frame| frame.pixels)
+            .unwrap_or_default();
+        pixels.clone_from(&src.pixels);
+        for mask in masks {
+            let blur = mask.blur(src.width, src.height);
+            self.apply(&mut pixels, [src.width, src.height], &blur, 1.0);
+        }
+        self.masked.insert(CpuFrame { pixels, ..*src })
+    }
+
+    pub(super) fn apply(&mut self, out: &mut [u8], size: [u32; 2], blur: &Blur, opacity: f32) {
+        let [w, h] = size.map(|v| v as usize);
         let y_len = w * h;
-        let uvw = w / 2;
-        let uvh = h / 2;
-        let uv_len = uvw * uvh;
+        let uv_len = (w / 2) * (h / 2);
         if out.len() < y_len + 2 * uv_len {
             return;
         }
-        let (y_plane, uv_rest) = out.split_at_mut(y_len);
-        let (u_plane, v_plane) = uv_rest.split_at_mut(uv_len);
-        blur_plane(
-            y_plane,
-            w,
-            h,
-            blur,
-            opacity,
-            1.0,
-            &mut self.blur_src,
-            &mut self.blur_tmp_a,
-            &mut self.blur_tmp_b,
-        );
-        blur_plane(
-            u_plane,
-            uvw,
-            uvh,
-            blur,
-            opacity,
-            0.5,
-            &mut self.blur_src,
-            &mut self.blur_tmp_a,
-            &mut self.blur_tmp_b,
-        );
-        blur_plane(
-            v_plane,
-            uvw,
-            uvh,
-            blur,
-            opacity,
-            0.5,
-            &mut self.blur_src,
-            &mut self.blur_tmp_a,
-            &mut self.blur_tmp_b,
-        );
+        let (y, rest) = out.split_at_mut(y_len);
+        let (u, v) = rest.split_at_mut(uv_len);
+        for (plane, pw, ph, scale) in [
+            (y, w, h, 1.0),
+            (u, w / 2, h / 2, 0.5),
+            (v, w / 2, h / 2, 0.5),
+        ] {
+            blur_plane(plane, pw, ph, blur, opacity, scale, self);
+        }
     }
 }
-#[allow(clippy::too_many_arguments)]
+
 fn blur_plane(
     plane: &mut [u8],
     pw: usize,
@@ -59,9 +84,12 @@ fn blur_plane(
     blur: &Blur,
     opacity: f32,
     scale: f32,
-    src_copy: &mut Vec<u8>,
-    tmp_a: &mut Vec<f32>,
-    tmp_b: &mut Vec<f32>,
+    Scratch {
+        src_copy,
+        tmp_a,
+        tmp_b,
+        ..
+    }: &mut Scratch,
 ) {
     let cx = pw as f32 * 0.5 + blur.x * scale;
     let cy = ph as f32 * 0.5 + blur.y * scale;
@@ -257,17 +285,9 @@ fn blur_plane(
     }
 
     let sigma = (kernel.sigma * scale).max(0.5);
-    let q: usize = if whole && sigma >= 28.0 {
-        8
-    } else if sigma >= 14.0 {
-        4
-    } else if sigma >= 6.0 {
-        2
-    } else {
-        1
-    };
+    let q = grid_stride(whole, sigma);
     let sig = ((sigma * sigma - 0.25 * (q * q - 1) as f32).max(0.01)).sqrt() / q as f32;
-    let n = (3.0 * sig).ceil().clamp(1.0, 48.0) as usize;
+    let n = (3.0 * sig).ceil().clamp(1.0, MAX_PADDING) as usize;
     let pad = q * (n + 1);
     let sx0 = x0 as isize - pad as isize;
     let sy0 = y0 as isize - pad as isize;

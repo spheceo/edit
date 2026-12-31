@@ -401,7 +401,7 @@ pub async fn wait(call: ToolCall) -> Answer {
             && crate::agent::wake::set(app, project, &kinds, line)
         {
             Some(text(format!(
-                "still running: {line}. Don't wait for it. Do what can be done without it, then end your turn and tell the person in a line what's still running. Edit starts you again by itself once it's over, and you finish the task then."
+                "still running: {line}. Finish everything you can do without it. Only when the remaining work depends on it, say what's still running and what's left to do. Edit starts you again by itself once it's over. Check the result then and finish the task before calling it done."
             )))
         } else {
             None
@@ -469,18 +469,13 @@ pub async fn wait(call: ToolCall) -> Answer {
     }
 }
 
-/// Work with longer left than this isn't watched: the agent held its turn for hours beside one render (#233).
-const NOT_WATCHED_MS: u64 = 20 * 60_000;
-
-/// What the agent does while work with `left` (ms) to go runs on.
+/// No continuation was registered. Even a long ETA must not leave an
+/// unfinished edit waiting for the person to ask again.
 fn what_next(left: Option<u64>) -> String {
-    match left.filter(|left| *left > NOT_WATCHED_MS) {
-        Some(left) => format!(
-            "It has {} left: don't watch it. Edit carries on with it by itself, after your turn and after a restart, starts a render that stopped again, and a share waits for its graphics. Do what doesn't need it, then end your turn saying what's still being made.",
-            crate::waits::about(left)
-        ),
-        None => "Go on with other work, or wait once more for that long.".to_owned(),
-    }
+    let eta = left.map_or_else(String::new, |ms| {
+        format!("It has {} left. ", crate::waits::about(ms))
+    });
+    format!("{eta}Go on with other work. When you need the result, wait once more and check it before finishing.")
 }
 
 /// Seconds as the agent reads them.
@@ -507,14 +502,14 @@ mod tests {
     }
 
     #[test]
-    fn hours_of_work_arent_watched() {
-        assert!(what_next(None).contains("wait once more"));
-        assert!(what_next(Some(NOT_WATCHED_MS)).contains("wait once more"));
-        let said = what_next(Some(5 * 3_600_000));
-        assert!(
-            said.contains("about 300 min left") && said.contains("end your turn"),
-            "{said}"
-        );
+    fn a_long_estimate_without_a_continuation_keeps_the_agent_working() {
+        for left in [None, Some(60_000), Some(5 * 3_600_000)] {
+            let said = what_next(left);
+            assert!(said.contains("wait once more"), "{said}");
+            assert!(!said.contains("end your turn"), "{said}");
+            assert!(!said.contains("Edit starts you again"), "{said}");
+        }
+        assert!(what_next(Some(5 * 3_600_000)).contains("about 300 min left"));
     }
 
     #[test]

@@ -6551,16 +6551,24 @@ mod tests {
             let path = &bt709;
             let media = media(path, (w, h));
             assert_eq!(decode_order(&media, path, (w, h)), Order::Yuv420);
-            let mut picture = |order: Order| {
+            let mut picture = |order: Order, force_ffmpeg: bool| {
                 let source = Source::new(&media, path.clone(), (w, h), order);
                 let mut reader = VideoReader::open(source.clone());
+                #[cfg(target_os = "macos")]
+                if force_ffmpeg {
+                    reader.native_failed = true;
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = force_ffmpeg;
                 let mut pixels = vec![0; source.bytes()];
                 reader.frame_into(0.5, &mut pixels, false).unwrap();
                 upload(&mut renderer, "c", w, h, &pixels, order);
                 renderer.render(&scene);
                 renderer.read_output().unwrap()
             };
-            let (before, after) = (picture(Order::Bgra), picture(Order::Yuv420));
+            // Compare native 4:2:0 decode + GPU YUV->RGBA against FFmpeg's own BGRA reference
+            // (CoreVideo's BGRA path filters chroma across 2x2 edges, whereas 4:2:0 matches FFmpeg).
+            let (before, after) = (picture(Order::Bgra, true), picture(Order::Yuv420, false));
             let mut worst = 0;
             let mut off = 0;
             for (a, b) in before.iter().zip(&after) {

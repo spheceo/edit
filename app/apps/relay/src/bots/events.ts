@@ -238,6 +238,12 @@ interface Open {
   missed: number;
 }
 
+/** The computer a bot last had work started, messaged or moved on: where it is until another saves it (work.ts). */
+export interface Placed {
+  machine: string;
+  at: number;
+}
+
 interface Storage {
   get<T>(key: string): Promise<T | undefined>;
   put(key: string, value: unknown): Promise<void>;
@@ -258,6 +264,8 @@ const SEND_MS = 10_000;
 /** Addresses a bot may have, and pieces of work remembered as its own. */
 const HOOKS = 10;
 const MINE = 300;
+/** Work whose computer is remembered (`placed`), the latest. */
+const PLACED = 600;
 /** A subscription's life when it doesn't say, and the most it may ask. */
 const LIFE_MS = 24 * HOUR;
 const LONGEST_MS = 30 * 24 * HOUR;
@@ -316,6 +324,7 @@ export class BotEvents {
     const connection = String(given.connection ?? "");
     if (op === "tell") return this.tell(given as unknown as Omit<Kept, "seq"> & { of?: string });
     if (op === "mine") return this.mark(connection, given as unknown as Omit<Open, "since" | "missed">, given.watch !== false);
+    if (op === "placed") return (await this.state.storage.get<Record<string, Placed>>("placed")) ?? {};
     if (op === "poll") return this.pollOrWait(connection, given);
     if (op === "subscribe") return this.subscribe(connection, given);
     if (op === "unsubscribe") return this.unsubscribe(connection, given);
@@ -403,6 +412,8 @@ export class BotEvents {
     const mine = { ...(await storage.get<Record<string, number>>(`mine:${connection}`)), [given.work]: this.now() };
     const newest = Object.entries(mine).sort((a, b) => b[1] - a[1]).slice(0, MINE);
     await storage.put(`mine:${connection}`, Object.fromEntries(newest));
+    const placed = { ...(await storage.get<Record<string, Placed>>("placed")), [given.work]: { machine: given.machine, at: this.now() } };
+    await storage.put("placed", Object.fromEntries(Object.entries(placed).sort((a, b) => b[1].at - a[1].at).slice(0, PLACED)));
     if (watch) await storage.put(`open:${given.work}`, { work: given.work, machine: given.machine, computer: given.computer, since: this.now(), missed: 0 } satisfies Open);
     await this.wake();
     return {};

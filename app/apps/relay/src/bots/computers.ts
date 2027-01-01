@@ -1,8 +1,8 @@
 // The person's computers, as a bot's tools reach them: listed by their own `Devices` object (devices.ts), asked down
 // their tunnels with the bot's own token. Everything about how busy one is comes from it live; nothing is kept.
 //
-// Which computer does the work: the one the bot names; else, for work there is, the one it's on (running there, then
-// holding its lock, then having it); else the freest. Never a hostname in an answer: a bot is told a name and an id.
+// Which computer does the work: for work there is, the one it's on (work.ts `where`); for new work, the one the bot
+// names, else the freest. Never a hostname in an answer: a bot is told a name and an id.
 
 import type { BotsEnv } from "./events";
 import type { Listed } from "../devices";
@@ -22,6 +22,8 @@ export interface Ctx {
   site: string;
   send: Send;
   now: () => number;
+  /** Said with the answer, beside it. */
+  notes?: string[];
 }
 
 /** Said to the model as it is: what couldn't be done and what to do instead. */

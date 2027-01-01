@@ -8,7 +8,7 @@
 //!   POST /api/projects/{id}/agent                    {text, attachments?, effort?, model?, playhead?, send_id?}
 //!   GET  /api/projects/{id}/chat-pictures/{name}     a picture in the chat, kept by content (a year's cache)
 //!   POST /api/projects/{id}/agent/stop?chat=         {ok, dropped}: the turn stopped, its queue dropped
-//!   POST /api/projects/{id}/agent/pause · resume     {ok, paused}
+//!   POST /api/projects/{id}/agent/pause · resume     {ok, paused}; pause with {over} → {ok, paused: false, first}
 //!   POST /api/projects/{id}/agent/queue/{qid}/cancel {ok, cancelled}
 //!   POST /api/projects/{id}/agent/queue/{qid}/steer  {ok}: the turn stopped and that message sent in its place
 //!   GET  /api/host/agents                            the turns running here and the ones waiting (`edit agents`)
@@ -298,12 +298,19 @@ async fn stop(Target(app, id): Target, by: By, uri: Uri) -> Reply {
     Ok(Json(json!({ "ok": true, "dropped": dropped })).into_response())
 }
 
-async fn pause(Target(app, id): Target) -> Reply {
+/// `over`: the edit goes on on another computer, so the pause here ends with nothing started.
+async fn pause(Target(app, id): Target, request: Request) -> Reply {
+    let over = Body::optional(request).await?.boolean("over")? == Some(true);
     let id = app
         .store
         .resolve_async(Some(&id))
         .await
         .map_err(|_| not_found("no such project"))?;
+    if over {
+        let first = agent::hand_over(&app, &id).await;
+        return Ok(Json(json!({ "ok": true, "paused": false, "first": first })).into_response());
+    }
+    crate::update_paused::leave_paused(&app, &id);
     agent::pause(&app, &id).await.map_err(failed)?;
     Ok(Json(json!({ "ok": true, "paused": true })).into_response())
 }

@@ -673,12 +673,163 @@ describe("its tools", () => {
     expect((await use("computer_storage", { computer: "book" })).refused).toContain("too old");
   });
 
-  it("start an edit from a script's document on the freest computer, for the channel last used", async () => {
+  describe("work that stays where it is (#333)", () => {
+    const work = `edit:${PROJECT}`;
+    const at = `/api/projects/${PROJECT}`;
+    let d1: Awaited<ReturnType<typeof local>>;
+    let mini: Json, book: Json;
+    const posts = () => asked.filter((one) => one.method !== "GET").map((one) => [one.host, one.path.replace(at, ""), one.body?.text ?? one.body?.over]);
+    /** The cloud's record: who saved the edit last, and when. */
+    const savedBy = async (name: string, when = clock - 60_000) => {
+      await d1.db.prepare('DELETE FROM "editProjects"').bind().run();
+      await d1.db.prepare(`INSERT INTO "editProjects" ("_id", "_creationTime", "projectId", "name", "rev", "body", "bodySize", "updatedAt", "updatedBy", "summary") VALUES ('p', 1, ?, 'Secret Case', 9, 'b', 1, ?, ?, '{}')`).bind(PROJECT, when, `${name} #0123456789ab`).run();
+    };
+    const call = (name: string, args: Json = {}) => token({ admin: true }).then((bearer) => use(name, { work, ...args }, bearer));
+
+    beforeEach(async () => {
+      d1 = await local();
+      await d1.db.batch(Object.keys(SCHEMA.tables).map((name, i) => d1.db.prepare('INSERT INTO "_tables" ("name", "number", "raw") VALUES (?, ?, NULL)').bind(name, name === "_storage" ? 540 : 10_001 + i)));
+      env.DB = d1.db;
+      // The mini was paused and has let go of its lock. The book opened it once.
+      const resting = (paused: boolean) => state({ agent: { running: false, queued: 0, paused }, lock: { cloud: true, here: false, holder: null } });
+      [mini, book] = [resting(true), resting(false)];
+      answers[`${MINI} GET /api/host/projects/${PROJECT}/state`] = () => mini;
+      answers[`${BOOK} GET /api/host/projects/${PROJECT}/state`] = () => book;
+      answers[`GET /api/host/projects/${PROJECT}/chat`] = () => ({ messages: [] });
+      answers[`GET ${at}/agent`] = () => ({ queue: [] });
+      for (const path of ["agent", "agent/stop", "agent/resume", "cloud/release", "cloud/take"]) answers[`POST ${at}/${path}`] = () => ({ ok: true });
+      answers[`POST ${at}/agent/pause`] = (one) => ({ ok: true, paused: one.body.over !== true, first: null });
+      await savedBy("Mac mini");
+    }, 60_000);
+    afterEach(() => d1.dispose());
+
+    it("is found on the computer that saved it last, whichever answers first, and resumed there", async () => {
+      for (let turn = 0; turn < 2; turn++) {
+        expect(await call("get_status")).toMatchObject({ state: "paused", computer: "Mac mini" });
+        devices.reverse();
+      }
+      expect(await call("control_work", { action: "resume" })).toMatchObject({ computer: "Mac mini", now: "going again" });
+      expect(posts()).toEqual([[MINI, "/agent/resume", undefined]]);
+      // Messages wait for it, and say so.
+      answers[`POST ${at}/agent`] = () => ({ ok: true, queued: { id: "q1" } });
+      expect(await call("send_message", { text: "Slower", how: "steer" })).toMatchObject({ computer: "Mac mini", now: expect.stringContaining("paused") });
+      expect(posts().at(-1)).toEqual([MINI, "/agent", "Slower"]);
+    });
+
+    it("waits for its computer when that's offline: nothing is brought elsewhere by a message, a resume or a look", async () => {
+      devices[0].online = false;
+      expect(await call("get_status")).toMatchObject({ state: "unreachable", computer: "Mac mini", why: "Mac mini is offline.", note: expect.stringContaining("move_work") });
+      for (const [name, args] of [["send_message", { text: "Go on" }], ["control_work", { action: "resume" }], ["export_video", {}], ["share_for_review", {}], ["change_channel", { channel: "bodycam" }], ["rename_work", { name: "x" }]] as const) {
+        const { refused } = await call(name, args);
+        expect(refused, name).toContain("is on Mac mini");
+        expect(refused, name).toContain("Nothing was changed");
+      }
+      // Nor by naming the other computer.
+      expect((await call("send_message", { text: "Go on", computer: "MacBook Pro" })).refused).toContain("is on Mac mini, not MacBook Pro");
+      expect(posts()).toEqual([]);
+      // What it saved can still be looked at, as that.
+      answers[`GET /api/host/projects/${PROJECT}/feedback`] = () => ({ notes: [] });
+      const [notes, said] = await call("get_feedback");
+      expect(JSON.parse(notes.text)).toMatchObject({ work });
+      expect(said.text).toContain("is on Mac mini, which can't be asked now");
+      // Back online, it's there still, though the other copy was just refreshed.
+      devices[0].online = true;
+      expect(await call("control_work", { action: "resume" })).toMatchObject({ computer: "Mac mini" });
+    });
+
+    it("isn't moved by naming a computer, and a link's own computer is where it's paused", async () => {
+      expect((await call("control_work", { action: "pause", computer: "MacBook Pro" })).refused).toContain("is on Mac mini, not MacBook Pro");
+      expect(posts()).toEqual([]);
+      // Saved on the book since: it's there, and the pause on the mini is told of.
+      await savedBy("MacBook Pro");
+      expect(await call("get_status")).toMatchObject({ computer: "MacBook Pro", state: "idle", paused_on: ["Mac mini"] });
+      expect(await call("get_status", { work: `https://edit.spheceo.com/p/${PROJECT}?machine=machine-mini` })).toMatchObject({ computer: "Mac mini", state: "paused" });
+      // A resume goes to what's paused, with or without the link; to the other only to say it isn't.
+      for (const args of [{}, { computer: "Mac mini" }, { work: `https://edit.spheceo.com/p/${PROJECT}?machine=machine-mini` }]) expect(await call("control_work", { action: "resume", ...args })).toMatchObject({ computer: "Mac mini" });
+      expect((await call("control_work", { action: "resume", computer: "MacBook Pro" })).refused).toContain("isn't paused: it's on MacBook Pro");
+      mini.agent.paused = false;
+      expect((await call("control_work", { action: "resume" })).refused).toContain("isn't paused: it's on MacBook Pro");
+    });
+
+    it("moves paused, with its messages, and is known to be there from then on", async () => {
+      answers[`GET ${at}/agent`] = () => ({ queue: [{ id: "q1", text: "And make it blue" }] });
+      expect(await call("move_work", { to: "MacBook Pro" })).toMatchObject({ from: "Mac mini", computer: "MacBook Pro", paused: true, carrying_on: false });
+      expect(posts()).toEqual([
+        [MINI, "/agent/stop", undefined],
+        [MINI, "/agent/pause", true],
+        [MINI, "/cloud/release", undefined],
+        [BOOK, "/cloud/take", undefined],
+        [BOOK, "/agent/pause", undefined],
+        [BOOK, "/agent", "And make it blue"],
+      ]);
+      // Nothing was saved there yet: the cloud still names the mini.
+      expect(await call("get_status")).toMatchObject({ computer: "MacBook Pro" });
+      expect((await call("list_work", { work: undefined })).work).toMatchObject([{ work, on: "MacBook Pro" }]);
+      // Worked on at the mini again later.
+      await savedBy("Mac mini", clock + 1);
+      expect(await call("get_status")).toMatchObject({ computer: "Mac mini" });
+    });
+
+    it("stays paused where it was when it can't be moved", async () => {
+      answers[`POST ${at}/cloud/take`] = () => Response.json({ error: "no room" }, { status: 409 });
+      expect((await call("move_work")).refused).toContain("stays on Mac mini: no room");
+      expect(posts().at(-1)).toEqual([MINI, "/agent/pause", undefined]);
+      expect(await call("get_status")).toMatchObject({ computer: "Mac mini", state: "paused" });
+    });
+
+    it("moves off a computer that's offline only when asked, and never one still at work", async () => {
+      devices[0].online = false;
+      book.lock.holder = "Mac mini";
+      expect((await call("move_work")).refused).toContain("Try again in a few minutes");
+      book.lock.holder = null;
+      expect(await call("move_work")).toMatchObject({ from: "Mac mini", computer: "MacBook Pro", note: expect.stringContaining("stays on Mac mini") });
+      expect(posts()).toEqual([[BOOK, "/cloud/take", undefined]]);
+      expect(await call("get_status")).toMatchObject({ computer: "MacBook Pro" });
+    });
+
+    it("hands over a first message that hasn't gone, or stays", async () => {
+      mini.agent = { running: false, queued: 0, paused: false, first: { why: "waiting" } };
+      answers[`POST ${at}/first-prompt`] = () => ({ ok: true });
+      answers[`POST ${at}/agent/pause`] = () => ({ ok: true, paused: false, first: "Start the editing workflow." });
+      expect((await call("move_work")).refused).toContain("too old to hand that over");
+      expect(posts()).toEqual([]);
+      answers[`${MINI} GET /api/bots/computer`] = () => ({ ...live(20), resumes: true });
+      expect(await call("move_work")).toMatchObject({ computer: "MacBook Pro" });
+      expect(posts().at(-1)).toEqual([BOOK, "/first-prompt", "Start the editing workflow."]);
+    });
+  });
+
+  it("rename an edit or a script where it is, once its Edit can (#330), and take up a script's stopped import", async () => {
+    const script = "/api/script/scripts/script-9";
+    answers[`${MINI} GET /api/host/projects/${PROJECT}/state`] = () => state();
+    answers[`${MINI} GET ${script}`] = () => ({ id: "script-9", title: "Old", status: "processing", stoppedAt: 5, edit: { project: PROJECT } });
+    answers[`PUT /api/projects/${PROJECT}/name`] = () => ({ rev: 2 });
+    answers[`PUT ${script}/title`] = () => ({});
+    answers[`POST ${script}/resume`] = () => ({});
+    expect((await use("rename_work", { work: `edit:${PROJECT}`, name: "New" })).refused).toContain("too old");
+    expect((await use("control_work", { work: "script:script-9", action: "resume" })).refused).toContain("too old");
+    answers[`${MINI} GET /api/bots/computer`] = () => ({ ...live(20), renames: true, resumes: true });
+    expect(await use("rename_work", { work: `edit:${PROJECT}`, name: "New" })).toMatchObject({ computer: "Mac mini", name: "New", was: "Secret Case" });
+    expect(await use("rename_work", { work: "script:script-9", name: "New" })).toMatchObject({ was: "Old", next: expect.stringContaining(`edit:${PROJECT}`) });
+    expect(await use("control_work", { work: "script:script-9", action: "resume" })).toMatchObject({ now: "going again" });
+    expect(asked.filter((one) => ["PUT", "POST"].includes(one.method)).map((one) => [one.host, one.path, one.body])).toEqual([
+      [MINI, `/api/projects/${PROJECT}/name`, { name: "New" }],
+      [MINI, `${script}/title`, { title: "New" }],
+      [MINI, `${script}/resume`, { kind: "retry" }],
+    ]);
+    expect((await use("rename_work", { work: "idea:one", name: "New" })).refused).toContain("Only an edit or a script");
+  });
+
+  it("start an edit from a script's document on the freest computer, for the channel named and never the one used last", async () => {
     answers["POST /api/scripts/preview"] = () => ({ title: "A Doc" });
     answers["POST /api/projects"] = () => ({ rev: 1, project: { id: PROJECT } });
     answers[`POST /api/projects/${PROJECT}/script`] = () => ({});
     answers[`POST /api/projects/${PROJECT}/first-prompt`] = () => ({});
-    const made = await use("start_work", { kind: "edit", links: ["https://docs.google.com/document/d/abc"], instructions: "Keep it short" });
+    const wanted = { kind: "edit", links: ["https://docs.google.com/document/d/abc"], instructions: "Keep it short" };
+    const { refused } = await use("start_work", wanted);
+    for (const said of ["Nothing was started", "Bodycam Files", "The Fear Factory"]) expect(refused).toContain(said);
+    expect(asked.some((one) => one.method === "POST")).toBe(false);
+    const made = await use("start_work", { ...wanted, channel: "bodycam" });
     expect(made).toMatchObject({ work: `edit:${PROJECT}`, computer: "MacBook Pro", channel: "Bodycam Files" });
     const posts = asked.filter((one) => one.method === "POST");
     expect(posts.every((one) => one.host === BOOK)).toBe(true);
@@ -720,7 +871,7 @@ describe("its tools", () => {
 
   it("make nothing from a document that can't be read", async () => {
     answers["POST /api/scripts/preview"] = () => Response.json({ error: "That Doc isn't shared." }, { status: 400 });
-    expect((await use("start_work", { kind: "edit", links: ["https://docs.google.com/document/d/abc"] })).refused).toBe("That Doc isn't shared.");
+    expect((await use("start_work", { kind: "edit", channel: "bodycam", links: ["https://docs.google.com/document/d/abc"] })).refused).toBe("That Doc isn't shared.");
     expect(asked.some((one) => one.path === "/api/projects")).toBe(false);
   });
 
@@ -735,7 +886,7 @@ describe("its tools", () => {
   it("pass on what the person may not do as the computer said it, and try nothing else", async () => {
     answers["POST /api/projects"] = () => Response.json({ error: "This channel isn't yours." }, { status: 403 });
     const before = "POST /api/projects";
-    expect((await use("start_work", { kind: "edit", instructions: "Make something" })).refused).toBe("You do not have permission: This channel isn't yours.");
+    expect((await use("start_work", { kind: "edit", channel: "bodycam", instructions: "Make something" })).refused).toBe("You do not have permission: This channel isn't yours.");
     expect(asked.filter((one) => `${one.method} ${one.path}` === before)).toHaveLength(1);
   });
 

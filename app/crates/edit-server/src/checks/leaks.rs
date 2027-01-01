@@ -14,6 +14,8 @@ use super::{
 use crate::patterns::PatternExt as _;
 
 pub(crate) const NAME: &str = "Swoosh Transition 28";
+/// The team's file of it in Drive (Factory 2.0), for a library without one.
+pub(crate) const FILE: &str = "10iKHh0c95Vhg3isH8tCCErtfwXRsjoBS";
 pub(crate) const TARGET: f64 = -35.0;
 pattern!(
     RIGHT,

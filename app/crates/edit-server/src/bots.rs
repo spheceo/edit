@@ -31,6 +31,8 @@
 //!                                            `remember`: a teacher's to do, refused when it clashes or reaches past the
 //!                                            person's words. None is ever put away here. What's there is read with
 //!                                            GET /api/host/lessons/{channel} (teaching_read.rs)
+//!   POST /api/projects/{id}/agent/pause      {over}: a pause here ended by the edit's move to another computer, its
+//!                                            first message handed over with it
 //!   POST /api/bots/diagnostics               {why}: this computer's report sent to the team's cloud, `{report}`
 //!   POST /api/report                         {title, what, work?}: a problem filed on Edit's GitHub (`edit report`)
 //!   GET  /files/{ticket}/{name}              a clip, by the unguessable ticket its answer gave (an hour), through the
@@ -133,6 +135,7 @@ const ALLOWED: &[(&str, &str)] = &[
     ("POST", "/api/host/scripts/pull"),
     ("POST", "/api/scripts/preview"),
     ("POST", "/api/projects"),
+    ("PUT", "/api/projects/*/name"),
     ("POST", "/api/projects/*/script"),
     ("POST", "/api/projects/*/first-prompt"),
     ("GET", "/api/projects/*/agent"),
@@ -162,6 +165,8 @@ const ALLOWED: &[(&str, &str)] = &[
     ("POST", "/api/script/scripts/*/revise"),
     ("POST", "/api/script/scripts/*/proposals"),
     ("POST", "/api/script/scripts/*/stop"),
+    ("POST", "/api/script/scripts/*/resume"),
+    ("PUT", "/api/script/scripts/*/title"),
     ("POST", "/api/script/scripts/*/share"),
     ("POST", "/api/script/scripts/*/auto-edit"),
     ("POST", "/api/script/scripts/*/channel"),
@@ -230,6 +235,7 @@ const FIELDS: &[&str] = &[
     "cut_in",
     "cut_ins",
     "captions",
+    "over",
 ];
 
 /// The most a bot's call may send.
@@ -540,6 +546,8 @@ async fn computer(State(app): State<Arc<App>>) -> Reply {
         "plays_scripts": true,
         "reviews_edits": true,
         "moves_channels": true,
+        "renames": true,
+        "resumes": true,
         "working": working,
     }))
     .into_response())

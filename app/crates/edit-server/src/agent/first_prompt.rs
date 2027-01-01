@@ -33,7 +33,7 @@ pub fn waiting_all(app: &App) -> Vec<(String, u64, Option<String>)> {
     out
 }
 
-fn forget(app: &App, project: &str) {
+pub(super) fn forget(app: &App, project: &str) {
     app.scheduler.memory_wait(project, false);
     app.agent.state.lock().first_held.remove(project);
     if let Err(error) = crate::local::forget_first_prompt(app.store.home(), project) {

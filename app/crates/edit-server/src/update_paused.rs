@@ -243,7 +243,9 @@ pub async fn pause_agents(app: &Arc<App>, asked: &mut BTreeSet<String>) {
     if new.is_empty() {
         return;
     }
-    let all: Vec<&String> = asked.iter().collect();
+    // With those noted before, but for any a person paused themselves since (`leave_paused`).
+    let mut all = read_kept(app);
+    all.extend(new.iter().cloned());
     if let Err(error) = std::fs::write(kept(app), json!(all).to_string()) {
         diag::warn!("remote", "agents not paused for the update: {error}");
         return;
@@ -253,6 +255,24 @@ pub async fn pause_agents(app: &Arc<App>, asked: &mut BTreeSet<String>) {
         if let Err(error) = crate::agent::pause(app, key).await {
             diag::warn!("remote", "pausing {key} for the update: {error}");
         }
+    }
+}
+
+/// A person paused `project` themselves while an update held it: it stays paused after.
+pub fn leave_paused(app: &App, project: &str) {
+    let keys = read_kept(app);
+    let left: Vec<&String> = keys
+        .iter()
+        .filter(|key| crate::agent::project_of(key) != project)
+        .collect();
+    if left.len() == keys.len() {
+        return;
+    }
+    if let Err(error) = std::fs::write(kept(app), json!(left).to_string()) {
+        diag::warn!(
+            "remote",
+            "keeping {project} paused after the update: {error}"
+        );
     }
 }
 

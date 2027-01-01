@@ -3147,8 +3147,24 @@ pub async fn pause(app: &Arc<App>, key: &str) -> Result<(), String> {
 
 /// Resume on the same conversation. Read requests made during the pause before returning to old work.
 pub async fn resume(app: &Arc<App>, key: &str) -> Result<(), String> {
-    crate::reject_if(!unpause(app, project_of(key)), "the agent isn't paused")?;
+    let project = project_of(key);
+    crate::reject_if(!app.agent.paused(project), "the agent isn't paused")?;
+    // Still paused when another computer has the edit: it can't be worked on here, and would look resumed.
+    may_write(app, project).await?;
+    crate::reject_if(!unpause(app, project), "the agent isn't paused")?;
     carry_on_chat(app, key).await
+}
+
+/// The edit goes on on another computer: its pause here ends with nothing started, and its first message, when that
+/// hadn't gone yet, goes along (given back, and no longer waiting here).
+pub async fn hand_over(app: &Arc<App>, project: &str) -> Option<String> {
+    let (home, id) = (app.store.home().to_path_buf(), project.to_owned());
+    let first = crate::blocking_default(move || crate::local::first_prompt(&home, &id)).await;
+    if first.is_some() {
+        first_prompt::forget(app, project);
+    }
+    unpause(app, project);
+    first
 }
 
 /// The chats an update paused (update_paused.rs) carry on, but for a project a person resumed meanwhile: those that

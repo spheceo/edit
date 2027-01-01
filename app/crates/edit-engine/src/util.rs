@@ -1059,6 +1059,14 @@ pub fn background_thread() {
 #[cfg(unix)]
 pub fn background_command(command: &mut std::process::Command) -> &mut std::process::Command {
     use std::os::unix::process::CommandExt;
+    // Linux children inherit the spawning thread's nice value. On a background
+    // reader, leave posix_spawn available: pre_exec forces fork, which can run
+    // the GPU driver's atfork handlers as the host is tearing the driver down.
+    #[cfg(target_os = "linux")]
+    // SAFETY: reads only the calling thread's priority. An error (-1) falls through.
+    if unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) } >= BACKGROUND_NICE {
+        return command;
+    }
     // SAFETY: setpriority is async-signal-safe, and nothing else runs between fork and exec.
     unsafe {
         command.pre_exec(|| {
@@ -1554,7 +1562,9 @@ mod tests {
         {
             let from_thread = std::thread::spawn(move || {
                 background_thread();
-                niceness(&mut shell())
+                let inherited = niceness(&mut shell());
+                assert_eq!(niceness(background_command(&mut shell())), inherited);
+                inherited
             })
             .join()
             .unwrap();

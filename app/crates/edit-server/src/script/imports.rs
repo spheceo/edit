@@ -1332,6 +1332,12 @@ pub async fn resume(app: &Arc<App>, id: &str, choice: &Value) -> ApiResult<Value
             return Ok(saved);
         }
     }
+    // Written already: tried again behind it, never by importing it afresh over what was written.
+    if kind == "retry_missing" && status == "ready" && store::written(&script) {
+        let saved = app.script.update(&dir, super::missing::try_now, true)?;
+        super::missing::schedule(app, id, &saved);
+        return Ok(saved);
+    }
     let words_missing = status == "ready"
         && store::words(&script).is_empty()
         && !store::truthy(script.get("noSpeech"));
@@ -1639,17 +1645,17 @@ fn say(app: &App, id: &str, stage: &str, percent: u32) {
 
 /// One recording (or video) of a case to bring in: where it's from and what it's called.
 #[derive(Clone, Debug)]
-struct Item {
+pub(super) struct Item {
     /// Its place among the case's recordings: its files are named by it.
     index: usize,
     /// `drive:<id>` or a YouTube link.
     from: String,
-    title: String,
-    url: String,
+    pub(super) title: String,
+    pub(super) url: String,
     /// The extension its download keeps.
     ext: String,
     /// The input of the script's brief it's of, by its number there (ready.rs).
-    source: Option<u64>,
+    pub(super) source: Option<u64>,
     /// Its bytes, when Drive says.
     size: Option<u64>,
 }
@@ -2050,18 +2056,24 @@ async fn fetch_item(
     })
 }
 
-/// Fetches only script `id`'s missing recordings `which` (their ids on its `missing` list), as the import would:
-/// each one's outcome, by id. What comes is kept where the import finds it when it runs again (missing.rs).
-pub(crate) async fn fetch_missing(
+/// Fetches only script `id`'s missing recordings `which` (their ids on its `missing` list), as the import would: where
+/// each is, by id, or why it didn't come. What comes is kept where the import finds it when it runs again. Nothing of the
+/// script changes and nobody waits for it: missing.rs joins what came.
+pub(super) async fn fetch_missing(
     app: &Arc<App>,
     dir: &Path,
     id: &str,
     script: &Value,
     which: &[String],
-    job: &super::jobs::Job,
-) -> Vec<(String, Result<(), String>)> {
+) -> Vec<(String, Result<(Item, PathBuf), String>)> {
     let kind = script.text("sourceKind").to_owned();
     let mut copy = script.clone();
+    let none = |why: &str| {
+        which
+            .iter()
+            .map(|one| (one.clone(), Err(why.to_owned())))
+            .collect()
+    };
     let items = match kind.as_str() {
         "drive" => drive_items(app, dir, &mut copy).await,
         "compilation" => compilation_items(app, dir, script).await,
@@ -2071,12 +2083,7 @@ pub(crate) async fn fetch_missing(
     };
     let items = match items {
         Ok(items) => items,
-        Err(failure) => {
-            return which
-                .iter()
-                .map(|one| (one.clone(), Err(failure.message.clone())))
-                .collect()
-        }
+        Err(failure) => return none(&failure.message),
     };
     let sub = if kind == "drive" {
         "drive"
@@ -2091,44 +2098,18 @@ pub(crate) async fn fetch_missing(
         }
     };
     let wanted: Vec<Item> = items
-        .iter()
+        .into_iter()
         .filter(|item| which.contains(&named(item)))
-        .cloned()
         .collect();
     if let Err(failure) = room(app, dir, sub, &wanted).await {
-        return which
-            .iter()
-            .map(|one| (one.clone(), Err(failure.message.clone())))
-            .collect();
+        return none(&failure.message);
     }
     let mut out = Vec::new();
     for one in which {
-        if job.is_stopped() {
-            break;
-        }
-        let item = wanted.iter().find(|item| named(item) == *one);
-        let got = match item {
-            Some(item) => match tokio::select! {
-                _ = job.until_stopped() => break,
-                result = fetch_item(app,dir,id,sub,item,true) => result,
-            } {
-                Ok(got) => {
-                    super::links::rejoin(
-                        app,
-                        job,
-                        id,
-                        dir,
-                        super::links::Late {
-                            source: item.source,
-                            url: &item.url,
-                            title: &item.title,
-                        },
-                        got.read,
-                    )
-                    .await
-                }
-                Err(e) => Err(e),
-            },
+        let got = match wanted.iter().find(|item| named(item) == *one) {
+            Some(item) => fetch_item(app, dir, id, sub, item, true)
+                .await
+                .map(|got| (item.clone(), got.read)),
             None => Err("it isn't among the case's recordings any more".to_owned()),
         };
         out.push((one.clone(), got));
@@ -2291,7 +2272,7 @@ async fn pipeline(
                         } else {
                             item.index.to_string()
                         };
-                        missing.push(json!({"id": which, "title": item.title, "error": error, "source": item.source}));
+                        missing.push(json!({"id": which, "title": item.title, "url": item.url, "error": error, "source": item.source}));
                     }
                 }
             }
@@ -2707,14 +2688,16 @@ async fn read_reuses(app: &App, dir: &Path, script: &mut Value) -> Result<(), Fa
         .map_err(|error| Failure::new(error.message))
 }
 
-/// Saves what the import learned so far (a title, the recordings missing).
+/// Saves what the import learned so far: its title, and its cases' names.
 fn save(app: &App, dir: &Path, script: &Value) -> Result<(), Failure> {
     let title = script.text("title").to_owned();
     app.script
         .update(
             dir,
             |kept| {
-                store::object(kept).put("title", json!(title));
+                let fields = store::object(kept);
+                fields.put("title", json!(title));
+                fields.put_value("brief", script.get("brief").cloned());
             },
             true,
         )

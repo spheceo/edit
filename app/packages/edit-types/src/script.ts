@@ -66,7 +66,7 @@ export type Reuse = { url: string; title: string; after: number; footage?: strin
  * `id`: the manifest's recording id, or a compilation video's index.
  */
 /** A recording that didn't come in; `asked` when only the person can put it right (not shared, deleted), so Retry is worth pressing. */
-export type MissingRecording = { id: string; title: string; error: string; tries: number; nextAt: number; asked?: boolean };
+export type MissingRecording = { id: string; title: string; error: string; tries: number; nextAt: number; asked?: boolean; url?: string };
 
 export type Decision =
   | { kind: "no_speech"; summary: string; reason: "no_audio" | "no_words" };
@@ -128,7 +128,7 @@ export type Script = {
   overview: number[];
   parts?: Part[];
   decision?: Decision;
-  /** Recordings that didn't come in, still being tried (`MissingRecording`): writing waits until they're here or gone without. */
+  /** Recordings that didn't come in, still being tried (`MissingRecording`): writing waits for those on their way, and a written script has them added when they come. */
   missing?: MissingRecording[];
   noSpeech?: boolean;
   notes?: string[];

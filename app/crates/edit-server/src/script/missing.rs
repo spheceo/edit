@@ -6,11 +6,15 @@
 //! can put right, a refusal the same every time, a long wait like Drive's day) or still not here after them holds
 //! nothing: the build starts, and writes from what came.
 //!
-//! Quick retries hold writing, later retries only append to an unwritten script.
-//! A recording that arrives too late is left out with a note. The missing job
-//! belongs only to the computer that imported it and survives restarts.
+//! A written script still lists what didn't come (#326: it was dropped from the list as soon as the script was written,
+//! so a case went missing with nothing saying so or trying again). It's tried as before, `MOST_LATE` times, unless only
+//! a person can put it right; then it's `asked`, and waits for Retry or its link in a message. When it comes it's joined
+//! after the footage, where no clip moves, and the agent writes it in (`write_in`), unless the script has gone on to an
+//! edit or a review: then the chat says it's there. Downloads run beside the script and only joining takes its job, so
+//! nobody waits for a slow one. The missing job belongs only to the computer that imported it and survives restarts.
 
 use crate::fields::{Fields as _, WriteFields as _};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
@@ -25,6 +29,8 @@ use crate::{diag, App};
 pub const KIND: &str = "missing";
 /// A busy script is looked at again this long after.
 const BUSY_MS: u64 = 60_000;
+/// How often a recording a written script lacks is tried by itself: some five hours.
+const MOST_LATE: u64 = 12;
 
 pub fn key_of(id: &str) -> String {
     crate::jobs::key_of(KIND, id, "")
@@ -60,8 +66,12 @@ fn next_try(error: &str, tries: u64, now: u64) -> u64 {
 }
 
 /// The missing recordings writing still waits for: those on their way (a dropped line, a busy encoder or disk) in
-/// their quick tries. Not one only a person can put right, a refusal the same every time, or one a long wait away.
+/// their quick tries. Not one only a person can put right, a refusal the same every time, or one a long wait away; and
+/// nothing holds a script that's written already.
 pub fn holding(script: &Value) -> Vec<Value> {
+    if store::written(script) {
+        return Vec::new();
+    }
     let quick = failure::PASSING_WAITS.len() as u64;
     listed(script)
         .into_iter()
@@ -90,6 +100,65 @@ pub fn line(holding: &[Value]) -> String {
 
 const LEFT_OUT: &str = "Left out at the producer's word: ";
 const DAMAGED: &str = "Damaged at its source: ";
+
+/// The note a script written without a recording was left with, before it stayed on the list (until nightly-165).
+fn too_late_note(title: &str) -> String {
+    format!("{title} didn't come in before the script was written: add it from the footage list.")
+}
+
+/// A recording joined into the script, whoever brought it: nothing says it's missing, or gone without, any more.
+pub(super) fn arrived(script: &mut Value, part: &Value) {
+    let key = super::links::key_of(part.text("url"));
+    let mut titles = vec![part.text("title").to_owned()];
+    let fields = store::object(script);
+    if let Some(list) = fields.get_mut("missing").and_then(Value::as_array_mut) {
+        list.retain(|one| {
+            let its = key.is_some() && super::links::key_of(one.text("url")) == key;
+            if its {
+                titles.push(one.text("title").to_owned());
+            }
+            !its
+        });
+        if list.is_empty() {
+            fields.remove("missing");
+        }
+    }
+    let input = part
+        .unsigned("source")
+        .and_then(|source| usize::try_from(source).ok()?.checked_sub(1))
+        .and_then(|at| fields.get_mut("brief")?.get_mut(at));
+    if let Some(input) = input {
+        titles.push(input.text("title").to_owned());
+        store::object(input).remove("left");
+    }
+    if let Some(notes) = fields.get_mut("notes").and_then(Value::as_array_mut) {
+        let said: Vec<String> = titles
+            .iter()
+            .filter(|title| !title.is_empty())
+            .flat_map(|title| [left_out_note(title), too_late_note(title)])
+            .collect();
+        notes.retain(|note| !said.iter().any(|one| note == one));
+    }
+}
+
+/// Every missing recording due now, its tries begun again: the person pressed Retry.
+pub(super) fn try_now(script: &mut Value) {
+    for one in entries(script) {
+        let fields = store::object(one);
+        fields.remove("asked");
+        fields.put("tries", 0);
+        fields.put("nextAt", json!(now_ms()));
+    }
+}
+
+/// The script's missing recordings, to change.
+fn entries(script: &mut Value) -> impl Iterator<Item = &mut Value> {
+    store::object(script)
+        .get_mut("missing")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+}
 
 /// The script's note that the producer went on without a recording.
 pub fn left_out_note(title: &str) -> String {
@@ -195,7 +264,8 @@ pub fn carried(before: &[Value], now: Vec<Value>, at: u64) -> Vec<Value> {
 pub fn schedule(app: &App, id: &str, script: &Value) {
     let key = key_of(id);
     let hold = listed(script);
-    let Some(at) = hold.iter().map(next_at).min() else {
+    let by_itself = hold.iter().filter(|one| !one.is_true("asked"));
+    let Some(at) = by_itself.map(next_at).min() else {
         if app.jobs.get(&key).is_some() {
             app.jobs.end(&key);
         }
@@ -233,14 +303,9 @@ pub async fn build_if_waiting(app: &Arc<App>, id: &str) -> bool {
     .await
 }
 
-/// Tries script `id`'s recordings that are due (the row's wait is over, or a restart). Each that comes has the
-/// import run again, which starts the held build as it ends ready; each that doesn't counts a try. Once nothing holds
-/// the build any more, it starts without them.
-async fn try_again(app: &Arc<App>, id: &str) -> Result<(), Resume> {
-    let data = super::data_of(app);
-    let dir =
-        store::script_dir(&data, id).map_err(|_| Resume::Gone("the script is gone".to_owned()))?;
-    let read = dir.clone();
+/// The script in `dir` while its footage may still be brought in.
+async fn open(dir: &Path) -> Result<Value, Resume> {
+    let read = dir.to_path_buf();
     let script = crate::spawn_blocking(move || store::read(&read))
         .await
         .ok()
@@ -249,142 +314,240 @@ async fn try_again(app: &Arc<App>, id: &str) -> Result<(), Resume> {
     if store::truthy(script.get("stoppedAt")) || script.text("status") != "ready" {
         return Err(Resume::Gone("its import isn't ready".to_owned()));
     }
+    Ok(script)
+}
 
-    let hold = listed(&script);
-    if hold.is_empty() {
-        build_if_waiting(app, id).await;
-        return Err(Resume::Gone("nothing holds its build any more".to_owned()));
-    }
-    let now = now_ms();
-    if app.script.working(id) {
-        let (app, id) = (Arc::clone(app), id.to_owned());
-        let _ = crate::spawn_blocking(move || {
-            let mut later = script;
-            for one in store::object(&mut later)
-                .get_mut("missing")
-                .and_then(Value::as_array_mut)
-                .into_iter()
-                .flatten()
-            {
-                store::object(one).put("nextAt", json!(now + BUSY_MS));
-            }
-            schedule(&app, &id, &later);
-        })
-        .await;
-        return Ok(());
-    }
-    if store::written(&script) {
-        app.script.update(&dir,|kept|{
-            for one in &hold{
-                let _=super::imports::skip_missing(&dir,kept,one.text("id"));
-                add_note(kept,&format!("{} didn't come in before the script was written: add it from the footage list.",one.text("title")));
-            }
-            store::object(kept).remove("missing");
-        },true).map_err(|e|Resume::Gone(e.message))?;
-        return Err(Resume::Gone("it's written already".into()));
-    }
-    let due: Vec<String> = hold
-        .iter()
-        .filter(|one| next_at(one) <= now)
-        .map(|one| one.text("id").to_owned())
-        .collect();
-    let name = super::cloud::named(id, script.text("title"));
-    let tried = if due.is_empty() {
-        Vec::new()
-    } else {
-        let (send, receive) = tokio::sync::oneshot::channel();
-        let (doing, folder, which, copy) =
-            (Arc::clone(app), dir.clone(), id.to_owned(), script.clone());
-        let work = super::jobs::Work {
-            kind: "link",
-            what: "trying missing footage".into(),
-        };
-        if app
-            .script
-            .jobs
-            .start(
-                &data,
-                id,
-                script.text("title"),
-                work,
-                move |job| async move {
-                    let results =
-                        super::imports::fetch_missing(&doing, &folder, &which, &copy, &due, &job)
-                            .await;
-                    let _ = send.send(results);
-                    Ok(("Checked missing footage.".into(), 0.0))
-                },
-            )
-            .is_err()
-        {
-            schedule(app, id, &script);
-            return Ok(());
+/// Looks at script `id` again in a minute: something else is on it.
+async fn later(app: &Arc<App>, id: &str, mut script: Value) {
+    let (app, id) = (Arc::clone(app), id.to_owned());
+    let _ = crate::spawn_blocking(move || {
+        for one in entries(&mut script) {
+            store::object(one).put("nextAt", json!(now_ms() + BUSY_MS));
         }
-        let results = receive.await.unwrap_or_default();
-        app.script.jobs.finished(id).await;
-        results
-    };
-    let arrived: Vec<String> = tried
-        .iter()
-        .filter(|(_, got)| got.is_ok())
-        .map(|(which, _)| which.clone())
-        .collect();
-    let failed: Vec<(String, String)> = tried
-        .into_iter()
-        .filter_map(|(which, got)| got.err().map(|error| (which, error)))
-        .collect();
-    for (which, error) in &failed {
-        diag::warn!(
-            "script",
-            "{name}: missing recording {which} still didn't come in: {error}"
-        );
-    }
-    let (doing, which) = (Arc::clone(app), id.to_owned());
-    let after = crate::blocking_default(move || {
-        let saved = doing.script.update(
+        schedule(&app, &id, &script);
+    })
+    .await;
+}
+
+/// Saves how tries went, by recording: one that came is off the list; one that didn't says why, and when it's next
+/// tried, or that it waits for a person; `None`, not tried after all (stopped), waits for the next round.
+async fn settle(
+    app: &Arc<App>,
+    dir: &Path,
+    id: &str,
+    results: Vec<(String, Option<Result<(), String>>)>,
+) -> Option<Value> {
+    let (app, dir, id) = (Arc::clone(app), dir.to_path_buf(), id.to_owned());
+    crate::blocking_default(move || {
+        let saved = app.script.update(
             &dir,
             |script| {
+                let written = store::written(script);
+                let of = |one: &Value| {
+                    results
+                        .iter()
+                        .find(|(id, _)| id == one.text("id"))
+                        .map(|(_, got)| got)
+                };
                 if let Some(list) = store::object(script)
                     .get_mut("missing")
                     .and_then(Value::as_array_mut)
                 {
-                    list.retain(|one| !arrived.iter().any(|id| id == one.text("id")));
+                    list.retain(|one| !matches!(of(one), Some(Some(Ok(())))));
                     if list.is_empty() {
                         store::object(script).remove("missing");
                     }
                 }
-                for one in store::object(script)
-                    .get_mut("missing")
-                    .and_then(Value::as_array_mut)
-                    .into_iter()
-                    .flatten()
-                {
-                    let id = one.text("id").to_owned();
-                    let Some((_, error)) = failed.iter().find(|(which, _)| *which == id) else {
-                        continue;
-                    };
-                    let count = tries(one) + 1;
-                    let fields = store::object(one);
-                    fields.put("tries", json!(count));
-                    fields.put("error", json!(error));
-                    fields.put("nextAt", json!(next_try(error, count, now_ms())));
+                for one in entries(script) {
+                    match of(one) {
+                        Some(Some(Err(error))) => {
+                            let count = tries(one) + 1;
+                            let kind = failure::kind_of(&Failure::new(error.as_str()));
+                            let fields = store::object(one);
+                            fields.put("tries", json!(count));
+                            fields.put("error", json!(error));
+                            fields.put("nextAt", json!(next_try(error, count, now_ms())));
+                            if written && (!failure::waits_by_itself(kind) || count >= MOST_LATE) {
+                                fields.put("asked", true);
+                            }
+                        }
+                        Some(None) => {
+                            let at = now_ms() + failure::scaled(failure::PASSING_EVERY_MS);
+                            store::object(one).put("nextAt", json!(at));
+                        }
+                        _ => {}
+                    }
                 }
             },
             true,
         );
         let script = saved.or_else(|_| store::read(&dir)).ok()?;
-        schedule(&doing, &which, &script);
-        Some(holding(&script).is_empty())
+        schedule(&app, &id, &script);
+        Some(script)
     })
-    .await;
-    if after == Some(true) {
+    .await
+}
+
+/// Tries script `id`'s recordings that are due (the row's wait is over, or a restart). Each that comes is joined after
+/// the footage; each that doesn't counts a try. Once nothing holds the build any more, it starts without them.
+async fn try_again(app: &Arc<App>, id: &str) -> Result<(), Resume> {
+    let data = super::data_of(app);
+    let dir =
+        store::script_dir(&data, id).map_err(|_| Resume::Gone("the script is gone".to_owned()))?;
+    let script = open(&dir).await?;
+    let hold = listed(&script);
+    if hold.is_empty() {
+        build_if_waiting(app, id).await;
+        return Err(Resume::Gone("nothing holds its build any more".to_owned()));
+    }
+    if app.script.working(id) {
+        later(app, id, script).await;
+        return Ok(());
+    }
+    let now = now_ms();
+    let due: Vec<String> = hold
+        .iter()
+        .filter(|one| !one.is_true("asked") && next_at(one) <= now)
+        .map(|one| one.text("id").to_owned())
+        .collect();
+    let name = super::cloud::named(id, script.text("title"));
+    let mut came = Vec::new();
+    let mut failed = Vec::new();
+    if !due.is_empty() {
+        for (which, got) in super::imports::fetch_missing(app, &dir, id, &script, &due).await {
+            match got {
+                Ok((item, read)) => came.push((which, item, read)),
+                Err(error) => {
+                    diag::warn!(
+                        "script",
+                        "{name}: missing recording {which} still didn't come in: {error}"
+                    );
+                    failed.push((which, Some(Err(error))));
+                }
+            }
+        }
+    }
+    // A download can take a while: the script as it is now.
+    open(&dir).await?;
+    let mut after = settle(app, &dir, id, failed).await;
+    if !came.is_empty() {
+        let Some(joined) = join(app, &data, id, &dir, came).await else {
+            // What came is kept, so the next look finds it at once.
+            if let Some(script) = after {
+                later(app, id, script).await;
+            }
+            return Ok(());
+        };
+        let titles: Vec<String> = joined
+            .iter()
+            .filter(|(_, _, got)| matches!(got, Some(Ok(()))))
+            .map(|(_, title, _)| title.clone())
+            .collect();
+        let results = joined.into_iter().map(|(id, _, got)| (id, got)).collect();
+        after = settle(app, &dir, id, results).await;
+        if let Some(script) = after.as_ref().filter(|script| store::written(script)) {
+            if !titles.is_empty() {
+                write_in(app, id, &dir, script, &titles);
+            }
+        }
+    }
+    if after.is_some_and(|script| !store::written(&script) && holding(&script).is_empty()) {
         diag::info!(
             "script",
-            "{name}: its missing footage's quick tries are over: writing starts without it"
+            "{name}: nothing it waited for is still on its way: writing starts"
         );
         build_if_waiting(app, id).await;
     }
     Ok(())
+}
+
+/// A recording's id on the list, its title, and how joining it went (`None`: stopped before it).
+type Joined = (String, String, Option<Result<(), String>>);
+
+/// Joins what came after the script's footage, as the script's own job. None while another one runs.
+async fn join(
+    app: &Arc<App>,
+    data: &Path,
+    id: &str,
+    dir: &Path,
+    came: Vec<(String, super::imports::Item, PathBuf)>,
+) -> Option<Vec<Joined>> {
+    let script = store::read(dir).ok()?;
+    let work = super::jobs::Work {
+        kind: "link",
+        what: "adding footage that came late".into(),
+    };
+    let mut out: Vec<Joined> = came
+        .iter()
+        .map(|(which, item, _)| (which.clone(), item.title.clone(), None))
+        .collect();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let (doing, folder, which) = (Arc::clone(app), dir.to_path_buf(), id.to_owned());
+    app.script
+        .jobs
+        .start(
+            data,
+            id,
+            script.text("title"),
+            work,
+            move |job| async move {
+                let mut results = Vec::new();
+                for (_, item, read) in came {
+                    if job.is_stopped() {
+                        break;
+                    }
+                    let late = super::links::Late {
+                        source: item.source,
+                        url: &item.url,
+                        title: &item.title,
+                    };
+                    results.push(
+                        super::links::rejoin(&doing, &job, &which, &folder, late, read).await,
+                    );
+                }
+                let _ = send.send(results);
+                Ok(("Added the footage that was missing.".into(), 0.0))
+            },
+        )
+        .ok()?;
+    let results = receive.await.unwrap_or_default();
+    app.script.jobs.finished(id).await;
+    for (one, got) in out.iter_mut().zip(results) {
+        one.2 = Some(got);
+    }
+    Some(out)
+}
+
+/// Has the agent write footage that came late into a script it wrote without it. One that has gone on to an edit or a
+/// review isn't changed under anybody: the chat says the footage is there.
+fn write_in(app: &Arc<App>, id: &str, dir: &Path, script: &Value, titles: &[String]) {
+    let list = titles
+        .iter()
+        .map(|title| format!("“{title}”"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let verb = if titles.len() == 1 { "is" } else { "are" };
+    let gone_on = !script.child("edit").text("project").is_empty()
+        || !script.child("review").text("url").is_empty();
+    let why = if gone_on {
+        None
+    } else {
+        let request = format!("(Edit's note, not the producer's words: footage that hadn't come in when this script was written {verb} in it now: {list}. Write it in, from its footage and transcript above: a case of its own with its narration, where THE BRIEF's order puts it, as long as the script's other cases and written as they are. If its narration is here already, put its footage with it and take out notes that say it's missing. More footage of a case told already goes in only where it makes that case better. Leave everything else as it is. Begin your reply by saying it came in, then what you added.)");
+        let task = super::recovery::Task::FollowUp {
+            say: false,
+            request,
+            focus: Value::Null,
+        };
+        match super::recovery::start(app, id, task) {
+            Ok(_) => return,
+            Err(error) => Some(error),
+        }
+    };
+    if let Some(why) = why {
+        diag::warn!("script", "{id}: writing in {list}: {why}");
+    }
+    let said = format!("{list} came in late and {verb} in the footage now, but not in the script. Ask me to write it in.");
+    super::chat::add(dir, super::chat::turn("editor", &said, None, false, &[]));
 }
 
 /// What starts a script's tries again after a restart, or when their wait falls due.
@@ -419,6 +582,34 @@ mod tests {
             json!({"title": "C"})
         ])
         .starts_with("Writing waits: A, B and C are still"));
+    }
+
+    #[test]
+    fn a_written_script_waits_for_nothing_and_what_arrives_is_no_longer_missing() {
+        let link = "https://www.youtube.com/watch?v=bbbbbbbbbbb";
+        let mut script = json!({
+            "builtAt": 1,
+            "brief": [{"url": "https://youtu.be/aaaaaaaaaaa"}, {"url": link, "title": "The park", "left": true}],
+            "missing": [
+                {"id": "1", "title": "The park", "url": link, "error": "timed out"},
+                {"id": "2", "title": "The shop", "url": "https://youtu.be/ccccccccccc", "error": "timed out"},
+            ],
+            "notes": [left_out_note("The park"), too_late_note("The park"), "Another note."],
+        });
+        assert!(holding(&script).is_empty());
+        arrived(
+            &mut script,
+            &json!({"title": "The park", "url": "https://youtu.be/bbbbbbbbbbb", "source": 2}),
+        );
+        assert_eq!(script["missing"].as_array().unwrap().len(), 1, "{script}");
+        assert_eq!(script["missing"][0]["title"], "The shop");
+        assert_eq!(script["notes"], json!(["Another note."]));
+        assert!(script["brief"][1].get("left").is_none());
+        script["missing"][0]["asked"] = json!(true);
+        script["missing"][0]["tries"] = json!(12);
+        try_now(&mut script);
+        assert!(script["missing"][0].get("asked").is_none());
+        assert_eq!(script["missing"][0]["tries"], 0);
     }
 
     #[test]

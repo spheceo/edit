@@ -133,6 +133,16 @@ pub fn source_of(script: &Value, part: &Value) -> Option<u64> {
             .iter()
             .position(|input| super::links::key_of(input.text("url")).as_deref() == Some(&key))
     });
+    // One an import listed as missing: a folder's recording has its own link.
+    let known = known.or_else(|| {
+        let key = super::links::key_of(part.text("url"))?;
+        script
+            .items("missing")
+            .iter()
+            .find(|one| super::links::key_of(one.text("url")).as_ref() == Some(&key))
+            .and_then(|one| one.unsigned("source"))
+            .and_then(|source| usize::try_from(source).ok()?.checked_sub(1))
+    });
     // Whatever joined a script of one source is that source's (a Drive folder's recordings).
     known
         .or_else(|| (inputs.len() == 1).then_some(0))
@@ -234,6 +244,20 @@ fn stretches(script: &Value, source: u64) -> Vec<(f64, f64)> {
             let start = part.number_or_zero("startMs");
             (start, start + part.number_or_zero("durationMs"))
         })
+        .collect()
+}
+
+/// The inputs with a link none of whose footage is here, the ones the producer went on without too.
+pub fn absent(script: &Value) -> Vec<Value> {
+    brief(script)
+        .into_iter()
+        .zip(1_u64..)
+        .filter(|(input, source)| {
+            !input.text("url").is_empty()
+                && !old_folder(script, input)
+                && stretches(script, *source).is_empty()
+        })
+        .map(|(input, _)| input)
         .collect()
 }
 

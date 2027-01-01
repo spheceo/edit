@@ -208,6 +208,16 @@ fn learns(script: &Value, text: &str) -> bool {
     !script.text("channel").is_empty() && style_learn::may_ask(text)
 }
 
+/// The footage a message brings: its links, else what never came in when it asks for that without its link.
+fn links_in(script: &Value, text: &str) -> Vec<String> {
+    let urls = links::footage_links(text);
+    if urls.is_empty() {
+        links::wanted_again(script, text)
+    } else {
+        urls
+    }
+}
+
 /// Whether a message brings footage to add first (script/links.rs): a link, or an attached file.
 fn brings(script: &Value, urls: &[String], asked: &Message) -> bool {
     !store::truthy(script.get("commentary")) && !(urls.is_empty() && asked.files.is_empty())
@@ -301,7 +311,7 @@ fn build_loaded(
         return Ok(started);
     }
     // Footage the note links or the message carries comes in first, and the first draft is written with it.
-    let urls = links::footage_links(note);
+    let urls = links_in(&script, note);
     if brings(&script, &urls, asked) {
         let started = links::start(app, id, asked, urls, true).map_err(NotStarted::Refused)?;
         first_build_taken(app, &dir, &script);
@@ -387,7 +397,7 @@ fn revise_loaded(
         return Err("Keep the request under 8,000 characters.".to_owned());
     }
     // Footage linked in the message, or attached to it, comes into the script first, then the revision places it.
-    let urls = links::footage_links(request);
+    let urls = links_in(&script, request);
     if brings(&script, &urls, asked) {
         let started = links::start(app, id, asked, urls, !store::written(&script))?;
         clear_waits(app, &dir, &script);

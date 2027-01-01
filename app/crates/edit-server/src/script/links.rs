@@ -18,7 +18,8 @@
 //!   keeps its one clip across the whole footage.
 //!
 //! A recording already in the script (its link or upload among its recordings', or the script's own link) is never added
-//! again, so a restart after it went in adds nothing twice; what's made on the way (`.added/segments/`, the hearing under
+//! again, so a restart after it went in adds nothing twice. A link the script was started from whose footage never came
+//! in isn't in it: a message that gives it again, or asks for the missing footage (`wanted_again`), brings it in (#326); what's made on the way (`.added/segments/`, the hearing under
 //! `transcript/added-<key>/`) is kept until it's in, so a restart neither makes nor hears it again.
 
 use crate::fields::{Fields as _, WriteFields as _};
@@ -80,15 +81,43 @@ fn part_key(part: &Value) -> Option<String> {
     }
 }
 
-/// What a script has already, each by its key: its recordings' links and uploads, and its own link.
+/// What a script has already, each by its key: its recordings' links and uploads, and the links it was started from,
+/// but for those whose footage never came in.
 pub fn keys_in(script: &Value) -> HashSet<String> {
     let mut keys: HashSet<String> = store::parts(script).iter().filter_map(part_key).collect();
-    for url in script.text("sourceUrl").split('\n') {
-        if let Some(key) = key_of(url) {
-            keys.insert(key);
+    let absent: HashSet<String> = super::ready::absent(script)
+        .iter()
+        .filter_map(|input| key_of(input.text("url")))
+        .collect();
+    keys.extend(
+        script
+            .text("sourceUrl")
+            .split('\n')
+            .filter_map(key_of)
+            .filter(|key| !absent.contains(key)),
+    );
+    keys
+}
+
+/// The links whose footage never came in, when a message asks for it without giving them ("import the missing video"),
+/// but for what the producer went on without.
+pub fn wanted_again(script: &Value, text: &str) -> Vec<String> {
+    let asks = crate::re!(
+        r"(?i)\b(?:re-?)?(?:import|download|fetch)(?:ed|ing)?\b|\bbring(?:ing)?\b.{0,20}\bin\b|\bretry\b|\bdidn.t come in\b|\bmissing\b.{0,40}\b(?:footage|clips?|videos?|recordings?|cases?)\b|\b(?:footage|clips?|videos?|recordings?|cases?)\b.{0,40}\bmissing\b"
+    );
+    if !crate::patterns::matches(asks, text) {
+        return Vec::new();
+    }
+    let absent = super::ready::absent(script);
+    let inputs = absent.iter().filter(|input| !input.is_true("left"));
+    let mut urls: Vec<String> = Vec::new();
+    for one in script.items("missing").iter().chain(inputs) {
+        let url = one.text("url").to_owned();
+        if !url.is_empty() && !urls.contains(&url) {
+            urls.push(url);
         }
     }
-    keys
+    urls
 }
 
 // ------------------------------------------------------------------------------------------- what a message brings
@@ -1075,6 +1104,8 @@ async fn join_on(
     }
 
     let fields = store::object(&mut current);
+    let came = parts.split_off(first);
+    parts.extend(came.iter().cloned());
     fields.put("parts", Value::Array(parts));
     fields.put("words", Value::Array(words));
     fields.put("durationMs", json!(duration));
@@ -1095,6 +1126,9 @@ async fn join_on(
             "clips",
             json!([{"id": crate::ids::uuid(), "startMs": 0, "endMs": duration}]),
         );
+    }
+    for part in &came {
+        super::missing::arrived(&mut current, part);
     }
 
     job.check()?;
@@ -1171,7 +1205,6 @@ pub(super) async fn rejoin(
     let Late { source, url, title } = late;
     let key = key_of(url).ok_or("The recovered recording has no link.")?;
     let before = store::read(dir)?;
-    crate::reject_if(store::written(&before), "The script has been written.")?;
     if place_of(&before, &key).is_some() {
         return Ok(());
     }
@@ -1188,7 +1221,7 @@ pub(super) async fn rejoin(
     let ready = prepare(app, job, dir, &piece, &[]).await?;
     job.check()?;
     let fresh = store::read(dir)?;
-    if store::written(&fresh) || fresh.get("revision") != before.get("revision") {
+    if fresh.get("revision") != before.get("revision") {
         return Err("The script changed while its footage was coming in.".into());
     }
     join_on(app, job, id, dir, std::slice::from_ref(&ready), &[]).await?;
@@ -1270,5 +1303,42 @@ mod tests {
             next_word(&[json!({"id": "w00007"}), json!({"id": "w00002"})]),
             8
         );
+    }
+
+    /// #326: a compilation written without one of its videos took that video's link for footage it had, so the message
+    /// that gave it again added nothing and said nothing.
+    #[test]
+    fn a_link_whose_footage_never_came_in_is_brought_in_when_asked_for() {
+        let (here, gone) = (
+            "https://www.youtube.com/watch?v=aaaaaaaaaaa",
+            "https://www.youtube.com/watch?v=bbbbbbbbbbb",
+        );
+        let mut script = json!({
+            "compilation": true,
+            "sourceUrl": format!("{here}\n{gone}"),
+            "brief": [{"url": here}, {"url": gone}],
+            "parts": [{"title": "One", "url": here, "source": 1, "startMs": 0, "durationMs": 1000}],
+        });
+        let keys = keys_in(&script);
+        assert!(keys.contains("youtube:aaaaaaaaaaa"));
+        assert!(!keys.contains("youtube:bbbbbbbbbbb"));
+        for asks in [
+            "Import the park case",
+            "One case is missing its footage, please get it",
+            "bring in the last video",
+        ] {
+            assert_eq!(wanted_again(&script, asks), [gone], "{asks}");
+        }
+        for other in [
+            "Tighten the intro",
+            "Add a cut-in about the arrest",
+            "Add the clip where he confesses",
+            "Get rid of the second video",
+        ] {
+            assert!(wanted_again(&script, other).is_empty(), "{other}");
+        }
+        script["brief"][1]["left"] = json!(true);
+        assert!(wanted_again(&script, "Import the missing video").is_empty());
+        assert!(!keys_in(&script).contains("youtube:bbbbbbbbbbb"));
     }
 }

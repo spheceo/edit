@@ -1453,6 +1453,165 @@ async fn footage_still_on_its_way_holds_the_build_until_it_comes_or_is_gone_with
     edit_server::script::speech::use_helper(None);
 }
 
+/// #326: a recording that hadn't come in when the script was written was dropped from the list, so nothing said it was
+/// missing or tried it again. It stays listed, Retry never imports over what's written, and it's joined after the
+/// footage when it comes, then written in unless the script has gone on to a review.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn footage_that_comes_after_the_script_was_written_is_still_brought_in() {
+    if !media_tools() {
+        eprintln!("skipped: FFmpeg isn't on this machine");
+        return;
+    }
+    let _turn = SERIAL.lock().await;
+    let (base, world) = mock().await;
+    let home = Home::new();
+    let client = open(&home, &base);
+    no_claude(&client, &home);
+    let mut resumers = edit_server::script::missing::resumers(&client.app);
+    resumers.extend(edit_server::script::imports::resumers(&client.app));
+    client.app.jobs.use_resumers(resumers);
+    let scratch = tempfile::tempdir().unwrap();
+    let video = std::fs::read(test_video(scratch.path(), "one.mp4")).unwrap();
+    let folders = [
+        (
+            "1LateFolderAbCdEf",
+            "1LateOneAaaaaaaa1",
+            "1LateTwoBbbbbbbb2",
+        ),
+        (
+            "1GoneFolderAbCdEf",
+            "1GoneOneAaaaaaaa1",
+            "1GoneTwoBbbbbbbb2",
+        ),
+    ];
+    {
+        let mut world = world.lock().unwrap();
+        for (folder, one, two) in folders {
+            world.names.insert(folder.to_owned(), "Folder".to_owned());
+            world.folders.insert(
+                folder.to_owned(),
+                vec![
+                    (one.to_owned(), "a.mp4".to_owned()),
+                    (two.to_owned(), "b.mp4".to_owned()),
+                ],
+            );
+            world.bytes.insert(one.to_owned(), video.clone());
+            world.bytes.insert(two.to_owned(), video.clone());
+            world.failing.insert(two.to_owned());
+        }
+    }
+    let helper = scratch.path().join("edit-speech");
+    common::program::test_program(&helper, "#!/bin/sh\necho '{\"words\":[{\"text\":\"hello\",\"start\":0.1,\"end\":0.4}],\"language\":\"en-US\",\"ms\":12}'\n");
+    edit_server::script::speech::use_helper(Some(helper));
+    let mut made = Vec::new();
+    for (folder, _, late) in folders {
+        let answer = client
+            .post(
+                "/api/script/scripts/drive",
+                json!({ "url": format!("https://drive.google.com/drive/folders/{folder}") }),
+            )
+            .await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+        made.push((answer.json()["id"].as_str().unwrap().to_owned(), late));
+    }
+    for (at, (id, late)) in made.into_iter().enumerate() {
+        let reviewed = at == 1;
+        until("the import ends", || {
+            on_disk(&client, &id)["status"] == "ready"
+                && client.app.jobs.get(&format!("script:{id}")).is_none()
+        })
+        .await;
+        let dir = script_dir(&client, &id);
+        let tries = format!("missing:{id}");
+        client
+            .app
+            .script
+            .update(
+                &dir,
+                |script| {
+                    script["builtAt"] = json!(1);
+                    script["clips"] = json!([
+                        { "id": "n1", "kind": "cut-in", "narration": "He walked in.", "startMs": 100, "endMs": 100 },
+                        { "id": "f1", "startMs": 100, "endMs": 900 },
+                    ]);
+                    if reviewed {
+                        script["review"] = json!({ "url": "https://review.example.test/one" });
+                    }
+                    script["missing"][0]["nextAt"] = json!(0);
+                },
+                true,
+            )
+            .unwrap();
+        let clips = on_disk(&client, &id)["clips"].clone();
+
+        // Still not here: it stays listed, with its next try, and the written script is as it was.
+        if !reviewed {
+            assert!(client.app.jobs.wake_now(&tries, "its try is due"));
+            until("its try has failed", || {
+                on_disk(&client, &id)["missing"][0]["tries"] == 1
+            })
+            .await;
+            let script = on_disk(&client, &id);
+            assert!(script["missing"][0].get("asked").is_none(), "{script}");
+            assert_eq!(script["clips"], clips, "{script}");
+            until("its next try waits", || {
+                client
+                    .app
+                    .jobs
+                    .get(&tries)
+                    .is_some_and(|job| job.state == edit_server::jobs::State::Waiting)
+            })
+            .await;
+        }
+
+        // Retry brings in only what's missing.
+        world.lock().unwrap().failing.remove(late);
+        let answer = client
+            .post(
+                &format!("/api/script/scripts/{id}/resume"),
+                json!({ "kind": "retry_missing" }),
+            )
+            .await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+        assert_eq!(answer.json()["status"], "ready", "{}", answer.text());
+        client.app.jobs.wake_now(&tries, "Retry");
+        until("the late recording is joined", || {
+            on_disk(&client, &id)["parts"]
+                .as_array()
+                .is_some_and(|parts| parts.len() == 2)
+        })
+        .await;
+        let script = on_disk(&client, &id);
+        assert_eq!(script["clips"], clips, "no clip moves: {script}");
+        assert_eq!(script["words"].as_array().unwrap().len(), 2, "{script}");
+        assert!(script.get("missing").is_none(), "{script}");
+        let data = data_of(&client);
+        if reviewed {
+            until("the chat says it's there", || {
+                std::fs::read_to_string(dir.join("chat.json"))
+                    .is_ok_and(|chat| chat.contains("“b” came in late"))
+            })
+            .await;
+        } else {
+            until("the agent was asked to write it in", || {
+                client
+                    .app
+                    .script
+                    .jobs
+                    .status(&data, &id)
+                    .is_some_and(|job| job["running"] == false && !job["error"].is_null())
+            })
+            .await;
+            assert!(asked_in_chat(&client, &id).is_empty());
+        }
+        until("its tries' row is crossed off", || {
+            client.app.jobs.get(&tries).is_none()
+        })
+        .await;
+    }
+    edit_server::script::speech::use_helper(None);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_untaught_channels_script_waits_for_a_note_or_its_teaching() {
     use edit_server::script_agent::{UNREAD, UNTAUGHT};

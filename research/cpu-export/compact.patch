@@ -1,0 +1,26 @@
+--- a/bin/fused/delta_worker.cpp
++++ b/bin/fused/delta_worker.cpp
+@@ -87,4 +87,5 @@
+     if(profile=="stock"){cfg.preset="medium";cfg.dir="17";}
+     else if(profile=="fast"){cfg.preset="superfast";cfg.dir="15";}
++    else if(profile=="compact"){cfg.preset="veryfast";cfg.dir="17";}
+     else if(profile=="light"){
+         cfg.preset="ultrafast";cfg.dir="15";cfg.params="8x8dct=1:cabac=0:bframes=0:weightb=0:open-gop=0:merange=4";
+--- a/bin/canvas_pipe.py
++++ b/bin/canvas_pipe.py
+@@ -27,5 +27,5 @@
+ def launch(key,case,workers,profile,nthreads,scene,source,frames,split=None):
+     assert __debug__ and re.fullmatch('canvas-[a-z0-9-]+',key)and LAB.resolve()==LAB
+-    assert 1<=workers<=3 and profile in ['stock','fast','light'] and 0<=nthreads<=6
++    assert 1<=workers<=3 and profile in ['stock','fast','light','compact'] and 0<=nthreads<=6
+     assert not os.environ.get('EDIT_RELAY_URL')and not os.environ.get('EDIT_RELAY_TOKEN')
+     assert all(p.resolve()==p and p.is_file() and not p.is_symlink() for p in source.values())
+--- a/bin/canvas_fixture.py
++++ b/bin/canvas_fixture.py
+@@ -37,5 +37,5 @@
+     if action=='bad-edge':
+         script=script.replace('/*TEST*/','if(location.pathname.split("/").slice(-2,-1)[0]==="1")ctx.fillRect(320,10,40,40);')
+-    launch(key,'full',workers,'fast',1,'<!doctype html>'+runtime+script,{},180)
++    launch(key,'full',workers,'compact',1,'<!doctype html>'+runtime+script,{},180)
+ if __name__=="__main__":
+     key,workers,action=sys.argv[1:]

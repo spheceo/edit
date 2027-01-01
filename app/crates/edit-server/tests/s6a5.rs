@@ -73,20 +73,24 @@ fn footage(dir: &FsPath, name: &str, seconds: u32) -> Option<PathBuf> {
     done.success().then_some(out)
 }
 
-/// The grey picture of `file` at `seconds`, `width`×`height` (FFmpeg scales it), as bytes.
-fn grey_at(file: &FsPath, seconds: f64, crop: Option<&str>, width: u32, height: u32) -> Vec<u8> {
-    let mut filter = String::new();
-    if let Some(crop) = crop {
-        filter.push_str(crop);
-        filter.push(',');
-    }
-    filter.push_str(&format!("scale={width}:{height},format=gray"));
+/// Compare the two pictures in RGB. The SD pattern and the BT.709 export
+/// use different luma coefficients. FFmpeg 7 can take gray directly from Y,
+/// making even identical saturated colors look like different frames.
+fn picture_at(file: &FsPath, seconds: f64) -> Vec<u8> {
     let out = std::process::Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-ss"])
         .arg(format!("{seconds:.3}"))
         .arg("-i")
         .arg(file)
-        .args(["-frames:v", "1", "-vf", &filter, "-f", "rawvideo", "-"])
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=80:60,format=rgb24",
+            "-f",
+            "rawvideo",
+            "-",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -94,10 +98,11 @@ fn grey_at(file: &FsPath, seconds: f64, crop: Option<&str>, width: u32, height: 
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    assert_eq!(out.stdout.len(), 80 * 60 * 3);
     out.stdout
 }
 
-/// How far apart two grey pictures are: the mean difference of their pixels (0–255).
+/// The mean absolute difference across all pixels and channels (0–255).
 fn apart(a: &[u8], b: &[u8]) -> f64 {
     assert_eq!(a.len(), b.len());
     a.iter()
@@ -1468,9 +1473,9 @@ async fn what_is_beneath_an_effect_is_the_timeline_below_it() {
     assert!((seconds - 2.0).abs() < 0.1, "{seconds}");
     assert_eq!(kinds, vec!["video".to_owned()], "no sound");
     // Its second t is the footage's second t + 0.5: nearer that frame than to the one a second away.
-    let beneath = grey_at(&made, 1.0, None, 80, 60);
-    let same = grey_at(&file, 1.5, None, 80, 60);
-    let other = grey_at(&file, 0.5, None, 80, 60);
+    let beneath = picture_at(&made, 1.0);
+    let same = picture_at(&file, 1.5);
+    let other = picture_at(&file, 0.5);
     let (near, far) = (apart(&beneath, &same), apart(&beneath, &other));
     assert!(
         near < 12.0 && near < far,
@@ -1512,8 +1517,8 @@ async fn what_is_beneath_an_effect_is_the_timeline_below_it() {
     );
     let (seconds, _) = probed(&made);
     assert!((seconds - 1.0).abs() < 0.1, "{seconds}");
-    let beneath = grey_at(&made, 0.5, None, 80, 60);
-    let same = grey_at(&file, 2.0, None, 80, 60);
+    let beneath = picture_at(&made, 0.5);
+    let same = picture_at(&file, 2.0);
     assert!(apart(&beneath, &same) < 12.0);
     let remade: Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join(".beneath.json")).unwrap()).unwrap();

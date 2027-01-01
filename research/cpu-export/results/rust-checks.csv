@@ -1,0 +1,44 @@
+area,suite,passed,failed,ignored,filtered,seconds
+engine,1,252,0,5,0,449.08
+join recheck,1,4,0,0,253,26.49
+server unit,1,1500,0,3,0,40.59
+clean,1,73,0,0,0,4.46
+cli,1,68,0,0,0,0.04
+cli,2,0,0,0,0,0.0
+cli,3,25,0,0,0,5.83
+cli,4,2,0,0,0,3.89
+cli,5,2,0,0,0,0.21
+cli,6,2,0,0,0,0.0
+cli,7,9,0,0,0,4.45
+cli,8,0,0,0,0,0.0
+server integration,s6a,15,0,0,387,9.43
+server integration,s6b,17,0,0,385,14.38
+server integration,agent_files,7,0,0,395,0.65
+server integration,api,11,0,0,391,0.27
+server integration,cache_retention,5,0,0,397,2.23
+server integration,desktop_notices,1,0,0,401,0.01
+server integration,live,4,0,0,398,2.49
+server integration,p1_host_issues,18,0,0,384,26.1
+server integration,p2_script_parity,14,0,0,388,57.25
+server integration,p3_footage_search,4,0,0,398,28.81
+server integration,p4_script_teaching,6,0,0,396,0.35
+server integration,remote_log_access,1,0,0,401,0.06
+server integration,restart,1,0,0,401,0.2
+server integration,results,2,0,0,400,52.85
+server integration,s10,3,0,0,399,2.23
+server integration,s2a,14,0,0,388,0.99
+server integration,s2b,25,0,0,377,2.02
+server integration,s3a,13,0,0,389,21.64
+server integration,s3b,12,0,0,390,45.79
+server integration,s4,14,0,0,388,2.77
+server integration,s5a,50,0,1,351,163.37
+server integration,s5b,38,0,2,362,385.87
+server integration,s6a2,8,0,0,394,7.45
+server integration,s6a3,8,0,0,394,5.77
+server integration,s6a4,13,0,0,389,7.09
+server integration,s7a,24,0,1,377,60.48
+server integration,s7b,10,0,0,392,24.91
+server integration,subtitled,13,0,0,389,127.19
+server integration,s6c,20,0,1,381,376.76
+server integration,s8,18,0,0,384,8.75
+server integration,s6a5,8,0,0,394,34.7

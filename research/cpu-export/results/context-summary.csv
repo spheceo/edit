@@ -1,0 +1,5 @@
+project,build,tools,contexts,first,first_bytes,first_rows,next_seven,repeat_median,repeat_max,sequence_s,span_bytes,span_rows,brief,pending_reports
+D,before,10,8,18.5409,73456,0,59.2929,8.4283,8.861,78.0821,23688,7,0.0123,
+D,after,10,8,21.1694,73618,0,0.2223,0.0279,0.0545,21.7474,23856,7,0.0065,8
+B,before,10,8,17.2403,36109,14,62.3581,8.8509,9.2543,79.9947,13132,45,0.0139,
+B,after,10,8,16.7902,36112,11,0.4478,0.0671,0.1055,17.8523,13302,45,0.0237,8

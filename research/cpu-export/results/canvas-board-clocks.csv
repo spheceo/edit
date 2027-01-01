@@ -1,0 +1,5 @@
+job,case,profile,workers,encoder_threads,frames,extra_frames,second_start,held,hold_checks,raw_checks,seam_checks,wall_s,observed_s,wait_cpu_s,fps,peak_pss_MB,output_bytes,sent_bytes,unchanged,gray,browser_s,encoder_s,driver_s,peak_disk_MB,picture_digest_hits
+canvas-board1,60,fast,1,1,60,0,,0,0,0,0,26.344,43.43,14.535,2.2776,1375.737,8646276,468524704,3,0,32.8,6.15,4.48,35.93,0
+canvas-board2,windows,fast,1,1,720,0,,0,0,0,0,161.77,339.67,125.025,4.4508,1614.244,82182304,5437535744,62,2,242.55,72.89,24.19,114.471,0
+canvas-board3,full,fast,2,1,4131,4,2040,0,0,0,4,492.687,1710.55,680.449,8.3846,3028.457,452060292,32224874956,237,6,1168.29,432.54,109.72,904.675,0
+canvas-board4,full,compact,2,1,4131,4,2040,0,0,0,4,576.999,2014.76,903.916,7.1595,3159.421,247563925,32224874956,237,6,1266.53,621.45,126.66,496.234,0

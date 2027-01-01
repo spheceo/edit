@@ -134,7 +134,7 @@ USAGE
                           Messages waiting behind a project's running turn; --drop takes one or all out
   edit pause <id> / edit resume <id>
                           Hold the project's agent turn and queued work, or carry on in the same conversation
-  edit models [--refresh] Claude Code's models (alias, id, name, efforts), Edit's default, and what
+  edit models [--refresh] Available models (alias, id, name, efforts), Edit's default, and what
                           each project's latest turn ran on and spent; --refresh asks Claude Code now
   edit open <id|link>     Open a project in Edit's window
   edit export <id> [--review [--into <review>]] [--wait[=review|full]] [--json]
@@ -182,8 +182,9 @@ USAGE
   edit brief <id> [--skills]
                           Print the project's channel style, add-ons, memories, skills, open notes,
                           effects folder path, and full editing instructions for an external agent
-  edit finish <id>        Run Edit's end-of-turn polish passes (stereo speech, house words, previews)
-                          and print the final audit
+  edit finish <id> [--defer-previews]
+                          Polish the edit and print its audit. With no viewer connected,
+                          --defer-previews leaves local video previews for the next open.
   edit tool <name> ['<json>'] [--project <id>] [-o <file|dir/>]
                           Run one of the agent's MCP tools through the running Edit; a picture it
                           answers is a file (its path printed: the cache's, or -o's)
@@ -197,8 +198,10 @@ USAGE
                           Every (Nth) frame of a stretch, or of all of it, as it exports: a PNG each
   edit clip <id> <from>-<to> [--out <dir>]
                           That stretch as an MP4, as the Export dialog's in to out makes it
-  edit import <id> <file|folder|Drive link>… [--place]
-                          Footage into a project (--place: onto the timeline too)
+  edit import <id> <file|folder|Drive link>… [--place] [--defer-previews]
+                          Add footage to the project. Use --place to add it to the timeline too.
+                          For local files with no viewer connected, --defer-previews leaves
+                          local video previews for the next open or ordinary edit finish.
   edit thumbs             The team's thumbnails
   edit thumb new "<idea>" [<picture>…] [--project <id> | --channel <name>] [--out <dir>]
   edit thumb <id|title> "<instruction>" [<picture>…] [--out <dir>]

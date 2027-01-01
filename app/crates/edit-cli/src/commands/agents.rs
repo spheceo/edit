@@ -2,7 +2,7 @@
 //! `edit steer|queue|pause|resume` (cli_agent_control.ts, #134, #143).
 //!
 //!   edit agents            each turn running here (project, how long, its model, effort and spend), the most this machine runs at once, and the first messages waiting
-//!   edit models [--refresh]  Claude Code's models (alias, id, name, efforts), Edit's default, the latest turns
+//!   edit models [--refresh]  available models (alias, id, name, efforts), Edit's default, the latest turns
 //!   edit steer <id> "…"    the words queued, then steered into the running turn
 //!   edit queue <id> [--drop <n|all>]   the chat's queued messages, or some taken out
 //!   edit pause <id> / edit resume <id>
@@ -120,12 +120,14 @@ pub async fn models(client: &Client, args: &[String]) -> Res<()> {
 pub fn models_text(models: &J, room: usize) -> String {
     let default = models.get("default");
     let model = default.string("model");
+    let mut listed = false;
     let rows: Vec<J> = models
         .items("rows")
         .iter()
         .map(|row| {
             let resolved = row.string("resolved");
             let is_default = model.is_some() && (resolved == model || row.string("alias") == model);
+            listed |= is_default;
             let efforts: Vec<String> = row.items("efforts").iter().map(J::cell).collect();
             obj! {
                 "model" => format!("{}{}", row.text_at("alias"), if is_default { " (default)" } else { "" }),
@@ -136,11 +138,17 @@ pub fn models_text(models: &J, room: usize) -> String {
         })
         .collect();
     let fetched = ago_of(models.get("fetched_ms"));
+    let age = if fetched.is_empty() {
+        "just now".to_owned()
+    } else {
+        format!("{fetched} ago")
+    };
+    let missing = if listed { "" } else { " (not listed)" };
     let mut lines = vec![
         table_fit(&rows, &["model", "id", "name", "efforts"], Fit { fit: &["efforts", "id", "model"], room, drop: &["name"], middle: &[] }),
         String::new(),
-        format!("Default for an edit's turn: {} ({}), effort {}; a project's own pick in the app's menu holds for it", default.text_at("name"), default.text_at("model"), default.text_at("effort")),
-        format!("Listed by Claude Code {} ago (edit models --refresh asks again); edit do --model <model> --effort <level> picks one for a turn", if fetched.is_empty() { "just now" } else { fetched.as_str() }),
+        format!("New edits use {} ({}){missing} at {} effort unless the project has its own pick.", default.text_at("name"), default.text_at("model"), default.text_at("effort")),
+        format!("Checked {age}. Run edit models --refresh to check again or edit do --model <model> --effort <level> to pick one for a turn."),
     ];
     let used = models.items("used");
     if !used.is_empty() {
@@ -366,6 +374,17 @@ async fn queue(client: &Client, given: &Flags) -> Res<()> {
 mod tests {
     use super::*;
     use crate::table::chars;
+
+    #[test]
+    fn a_codex_only_list_distinguishes_the_saved_default_from_available_models() {
+        let data = obj! {
+            "default" => obj! { "model" => "opus", "name" => "Opus", "effort" => "high" },
+            "rows" => J::Arr(vec![obj! { "alias" => "codex/test", "name" => "Codex" }]),
+        };
+        let shown = models_text(&data, 80);
+        assert!(shown.contains("codex/test") && shown.contains("Opus (opus) (not listed)"));
+        assert!(!shown.contains("Claude Code"));
+    }
 
     #[test]
     fn agents_fit_80_columns_and_queues_read() {

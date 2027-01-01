@@ -1,0 +1,5 @@
+control,trial,frames,skipped,anchors,delta_matches,identical_packets,same_mp4,require_equality
+canvas-fixture3,canvas-fixture5,180,39,11,,180,1,1
+canvas-pipe2,canvas-pipe5,600,171,50,,600,1,1
+canvas-pipe6,canvas-pipe7,16696,5468,1353,16696,16696,1,1
+canvas-pipe7,canvas-pipe9,16696,5468,1353,16696,0,0,0

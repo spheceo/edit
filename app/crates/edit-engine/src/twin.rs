@@ -127,6 +127,18 @@ pub fn merge(keep: &Path, other: &Path, go_on: &dyn Fn() -> bool) -> Merged {
         match (asked, range.status) {
             (0, 0) if range.shared > 0 => from += range.shared,
             (0, 1) => return Merged::Different,
+            // Some Linux filesystems accept the ioctl but report that they
+            // can't share in the destination's status (EINVAL on overlayfs).
+            // Stop this pass on that disk instead of reading every other pair.
+            (0, error)
+                if error == -libc::EOPNOTSUPP
+                    || (error == -libc::EINVAL
+                        && from == 0
+                        && size(&keep) == length
+                        && size(&other) == length) =>
+            {
+                return Merged::Unable;
+            }
             (0, _) => return Merged::No,
             _ => return Merged::Unable,
         }

@@ -344,6 +344,27 @@
       }
     };
 
+    // On a software GPU, repainting every roof while more tiles are in
+    // flight can starve the very requests we're waiting for. Keep running
+    // Cesium's traversal, requests and uploads. Skip only draw commands
+    // for a picture Edit won't take. Cesium's command filter skips the
+    // tiles. WebGL 2's discard skips the full-frame grade and antialiasing
+    // that still run on an empty scene. Restore both before yielding.
+    const loading = /swiftshader|llvmpipe|softpipe/i.test(renderer) ? () => {
+      const previous = scene.debugCommandFilter;
+      const gl = scene.context?._gl;
+      const discard = gl?.RASTERIZER_DISCARD;
+      const enable = discard !== undefined && !gl.isEnabled(discard);
+      try {
+        scene.debugCommandFilter = () => false;
+        if (enable) gl.enable(discard);
+        render();
+      } finally {
+        scene.debugCommandFilter = previous;
+        if (enable) gl.disable(discard);
+      }
+    } : render;
+
     // Tiles come in through the tileset too (a tile's content ready), which counts as them coming. One whose content
     // fails leaves its parent in the frame (lower detail) or a hole, which the render's report says.
     tileset.tileLoad.addEventListener(() => (tiles.came = Date.now()));
@@ -571,7 +592,7 @@
       const started = Date.now();
       const settling = (async () => {
         await sleep(0);
-        render();
+        loading();
         let idleTicks = 0;
         while (!tileset.tilesLoaded && mine === drawing) {
           if (tiles.refused !== null) throw new Error(tiles.refused);
@@ -596,7 +617,7 @@
             }
           }
           await sleep(25);
-          render();
+          loading();
         }
         if (mine === drawing) {
           render();

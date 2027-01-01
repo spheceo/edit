@@ -499,6 +499,11 @@ impl Agents {
             .is_some_and(|chat| chat.running)
     }
 
+    #[cfg(test)]
+    pub(crate) fn run_for_tests(&self, app: &App, key: &str, running: bool) {
+        chat_mut(&mut self.state.lock(), app, key).running = running;
+    }
+
     /// Chat `key` as `edit project` reads it, nothing loaded: whether its turn runs, when that turn's message was
     /// sent, and how many messages wait in its queue.
     pub fn chat_brief(&self, key: &str) -> (bool, Option<u64>, usize) {

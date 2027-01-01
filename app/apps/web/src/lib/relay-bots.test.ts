@@ -992,14 +992,27 @@ describe("telling bots", () => {
     const sendEvent = (event: Json) => tellBots(new Request("https://relay/v1/bots/events", {
       method: "POST", body: JSON.stringify({ machine: "machine-mini", computer: "Mac mini", work, what: "finished", at: clock, ...event }),
     }), env, "person-1");
-    const shared = { id: "script-share:draft-304:43", text: "Script shared for review.", review_link: link };
-    await sendEvent({ id: "script:draft-304:42", text: "Revision is done: Words" });
+    const shared = { id: "script-share:draft-304:43", text: "Revision is done: Words. Script shared for review.", review_link: link };
     await sendEvent(shared);
     await sendEvent(shared);
     await ring();
-    const expected = [{ work, what: "finished", text: "Revision is done: Words" }, { work, what: "finished", review_link: link }];
+    const expected = [{ work, what: "finished", text: shared.text, review_link: link }];
     expect((await use("recent_events", { kinds: ["script"] })).events).toMatchObject(expected);
     expect(delivered().map((one) => one.body)).toMatchObject(expected);
+  });
+
+  it("wakes a bot for the full-quality file only when it asked to be", async () => {
+    const file = { what: "full_quality", work: "edit:p999", text: "Full quality", review: "https://feedback.example.com/r/1", full: true };
+    await use("notify_me", { url: HOOK, key: "k-1" });
+    await tell({ id: "f1", ...file });
+    await ring();
+    expect(delivered()).toHaveLength(0);
+    // It's there for one that asks.
+    expect((await use("recent_events")).events).toMatchObject([{ what: "full_quality", full_quality: true }]);
+    await use("notify_me", { url: HOOK, key: "k-1", what: ["finished", "full_quality"] });
+    await tell({ id: "f2", ...file });
+    await ring();
+    expect(delivered().map((one) => one.body.what)).toEqual(["full_quality"]);
   });
 
   it("tries a routine's webhook as it's set up, and sets up nothing that doesn't take it", async () => {

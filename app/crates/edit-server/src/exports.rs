@@ -1519,6 +1519,9 @@ fn publish(app: &App, id: &str, state: &'static str, progress: f64, extra: Map<S
         if by_agent {
             map.put("by_agent", true);
         }
+        if share {
+            map.put("share", true);
+        }
         for (key, value) in extra {
             map.insert(key, value);
         }
@@ -3640,12 +3643,15 @@ pub fn resume(app: &Arc<App>, job: &Job, mark: Option<Mark>) -> Result<(), Resum
             drop_left_snapshot(app, &job.project, &job.args);
             return Err(Resume::Gone("its share carries it on".to_owned()));
         }
+        let why = "the share was interrupted and its request is missing, so please share it again";
         app.jobs.settle(
             &job.key,
             State::Failed,
-            Some("the share was interrupted and its request is missing, so please share it again"),
+            Some(why),
             Some(crate::config::current_build()),
         );
+        let path = Path::new(job.args.text("output"));
+        say_unstarted(app, &job.project, path, "failed", Some(why.to_owned()));
         return Ok(());
     }
     let kept = resume_snapshot(home, &job.project, &job.args);

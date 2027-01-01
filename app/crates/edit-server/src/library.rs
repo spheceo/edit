@@ -3,7 +3,8 @@
 //! gateway with the person's sign-in, and downloads a sound the first time it's used into
 //! `<home>/library/<music|sfx>/<checksum>/`. Beside the sounds sit an index (a .txt with a note per file) and a usage
 //! guide (a Doc), both read with the listing. The listing answers at once once read; two minutes on, Drive is read
-//! again behind the answer.
+//! again behind the answer. A sound Edit's own checks ask for (`leaks.rs`) is listed whether or not it's in the folder,
+//! from the team's file of it: every computer has it then (#331, where no computer did and an agent used something else).
 //!
 //!   GET  /api/library?refresh=          {sounds: [{id, name, kind, category, note?, bytes}], guide}; 503 on failure
 //!   POST /api/projects/{id}/library     {sound, origin} → {media, project, rev}
@@ -23,6 +24,7 @@ use edit_core::LibraryKind;
 use parking_lot::Mutex;
 use serde::Serialize;
 
+use crate::checks::leaks;
 use crate::google::library_error as drive_error;
 use crate::{App, ResultMessage};
 
@@ -173,48 +175,33 @@ async fn read(app: &App) -> Result<Listing, String> {
                 } else if path.is_empty() && name.ends_with(".txt") {
                     index = text(app, &format!("{API}/files/{id}?alt=media")).await?;
                 } else {
-                    let Some((stem, ext)) = name.rsplit_once('.') else {
-                        continue;
-                    };
                     let Some((top, rest)) = path.split_first() else {
                         continue;
                     };
-                    if !AUDIO.contains(&ext.to_lowercase().as_str()) {
-                        continue;
-                    }
-                    let size = field("size");
-                    let bytes = size
-                        .strip_prefix('+')
-                        .unwrap_or(&size)
-                        .parse::<u64>()
-                        .unwrap_or(0);
-                    let md5 = field("md5Checksum");
-                    sounds.push(Sound {
-                        // Every Epidemic download ends in its name; it says nothing.
-                        name: trim_end_matches(stem, " - Epidemic Sound").to_owned(),
-                        kind: if top.to_lowercase() == "music" {
-                            LibraryKind::Music
-                        } else {
-                            LibraryKind::Sfx
-                        },
-                        category: rest.join(" / "),
-                        note: None,
-                        bytes,
-                        md5: if md5.is_empty() { id.clone() } else { md5 },
-                        file: name.clone(),
-                        id,
-                    });
+                    let kind = if top.to_lowercase() == "music" {
+                        LibraryKind::Music
+                    } else {
+                        LibraryKind::Sfx
+                    };
+                    sounds.extend(sound_of(&entry, kind, rest.join(" / ")));
                 }
             }
         }
         level = next;
     }
+    if !sounds
+        .iter()
+        .any(|one| leaks::right(&one.name) || leaks::right(&one.file))
+    {
+        match leak_sound(app).await {
+            Ok(sound) => sounds.extend(sound),
+            Err(error) => crate::diag::warn!("library", "{}: {error}", leaks::NAME),
+        }
+    }
     let found = notes(&index);
     for sound in &mut sounds {
-        sound.note = found
-            .get(&sound.id)
-            .or_else(|| found.get(&sound.file))
-            .cloned();
+        let note = found.get(&sound.id).or_else(|| found.get(&sound.file));
+        sound.note = note.cloned().or(sound.note.take());
     }
     let kind = |sound: &Sound| match sound.kind {
         LibraryKind::Music => "music",
@@ -230,6 +217,43 @@ async fn read(app: &App) -> Result<Listing, String> {
         sounds,
         guide: guide.trim_start_matches('\u{feff}').trim().to_owned(),
     })
+}
+
+/// A file of the library's as a sound; `None` when it isn't one.
+fn sound_of(entry: &serde_json::Value, kind: LibraryKind, category: String) -> Option<Sound> {
+    let (id, file) = (entry.text("id"), entry.text("name"));
+    let (stem, ext) = file.rsplit_once('.')?;
+    if !AUDIO.contains(&ext.to_lowercase().as_str()) {
+        return None;
+    }
+    let size = entry.text("size");
+    let md5 = entry.text("md5Checksum");
+    Some(Sound {
+        // Every Epidemic download ends in its name; it says nothing.
+        name: trim_end_matches(stem, " - Epidemic Sound").to_owned(),
+        kind,
+        category,
+        note: None,
+        bytes: size.strip_prefix('+').unwrap_or(size).parse().unwrap_or(0),
+        md5: if md5.is_empty() { id } else { md5 }.to_owned(),
+        file: file.to_owned(),
+        id: id.to_owned(),
+    })
+}
+
+/// The light leaks' swoosh, from the team's own file of it.
+async fn leak_sound(app: &App) -> Result<Option<Sound>, String> {
+    let url = format!(
+        "{API}/files/{}?fields=id,name,size,md5Checksum&supportsAllDrives=true",
+        leaks::FILE
+    );
+    let entry = serde_json::from_str(&text(app, &url).await?).or_message()?;
+    let sound = sound_of(&entry, LibraryKind::Sfx, "Transitions".to_owned());
+    Ok(sound.map(|sound| Sound {
+        name: leaks::NAME.to_owned(),
+        note: Some("every light leak's sound, at -35 LUFS".to_owned()),
+        ..sound
+    }))
 }
 
 fn trim_end_matches<'a>(text: &'a str, suffix: &str) -> &'a str {

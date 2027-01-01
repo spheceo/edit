@@ -3,7 +3,12 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
 use tokio::sync::Notify;
+
+use crate::App;
 
 #[derive(Clone, Debug, Default)]
 pub struct Stop {
@@ -49,6 +54,78 @@ impl Stop {
             () = self.wait() => Err("Stopped.".to_owned()),
             () = tokio::time::sleep(Duration::from_millis(ms)) => Ok(()),
         }
+    }
+}
+
+/// Who ended a turn: said in its chat, and in the log. A turn that only said "Stopped." left no telling a click on Stop
+/// from a connected assistant's (Jan 1: two turns in a row, each ended two seconds in).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum By {
+    /// The person, on Edit's own page on this computer.
+    Here,
+    /// The person, from elsewhere.
+    Website,
+    /// Someone else let in to this computer.
+    Guest(String),
+    /// A connected assistant of the person's, by its name.
+    Bot(String),
+    /// `edit stop` or `edit jobs cancel`.
+    Command,
+    /// Edit itself.
+    Edit,
+}
+
+impl By {
+    fn of(app: &App, parts: &Parts) -> Self {
+        let Some(caller) = parts.extensions.get::<crate::tunnel::Caller>() else {
+            let command = parts
+                .uri
+                .query()
+                .is_some_and(|query| query.split('&').any(|one| one == "from=command"));
+            return if command { Self::Command } else { Self::Here };
+        };
+        if let Some(bot) = &caller.bot {
+            return Self::Bot(bot.name.trim().to_owned());
+        }
+        match app.accounts.person() {
+            Some(person) if person.sub == caller.sub => Self::Website,
+            _ => Self::Guest(caller.name.clone().unwrap_or_else(|| "an admin".to_owned())),
+        }
+    }
+
+    /// As the chat says it.
+    pub fn words(&self) -> String {
+        match self {
+            Self::Here | Self::Website => "Stopped by you.".to_owned(),
+            Self::Guest(name) => format!("Stopped by {name}."),
+            Self::Bot(name) if name.is_empty() => "Stopped by your connected assistant.".to_owned(),
+            Self::Bot(name) => format!("Stopped by {name}, your connected assistant."),
+            Self::Command => "Stopped by the edit command.".to_owned(),
+            Self::Edit => "Stopped.".to_owned(),
+        }
+    }
+
+    /// As the log says it: where it came from, nobody named.
+    pub(crate) fn from(&self) -> &'static str {
+        match self {
+            Self::Here => "Stop on this computer",
+            Self::Website => "Stop on the website",
+            Self::Guest(_) => "Stop by an admin",
+            Self::Bot(_) => "a connected assistant",
+            Self::Command => "the edit command",
+            Self::Edit => "Edit itself",
+        }
+    }
+}
+
+impl FromRequestParts<Arc<App>> for By {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        app: &Arc<App>,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self::of(app, parts))
     }
 }
 

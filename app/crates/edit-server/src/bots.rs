@@ -31,6 +31,8 @@
 //!                                            `remember`: a teacher's to do, refused when it clashes or reaches past the
 //!                                            person's words. None is ever put away here. What's there is read with
 //!                                            GET /api/host/lessons/{channel} (teaching_read.rs)
+//!   POST /api/projects/{id}/agent/pause      {over}: a pause here ended by the edit's move to another computer, its
+//!                                            first message handed over with it
 //!   POST /api/bots/diagnostics               {why}: this computer's report sent to the team's cloud, `{report}`
 //!   POST /api/report                         {title, what, work?}: a problem filed on Edit's GitHub (`edit report`)
 //!   GET  /files/{ticket}/{name}              a clip, by the unguessable ticket its answer gave (an hour), through the
@@ -42,9 +44,13 @@
 //! script, share ended, with its review link), the feed's exports, notes and trouble that won't pass by itself, and an
 //! import's questions (footage that couldn't be fetched), each once. Each goes to the relay (`POST /v1/bots/events`),
 //! which wakes the bots that asked. Work Edit tries again by itself is never sent, until it stands still (stalls.rs),
-//! and neither are the exports an agent makes on its turn: `finished` is the turn over, an export the person asked for,
-//! or the review link's full-quality file. Each says whether the edit's agent is still at work (`agent_working`) and
-//! the edit's revision (`rev`).
+//! and neither are the exports an agent makes on its turn: `finished` is the turn over, or an export the person asked
+//! for. Each says whether the edit's agent is still at work (`agent_working`) and the edit's revision (`rev`).
+//!
+//! One thing that happened is one event, as each wakes a bot that costs its person money (#328). A share or export that
+//! failed is its job's line or its page's, never both; a share's own export is the share's to tell; a version an agent
+//! shares as it ends its turn is on the turn's `finished` (`PutUp`), and a draft shared as it's ready on the share's
+//! (`Bots::drafts`). The full-quality file landing is `full_quality`, which the relay wakes only who asked for it with.
 
 use crate::fields::{Fields as _, ObjectField as _, WriteFields as _};
 use crate::http::host::QueryParams as _;
@@ -53,7 +59,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
@@ -129,6 +135,7 @@ const ALLOWED: &[(&str, &str)] = &[
     ("POST", "/api/host/scripts/pull"),
     ("POST", "/api/scripts/preview"),
     ("POST", "/api/projects"),
+    ("PUT", "/api/projects/*/name"),
     ("POST", "/api/projects/*/script"),
     ("POST", "/api/projects/*/first-prompt"),
     ("GET", "/api/projects/*/agent"),
@@ -158,8 +165,12 @@ const ALLOWED: &[(&str, &str)] = &[
     ("POST", "/api/script/scripts/*/revise"),
     ("POST", "/api/script/scripts/*/proposals"),
     ("POST", "/api/script/scripts/*/stop"),
+    ("POST", "/api/script/scripts/*/resume"),
+    ("PUT", "/api/script/scripts/*/title"),
     ("POST", "/api/script/scripts/*/share"),
     ("POST", "/api/script/scripts/*/auto-edit"),
+    ("POST", "/api/script/scripts/*/channel"),
+    ("POST", "/api/channels/*/projects/*"),
     ("POST", "/api/script/handoff/*/import"),
     ("POST", "/api/script/trello/card"),
     ("GET", "/api/ideas"),
@@ -224,6 +235,7 @@ const FIELDS: &[&str] = &[
     "cut_in",
     "cut_ins",
     "captions",
+    "over",
 ];
 
 /// The most a bot's call may send.
@@ -280,6 +292,8 @@ enum Heard {
     Feed(EditEvent),
     /// Time to look at the graphics of a project that failed.
     Broken(String),
+    /// Time to look at the version a project's agent shared (`PutUp`).
+    Shared(String),
 }
 
 #[derive(Default)]
@@ -289,6 +303,8 @@ pub struct Bots {
     making: tokio::sync::Mutex<()>,
     /// Whether this Edit tells bots anything (`attach`; a trial server doesn't).
     telling: AtomicBool,
+    /// How scripts being shared as soon as they're written came out, by script: their share's event says it too.
+    drafts: Mutex<HashMap<String, Value>>,
 }
 
 /// How long a clip's link works.
@@ -297,6 +313,23 @@ const TICKET_MS: u64 = 60 * 60_000;
 const TICKETS: usize = 12;
 
 impl Bots {
+    /// `event`, unless it's a script that's ready and its share (`sharing`) will say so.
+    fn draft(&self, event: Value, sharing: impl Fn(&str) -> bool) -> Option<Value> {
+        let Some(id) = event
+            .text("work")
+            .strip_prefix("script:")
+            .map(str::to_owned)
+        else {
+            return Some(event);
+        };
+        // Kept before it's asked: a share that ends in between finds it, or is seen to be over here.
+        self.drafts.lock().insert(id.clone(), event.clone());
+        if !sharing(&id) {
+            return self.drafts.lock().remove(&id);
+        }
+        (event.text("what") != "finished").then_some(event)
+    }
+
     fn keep(&self, dir: tempfile::TempDir, name: &str) -> Result<String, String> {
         let mut bytes = [0_u8; 32];
         getrandom::fill(&mut bytes).map_err(|_| "no randomness for a link".to_owned())?;
@@ -512,6 +545,9 @@ async fn computer(State(app): State<Arc<App>>) -> Reply {
         "resolves": true,
         "plays_scripts": true,
         "reviews_edits": true,
+        "moves_channels": true,
+        "renames": true,
+        "resumes": true,
         "working": working,
     }))
     .into_response())
@@ -1068,6 +1104,10 @@ fn work_of(path: &str) -> Option<String> {
 /// link it put up is `shared`, not the work finished (#228).
 fn event_of_notice(notice: &Notice, working: bool) -> Option<Value> {
     let work = work_of(&notice.path)?;
+    // A share that stopped is its job's line on the feed, with the whole reason.
+    if notice.key.starts_with("share:") && notice.title != crate::reviews::SHARED {
+        return None;
+    }
     let title = notice.title.to_lowercase();
     let what = if title.contains("needs you") || title.contains("has a question") {
         "needs_answer"
@@ -1103,6 +1143,9 @@ fn event_of_feed(event: &EditEvent, working: bool) -> Option<Value> {
         ("notes", _) => "feedback",
         ("stalled", _) => "stalled",
         ("render" | "clean", Severity::Error) => return None,
+        ("export", _) if field("share") == Some(&json!(true)) => return None,
+        // The page's line says it, and whose it was.
+        ("export", Severity::Error) if field("job").is_some() => return None,
         ("export", _) if working && field("by_agent") == Some(&json!(true)) => return None,
         ("export", Severity::Info) if field("path").is_some() => "finished",
         // The version's own file, not each other language's.
@@ -1110,7 +1153,7 @@ fn event_of_feed(event: &EditEvent, working: bool) -> Option<Value> {
             if field("done") == Some(&json!(true))
                 && field("language").is_none_or(Value::is_null) =>
         {
-            "finished"
+            "full_quality"
         }
         _ if state == Some("waiting") && field("retry_at").is_none() => "needs_answer",
         (_, Severity::Error) if field("retry_at").is_none() => "failed",
@@ -1120,7 +1163,7 @@ fn event_of_feed(event: &EditEvent, working: bool) -> Option<Value> {
         .and_then(Value::as_str)
         .and_then(|path| std::path::Path::new(path).extension()?.to_str())
         .is_some_and(|kind| ["mp3", "wav", "m4a", "aac", "flac"].contains(&kind));
-    let text = if event.kind == "full" && what == "finished" {
+    let text = if what == "full_quality" {
         "its review link has the full-quality video to download now".to_owned()
     } else if what == "finished" && sound {
         "the export of its sound is done".to_owned()
@@ -1212,6 +1255,75 @@ impl Broken {
             "work": format!("edit:{project}"),
             "text": format!("{name}: {}", parts.join("; ")),
         }))
+    }
+}
+
+/// The versions agents shared on their turns. Most end the turn a moment later, and its `finished` then says both, with
+/// the link. One whose agent works on is told as `shared` after `HOLD`.
+#[derive(Default)]
+struct PutUp(HashMap<String, Version>);
+
+struct Version {
+    event: Value,
+    since: Instant,
+    told: bool,
+}
+
+const HOLD: Duration = Duration::from_secs(5 * 60);
+/// How long after a turn its notice has surely come (agent/mod.rs `Timing::settle`), when it has one.
+const TURN_TOLD: Duration = Duration::from_secs(10);
+
+impl PutUp {
+    fn hold(&mut self, project: &str, event: Value, now: Instant) {
+        // A newer version waits no longer than the one before it would have.
+        let since = self
+            .0
+            .get(project)
+            .filter(|one| !one.told)
+            .map_or(now, |one| one.since);
+        self.0.insert(
+            project.to_owned(),
+            Version {
+                event,
+                since,
+                told: false,
+            },
+        );
+    }
+
+    fn untold(&self, project: &str) -> bool {
+        self.0.get(project).is_some_and(|one| !one.told)
+    }
+
+    /// Its full-quality file is up before its turn is over.
+    fn full(&mut self, project: &str) {
+        if let Some(one) = self.0.get_mut(project) {
+            one.event.put_if_object("full_quality", json!(true));
+        }
+    }
+
+    /// The turn that shared it is over: `event` says so, and where to watch it.
+    fn ended(&mut self, project: &str, event: &mut Value) {
+        if let Some(one) = self.0.remove(project) {
+            for name in ["review_link", "full_quality"] {
+                if let Some(value) = one.event.get(name) {
+                    event.put_if_object(name, value.clone());
+                }
+            }
+        }
+    }
+
+    /// The version to tell of by itself now: its agent works on, or ended with nothing more to say.
+    fn due(&mut self, project: &str, working: bool, now: Instant) -> Option<Value> {
+        let one = self.0.get_mut(project).filter(|one| !one.told)?;
+        if working && now.duration_since(one.since) < HOLD {
+            return None;
+        }
+        one.told = true;
+        let mut event = one.event.clone();
+        event.put_if_object("what", json!(if working { "shared" } else { "finished" }));
+        event.put_if_object("agent_working", json!(working));
+        Some(event)
     }
 }
 
@@ -1363,6 +1475,7 @@ pub fn attach(app: &Arc<App>) {
     let weak = Arc::downgrade(app);
     tokio::spawn(async move {
         let mut broken = Broken::default();
+        let mut put_up = PutUp::default();
         // Ends when the app, which holds the sender, is dropped.
         while let Some(one) = heard.recv().await {
             let Some(app) = weak.upgrade() else { return };
@@ -1373,11 +1486,12 @@ pub fn attach(app: &Arc<App>) {
                 Heard::Notice(notice) => work_of(&notice.path)
                     .and_then(|work| work.strip_prefix("edit:").map(str::to_owned)),
                 Heard::Feed(event) => event.project.as_ref().map(|project| project.id.clone()),
-                Heard::Broken(project) => Some(project.clone()),
+                Heard::Broken(project) | Heard::Shared(project) => Some(project.clone()),
             };
-            let working = project
-                .as_deref()
-                .is_some_and(|project| app.agent.running(project));
+            // Between turns too, when it goes on as soon as something is over.
+            let working = project.as_deref().is_some_and(|project| {
+                app.agent.running(project) || crate::agent::wake::pending(&app, project)
+            });
             // Gathered graphics are looked at a while after the first of them, and as the agent's turn ends.
             let look = match &one {
                 Heard::Feed(event) => broken.failed(event).map(|id| (id, GATHER)).or_else(|| {
@@ -1393,7 +1507,28 @@ pub fn attach(app: &Arc<App>) {
                     let _ = send.send(Heard::Broken(id));
                 });
             }
+            let again = |id: &str, wait: Duration| {
+                let (id, later) = (id.to_owned(), later.clone());
+                tokio::spawn(async move {
+                    tokio::time::sleep(wait).await;
+                    if let Some(send) = later.upgrade() {
+                        let _ = send.send(Heard::Shared(id));
+                    }
+                });
+            };
+            if let (Heard::Feed(event), Some(id)) = (&one, &project) {
+                if event.kind == "agent" && !working && put_up.untold(id) {
+                    again(id, TURN_TOLD);
+                }
+            }
             let event = match &one {
+                Heard::Shared(id) => {
+                    if let Some(mut event) = put_up.due(id, working, Instant::now()) {
+                        event.put_if_object("at", json!(now_ms()));
+                        send_on(&app, event);
+                    }
+                    continue;
+                }
                 Heard::Notice(notice) => event_of_notice(notice, working),
                 Heard::Feed(event) => event_of_feed(event, working),
                 Heard::Broken(_) if working => None,
@@ -1430,7 +1565,27 @@ pub fn attach(app: &Arc<App>) {
                     fields.put("full_quality", json!(full));
                 }
             }
-            send_on(&app, event);
+            if let Some(project) = &project {
+                match event.text("what") {
+                    "shared" => {
+                        put_up.hold(project, event, Instant::now());
+                        again(project, HOLD);
+                        continue;
+                    }
+                    "full_quality" => put_up.full(project),
+                    _ if matches!(&one, Heard::Notice(notice) if notice.key.starts_with("agent:")) =>
+                    {
+                        put_up.ended(project, &mut event);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(event) = app
+                .bots
+                .draft(event, |id| app.script.reviews.sharing_now(id))
+            {
+                send_on(&app, event);
+            }
         }
     });
 }
@@ -1454,7 +1609,7 @@ fn shared_link(app: &App, heard: &Heard) -> Option<(String, bool)> {
                 event.severity == Severity::Info,
             )
         }
-        Heard::Broken(_) => return None,
+        Heard::Broken(_) | Heard::Shared(_) => return None,
     };
     Some((crate::reviews::link_of(app, project)?, full))
 }
@@ -1474,7 +1629,29 @@ pub(crate) fn script_share(
     id: &str,
     result: &Result<Value, crate::script::reviews::Stopped>,
 ) {
-    send_on(app, script_share_event(id, now_ms(), result));
+    let draft = app.bots.drafts.lock().remove(id);
+    for event in script_share_events(draft, script_share_event(id, now_ms(), result)) {
+        send_on(app, event);
+    }
+}
+
+/// A script's share and the `draft` it waited for, told once: a draft that's ready on its share's event, and one that
+/// isn't by its own, as that's all that stopped the share.
+fn script_share_events(draft: Option<Value>, mut share: Value) -> Vec<Value> {
+    let Some(draft) = draft else {
+        return vec![share];
+    };
+    match (draft.text("what"), share.text("what")) {
+        ("finished", "finished") => {
+            let text = draft.text("text").trim_end_matches('.');
+            let text = format!("{text}. {}", share.text("text"));
+            share.put_if_object("text", json!(text));
+            vec![share]
+        }
+        ("finished", _) => vec![draft, share],
+        (_, "finished") => vec![share],
+        _ => Vec::new(),
+    }
 }
 
 fn script_share_event(
@@ -1706,7 +1883,7 @@ mod tests {
                 Some(json!({ "version": 2, "language": language, "done": true })),
             )
         };
-        assert_eq!(what(&full(Value::Null)).as_deref(), Some("finished"));
+        assert_eq!(what(&full(Value::Null)).as_deref(), Some("full_quality"));
         assert_eq!(what(&full(json!("es"))), None);
         assert_eq!(
             what(&feed("import", Severity::Error, None)).as_deref(),
@@ -1798,6 +1975,145 @@ mod tests {
             event_of_feed(&feed("stalled", Severity::Warn, None), true).unwrap()["what"],
             "stalled"
         );
+    }
+
+    /// A failed share was "the share failed" and "Sharing stopped" in the same millisecond, and a failed export its
+    /// job's line and its page's (#328).
+    #[test]
+    fn a_failure_is_told_once() {
+        let stopped = Notice {
+            key: "share:p1:1".into(),
+            title: "Sharing stopped".into(),
+            body: "Case: no room".into(),
+            path: "/p/p1".into(),
+        };
+        assert!(event_of_notice(&stopped, false).is_none());
+        let jobs = crate::events::Feed::default();
+        let mut heard = jobs.subscribe();
+        for key in ["share:p1", "export:p1"] {
+            jobs.job(&crate::jobs::Notice {
+                key: key.into(),
+                state: crate::jobs::State::Failed,
+                why: Some("no room".into()),
+                retry_at: None,
+            });
+        }
+        let share = event_of_feed(&heard.try_recv().unwrap(), true).unwrap();
+        assert_eq!(share["what"], "failed");
+        assert!(share.text("text").ends_with("the share failed: no room"));
+        assert!(event_of_feed(&heard.try_recv().unwrap(), false).is_none());
+        let page = |share: bool| {
+            let data = json!({ "by_agent": false, "share": share });
+            event_of_feed(&feed("export", Severity::Error, Some(data)), false)
+        };
+        assert_eq!(page(false).unwrap()["what"], "failed");
+        assert!(page(true).is_none(), "its share says so");
+        let made = json!({ "path": "/x.mp4", "by_agent": false, "share": true });
+        assert!(event_of_feed(&feed("export", Severity::Info, Some(made)), false).is_none());
+    }
+
+    #[test]
+    fn a_version_shared_on_a_turn_waits_for_the_turns_end_but_not_for_ever() {
+        let version = |n: u32| json!({ "what": "shared", "text": format!("v{n}"), "review_link": "l", "full_quality": false });
+        let mut put_up = PutUp::default();
+        let start = Instant::now();
+        let (half, whole) = (start + HOLD / 2, start + HOLD);
+        put_up.hold("p1", version(1), start);
+        assert!(put_up.due("p1", true, half).is_none());
+        put_up.hold("p1", version(2), half);
+        let told = put_up.due("p1", true, whole).unwrap();
+        assert_eq!((told.text("what"), told.text("text")), ("shared", "v2"));
+        assert!(put_up.due("p1", true, whole).is_none(), "once");
+        // The turn's end still says where to watch it, and that its file is up by now.
+        put_up.full("p1");
+        let mut done = json!({ "what": "finished" });
+        put_up.ended("p1", &mut done);
+        assert_eq!(
+            done,
+            json!({ "what": "finished", "review_link": "l", "full_quality": true })
+        );
+        // A turn that ended with nothing more to say leaves the version to say it's finished.
+        put_up.hold("p1", version(3), whole);
+        assert_eq!(put_up.due("p1", false, whole).unwrap()["what"], "finished");
+    }
+
+    /// The draft's "finished", then "Script shared for review." a minute later (#328).
+    #[test]
+    fn a_draft_shared_as_its_ready_is_told_with_its_share() {
+        let bots = Bots::default();
+        let draft = |what: &str| json!({ "work": "script:s", "what": what, "text": "First draft is ready: Case" });
+        let ready = draft("finished");
+        assert_eq!(bots.draft(ready.clone(), |_| false), Some(ready.clone()));
+        assert!(bots.drafts.lock().is_empty());
+        assert_eq!(bots.draft(ready.clone(), |_| true), None);
+        let kept = bots.drafts.lock().remove("s");
+        let share = |what: &str| json!({ "what": what, "text": "Script shared for review." });
+        let told = script_share_events(kept.clone(), share("finished"));
+        assert_eq!(told.len(), 1);
+        assert_eq!(
+            told[0]["text"],
+            "First draft is ready: Case. Script shared for review."
+        );
+        // A share that fails says so after the draft; a draft that stopped has said all there is.
+        let apart = script_share_events(kept, share("failed"));
+        assert_eq!(apart, [ready, share("failed")]);
+        let stopped = draft("failed");
+        assert!(bots.draft(stopped.clone(), |_| true).is_some());
+        let kept = bots.drafts.lock().remove("s");
+        assert_eq!(kept, Some(stopped));
+        assert!(script_share_events(kept, share("failed")).is_empty());
+        assert_eq!(script_share_events(None, share("failed")).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_edit_shared_as_its_turn_ends_wakes_a_bot_once() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("reviews.json"),
+            r#"{"shared":{"p1":{"url":"https://example.test/r/1"}}}"#,
+        )
+        .unwrap();
+        let app = App::open(&crate::Config::new(home.path())).unwrap();
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (send, mut receive) = mpsc::unbounded_channel();
+        let router = Router::new().route(
+            "/v1/bots/events",
+            post(move |Json(event): Json<Value>| async move {
+                send.send(event).unwrap();
+                Json(json!({}))
+            }),
+        );
+        app.relay
+            .set_url(&format!("http://{}", socket.local_addr().unwrap()));
+        app.accounts.hold_token_for_tests("local");
+        app.relay.set_unchecked_wait(Duration::ZERO);
+        let relay = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+        attach(&app);
+        let tell = |key: &str, title: &str| {
+            app.platform.window.notify(Notice {
+                key: key.into(),
+                title: title.into(),
+                body: "Case".into(),
+                path: "/p/p1".into(),
+            });
+        };
+        app.agent.run_for_tests(&app, "p1", true);
+        tell("share:p1:1", crate::reviews::SHARED);
+        let early = tokio::time::timeout(Duration::from_millis(300), receive.recv()).await;
+        assert!(early.is_err(), "its turn isn't over: {early:?}");
+        app.agent.run_for_tests(&app, "p1", false);
+        tell("agent:p1:m1:done", "Changes are done");
+        let told = tokio::time::timeout(Duration::from_secs(5), receive.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(told["what"], "finished");
+        assert_eq!(told["id"], "agent:p1:m1:done");
+        assert_eq!(told["review_link"], "https://example.test/r/1");
+        assert_eq!(told["full_quality"], false);
+        let more = tokio::time::timeout(Duration::from_millis(300), receive.recv()).await;
+        assert!(more.is_err(), "once: {more:?}");
+        relay.abort();
     }
 
     /// Sixteen graphics broken by one mistake were sixteen events, and each try at one its own (#238).

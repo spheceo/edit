@@ -66,6 +66,29 @@ const enter = (box: HTMLElement, keyCode = 13) => {
 };
 
 describe("the chat's composer", () => {
+  it("never takes clicks that carry on from a send as Stop, however long they go on (Jan 1)", () => {
+    vi.useFakeTimers();
+    const stop = vi.fn();
+    const container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    act(() => root.render(<ChatComposer chat={CHAT} running disabled={false} placeholder="Ask" onSend={() => true} onStop={stop} />));
+    const button = container.querySelector<HTMLButtonElement>('button[aria-label="Stop"]')!;
+    const after = (ms: number) => act(() => void vi.advanceTimersByTime(ms));
+    for (let click = 0; click < 10; click++) {
+      after(400);
+      act(() => button.click());
+    }
+    expect(stop).not.toHaveBeenCalled();
+    expect(button.getAttribute("aria-disabled")).toBe("true");
+    // Left alone a moment, it's Stop.
+    after(1500);
+    expect(button.getAttribute("aria-disabled")).toBe("false");
+    act(() => button.click());
+    expect(stop).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
+  });
+
   it("closes the model menu before its parent and leaves outside clicks alone", () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise(() => {}));
     mount("", true);

@@ -180,7 +180,7 @@ pub mod speaker_captions;
 pub mod speakers;
 pub mod stalls;
 pub mod stills;
-mod stop;
+pub mod stop;
 mod storage;
 pub mod store;
 pub mod storyboard;

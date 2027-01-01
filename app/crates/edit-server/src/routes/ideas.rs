@@ -49,6 +49,7 @@ use crate::ideas::{
     board, by, cloud, frames, may_ideas, may_workspace, sources, workspaces_of, youtube,
 };
 use crate::lanes::{self, Teaching};
+use crate::stop::By;
 use crate::team_docs::{now, Failure};
 use crate::team_pictures::{clean_name, Upload};
 use crate::{channels, diag, App};
@@ -1057,7 +1058,7 @@ async fn patch(Target(app, id): Target, request: Request) -> Reply {
 
 async fn remove(Target(app, id): Target) -> Reply {
     guard_id(&app, &id).await?;
-    app.ideas.runs.stop(&id);
+    app.ideas.runs.stop(&id, &By::Edit);
     app.ideas
         .docs
         .remove(&id, &by(&app))
@@ -1154,9 +1155,9 @@ pub(super) async fn send_chat(
     super::chat_queue::answer(run::chat(app, id, text, images).await, failed)
 }
 
-async fn stop(Target(app, id): Target) -> Reply {
+async fn stop(Target(app, id): Target, by: By) -> Reply {
     guard_id(&app, &id).await?;
-    Ok(Json(json!({ "stopped": app.ideas.runs.stop(&id) })).into_response())
+    Ok(Json(json!({ "stopped": app.ideas.runs.stop(&id, &by) })).into_response())
 }
 
 async fn comments(Target(app, id): Target) -> Reply {

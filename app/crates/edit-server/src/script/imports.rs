@@ -57,6 +57,7 @@ use crate::failure::{Failure, Kind};
 use crate::files::{now_ms, write_atomic};
 use crate::http::error::{bad, bad_if, ApiError, ApiResult};
 use crate::jobs::{Resume, Resumers, State};
+use crate::stop::By;
 use crate::{diag, App, ResultMessage};
 
 /// Imports that run side by side, each on its own script; the rest wait their turn.
@@ -393,6 +394,16 @@ fn court_scripts(channel: &str) -> bool {
         .any(|one| one.name == "court-script" && one.on)
 }
 
+/// Puts a script on `channel`. A channel's script has no kind, unless its add-on makes its scripts courtroom cases.
+pub(crate) fn put_channel(fields: &mut Map<String, Value>, channel: &str) {
+    fields.put("channel", channel);
+    if court_scripts(channel) {
+        fields.put("kind", "courtroom");
+    } else {
+        fields.remove("kind");
+    }
+}
+
 /// Who a new script is by and for (routes.ts `madeOf`): a test one unless a person started it, the channel it's for
 /// when one's picked, and the Trello card it came from.
 struct Made {
@@ -494,14 +505,7 @@ async fn start(app: &Arc<App>, mut script: Value, body: &Value, made: Made) -> A
     }
     let compilation = script.boolean("compilation");
     if let Some(channel) = &made.channel {
-        // A channel's script has no kind, unless its add-on makes its scripts courtroom cases.
-        let fields = store::object(&mut script);
-        fields.put("channel", json!(channel));
-        if court_scripts(channel) {
-            fields.put("kind", "courtroom");
-        } else {
-            fields.remove("kind");
-        }
+        put_channel(store::object(&mut script), channel);
     } else if script.text("sourceKind") == "compilation" && compilation != Some(true) {
         let asked = body.string("kind");
         if asked.is_some_and(|kind| kind != "courtroom") {
@@ -968,10 +972,10 @@ fn tell_import(app: &App, script: &Value, title: &str, detail: &str) {
 /// Stops whatever runs on script `id` (its import, running or in line, and Claude) without deleting it: the import's
 /// work ends at once, the script is marked stopped on disk (so it never finishes into a build, and nothing carries it
 /// on after a restart), and its row is crossed off as cancelled. `{stopped, import, claude}`.
-pub fn stop(app: &App, data: &Path, id: &str, why: &str) -> ApiResult<Value> {
+pub fn stop(app: &App, data: &Path, id: &str, by: &By) -> ApiResult<Value> {
     let dir = store::script_dir(data, id)?;
     let in_flight = app.script.imports.stop(id);
-    let claude = super::recovery::stop(app, id).unwrap_or_else(|_| app.script.jobs.running(id));
+    let claude = super::recovery::stop(app, id, by).unwrap_or_else(|_| app.script.jobs.running(id));
     let key = key_of(id);
     let row = app.jobs.get(&key).filter(crate::jobs::Job::live);
     let script = store::read(&dir).ok();
@@ -990,11 +994,12 @@ pub fn stop(app: &App, data: &Path, id: &str, why: &str) -> ApiResult<Value> {
     if import || claude {
         diag::info!(
             "script",
-            "{}: stopped ({why}){}{}",
+            "{}: stopped by {}{}{}",
             super::cloud::named(
                 id,
                 script.as_ref().map_or("", |script| script.text("title"))
             ),
+            by.from(),
             if import { ": its import" } else { "" },
             if claude { ": Claude's work on it" } else { "" },
         );

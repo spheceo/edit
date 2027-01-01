@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::files::now_ms;
+use crate::stop::By;
 use crate::{diag, App};
 
 const YES_MS: u64 = 10_000;
@@ -371,18 +372,18 @@ fn agent_going(app: &App, agent: &str, projects: &[String]) -> bool {
 async fn stop_agent(app: &Arc<App>, agent: &str) {
     match agent.split_once('/') {
         Some(("projects", id)) => {
-            crate::agent::stop(app, id, true, true).await;
+            crate::agent::stop(app, id, true, true, &By::Edit).await;
         }
         Some(("scripts", id)) => {
-            if let Err(error) = crate::script::recovery::stop(app, id) {
+            if let Err(error) = crate::script::recovery::stop(app, id, &By::Edit) {
                 diag::warn!("support", "stopping what an admin started: {error}");
             }
         }
         Some(("ideas", id)) => {
-            app.ideas.runs.stop(id);
+            app.ideas.runs.stop(id, &By::Edit);
         }
         Some(("thumbnails", id)) => {
-            app.thumbnails.runs.stop(id);
+            app.thumbnails.runs.stop(id, &By::Edit);
         }
         _ => {}
     }

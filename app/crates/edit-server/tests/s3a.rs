@@ -884,6 +884,8 @@ async fn google(
         "/guide/export" => "\u{feff}Use drones under tension.\n".into_response(),
         "/index" => "[1]\nBoom.wav\nSource note: Boom 1, very loud: Epidemic Sound\nDrive file: https://drive.google.com/file/d/s2/view\n\n[2]\nDrone - Epidemic Sound.mp3\n".into_response(),
         "/s2" => drive.lock().unwrap().tone.clone().into_response(),
+        // The team's light-leak sound, which isn't in the library's folders (#331).
+        "/10iKHh0c95Vhg3isH8tCCErtfwXRsjoBS" => axum::Json(json!({ "id": "10iKHh0c95Vhg3isH8tCCErtfwXRsjoBS", "name": "Swoosh Transition 28.wav", "size": "9", "md5Checksum": "28" })).into_response(),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -942,6 +944,7 @@ async fn the_sound_library_is_listed_and_a_sound_brought_in() {
             "sounds": [
                 { "id": "s1", "name": "Drone", "kind": "music", "category": "Dark", "bytes": 2048 },
                 { "id": "s2", "name": "Boom", "kind": "sfx", "category": "Hits", "note": "very loud", "bytes": 4096 },
+                { "id": "10iKHh0c95Vhg3isH8tCCErtfwXRsjoBS", "name": "Swoosh Transition 28", "kind": "sfx", "category": "Transitions", "note": "every light leak's sound, at -35 LUFS", "bytes": 9 },
             ],
             "guide": "Use drones under tension.",
         })

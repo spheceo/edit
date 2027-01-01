@@ -653,10 +653,10 @@ fn launch<S: Workspace>(app: &Arc<App>, id: &str, lease: Lease, input: S::Input,
         let work = async {
             let _slot = tokio::select! {
                 slot = slots.acquire() => slot.map_err(|_| "Edit is stopping.".to_owned())?,
-                () = running.stop.wait() => return Ok(Ending::stopped()),
+                () = running.stop.wait() => return Ok(running.stopped_ending()),
             };
             if running.stop.stopped() {
-                return Ok(Ending::stopped());
+                return Ok(running.stopped_ending());
             }
             let cache = app.store.cache_dir().join(runs.area);
             let folder = crate::blocking(move || crate::files::Scratch::new(&cache, "run-"))

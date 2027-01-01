@@ -2,7 +2,8 @@
 //! export, a share or a language's copy never goes out with a clear picture where a graphic is, or a slowed shot still
 //! stuttering. The renders it waits on are started here; one drawn over another goes once that one has landed (a look
 //! every `LOOK`, which starts whatever has come to need drawing). Ends once every one is of its code, one failed, the
-//! asker's Cancel, or past `most`.
+//! asker's Cancel, or `most` with none of them getting any further. However long a graphic takes, one still being drawn
+//! is waited for (#332: an export gave up after 20 minutes on one that was done 38 minutes later, and never went).
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +13,7 @@ use std::time::{Duration, Instant};
 use super::{render, Needed};
 use crate::App;
 
-/// How long an export or a share waits for its graphics (each share's try: it goes on by itself after).
+/// How long an export or a share waits for graphics that get no further (each share's try: it goes on by itself after).
 pub const MOST: Duration = Duration::from_secs(20 * 60);
 const LOOK: Duration = Duration::from_secs(1);
 const STILL: &str = "still rendering";
@@ -59,6 +60,54 @@ pub async fn unready(
     Ok(needed.into_iter().filter(|one| !one.fresh).collect())
 }
 
+/// How long it's been since anything that's waited for got further.
+struct Further {
+    at: Instant,
+    seen: Vec<String>,
+}
+
+impl Further {
+    fn new() -> Self {
+        Self {
+            at: Instant::now(),
+            seen: Vec::new(),
+        }
+    }
+
+    /// Whether nothing of `now` (how far each is) has changed for `most`.
+    fn stuck(&mut self, now: Vec<String>, most: Duration) -> bool {
+        if self.seen != now {
+            *self = Self {
+                at: Instant::now(),
+                seen: now,
+            };
+        }
+        self.at.elapsed() > most
+    }
+}
+
+/// How far each of `todo` is, and while one waits its turn, how far what's ahead of it is.
+fn how_far(app: &Arc<App>, project: &str, todo: &[Needed]) -> Vec<String> {
+    let mut said: Vec<String> = todo
+        .iter()
+        .map(|one| {
+            let state = one
+                .current
+                .as_ref()
+                .and_then(|current| app.render_state(project, &one.name, &current.key));
+            format!("{}: {}", one.name, state.unwrap_or_default())
+        })
+        .collect();
+    if said.iter().any(|one| one.contains("waiting behind")) {
+        said.extend(
+            render::under_way(app)
+                .iter()
+                .map(|row| format!("{} {} {}", row["project"], row["effect"], row["drawn"])),
+        );
+    }
+    said
+}
+
 /// Waits for `project`'s graphics (only those in `only` when given), starting any not under way.
 pub async fn renders(
     app: &Arc<App>,
@@ -67,7 +116,7 @@ pub async fn renders(
     most: Duration,
     stop: Option<&AtomicBool>,
 ) -> Result<(), String> {
-    let began = Instant::now();
+    let mut further = Further::new();
     let mut first = true;
     let mut _request = None;
     let mut _waiting = None;
@@ -88,6 +137,7 @@ pub async fn renders(
                 .waiting(project, todo.iter().map(|one| one.name.clone()).collect()),
         );
         let mut idle = false;
+        let stuck = further.stuck(how_far(app, project, &todo), most);
         for one in &todo {
             let Some(current) = &one.current else {
                 return Err(format!(
@@ -105,7 +155,7 @@ pub async fn renders(
                 Some(said) if !first && said.starts_with("its render failed") => {
                     return Err(format!("The {} effect: {said}", one.name));
                 }
-                Some(said) if began.elapsed() > most => {
+                Some(said) if stuck => {
                     return Err(match said.strip_prefix("rendering, ") {
                         _ if said.starts_with("waiting behind") => {
                             format!(
@@ -127,7 +177,7 @@ pub async fn renders(
                 None => idle = true,
             }
         }
-        if began.elapsed() > most {
+        if stuck {
             return Err(format!(
                 "Its graphics are {STILL}: export again in a minute or two."
             ));
@@ -183,6 +233,21 @@ async fn rest(stop: Option<&AtomicBool>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn a_graphic_still_being_drawn_is_waited_for_however_long_it_takes() {
+        let most = Duration::from_millis(40);
+        let mut further = Further::new();
+        for frames in 0..6 {
+            std::thread::sleep(Duration::from_millis(20));
+            let now = vec![format!("map: rendering, {frames} of 6 frames")];
+            assert!(!further.stuck(now, most), "{frames}");
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(further.stuck(vec!["map: rendering, 5 of 6 frames".into()], most));
+    }
+
     #[test]
     fn only_graphics_still_rendering_wait() {
         for said in [

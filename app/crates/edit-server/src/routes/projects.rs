@@ -23,14 +23,14 @@ use std::sync::Arc;
 use axum::extract::{Request, State};
 use axum::http::{header, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put as put_route};
 use axum::{Json, Router};
 use edit_core::{Project, Settings, Style};
 use serde_json::{json, Value};
 
 use crate::changes::{Undo, REDO_ORIGIN, UNDO_CHOSEN_ORIGIN, UNDO_ORIGIN};
 use crate::http::body::{bad_shape, kind_of, Body};
-use crate::http::error::{bad, bad_query, failed, not_found, ApiError, ApiResult};
+use crate::http::error::{bad, bad_if, bad_query, failed, not_found, ApiError, ApiResult};
 use crate::routes::{blocking, live_json, live_or_404, raw_json};
 use crate::store::UpdateError;
 use crate::App;
@@ -42,6 +42,7 @@ pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/api/projects", get(list).post(create))
         .route("/api/projects/{id}", get(read).put(save).delete(remove))
+        .route("/api/projects/{id}/name", put_route(rename))
         .route("/api/projects/{id}/patch", post(patch))
         .route("/api/projects/{id}/undo", post(undo))
         .route("/api/projects/{id}/redo", post(redo))
@@ -156,6 +157,28 @@ async fn patch(Target(app, id): Target, body: Body) -> Reply {
         return Err(bad_shape("missing field `patch`"));
     }
     put(app, id, body).await
+}
+
+/// The edit's name alone, whatever else is being changed in it (a connected assistant's rename, #330).
+async fn rename(Target(app, id): Target, body: Body) -> Reply {
+    let name = body.required_string("name")?.trim().to_owned();
+    let fits = (1..=180).contains(&name.chars().count()) && !name.chars().any(char::is_control);
+    bad_if(!fits, "Give it a name of up to 180 characters.")?;
+    crate::agent::may_write(&app, &id)
+        .await
+        .map_err(ApiError::locked)?;
+    blocking(move || {
+        live_or_404(&app, &id)?;
+        let (live, ()) = app
+            .store
+            .update(&id, "rename", |project| {
+                project.name.clone_from(&name);
+                Ok(())
+            })
+            .map_err(bad)?;
+        Ok(Json(json!({ "rev": live.rev, "name": name })).into_response())
+    })
+    .await?
 }
 
 /// A save (routes.ts `putProject`): the whole project, or what changed (`patch`) against the revision it was made from.

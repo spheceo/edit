@@ -701,7 +701,13 @@ async fn support(args: Vec<String>) -> Result<(), String> {
             )
             .await?
         }
-        _ => request(format!("/api/projects/{id}/agent/stop"), Some(json!({}))).await?,
+        _ => {
+            request(
+                format!("/api/projects/{id}/agent/stop?from=command"),
+                Some(json!({})),
+            )
+            .await?
+        }
     };
     println!(
         "{}",

@@ -480,6 +480,30 @@ async fn a_turn_sent_through_a_personal_tunnel_uses_only_that_computers_project_
             live.server.addr.port()
         )
     );
+    // Stopped through the tunnel: the chat says whether it was the person or their assistant.
+    live.app
+        .tunnel
+        .trust_bot_for_tests("bot-test", "person-test", false);
+    for (token, words) in [
+        ("personal-test", "Stopped by you."),
+        ("bot-test", "Stopped by Test bot, your connected assistant."),
+    ] {
+        live.say(&id, "[slow 30] go").await;
+        live.until_chat(&id, "the turn to run", running).await;
+        let request = Request::post(format!("/api/projects/{id}/agent/stop"))
+            .header("authorization", format!("Bearer {token}"))
+            .header("x-edit-device", machine.as_str())
+            .header("x-edit-from-afar", "1")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        assert_eq!(door.clone().oneshot(request).await.unwrap().status(), 200);
+        let chat = live.idle(&id).await;
+        assert_eq!(
+            chat["entries"].as_array().unwrap().last().unwrap()["text"],
+            words
+        );
+    }
     live.stop().await;
 }
 
@@ -815,6 +839,84 @@ async fn agents_paused_for_an_update_carry_on_after_it() {
     live.stop().await;
 }
 
+/// One a person pauses while an update holds it stays paused after: the update's own pause was over the same edit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edit_paused_by_a_person_during_an_update_stays_paused() {
+    if !python() {
+        return;
+    }
+    let home = Home::new();
+    let live = Live::start(&home, |_| {}).await;
+    let id = live.project("Held").await;
+    live.say(&id, "[slow 30] cut the b-roll").await;
+    live.until_log("the turn to start", |log| {
+        log.iter().any(|line| line["prompt"].is_string())
+    })
+    .await;
+    let mut asked = std::collections::BTreeSet::new();
+    edit_server::update_paused::pause_agents(&live.app, &mut asked).await;
+    live.idle(&id).await;
+    live.post(&format!("/api/projects/{id}/agent/pause"), json!({}))
+        .await;
+    edit_server::update_paused::carry_on(&live.app).await;
+    assert!(live.app.agent.paused(&id));
+    assert_eq!(live.prompts().len(), 1, "nothing carried on");
+    live.stop().await;
+}
+
+/// An edit that goes on on another computer leaves no pause behind, and its first message goes with it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_holds_an_edit_goes_with_it_to_another_computer() {
+    if !python() {
+        return;
+    }
+    let home = Home::new();
+    let live = Live::start(&home, |_| {}).await;
+    let id = live.project("Moved").await;
+    let pause = format!("/api/projects/{id}/agent/pause");
+    live.post(&pause, json!({})).await;
+    live.post(
+        &format!("/api/projects/{id}/first-prompt"),
+        json!({ "text": "Start the editing workflow." }),
+    )
+    .await;
+    let over = live.post(&pause, json!({ "over": true })).await;
+    assert_eq!(
+        over,
+        json!({ "ok": true, "paused": false, "first": "Start the editing workflow." })
+    );
+    assert!(!live.app.agent.paused(&id));
+    let again = live.post(&pause, json!({ "over": true })).await;
+    assert_eq!(again["first"], Value::Null);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(live.prompts().is_empty(), "nothing was started here");
+
+    // Its name alone, over nothing else.
+    let named = live
+        .send(
+            reqwest::Method::PUT,
+            &format!("/api/projects/{id}/name"),
+            Some(json!({ "name": "  The right name " })),
+        )
+        .await;
+    assert_eq!((named.0, &named.1["name"]), (200, &json!("The right name")));
+    assert_eq!(
+        live.get(&format!("/api/host/projects/{id}/state")).await["name"],
+        "The right name"
+    );
+    for name in ["  ", "a\nb"] {
+        let (status, _) = live
+            .send(
+                reqwest::Method::PUT,
+                &format!("/api/projects/{id}/name"),
+                Some(json!({ "name": name })),
+            )
+            .await;
+        assert_eq!(status, 400);
+    }
+    live.stop().await;
+}
+
 /// A turn that ends with a question says what it asks until the next one starts, across a restart too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_an_agent_asks_is_kept_until_its_next_turn() {
@@ -939,6 +1041,17 @@ async fn pause_resume_cancel_and_stop() {
         chat["queue"].as_array().is_none_or(Vec::is_empty),
         "{chat:#}"
     );
+    // The chat says who it was: the page's Stop, then the edit command's.
+    let said = |chat: &Value| chat["entries"].as_array().unwrap().last().unwrap()["text"].clone();
+    assert_eq!(said(&chat), "Stopped by you.");
+    live.say(&id, "[slow 30] once more").await;
+    live.until_chat(&id, "the next turn to run", running).await;
+    live.post(
+        &format!("/api/projects/{id}/agent/stop?from=command"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(said(&live.idle(&id).await), "Stopped by the edit command.");
     live.stop().await;
 }
 

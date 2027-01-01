@@ -10,6 +10,7 @@ use super::{
     store, style_learn, work,
 };
 use crate::fields::Fields as _;
+use crate::stop::By;
 use crate::{files::now_ms, App};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -332,7 +333,7 @@ pub(super) fn resume(app: &Arc<App>, data: &Path, id: &str) -> bool {
 // even if the table scanner already took a copy of the row.
 static ADOPTING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
-pub(crate) fn stop(app: &App, id: &str) -> Result<bool, String> {
+pub(crate) fn stop(app: &App, id: &str, by: &By) -> Result<bool, String> {
     let _held = ADOPTING.lock();
     let key = crate::jobs::key_of("writer", id, "");
     let pending = app.jobs.get(&key).is_some_and(|row| row.live());
@@ -342,12 +343,12 @@ pub(crate) fn stop(app: &App, id: &str) -> Result<bool, String> {
     }
     let running = app.script.jobs.running(id);
     if running {
-        app.script.jobs.stop(id)?;
+        app.script.jobs.stop(id, by)?;
     } else if pending {
         let data = super::data_of(app);
         let dir = store::script_dir(&data, id)?;
         let path = dir.join("build.json");
-        let status = json!({"running":false,"stage":"Stopped","error":super::jobs::STOPPED,"finishedAt":now_ms()});
+        let status = json!({"running":false,"stage":"Stopped","error":super::jobs::stopped_by(by),"finishedAt":now_ms()});
         crate::files::write_compact_json(&path, &status).map_err(|e| e.to_string())?;
     }
     Ok(running || pending)
@@ -588,7 +589,7 @@ async fn a_stop_before_legacy_adoption_cancels_the_row_already_seen() {
         .jobs
         .begin("writer", id, args.as_object().unwrap().clone(), "", None);
     let row = app.jobs.get(&key).unwrap();
-    assert!(stop(&app, id).unwrap());
+    assert!(stop(&app, id, &By::Here).unwrap());
     assert!(legacy(&app, row).is_err());
     assert_eq!(
         app.script.jobs.status(&data, id).unwrap().get("error"),

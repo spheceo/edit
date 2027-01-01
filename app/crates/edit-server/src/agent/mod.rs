@@ -59,6 +59,7 @@ use crate::diag;
 use crate::files::now_ms;
 use crate::jobs::{self, Job, Resume, Resumers};
 use crate::opencode;
+use crate::stop::By;
 use crate::App;
 use chat::{Chat, Entry, Queued, ToolSchema};
 use follow::{agent_event, ClaudeTurn};
@@ -497,6 +498,11 @@ impl Agents {
             .chats
             .get(key)
             .is_some_and(|chat| chat.running)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_for_tests(&self, app: &App, key: &str, running: bool) {
+        chat_mut(&mut self.state.lock(), app, key).running = running;
     }
 
     /// Chat `key` as `edit project` reads it, nothing loaded: whether its turn runs, when that turn's message was
@@ -1604,6 +1610,7 @@ pub(crate) async fn send_turn(
             let chat = chat_mut(&mut state, app, key);
             chat.generation = next;
             chat.halted = false;
+            chat.stopped = By::Edit.words();
             chat.retries = 0;
             // Edit picks the model: a caller naming one gets it, and Edit's own retries stay on it.
             chat.model.clone_from(&turn.item.model);
@@ -2404,7 +2411,7 @@ fn current_ending(app: &App, key: &str, generation: u64, error: &mut Option<Stri
         return false;
     }
     if chat.halted && error.is_some() {
-        *error = (!steering).then(|| "Stopped.".to_owned());
+        *error = (!steering).then(|| chat.stopped.clone());
     }
     true
 }
@@ -3015,7 +3022,7 @@ pub async fn steer(app: &Arc<App>, key: &str, id: &str) -> Result<(), String> {
     }
     let outcome = async {
         if app.agent.running(key) {
-            stop(app, key, false, true).await;
+            stop(app, key, false, true, &By::Edit).await;
             until_ended(app, key).await?;
         }
         app.agent.state.lock().steering.remove(key);
@@ -3033,7 +3040,13 @@ pub async fn steer(app: &Arc<App>, key: &str, id: &str) -> Result<(), String> {
 // ------------------------------------------------------------------------------------- stop, pause, resume
 
 /// Stop pressed: the turn ends, and messages queued behind it go too (`clear_queue`); the number dropped.
-pub async fn stop(app: &Arc<App>, key: &str, clear_queue: bool, cancel_renders: bool) -> usize {
+pub async fn stop(
+    app: &Arc<App>,
+    key: &str,
+    clear_queue: bool,
+    cancel_renders: bool,
+    by: &By,
+) -> usize {
     app.agent.checks.cancel(project_of(key));
     if cancel_renders {
         let cancelled = app.effects.renders.cancel(project_of(key), None);
@@ -3056,6 +3069,15 @@ pub async fn stop(app: &Arc<App>, key: &str, clear_queue: bool, cancel_renders: 
             0
         };
         chat.halted = true;
+        chat.stopped = by.words();
+        if let Some(started) = chat.started.filter(|_| chat.running) {
+            diag::info!(
+                "agent",
+                "{key}: stopped by {}, {:.1} s into the turn",
+                by.from(),
+                started.elapsed().as_secs_f64()
+            );
+        }
         (dropped, chat.running, chat.generation)
     };
     wake::cancel(app, key);
@@ -3066,7 +3088,7 @@ pub async fn stop(app: &Arc<App>, key: &str, clear_queue: bool, cancel_renders: 
     let grace = app.agent.timing().stop_grace;
     if running {
         // Should the agent never end it (an interrupt lost, a process hung), the turn is ended here.
-        let key = key.to_owned();
+        let (key, words) = (key.to_owned(), by.words());
         app.after(grace, async move |app| {
             let stuck = {
                 let mut state = app.agent.state.lock();
@@ -3079,7 +3101,7 @@ pub async fn stop(app: &Arc<App>, key: &str, clear_queue: bool, cancel_renders: 
                     "{key}: the turn didn't end {} s after stop; ending it here",
                     grace.as_secs()
                 );
-                abandon(&app, &key, "Stopped.");
+                abandon(&app, &key, &words);
             }
         });
     }
@@ -3091,7 +3113,7 @@ pub async fn stop(app: &Arc<App>, key: &str, clear_queue: bool, cancel_renders: 
                 "agent",
                 "stopping the turn in {key}: {error}; ending it here"
             );
-            abandon(app, key, "Stopped.");
+            abandon(app, key, &by.words());
         }
     }
     dropped
@@ -3127,7 +3149,7 @@ pub async fn pause(app: &Arc<App>, key: &str) -> Result<(), String> {
     ensure_loaded(app, key).await;
     if app.agent.running(key) {
         app.agent.state.lock().steering.insert(key.to_owned());
-        stop(app, key, false, false).await;
+        stop(app, key, false, false, &By::Edit).await;
         let ended = until_ended(app, key).await;
         app.agent.state.lock().steering.remove(key);
         ended?;
@@ -3137,8 +3159,24 @@ pub async fn pause(app: &Arc<App>, key: &str) -> Result<(), String> {
 
 /// Resume on the same conversation. Read requests made during the pause before returning to old work.
 pub async fn resume(app: &Arc<App>, key: &str) -> Result<(), String> {
-    crate::reject_if(!unpause(app, project_of(key)), "the agent isn't paused")?;
+    let project = project_of(key);
+    crate::reject_if(!app.agent.paused(project), "the agent isn't paused")?;
+    // Still paused when another computer has the edit: it can't be worked on here, and would look resumed.
+    may_write(app, project).await?;
+    crate::reject_if(!unpause(app, project), "the agent isn't paused")?;
     carry_on_chat(app, key).await
+}
+
+/// The edit goes on on another computer: its pause here ends with nothing started, and its first message, when that
+/// hadn't gone yet, goes along (given back, and no longer waiting here).
+pub async fn hand_over(app: &Arc<App>, project: &str) -> Option<String> {
+    let (home, id) = (app.store.home().to_path_buf(), project.to_owned());
+    let first = crate::blocking_default(move || crate::local::first_prompt(&home, &id)).await;
+    if first.is_some() {
+        first_prompt::forget(app, project);
+    }
+    unpause(app, project);
+    first
 }
 
 /// The chats an update paused (update_paused.rs) carry on, but for a project a person resumed meanwhile: those that
@@ -3208,7 +3246,7 @@ pub fn lock_lost(app: &Arc<App>, project: &str, holder: &str) {
         upsert(app, &key, Entry::new(new_id("error"), "error", format!("{holder} took over this project, so this turn stopped: nothing more can be saved here. Take over in the editor to carry on.")));
         let app = Arc::clone(app);
         tokio::spawn(async move {
-            stop(&app, &key, false, true).await;
+            stop(&app, &key, false, true, &By::Edit).await;
         });
     }
 }

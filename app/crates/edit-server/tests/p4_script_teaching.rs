@@ -30,6 +30,8 @@ struct World {
     library: BTreeMap<String, Value>,
     channels: Vec<Value>,
     groups: Vec<Value>,
+    /// Another computer has the script open.
+    locked: bool,
 }
 type Shared = Arc<StdMutex<World>>;
 
@@ -65,6 +67,8 @@ async fn convex(State(world): State<Shared>, Json(body): Json<Value>) -> Respons
             world.library.remove(&key);
             Value::Null
         }
+        "edit:acquireLock" if world.locked => json!({ "acquired": false, "heldBy": "Another Mac" }),
+        "edit:acquireLock" => json!({ "acquired": true, "token": "lock" }),
         _ => Value::Null,
     };
     Json(json!({ "status": "success", "value": value })).into_response()
@@ -74,6 +78,7 @@ async fn mock() -> (String, Shared) {
     let world: Shared = Arc::default();
     let router = Router::new()
         .route("/v1/cloud/convex", post(convex))
+        .route("/v1/cloud/scripts/convex", post(convex))
         .with_state(Arc::clone(&world));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -560,4 +565,73 @@ async fn a_bot_teaches_a_channel_without_a_project() {
         .await;
     assert!(nowhere.status.is_client_error(), "{}", nowhere.text());
     assert_eq!(world.lock().unwrap().library.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_script_on_the_wrong_channel_moves_to_another_unless_it_is_being_worked_on() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
+    let (base, world) = mock().await;
+    let mut away = channel("away", "Old Felons", "", "");
+    away["archived"] = json!(true);
+    world.lock().unwrap().channels = vec![
+        channel("ted", "Inspector Ted", "inspectorted", ""),
+        channel("ff", "Female Felons", "femalefelons", ""),
+        away,
+    ];
+    let home = Home::new();
+    let client = open(&home, &base, json!([]));
+    let app = &client.app;
+    let id = "0a1b2c3d-0000-4000-8000-000000000329";
+    let data = edit_server::script::data_of(app);
+    let dir = edit_server::script::store::script_dir(&data, id).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("script.json");
+    let script = json!({ "id": id, "title": "A case", "status": "ready", "sourceKind": "youtube", "channel": "ted", "kind": "courtroom", "revision": 3, "words": [], "clips": [], "parts": [], "notes": [] });
+    std::fs::write(&file, script.to_string()).unwrap();
+    let on = || serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap();
+    let path = &format!("/api/script/scripts/{id}/channel");
+
+    for (body, why) in [
+        (json!({}), "Choose a channel"),
+        (json!({ "channel": "nobody" }), "isn't in Edit"),
+        (json!({ "channel": "away" }), "was put away"),
+    ] {
+        let refused = client.post(path, body).await;
+        assert!(refused.status.is_client_error(), "{why}");
+        assert!(refused.text().contains(why), "{why}: {}", refused.text());
+    }
+    // Another computer has it: nothing changes under the person there.
+    world.lock().unwrap().locked = true;
+    let refused = client.post(path, json!({ "channel": "ff" })).await;
+    assert!(refused.status.is_client_error(), "{}", refused.text());
+    assert_eq!(on()["channel"], "ted");
+    world.lock().unwrap().locked = false;
+    // Claude is writing it by the old channel's lessons.
+    let (finish, written) = tokio::sync::oneshot::channel::<()>();
+    let writing = edit_server::script::jobs::Work::restore();
+    app.script
+        .jobs
+        .start(&data, id, "A case", writing, |_| async move {
+            written.await.ok();
+            Ok((String::new(), 0.0))
+        })
+        .unwrap();
+    let refused = client.post(path, json!({ "channel": "ff" })).await;
+    assert_eq!(refused.status, 409, "{}", refused.text());
+    assert_eq!(on()["channel"], "ted");
+    finish.send(()).unwrap();
+    while app.script.jobs.running(id) {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    let moved = client.post(path, json!({ "channel": "ff" })).await;
+    assert_eq!(moved.status, 200, "{}", moved.text());
+    assert_eq!(moved.json(), json!({ "channel": "ff", "was": "ted" }));
+    assert_eq!(on()["channel"], "ff");
+    assert_eq!(on()["revision"], 4);
+    // The old channel's court cases aren't the new one's.
+    assert!(on().get("kind").is_none(), "{}", on());
+    // Asked again, nothing more is saved.
+    client.post(path, json!({ "channel": "ff" })).await;
+    assert_eq!(on()["revision"], 4);
 }

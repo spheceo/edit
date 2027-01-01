@@ -20,6 +20,7 @@ use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 
 use crate::jobs::{self, Job, Resumers, Settled, State};
+use crate::stop::By;
 use crate::team_docs::now;
 use crate::team_turn::{Live, Stop};
 use crate::{diag, App};
@@ -34,6 +35,8 @@ pub struct Running {
     ending: AtomicBool,
     /// Stopped by the person (its ending is theirs), not by a restart.
     stopped: AtomicBool,
+    /// What its chat says of a stop: who it was.
+    by: Mutex<By>,
 }
 
 impl Running {
@@ -45,6 +48,7 @@ impl Running {
             started_at,
             ending: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            by: Mutex::new(By::Edit),
         }
     }
 }
@@ -92,11 +96,20 @@ impl Running {
         self.stop.stop();
     }
 
+    /// How it ended when it was stopped, saying by whom.
+    pub(crate) fn stopped_ending(&self) -> Ending {
+        Ending {
+            text: self.by.lock().words(),
+            ..Ending::stopped()
+        }
+    }
+
     pub(crate) fn failure(&self, area: &str, id: &str, error: String) -> Ending {
         if self.stop.stopped() {
+            let ending = self.stopped_ending();
             Ending {
-                error: Some("Stopped.".to_owned()),
-                ..Ending::stopped()
+                error: Some(ending.text.clone()),
+                ..ending
             }
         } else {
             diag::warn!(area, "{id}: turn failed: {error}");
@@ -145,10 +158,12 @@ impl Runs {
         Some(json!({ "said": live.text, "tools": live.tools(), "step": step }))
     }
 
-    pub fn stop(&self, id: &str) -> bool {
+    pub fn stop(&self, id: &str, by: &By) -> bool {
         let Some(running) = self.get(id) else {
             return false;
         };
+        diag::info!(self.area, "{id}: stopped by {}", by.from());
+        *running.by.lock() = by.clone();
         running.cancel();
         true
     }
@@ -578,8 +593,12 @@ mod tests {
         let runs = Runs::new("doc", "docs");
         runs.reserve("a", 1).unwrap().hand_off();
         let second = runs.reserve("b", 2).unwrap();
-        assert!(runs.stop("a"));
-        assert!(!runs.stop("missing"));
+        assert!(runs.stop("a", &By::Bot("Claude".to_owned())));
+        assert_eq!(
+            runs.get("a").unwrap().stopped_ending().text,
+            "Stopped by Claude, your connected assistant."
+        );
+        assert!(!runs.stop("missing", &By::Here));
         runs.shutdown();
         second.hand_off();
         for id in ["a", "b"] {

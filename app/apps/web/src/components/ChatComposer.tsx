@@ -166,8 +166,8 @@ export function ChatComposer({
   };
   const attached = useFilesOf(chat);
   const quotes = useQuotesOf(chat);
-  // Stop takes a click only once the turn has run a moment: never the send's own second click.
-  const stoppable = useSettled(running);
+  // Stop takes a click only once the turn has run a moment with none: never the send's own second click, or its fifth.
+  const [stoppable, notYet] = useSettled(running);
   const input = useRef<HTMLDivElement>(null);
   // The box's words as last read from it, so a change from outside (`value`) is told apart from typing.
   const shown = useRef("");
@@ -458,9 +458,10 @@ export function ChatComposer({
               type="button"
               aria-label="Stop"
               title="Stop"
-              disabled={!stoppable}
-              onClick={onStop}
-              className="ml-auto flex size-7 items-center justify-center rounded-full bg-white text-black transition-transform active:scale-90 disabled:opacity-60"
+              // Not `disabled`: a disabled button hears no clicks, and these are what it waits out.
+              aria-disabled={!stoppable}
+              onClick={stoppable ? onStop : notYet}
+              className="ml-auto flex size-7 items-center justify-center rounded-full bg-white text-black transition-transform active:scale-90 aria-disabled:opacity-60"
             >
               <Square size={11} fill="currentColor" />
             </button>

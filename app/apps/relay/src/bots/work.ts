@@ -4,6 +4,7 @@
 import { isCard } from "@edit/types/cards";
 import { quietImport } from "@edit/types/script";
 import { ask, computersOf, forNew, Missing, noneOnline, onlineOf, pick, reach, Refused, slug, type Ctx, type Row } from "./computers";
+import { askEvents, EventError, type Placed } from "./events";
 import { livePortCtx } from "../db/port-kit";
 import { answerOf } from "../db/ports";
 import type { Listed } from "../devices";
@@ -13,6 +14,8 @@ export type Kind = "edit" | "script" | "idea" | "thumbnail";
 export interface Work {
   kind: Kind;
   id: string;
+  /** The computer its link named. */
+  machine?: string;
 }
 
 const PAGES: Record<string, Kind> = { p: "edit", scripts: "script", ideas: "idea", thumbnails: "thumbnail" };
@@ -23,7 +26,8 @@ export function workOf(given: string): Work {
   const page = /^https:\/\/edit\.spheceo\.com\/(p|scripts|ideas|thumbnails)\/([^/?#]+)/u.exec(text);
   const named = page ? { kind: PAGES[page[1]], id: page[2] } : { kind: text.slice(0, Math.max(0, text.indexOf(":"))), id: text.slice(text.indexOf(":") + 1) };
   if (!["edit", "script", "idea", "thumbnail"].includes(named.kind) || !ID.test(named.id)) throw new Refused(`"${given}" isn't a piece of work in Edit. Use one from list_work or start_work, like edit:p123.`);
-  return named as Work;
+  const machine = page ? /[?&]machine=([^&#]+)/u.exec(text)?.[1] : undefined;
+  return { ...named, ...(machine === undefined ? {} : { machine }) } as Work;
 }
 
 export const nameOf = (work: Work) => `${work.kind}:${work.id}`;
@@ -47,13 +51,19 @@ export function pathOf(work: Work): string {
   return `/api/${work.kind === "idea" ? "ideas" : "thumbnails"}/${work.id}`;
 }
 
-/** What a computer says of a work, evened out. `running`: its agent's on it there, or its import, export or share is. */
+/** What a computer says of a work, evened out. */
 export interface Seen {
   computer: Listed;
   row: Row;
+  /** Its agent's on it there, or its import, export or share is. */
   running: boolean;
+  /** That computer has its lock. */
   holds: boolean;
+  /** Put down there to be taken up there again: paused, or with messages its agent hasn't read. */
+  kept: boolean;
 }
+
+export const isPaused = (seen: Seen) => inner(seen.row, "agent")?.paused === true;
 
 /** An idea's or thumbnail's document in the page's answer. */
 export const doc = (work: Work, row: Row): Row => (work.kind === "thumbnail" ? inner(row, "thumb") : inner(row, "idea")) ?? row;
@@ -65,61 +75,96 @@ function seenOf(work: Work, computer: Listed, row: Row): Seen {
   if (work.kind === "edit") {
     const agent = inner(row, "agent");
     const importing = ["done", "failed", null].includes(text(inner(row, "import"), "state")) === false;
-    return { computer, row, running: agent?.running === true || importing || inner(row, "export") !== null || text(row, "share") !== null, holds: inner(row, "lock")?.here === true };
+    return {
+      computer,
+      row,
+      running: agent?.running === true || importing || inner(row, "export") !== null || text(row, "share") !== null,
+      holds: inner(row, "lock")?.here === true,
+      kept: agent?.paused === true || Number(agent?.queued) > 0 || inner(agent, "first") !== null,
+    };
   }
   if (work.kind === "script") {
     const stage = text(row, "status");
-    return { computer, row, running: inner(row, "sharing") !== null || stage === "writing" || (importingScript(stage) && !row.stoppedAt), holds: true };
+    return { computer, row, running: inner(row, "sharing") !== null || stage === "writing" || (importingScript(stage) && !row.stoppedAt), holds: false, kept: false };
   }
+  // The run's holder is a computer's name, kept once it's over: the one it's going on is the one whose step it is.
   const run = inner(doc(work, row), "run");
-  // The run's holder is a computer's name: the one it's going on is the one whose step it is.
-  return { computer, row, running: text(run, "state") === "running" && (text(run, "holder") ?? "").includes(computer.name), holds: false };
+  const here = slug(text(run, "holder") ?? "") === slug(computer.name);
+  return { computer, row, running: here && text(run, "state") === "running", holds: here, kept: false };
 }
 
 // Sharing runs on one computer. The other copies can still be ready and have no
-// link. Prefer new work, then a local preview, and never let network speed break ties.
+// link. Prefer the newest work.
 function scriptOrder(a: Seen, b: Seen): number {
   const number = (value: unknown) => typeof value === "number" ? value : 0;
   const latest = (row: Row) => Math.max(number(row.updatedAt), number(inner(row, "review")?.sharedAt), number(inner(row, "sharing")?.startedAt), number(inner(row, "shareFailed")?.at));
-  return number(b.row.revision) - number(a.row.revision)
-    || latest(b.row) - latest(a.row)
-    || Number(!!b.row.proxyPath) - Number(!!a.row.proxyPath)
-    || a.computer.machine.localeCompare(b.computer.machine);
+  return number(b.row.revision) - number(a.row.revision) || latest(b.row) - latest(a.row);
 }
 
-/** One of the person's computers a work is on, that can't say how it's going. */
+/** The person's computer a work is on, when it can't be asked. */
 export interface Away {
   computer: Listed;
   why: string;
+  /** It may be at work on it now: it has the lock, or nobody can say. Otherwise what it did is saved in the cloud. */
+  live: boolean;
 }
 
-/** Who has an edit open, by the cloud's own lock on it. `undefined`: the cloud can't say now. */
-async function holderOf(ctx: Ctx, work: Work, seen: Seen | undefined): Promise<string | null | undefined> {
-  if (work.kind !== "edit") return undefined;
-  const lock = inner(seen?.row, "lock");
-  if (lock !== null) return lock.here === true ? null : text(lock, "holder");
-  const project = await cloudSays(ctx, "edit:getProject", { projectId: work.id });
-  if (project === undefined) return undefined;
-  const held = isObject(project) ? inner(project, "lock") : null;
-  // Kept as "name #folder".
-  return held !== null && Number(held.until) > ctx.now() ? (text(held, "holder") ?? "").replace(/ #[a-z0-9]{8,32}$/u, "") : null;
+/** Where a work is (`where`). */
+export interface Where {
+  seen: Seen | null;
+  away: Away | null;
+  /** The computer it's on by the cloud's word, when it's one of the person's. */
+  home: Listed | null;
+  /** Every computer an edit's agent is paused on. */
+  paused: Seen[];
 }
+
+const nameIn = (holder: string) => holder.replace(/ #[a-z0-9]{8,32}$/u, ""); // Kept as "name #folder".
 
 /**
- * Where a work is: what the computer it's on says of it, and `away` when that computer can't be asked. Another's old
- * copy of an edit is never passed off as how it's going (#242): the cloud's lock says whose it is.
+ * The name or id of the computer a work is on when none is at work on it: the lock's holder, else whoever saved it
+ * last, else (later than that save) where a bot had it put. Every computer that ever opened an edit keeps a copy, so
+ * having one says nothing (#333). `undefined`: the cloud can't say now.
  */
-export async function where(ctx: Ctx, work: Work, named: string | null): Promise<{ seen: Seen | null; away: Away | null }> {
+async function homeOf(ctx: Ctx, work: Work, found: Seen[]): Promise<{ on: string | null; live: boolean } | undefined> {
+  for (const one of found) {
+    const holder = text(inner(one.row, "lock"), "holder");
+    if (holder !== null) return { on: holder, live: true };
+  }
+  const [cloud, placed] = await Promise.all([
+    work.kind === "edit" ? cloudSays(ctx, "edit:getProject", { projectId: work.id }) : cloudSays(ctx, "scripts:getScript", { scriptId: work.id }),
+    placedOn(ctx).then((all) => all[nameOf(work)]),
+  ]);
+  const row = isObject(cloud) ? cloud : null;
+  const lock = inner(row, "lock");
+  if (lock !== null && Number(lock.until) > ctx.now()) return { on: nameIn(text(lock, "holder") ?? ""), live: true };
+  if (placed !== undefined && placed.at >= (Number(row?.updatedAt) || 0)) return { on: placed.machine, live: false };
+  return cloud === undefined ? undefined : { on: nameIn(text(row, "updatedBy") ?? "") || null, live: false };
+}
+
+/** Where bots last had each work put. Only a tie-breaker, so none when it can't be read. */
+export const placedOn = (ctx: Ctx) =>
+  askEvents(ctx.env, ctx.sub, "placed", {}).catch((error: unknown) => {
+    if (error instanceof EventError) return {};
+    throw error;
+  }) as Promise<Record<string, Placed>>;
+
+/**
+ * Where a work is, and `away` when that computer can't be asked. Work stays on its computer until someone moves it:
+ * another's old copy is never passed off as how it's going (#242), nor worked on instead (#333). `named`, and a link's
+ * own computer, is taken where the work really is there; naming any other is refused, as only move_work moves it.
+ */
+export async function where(ctx: Ctx, work: Work, named: string | null): Promise<Where> {
   const all = await computersOf(ctx);
   const online = all.filter((one) => one.online !== false);
   if (online.length === 0) throw noneOnline(all);
-  const asked = named === null ? online : [pick(named, online)];
+  const wanted = named === null ? null : pick(named, all);
   const silent: Away[] = [];
   const found: Seen[] = [];
   let refused: Refused | null = null;
   let missing = false;
   await Promise.all(
-    asked.map(async (computer) => {
+    online.map(async (computer) => {
       try {
         found.push(seenOf(work, computer, await ask(ctx, computer, "GET", pathOf(work), undefined, 20_000)));
       } catch (error) {
@@ -127,46 +172,87 @@ export async function where(ctx: Ctx, work: Work, named: string | null): Promise
         if (error instanceof Missing && error.status === 404) missing = true;
         else {
           refused ??= error;
-          silent.push({ computer, why: error.message });
+          silent.push({ computer, why: error.message, live: false });
         }
       }
     }),
   );
+  const placeable = work.kind === "edit" || work.kind === "script";
+  const busy = (one: Seen | undefined) => one !== undefined && (one.running || one.holds);
+  const said = placeable && !found.some(busy) ? await homeOf(ctx, work, found) : null;
+  const on = said?.on ?? null;
+  const called = on === null ? [] : all.filter((one) => one.machine === on || slug(one.name) === slug(on));
+  const home = called.find((one) => found.some((seen) => seen.computer.machine === one.machine)) ?? called.at(0) ?? null;
+  const at = (computer: Listed | null | undefined) => (one: Seen) => Number(one.computer.machine === computer?.machine);
+  const isHome = at(home);
+  const isLinked = at(all.find((one) => one.machine === work.machine));
   const seen = found.sort((a, b) =>
     Number(b.running) - Number(a.running)
     || Number(b.holds) - Number(a.holds)
+    || Number(b.kept) * isLinked(b) - Number(a.kept) * isLinked(a)
     || (work.kind === "script" ? scriptOrder(a, b) : 0)
+    || isHome(b) - isHome(a)
+    || Number(b.kept) - Number(a.kept)
+    || Number(!!b.row.proxyPath) - Number(!!a.row.proxyPath)
+    || a.computer.machine.localeCompare(b.computer.machine)
   ).at(0);
-  if (named === null && !(seen?.running === true || seen?.holds === true) && (work.kind === "edit" || work.kind === "script")) {
-    const holder = await holderOf(ctx, work, seen);
-    if (typeof holder === "string") {
-      const away = silent.find((one) => slug(one.computer.name) === slug(holder));
-      if (away !== undefined) return { seen: seen ?? null, away };
-      const off = all.find((one) => one.online === false && slug(one.name) === slug(holder));
-      if (off !== undefined) return { seen: seen ?? null, away: { computer: off, why: `${off.name} is offline.` } };
-    } else if (holder === undefined && seen === undefined && silent.length > 0) return { seen: null, away: silent[0] };
+  const paused = found.filter(isPaused);
+  let away: Away | null = null;
+  if (placeable && !busy(seen) && !(seen?.kept === true && isLinked(seen) === 1)) {
+    const quiet = silent.find((one) => one.computer.machine === home?.machine);
+    if (quiet !== undefined) away = { ...quiet, live: said?.live === true };
+    else if (home?.online === false) away = { computer: home, why: `${home.name} is offline.`, live: said?.live === true };
+    else if (said === undefined && seen === undefined && silent.length > 0) away = { ...silent[0], live: true };
+  }
+  if (wanted !== null) {
+    const own = found.find((one) => one.computer.machine === wanted.machine);
+    // Work put down on two computers is taken up on the one that's named.
+    if (own !== undefined && (own.running || own.holds || own.kept)) return { seen: own, away: null, home, paused };
+    const sure = away?.computer ?? (seen !== undefined && placeable && (busy(seen) || seen.kept || isHome(seen) === 1) ? seen.computer : null);
+    if (sure !== null && sure.machine !== wanted.machine) throw new Refused(`${nameOf(work)} is on ${sure.name}, not ${wanted.name}. Nothing was changed. Leave out computer to use it where it is; only if the person wants it on ${wanted.name}, move it there with move_work.`);
+    if (own !== undefined || away !== null) return { seen: own ?? null, away, home, paused };
+    const why = silent.find((one) => one.computer.machine === wanted.machine)?.why ?? (wanted.online === false ? `${wanted.name} is offline. Open Edit there, or leave out computer.` : null);
+    if (why !== null) throw new Refused(why);
+    return { seen: null, away: null, home: wanted, paused };
   }
   // Not having it is an answer; being kept from it is what the bot hears.
-  if (seen === undefined && refused !== null && !missing) throw refused;
-  return { seen: seen ?? null, away: null };
+  if (seen === undefined && away === null && refused !== null && !missing) throw refused;
+  return { seen: seen ?? null, away, home, paused };
 }
 
-/** `where`, for what needs the computer itself. `null`: it's on none that's online (an edit or script in the cloud). */
-export async function find(ctx: Ctx, work: Work, named: string | null): Promise<Seen | null> {
-  const { seen, away } = await where(ctx, work, named);
-  if (away !== null) throw new Refused(`${nameOf(work)} is on ${away.computer.name}, which can't be asked now: ${away.why} Nothing was changed. Try again in a few minutes.`);
-  return seen;
+const gone = (work: Work, away: Away) =>
+  new Refused(
+    `${nameOf(work)} is on ${away.computer.name}, which can't be asked now: ${away.why} Nothing was changed. ${away.live ? "Try again in a few minutes." : "It waits there as it was left, until Edit is open on it again. Only if the person wants it carried on without that computer, move_work brings what it saved to another."}`,
+  );
+
+/** `where`, for what needs the computer itself. `seen` is null when it's on none of them (only in the cloud). */
+export async function find(ctx: Ctx, work: Work, named: string | null): Promise<Where> {
+  const at = await where(ctx, work, named);
+  if (at.away !== null) throw gone(work, at.away);
+  return at;
 }
 
-/** The computer a work is on, brought from the cloud to the freest one (or the one named) when it's on none. */
-export async function bring(ctx: Ctx, work: Work, named: string | null): Promise<Seen> {
-  const seen = await find(ctx, work, named);
-  if (seen !== null) return seen;
-  const computer = await forNew(ctx, named);
+/** The newest of an edit or script that the cloud has, on `computer`. */
+export async function fetched(ctx: Ctx, work: Work, computer: Listed): Promise<Seen> {
   if (work.kind === "edit") await ask(ctx, computer, "POST", `/api/projects/${work.id}/cloud/take`, {});
   else if (work.kind === "script") await ask(ctx, computer, "POST", "/api/host/scripts/pull", { ref: work.id });
   else throw new Refused(`${nameOf(work)} isn't in Edit any more.`);
   return seenOf(work, computer, await ask(ctx, computer, "GET", pathOf(work)));
+}
+
+/** The computer a work is on, to work on it there. On none, it's brought from the cloud to the one named, or the freest. */
+export async function bring(ctx: Ctx, work: Work, named: string | null): Promise<Seen> {
+  const { seen, home } = await find(ctx, work, named);
+  return seen ?? fetched(ctx, work, home ?? (await forNew(ctx, null)));
+}
+
+/** A work to look at, which changes nothing: when its computer is off, what it saved, read on another and said to be. */
+export async function view(ctx: Ctx, work: Work): Promise<Seen> {
+  const { seen, away, home } = await where(ctx, work, null);
+  if (away === null) return seen ?? fetched(ctx, work, home ?? (await forNew(ctx, null)));
+  if (away.live) throw gone(work, away);
+  ctx.notes?.push(`${nameOf(work)} is on ${away.computer.name}, which can't be asked now: ${away.why} This is what it last saved to the cloud.`);
+  return work.kind === "script" && seen !== null ? seen : fetched(ctx, work, seen?.computer ?? (await forNew(ctx, null)));
 }
 
 /** The edit a script became. */
@@ -362,7 +448,9 @@ export async function unreachable(ctx: Ctx, work: Work, seen: Seen | null, away:
     computer: away.computer.name,
     link: linkOf(work, away.computer),
     why: away.why,
-    note: "It's on that computer, so how it's going isn't known now: it may well still be working. Ask again in a few minutes before you count it as idle or done.",
+    note: away.live || work.kind !== "edit"
+      ? "It's on that computer, so how it's going isn't known now: it may well still be working. Ask again in a few minutes before you count it as idle or done."
+      : "It's on that computer and waits there as it was left, paused if it was paused. It isn't on any other: carrying on without that computer takes move_work, when the person wants that.",
     ...(work.kind === "edit" ? { review_link: link } : {}),
     ...(link === null || full === null ? {} : { full_quality: full }),
   };

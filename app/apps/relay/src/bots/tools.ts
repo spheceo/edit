@@ -13,7 +13,7 @@ import { ask, computersOf, fileLink, forNew, freest, look, Missing, NO_COMPUTERS
 import { askEvents, askForKey, EventError, KINDS, WHATS } from "./events";
 import { ALL_RELEASES, changelog } from "./releases";
 import { fileProblem } from "./reports";
-import { bring, cardOf, conversation, cut, doc, editOf, find, inner, latest, linkOf, nameOf, reviewOf, rows, scriptShare, status, text, unreachable, when, where, workOf, type Kind, type Work } from "./work";
+import { bring, cardOf, conversation, cut, doc, editOf, fetched, find, inner, isPaused, latest, linkOf, nameOf, placedOn, reviewOf, rows, scriptShare, status, text, unreachable, view, when, where, workOf, type Kind, type Work } from "./work";
 
 /** What a timeline's rows can be (bots/timeline.rs `KINDS`). */
 const ROWS = ["footage", "b_roll", "picture", "graphic", "title", "subtitle", "look", "background", "footage_sound", "voice_over", "music", "sound_effect"] as const;
@@ -29,7 +29,8 @@ export const INSTRUCTIONS = `Edit makes YouTube videos: edits, scripts, ideas an
 - To update Edit on a computer, use update_computer. It waits for the computer to be idle; pause_first pauses its agents, updates now, and they carry on by themselves. "What's new?" is get_changelog.
 - If Edit on a computer hangs or stops getting anywhere (the same frame count for a long time, nothing answering), restart_computer quits and reopens it, and what was running carries on. First check get_status: work that waits its turn or is trying again by itself isn't hung.
 - "What's taking so long?" is get_status: it says what's being done, any problem, and when Edit tries again by itself. Problems with a retry time need nothing from anybody. unreachable means its computer didn't answer: ask again later, and don't count it as idle.
-- Leave out computer unless the person names one: Edit picks the one the work is on, or the freest. If they say it's on the wrong computer, use move_work.
+- Work stays on the computer it's on, paused or not, and only move_work moves it. Leave out computer unless the person names one: Edit finds where the work is, and puts new work on the freest. If that computer is offline, tell the person and wait for it: move_work only when they say to carry on without it, or that it's on the wrong one.
+- Never guess a channel. When start_work asks which one, ask the person unless they said, or the work itself makes it plain.
 - What holds for every video of a channel, not one piece of work, is a lesson: read them with list_lessons, add or change one with save_lesson. No project or agent is needed, so never message an edit's agent for it. Only keep what the person said to keep, in their words.
 - A preview comes in the form the person names: a text preview is read_script (scripts only), an image preview is get_frames, an audio preview is get_clip with kind audio, and a video preview, or just a preview, is get_clip. Send that and no other. When they don't say which part, take the opening: its first minute, or a frame from it. A script's cut-ins are cards to read, so they're silent in its audio: send their words with it.
 - To review an edit (or when the person has given you rules of their own for one), go through it a stretch at a time: get_timeline for what's where and what lines up, look_closely for its shots and its sound, get_frames at any moment that seems off. read_conversation says what its agent was asked for and what it did. Look before you call something wrong, give the time of each finding, and tell the person; only have the agent fix it (send_message) when they want that.
@@ -155,7 +156,7 @@ export const TOOLS = [
     ["channel", "lesson", "person_said"],
     "write",
   ),
-  tool("list_work", "List work", "Edits, scripts, ideas and thumbnails, latest first. Use query to find one by its name.", { kind: { type: "string", enum: ["edit", "script", "idea", "thumbnail"] }, query: string("Words in its name."), limit: { type: "integer", minimum: 1, maximum: 100, default: 20 } }, [], "read"),
+  tool("list_work", "List work", "Edits, scripts, ideas and thumbnails, latest first, each with its channel and the computer it's on. Use query to find one by its name.", { kind: { type: "string", enum: ["edit", "script", "idea", "thumbnail"] }, query: string("Words in its name."), limit: { type: "integer", minimum: 1, maximum: 100, default: 20 } }, [], "read"),
   tool(
     "start_work",
     "Start work",
@@ -165,7 +166,7 @@ export const TOOLS = [
       links: { type: "array", items: { type: "string" }, maxItems: 20, description: "What it's made from." },
       from: string("For an edit: the finished script to make it from, like script:6f1c…"),
       name: string("Its name. Leave out to have it named from what it's made from."),
-      channel: string("The channel's name. Leave out when the person has only one, or for the one they used last."),
+      channel: string("The channel's name, when you know it. Leave out only when the person has just one, or when a card's board or labels name it. You're asked when it isn't clear: nothing is started on a guess."),
       instructions: string("What the person wants, in their words."),
       computer: COMPUTER,
     },
@@ -191,7 +192,7 @@ export const TOOLS = [
     ["work", "proposals", "answer"],
     "write",
   ),
-  tool("control_work", "Pause, resume or stop", "Pauses, resumes or stops the agent on a piece of work. Nothing made is lost. Only edits can be paused.", { work: WORK, action: { type: "string", enum: ["pause", "resume", "stop"] } }, ["work", "action"], "stop"),
+  tool("control_work", "Pause, resume or stop", "Pauses, resumes or stops the agent on a piece of work, on the computer it's on: it stays there. Nothing made is lost. Only edits can be paused. resume carries on a paused edit, or a script's import that was stopped.", { work: WORK, action: { type: "string", enum: ["pause", "resume", "stop"] }, computer: COMPUTER }, ["work", "action"], "stop"),
   tool("get_frames", "See frames", "An image preview: pictures of an edit or script at given times, or a thumbnail as it is now. Use it to see how something looks before describing or judging it.", { work: WORK, at: { type: "array", items: { type: "number", minimum: 0 }, minItems: 1, maxItems: 6, description: "Times in seconds, for an edit or script. A script's are its review link's." } }, ["work"], "read"),
   tool(
     "get_timeline",
@@ -246,7 +247,9 @@ export const TOOLS = [
   tool("export_video", "Export", "Exports an edit's finished video on its computer. To get it to other people, use share_for_review instead, which exports it too.", { work: WORK }, ["work"], "write"),
   tool("share_for_review", "Share for review", "Makes or updates the review link people watch and leave notes on: of an edit (exported first), a script or a thumbnail. get_status has the link when it's ready. The link works first with a small copy to watch; the full-quality video follows, and get_status's full_quality says when it can be downloaded there. Don't tell anyone the full-quality video is there until it's ready. A new video keeps the version's number while nobody has left a note on it: full_quality's shared_at says when the video there now went up.", { work: WORK, when_ready: { type: "boolean", description: "Scripts only. If this draft or revision is still running, share it once it succeeds. A stop, failure or question cancels the request. Only use when asked to share." }, reviewed: string("For edits only. After checking the flagged moments and confirming any deliberate exceptions with the person, send the review key returned by the check. Correct accidental issues first.") }, ["work"], "write"),
   tool("get_feedback", "Get feedback", "The notes people left on an edit's or script's review link, with where in it each is and whether it's been dealt with, and whether an edit's link has the full-quality video (full_quality).", { work: WORK }, ["work"], "read"),
-  tool("move_work", "Move to another computer", "For work on the wrong computer: stops it there, brings it to another and carries on there. The computer it's on must be online.", { work: WORK, to: string("The computer to move it to. Leave out for the freest other one.") }, ["work"], "write"),
+  tool("move_work", "Move to another computer", "For work on the wrong computer: stops it there, brings it to another and carries on there. Paused work stays paused there. Only when the person asks for it. If the computer it's on is offline, what it saved to the cloud is carried on without it, and anything it hadn't saved stays behind.", { work: WORK, to: string("The computer to move it to. Leave out for the freest other one.") }, ["work"], "write"),
+  tool("change_channel", "Change its channel", "For an edit or script started on the wrong channel: puts it on another, whose lessons its agent goes by from then on. What's already made stays as it is: ask for changes with send_message. Refused while its agent is at work: stop it first (control_work).", { work: WORK, channel: string("The channel it should be on, by name.") }, ["work", "channel"], "write"),
+  tool("rename_work", "Rename", "Gives an edit or script another name. Nothing else about it changes.", { work: WORK, name: string("Its new name.") }, ["work", "name"], "write"),
   tool(
     "read_kanban",
     "Look at Kanban",
@@ -284,13 +287,13 @@ export const TOOLS = [
   tool(
     "notify_me",
     "Be told by webhook",
-    "For bots woken by a webhook that takes a bearer key (a routine's Webhook trigger): Edit POSTs JSON {what, work, text, link} there as it happens: an agent finished its turn or asked a question, an import needs an answer, an export is done, an edit was shared (with review_link, and full_quality false), its full-quality video can be downloaded there (full_quality true), feedback came, something failed for good, or a computer went offline in the middle of your work. Leave what out: a bot that asked only for finished is never told of a failure. finished is work that's done: while its agent is still at it, a new version on the review link is what: shared (agent_working true) and more may come. stalled is a render, export or upload that's running but hasn't got further for a while, or work that has kept failing for 20 minutes while Edit tries it again (a full disk, a sign-in). Before that, problems Edit is retrying aren't told. A test message (what: test) is sent at once, and nothing is set up unless it's taken. If you can't read the key (it's only in a shell variable, or a value your browser fills in), give the url alone: if the webhook wants a key, the answer has a one-use address and a ready shell command that hands it to Edit without you seeing it. Without a url, says what's set up and whether it's getting through. Clients with MCP Events subscribe to work.updated instead.",
-    { url: string("The webhook's https address."), key: string("Its bearer key. Leave out if you can't read it, or it has none."), which: { type: "string", enum: ["mine", "all"], default: "all", description: "all: everything of the person's in Edit. mine: only work you started or messaged." }, what: { type: "array", items: { type: "string", enum: [...WHATS] }, description: "Only these. Leave out for all." }, kinds: ONLY_KINDS },
+    "For bots woken by a webhook that takes a bearer key (a routine's Webhook trigger): Edit POSTs JSON {what, work, text, link} there as it happens: an agent finished its turn or asked a question, an import needs an answer, an export is done, an edit was shared (with review_link), feedback came, something failed for good, or a computer went offline in the middle of your work. Each thing is one POST. Leave what out: a bot that asked only for finished is never told of a failure. finished is work that's done, with its review_link when it was shared in the same turn: while its agent is still at it, a new version on the review link is what: shared (agent_working true) and more may come. full_quality (the video on the link can be downloaded now) is sent only when what names it: get_status says it too. stalled is a render, export or upload that's running but hasn't got further for a while, or work that has kept failing for 20 minutes while Edit tries it again (a full disk, a sign-in). Before that, problems Edit is retrying aren't told. A test message (what: test) is sent at once, and nothing is set up unless it's taken. If you can't read the key (it's only in a shell variable, or a value your browser fills in), give the url alone: if the webhook wants a key, the answer has a one-use address and a ready shell command that hands it to Edit without you seeing it. Without a url, says what's set up and whether it's getting through. Clients with MCP Events subscribe to work.updated instead.",
+    { url: string("The webhook's https address."), key: string("Its bearer key. Leave out if you can't read it, or it has none."), which: { type: "string", enum: ["mine", "all"], default: "all", description: "all: everything of the person's in Edit. mine: only work you started or messaged." }, what: { type: "array", items: { type: "string", enum: [...WHATS] }, description: "Only these. Leave out for all but full_quality." }, kinds: ONLY_KINDS },
     [],
     "write",
   ),
   tool("stop_notifying", "Stop webhooks", "Ends what notify_me set up: one address, or all of them.", { url: string("The address. Leave out for all.") }, [], "write"),
-  tool("recent_events", "What happened lately", "What finished, was shared while its agent works on, needs an answer, stalled, failed or got feedback, oldest first, and which computers are online. Pass the cursor from the last answer to get only what's new; without one, the last day. This is what to poll: with wait_seconds it answers as soon as something happens, or with no events when nothing did.", { cursor: string("From the last answer."), which: { type: "string", enum: ["mine", "all"], default: "all", description: "all: everything of the person's in Edit. mine: only work you started or messaged." }, kinds: ONLY_KINDS, wait_seconds: { type: "integer", minimum: 0, maximum: 45, default: 0, description: "How long to wait for something new." } }, [], "read"),
+  tool("recent_events", "What happened lately", "What finished, was shared while its agent works on, had its full-quality video go up, needs an answer, stalled, failed or got feedback, oldest first, and which computers are online. Pass the cursor from the last answer to get only what's new; without one, the last day. This is what to poll: with wait_seconds it answers as soon as something happens, or with no events when nothing did.", { cursor: string("From the last answer."), which: { type: "string", enum: ["mine", "all"], default: "all", description: "all: everything of the person's in Edit. mine: only work you started or messaged." }, kinds: ONLY_KINDS, wait_seconds: { type: "integer", minimum: 0, maximum: 45, default: 0, description: "How long to wait for something new." } }, [], "read"),
 ];
 
 type Content = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
@@ -307,9 +310,10 @@ export async function run(ctx: Ctx, name: string, given: Given): Promise<Record<
   try {
     const known = TOOLS.find((one) => one.name === name)?.inputSchema.properties ?? {};
     for (const key of Object.keys(given)) if (!(key in known)) throw new Refused(`${name} takes no ${key}. It takes: ${Object.keys(known).join(", ") || "nothing"}.`);
-    const answer = await DOES[name](ctx, given);
+    const notes: string[] = [];
+    const answer = await DOES[name]({ ...ctx, notes }, given);
     const content: Content[] = Array.isArray(answer) ? answer : [{ type: "text", text: JSON.stringify(answer) }];
-    return { content };
+    return { content: [...content, ...notes.map((one): Content => ({ type: "text", text: one }))] };
   } catch (error) {
     if (error instanceof Refused || error instanceof EventError || error instanceof KanbanError) return { content: [{ type: "text", text: error.message }], isError: true };
     throw error;
@@ -535,22 +539,25 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
     const found = new Map<string, Row & { at: number }>();
     const failures: string[] = [];
     const [first] = online;
-    const channels = await channelsOn(ctx, first).catch(() => []);
+    const [channels, placed] = await Promise.all([channelsOn(ctx, first).catch(() => []), placedOn(ctx)]);
     const channelName = (key: unknown) => channels.find((one) => one.key === key)?.title ?? null;
-    const put = (key: string, computer: Listed, here: boolean, row: Row & { at: number }) => {
+    // `by`: who has it, or saved it last. The other computers it was ever open on only have a copy (#333).
+    const put = (key: string, computer: Listed, here: boolean, by: string | null, row: Row & { at: number }) => {
       const held = found.get(key);
-      const on = [...((held?.on as string[] | undefined) ?? []), ...(here ? [computer.name] : [])];
-      found.set(key, { ...(held !== undefined && held.at >= row.at ? held : row), on });
+      const put = placed[key];
+      const moved = put !== undefined && put.at >= row.at ? online.find((one) => one.machine === put.machine)?.name : undefined;
+      const on = moved ?? by ?? (here ? computer.name : undefined);
+      if (held === undefined || row.at > held.at || (held.on === undefined && on !== undefined)) found.set(key, { ...row, ...(on === undefined ? {} : { on }) });
     };
     // Edits and scripts are on computers; ideas and thumbnails are the team's, the same from any.
     const reads = online.flatMap((computer) => [
-      ...(wanted === null || wanted === "edit" ? [async () => { for (const one of rows((await ask(ctx, computer, "GET", "/api/host/projects")).projects)) put(`edit:${String(one.id)}`, computer, one.here === true, { name: one.name, channel: channelName(one.channel), at: Number(one.modified_ms) || 0 }); }] : []),
-      ...(wanted === null || wanted === "script" ? [async () => { for (const one of rows((await ask(ctx, computer, "GET", "/api/host/scripts?all=1")).scripts)) put(`script:${String(one.id)}`, computer, one.here === true, { name: one.title, channel: channelName(one.channel), stage: one.building === true ? "writing" : one.status, review_link: one.reviewUrl ?? undefined, edit: editOf(one) ?? undefined, at: Number(one.updatedAt) || 0 }); }] : []),
+      ...(wanted === null || wanted === "edit" ? [async () => { for (const one of rows((await ask(ctx, computer, "GET", "/api/host/projects")).projects)) put(`edit:${String(one.id)}`, computer, one.here === true, text(one, "locked_by") ?? (one.edited_on === "here" ? computer.name : text(one, "edited_on")), { name: one.name, channel: channelName(one.channel), at: Number(one.modified_ms) || 0 }); }] : []),
+      ...(wanted === null || wanted === "script" ? [async () => { for (const one of rows((await ask(ctx, computer, "GET", "/api/host/scripts?all=1")).scripts)) put(`script:${String(one.id)}`, computer, one.here === true, text(one, "updatedBy"), { name: one.title, channel: channelName(one.channel), stage: one.building === true ? "writing" : one.status, review_link: one.reviewUrl ?? undefined, edit: editOf(one) ?? undefined, at: Number(one.updatedAt) || 0 }); }] : []),
       ...(computer === first
         ? (["idea", "thumbnail"] as const).filter((kind) => wanted === null || wanted === kind).map((kind) => async () => {
             for (const one of rows((await ask(ctx, computer, "GET", `/api/${kind}s`))[`${kind}s`])) {
               const summary = inner(one, "summary");
-              put(`${kind}:${String(one.id)}`, computer, false, { name: summary?.title ?? null, channel: channelName(summary?.channel ?? one.channel), state: summary?.run ?? summary?.status, at: Number(one.updatedAt) || 0 });
+              put(`${kind}:${String(one.id)}`, computer, false, null, { name: summary?.title ?? null, channel: channelName(summary?.channel ?? one.channel), state: summary?.run ?? summary?.status, at: Number(one.updatedAt) || 0 });
             }
           })
         : []),
@@ -566,7 +573,7 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
     const all = [...found]
       .filter(([, one]) => query === null || String(one.name ?? "").toLowerCase().includes(query))
       .sort((a, b) => b[1].at - a[1].at);
-    return { work: all.slice(0, limit).map(([work, { at, on, ...one }]) => ({ work, ...one, updated: when(at), ...((on as string[]).length > 0 ? { on } : {}) })), total: all.length, ...(failures.length > 0 ? { missing: [...new Set(failures)] } : {}) };
+    return { work: all.slice(0, limit).map(([work, { at, ...one }]) => ({ work, ...one, updated: when(at) })), total: all.length, ...(failures.length > 0 ? { missing: [...new Set(failures)] } : {}) };
   },
 
   async start_work(ctx, given) {
@@ -619,7 +626,7 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
     const videos = links.filter((one) => /^https:\/\/(?:[\w-]+\.)*(?:youtube\.com|youtu\.be|drive\.google\.com)\//u.test(one));
     const document = links.find((one) => one !== card && !videos.includes(one)) ?? null;
     if (card === null && videos.length === 0 && kind === "script") throw new Refused("A script starts from YouTube or Drive video links, or a Kanban card.");
-    if (card === null && videos.length === 0) return started(...(await editFromDocument(ctx, computer, { document, name, wants, channel: await channelFor(ctx, computer, channels, said(given, "channel")) })));
+    if (card === null && videos.length === 0) return started(...(await editFromDocument(ctx, computer, { document, name, wants, channel: channelFor(channels, said(given, "channel")) })));
 
     let lines = videos;
     let read: Row | null = null;
@@ -630,7 +637,10 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
       lines = [...(Array.isArray(read.lines) ? read.lines.filter((one): one is string => typeof one === "string") : []), ...videos];
       if (lines.length === 0) throw new Refused("That card has no video links on it.");
     }
-    const channel = await channelFor(ctx, computer, channels, said(given, "channel") ?? text(read, "channel"));
+    const named = said(given, "channel") ?? text(read, "channel");
+    // A card says whose it is, so the last one used is never guessed for it (#329).
+    if (read !== null && named === null && channels.length > 1) throw new Refused(`Nothing was started: ${cardPlace(read)} doesn't say which of their channels it's for. Ask the person unless you know, then give channel: ${channels.map((one) => one.title).join(", ")}.`);
+    const channel = channelFor(channels, named);
     const title = name ?? text(read, "name");
     const common: Row = { channel: channel.key, person: true, build: wants ?? "", ...(title === null ? {} : { title }), ...(card === null ? {} : { trello: read?.url ?? card }) };
     let script: Row;
@@ -673,15 +683,15 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
     const { computer } = seen;
     const done = { sent: true, work: nameOf(work), computer: computer.name, link: linkOf(work, computer) };
     if (work.kind === "edit") {
+      const held = isPaused(seen);
       const answer = await ask(ctx, computer, "POST", `/api/projects/${work.id}/agent`, { text: message, send_id: crypto.randomUUID() });
       const queued = text(inner(answer, "queued"), "id");
-      if (queued !== null && steer) await ask(ctx, computer, "POST", `/api/projects/${work.id}/agent/queue/${encodeURIComponent(queued)}/steer`, {});
+      if (queued !== null && steer && !held) await ask(ctx, computer, "POST", `/api/projects/${work.id}/agent/queue/${encodeURIComponent(queued)}/steer`, {});
       await mine(ctx, work, computer);
-      return { ...done, now: queued === null ? "The agent is on it." : steer ? "The agent reads it now and changes course." : "Queued: the agent reads it after what it's doing." };
+      return { ...done, now: held ? "It's paused, so the agent reads this when it's resumed (control_work)." : queued === null ? "The agent is on it." : steer ? "The agent reads it now and changes course." : "Queued: the agent reads it after what it's doing." };
     }
     if (work.kind === "script") {
-      const written = text(seen.row, "builtAt") !== null || typeof seen.row.builtAt === "number" || seen.row.status === "ready";
-      await ask(ctx, computer, "POST", `/api/script/scripts/${work.id}/${written ? "revise" : "build"}`, written ? { request: message } : { note: message });
+      await ask(ctx, computer, "POST", ...messageTo(work, seen.row, message));
     } else await ask(ctx, computer, "POST", `/api/${work.kind}s/${work.id}/chat`, { text: message });
     await mine(ctx, work, computer);
     return done;
@@ -689,16 +699,21 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
 
   async get_status(ctx, given) {
     const work = workOf(must(given, "work"));
-    const { seen, away } = await where(ctx, work, null);
+    const { seen, away, paused } = await where(ctx, work, null);
+    // All there is to a script is in the cloud, so the copy here says how it stands.
+    if (away !== null && work.kind === "script" && seen !== null && !away.live && inner(seen.row, "sharing") === null && !["writing", "processing", "importing", "queued"].includes(text(seen.row, "status") ?? "")) {
+      return { ...(await status(ctx, work, seen)), computer: away.computer.name, link: linkOf(work, away.computer), note: `${away.why} This is what it last saved to the cloud.` };
+    }
     if (away !== null) return unreachable(ctx, work, seen, away);
     if (seen === null) return { work: nameOf(work), state: "idle", note: "It isn't on any computer that's online, or doesn't exist. If it was being worked on, that computer is offline and carries on when Edit is open there again; list_computers says which are." };
-    return status(ctx, work, seen);
+    const elsewhere = paused.filter((one) => one !== seen).map((one) => one.computer.name);
+    return { ...(await status(ctx, work, seen)), ...(elsewhere.length === 0 || isPaused(seen) ? {} : { paused_on: elsewhere }) };
   },
 
   async read_conversation(ctx, given) {
     const work = workOf(must(given, "work"));
     const last = typeof given.last === "number" ? Math.max(1, Math.min(100, Math.floor(given.last))) : 20;
-    const all = await conversation(ctx, work, await bring(ctx, work, null));
+    const all = await conversation(ctx, work, await view(ctx, work));
     return { work: nameOf(work), ...latest(all, last) };
   },
 
@@ -739,18 +754,64 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
     const work = workOf(must(given, "work"));
     const action = must(given, "action");
     if (!["pause", "resume", "stop"].includes(action)) throw new Refused("action is pause, resume or stop.");
-    if (work.kind !== "edit" && action !== "stop") throw new Refused(`Only an edit can be paused. Stop the ${work.kind} instead, and carry on later with send_message.`);
-    const seen = await find(ctx, work, null);
+    if (work.kind !== "edit" && action !== "stop" && !(work.kind === "script" && action === "resume")) throw new Refused(`Only an edit can be paused. Stop the ${work.kind} instead, and carry on later with send_message.`);
+    const named = said(given, "computer");
+    const at = await find(ctx, work, named);
+    let seen = at.seen;
     if (seen === null) throw new Refused("It isn't on any computer that's online.");
-    const base = work.kind === "edit" ? `/api/projects/${work.id}/agent/${action}` : work.kind === "script" ? `/api/script/scripts/${work.id}/stop` : `/api/${work.kind}s/${work.id}/stop`;
-    await ask(ctx, seen.computer, "POST", base, {});
-    return { work: nameOf(work), computer: seen.computer.name, now: { pause: "paused", resume: "going again", stop: "stopped" }[action] };
+    const script = work.kind === "script" ? `/api/script/scripts/${work.id}` : null;
+    if (action === "resume" && script !== null) {
+      if (!seen.row.stoppedAt) throw new Refused("That script's import wasn't stopped, so there's nothing to resume. send_message gives its agent more to do.");
+      const live = await look(ctx, seen.computer);
+      if (typeof live === "string") throw new Refused(live);
+      if (live.resumes !== true) throw new Refused(`Edit on ${seen.computer.name} is too old for this. Update it first (update_computer).`);
+      await ask(ctx, seen.computer, "POST", `${script}/resume`, { kind: "retry" });
+      return { work: nameOf(work), computer: seen.computer.name, now: "going again" };
+    }
+    if (action === "resume" && !isPaused(seen)) {
+      // Opened or saved on another computer since: what's resumed is what was paused, where it was.
+      if (named === null && at.paused.length > 1) throw new Refused(`It's paused on ${at.paused.map((one) => one.computer.name).join(" and ")}. Say which computer.`);
+      const [held] = named === null ? at.paused : [];
+      if (held === undefined) throw new Refused(`It isn't paused: it's on ${seen.computer.name}, where its agent ${seen.running ? "is at work" : "is waiting for a message (send_message)"}.`);
+      seen = held;
+    }
+    await ask(ctx, seen.computer, "POST", work.kind === "edit" ? `/api/projects/${work.id}/agent/${action}` : script !== null ? `${script}/stop` : `/api/${work.kind}s/${work.id}/stop`, {});
+    return { work: nameOf(work), computer: seen.computer.name, now: { pause: "paused, on that computer, until it's resumed", resume: "going again", stop: "stopped" }[action] };
+  },
+
+  async change_channel(ctx, given) {
+    const work = workOf(must(given, "work"));
+    if (work.kind !== "edit" && work.kind !== "script") throw new Refused("Only an edit's or a script's channel can be changed.");
+    const { computer, row } = await bring(ctx, work, null);
+    const live = await look(ctx, computer);
+    if (typeof live === "string") throw new Refused(live);
+    if (live.moves_channels !== true) throw new Refused(`Edit on ${computer.name} is too old for this. Update it first (update_computer).`);
+    const channel = channelNamed(await channelsOn(ctx, computer), must(given, "channel"));
+    if (work.kind === "edit") await ask(ctx, computer, "POST", `/api/channels/${encodeURIComponent(channel.key)}/projects/${work.id}`, {});
+    else await ask(ctx, computer, "POST", `/api/script/scripts/${work.id}/channel`, { channel: channel.key });
+    await mine(ctx, work, computer);
+    const edit = work.kind === "script" ? editOf(row) : null;
+    return { work: nameOf(work), computer: computer.name, channel: channel.title, ...(edit === null ? {} : { next: `Its edit keeps its own channel. Change that too if it's wrong: ${edit}.` }) };
+  },
+
+  async rename_work(ctx, given) {
+    const work = workOf(must(given, "work"));
+    if (work.kind !== "edit" && work.kind !== "script") throw new Refused("Only an edit or a script can be renamed from here.");
+    const name = must(given, "name");
+    const { computer, row } = await bring(ctx, work, null);
+    const live = await look(ctx, computer);
+    if (typeof live === "string") throw new Refused(live);
+    if (live.renames !== true) throw new Refused(`Edit on ${computer.name} is too old for this. Update it first (update_computer).`);
+    await ask(ctx, computer, "PUT", work.kind === "edit" ? `/api/projects/${work.id}/name` : `/api/script/scripts/${work.id}/title`, work.kind === "edit" ? { name } : { title: name });
+    await mine(ctx, work, computer, false);
+    const edit = work.kind === "script" ? editOf(row) : null;
+    return { work: nameOf(work), computer: computer.name, name, was: row[work.kind === "edit" ? "name" : "title"], ...(edit === null ? {} : { next: `Its edit keeps its own name. Rename that too if it's wrong: ${edit}.` }) };
   },
 
   async get_frames(ctx, given) {
     const work = workOf(must(given, "work"));
     if (work.kind === "idea") throw new Refused("An idea has no pictures of its own.");
-    const { computer } = await bring(ctx, work, null);
+    const { computer } = await view(ctx, work);
     if (work.kind === "thumbnail") return [{ type: "text", text: `${nameOf(work)} as it is now` }, await picture(ctx, computer, `/api/thumbnails/${work.id}/render`)];
     const at = (Array.isArray(given.at) ? given.at : []).filter((one): one is number => typeof one === "number" && Number.isFinite(one) && one >= 0).slice(0, 6);
     if (at.length === 0) throw new Refused("at is needed: the times to see, in seconds.");
@@ -783,7 +844,7 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
   async read_script(ctx, given) {
     const work = workOf(must(given, "work"));
     if (work.kind !== "script") throw new Refused("That isn't a script.");
-    const { computer } = await bring(ctx, work, null);
+    const { computer } = await view(ctx, work);
     const outline = await ask(ctx, computer, "GET", `/api/host/scripts/${work.id}/outline`);
     let number = 0;
     const script = rows(outline.items).flatMap((one): Row[] => {
@@ -802,7 +863,7 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
     const one = typeof given.cut_in === "number";
     if (one && work.kind !== "script") throw new Refused("Only a script has cut-ins. Give start and end.");
     if (!one && (typeof given.start !== "number" || typeof given.end !== "number")) throw new Refused("Give start and end, in seconds" + (work.kind === "script" ? ", or the number of a cut-in." : "."));
-    const { computer } = await bring(ctx, work, null);
+    const { computer } = await view(ctx, work);
     const of = one ? { cut_in: given.cut_in } : { start: given.start, end: given.end };
     const made = await ask(ctx, computer, "POST", `${await playedAt(ctx, work, computer)}/clip`, { ...of, kind: given.kind ?? "video", ...(work.kind === "script" ? { captions: given.captions !== false, cut_ins: given.cut_ins !== false } : {}) }, 100_000);
     const { file, bytes, ...rest } = made;
@@ -847,7 +908,7 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
     const work = workOf(must(given, "work"));
     if (work.kind === "idea") throw new Refused("An idea has no review link.");
     if (work.kind === "thumbnail") throw new Refused("Notes on a thumbnail are on its review page; Edit doesn't give them here. Its link is in get_status.");
-    const { computer, row } = await bring(ctx, work, null);
+    const { computer, row } = await view(ctx, work);
     const [answer, { link: review, full }] = await Promise.all([ask(ctx, computer, "GET", `/api/host/${work.kind === "edit" ? "projects" : "scripts"}/${work.id}/feedback`), work.kind === "edit" ? reviewOf(ctx, computer, work) : { link: null, full: null }]);
     return {
       work: nameOf(work),
@@ -868,8 +929,9 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
     let [report, build]: (string | null)[] = [null, null];
     const hide: string[] = [];
     try {
-      const seen = work === null ? null : await find(ctx, work, said(given, "computer"));
-      const computer = seen?.computer ?? (await forNew(ctx, said(given, "computer")));
+      const named = said(given, "computer");
+      const seen = work === null ? null : (await where(ctx, work, null)).seen;
+      const computer = named === null && seen !== null ? seen.computer : await forNew(ctx, named);
       if (work !== null && seen !== null) {
         const page = doc(work, seen.row);
         for (const one of [page.name, page.title, ...rows(page.titles).map((title) => title.text)]) if (typeof one === "string") hide.push(one);
@@ -962,14 +1024,17 @@ function channelNamed(channels: Channel[], named: string): Channel {
   throw new Refused(`${found.length === 0 ? `You have no channel called ${named}` : `More than one channel is called ${named}`}. Yours: ${channels.map((one) => one.title).join(", ") || "none"}.`);
 }
 
-/** The channel named, their only one, or the one their latest edit is for. */
-async function channelFor(ctx: Ctx, computer: Listed, channels: Channel[], named: string | null): Promise<Channel> {
+/** A card by the board and list it's on, as far as the computer said. */
+function cardPlace(card: Row) {
+  const [board, list] = [text(card, "boardName"), text(card, "listName")];
+  return board === null ? "that card" : `that card (on the board ${board}${list === null ? "" : `, list ${list}`})`;
+}
+
+/** The channel named, or their only one. Never the one used last: that put work on a channel it wasn't for. */
+function channelFor(channels: Channel[], named: string | null): Channel {
   if (named !== null) return channelNamed(channels, named);
   if (channels.length === 1) return channels[0];
-  const latest = rows((await ask(ctx, computer, "GET", "/api/host/projects")).projects).sort((a, b) => Number(b.modified_ms) - Number(a.modified_ms));
-  const last = latest.map((one) => channels.find((channel) => channel.key === one.channel)).find((one) => one !== undefined);
-  if (last !== undefined) return last;
-  throw new Refused(channels.length === 0 ? "You do not have permission: no channel has been given to you in Edit." : `Say which channel: ${channels.map((one) => one.title).join(", ")}.`);
+  throw new Refused(channels.length === 0 ? "You do not have permission: no channel has been given to you in Edit." : `Nothing was started: say which channel it's for. Ask the person unless you know, then give channel: ${channels.map((one) => one.title).join(", ")}.`);
 }
 
 // ---- Edits ----------
@@ -992,7 +1057,8 @@ async function editFromDocument(ctx: Ctx, computer: Listed, how: { document: str
 
 async function editFromScript(ctx: Ctx, script: Work, named: string | null, wants: string | null) {
   if (script.kind !== "script") throw new Refused("from is a script, like script:6f1c…");
-  const { computer, row } = await bring(ctx, script, named);
+  // A script is the same on every computer: its edit is made on the one named.
+  const { computer, row } = named === null ? await bring(ctx, script, null) : await fetched(ctx, script, await forNew(ctx, named));
   const already = editOf(row);
   if (already !== null) throw new Refused(`That script already has its edit: ${already}. Use send_message on it.`);
   if (row.status !== "ready") throw new Refused(`That script isn't ready (${String(row.status)}). See get_status.`);
@@ -1019,7 +1085,7 @@ async function playedAt(ctx: Ctx, work: Work, computer: Listed) {
 async function reviewed(ctx: Ctx, given: Given) {
   const work = workOf(must(given, "work"));
   if (work.kind !== "edit") throw new Refused(`Only edits have a timeline. ${work.kind === "script" ? "read_script, get_frames and get_clip show a script." : "get_status shows this."}`);
-  const { computer } = await bring(ctx, work, null);
+  const { computer } = await view(ctx, work);
   const live = await look(ctx, computer);
   if (typeof live === "string") throw new Refused(live);
   if (live.reviews_edits !== true) throw new Refused(`Edit on ${computer.name} is too old for this. Update it first (update_computer).`);
@@ -1063,52 +1129,84 @@ async function release(ctx: Ctx, computer: Listed, id: string): Promise<void> {
 
 /**
  * Work brought from the computer it's on to another: stopped there and let go, taken here, what was queued sent again,
- * and carried on. Only from a computer that's online: taking an edit from one that isn't would lose what it hadn't
- * saved yet.
+ * and carried on, or paused if it was. From one that's offline only when it isn't at work on it (the cloud's lock, or
+ * the script's own stage): what it saved is carried on here, and where it's been put is remembered (events.ts `placed`).
  */
 async function moveWork(ctx: Ctx, given: Given): Promise<unknown> {
   const work = workOf(must(given, "work"));
-  const seen = await find(ctx, work, null);
-  const from = seen?.computer ?? null;
-  const to = await forNew(ctx, said(given, "to"), from?.machine ?? null);
-  if (from !== null && from.machine === to.machine) throw new Refused(`It's on ${to.name} already.`);
+  const at = await where(ctx, work, null);
+  const busyScript = work.kind === "script" && !["ready", "error", "failed", "needs_choice"].includes(text(at.seen?.row, "status") ?? "");
+  if (at.away?.live === true || (at.away !== null && busyScript)) await find(ctx, work, null);
+  const from = at.away === null ? (at.seen?.computer ?? null) : null;
+  const seen = at.away === null ? at.seen : null;
+  const left = at.away?.computer ?? from;
+  const to = await forNew(ctx, said(given, "to"), left?.machine ?? null);
+  if (left !== null && left.machine === to.machine) throw new Refused(`It's on ${to.name} already.`);
   // Asked before anything is stopped: it answers, and its Edit is new enough.
   const able = await look(ctx, to);
   if (typeof able === "string") throw new Refused(able);
   const done = async (more: Row = {}) => {
     await mine(ctx, work, to);
-    return { work: nameOf(work), from: from?.name ?? "the cloud", computer: to.name, link: linkOf(work, to), ...more };
+    return {
+      work: nameOf(work),
+      from: left?.name ?? "the cloud",
+      computer: to.name,
+      link: linkOf(work, to),
+      ...more,
+      ...(at.away === null ? {} : { note: `${at.away.why} ${to.name} has what it saved to the cloud, and waits for a message (send_message): anything it hadn't saved stays on ${at.away.computer.name}.` }),
+    };
   };
   const CARRY_ON = "Carry on with the work where it stopped on the other computer.";
 
   if (work.kind === "edit") {
     const holder = text(inner(seen?.row, "lock"), "holder");
     if (seen !== null && holder !== null && inner(seen.row, "lock")?.here !== true) throw new Refused(`It's open on ${holder}, which isn't online. Open Edit there, or take the edit over yourself: ${linkOf(work, to)}`);
-    const busy = seen?.running === true;
+    const paused = seen !== null && isPaused(seen);
+    const busy = seen?.running === true && !paused;
     let queued: string[] = [];
     const tell = async (computer: Listed) => {
       for (const message of [...(busy ? [CARRY_ON] : []), ...queued]) await ask(ctx, computer, "POST", `/api/projects/${work.id}/agent`, { text: message, send_id: crypto.randomUUID() });
     };
     if (from !== null) {
+      // Its first message hasn't gone yet: it's sent there, or here, never both.
+      const unsent = inner(inner(seen?.row, "agent"), "first") !== null;
+      const there = unsent ? await look(ctx, from) : null;
+      if (unsent && (there === null || typeof there === "string" || there.resumes !== true)) throw new Refused(`Its agent hasn't started yet, and Edit on ${from.name} is too old to hand that over. Update it first (update_computer), or move it once its agent is at work.`);
       queued = rows((await ask(ctx, from, "GET", `/api/projects/${work.id}/agent`)).queue).flatMap((one) => text(one, "text") ?? []);
-      // Stopped, not paused: a pause is that computer's own and would hold the edit there when it comes back to it.
-      if (busy || queued.length > 0) await ask(ctx, from, "POST", `/api/projects/${work.id}/agent/stop`, {});
+      if (busy || paused || queued.length > 0) await ask(ctx, from, "POST", `/api/projects/${work.id}/agent/stop`, {});
+      // What it was held with goes along: a pause left there would hold it when it comes back. An Edit from before this
+      // only pauses it again.
+      let first: string | null = null;
+      const hold = async (computer: Listed) => {
+        // Before its messages go: they wait for it to be resumed.
+        if (paused) await ask(ctx, computer, "POST", `/api/projects/${work.id}/agent/pause`, {});
+        if (first !== null) await ask(ctx, computer, "POST", `/api/projects/${work.id}/first-prompt`, { text: first });
+      };
       try {
+        if (paused || unsent) first = text(await ask(ctx, from, "POST", `/api/projects/${work.id}/agent/pause`, { over: true }), "first");
         await release(ctx, from, work.id);
         await ask(ctx, to, "POST", `/api/projects/${work.id}/cloud/take`, {});
+        await hold(to);
       } catch (error) {
         if (!(error instanceof Refused)) throw error;
+        await hold(from).catch(() => undefined);
         await tell(from).catch(() => undefined);
         throw new Refused(`It couldn't be moved, so it stays on ${from.name}: ${error.message}`);
       }
     } else await ask(ctx, to, "POST", `/api/projects/${work.id}/cloud/take`, {});
     await tell(to);
-    return done({ carrying_on: busy || queued.length > 0 });
+    return done(paused ? { paused: true, carrying_on: false } : { carrying_on: busy || queued.length > 0 });
   }
   if (from !== null && seen?.running === true) await ask(ctx, from, "POST", work.kind === "script" ? `/api/script/scripts/${work.id}/stop` : `/api/${work.kind}s/${work.id}/stop`, {});
   if (work.kind === "script") {
     await ask(ctx, to, "POST", "/api/host/scripts/pull", { ref: work.id });
-    if (seen?.running === true) await DOES.send_message(ctx, { work: nameOf(work), text: CARRY_ON, computer: to.machine });
+    if (seen?.running === true) await ask(ctx, to, "POST", ...messageTo(work, (await ask(ctx, to, "GET", `/api/script/scripts/${work.id}`)), CARRY_ON));
   } else if (seen?.running === true) await ask(ctx, to, "POST", `/api/${work.kind}s/${work.id}/chat`, { text: "Carry on where you stopped." });
   return done({ carrying_on: seen?.running === true });
+}
+
+/** A message to a script: to build it with, or to change what's written. */
+function messageTo(script: Work, row: Row, message: string): [string, Row] {
+  const written = text(row, "builtAt") !== null || typeof row.builtAt === "number" || row.status === "ready";
+  return [`/api/script/scripts/${script.id}/${written ? "revise" : "build"}`, written ? { request: message } : { note: message }];
 }

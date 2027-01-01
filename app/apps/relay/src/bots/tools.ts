@@ -165,7 +165,7 @@ export const TOOLS = [
       links: { type: "array", items: { type: "string" }, maxItems: 20, description: "What it's made from." },
       from: string("For an edit: the finished script to make it from, like script:6f1c…"),
       name: string("Its name. Leave out to have it named from what it's made from."),
-      channel: string("The channel's name. Leave out when the person has only one, or for the one they used last."),
+      channel: string("The channel's name, when you know it. Leave out when the person has only one, for the one a card's board or labels name (you're asked when they don't say), or, without a card, for the one they used last."),
       instructions: string("What the person wants, in their words."),
       computer: COMPUTER,
     },
@@ -247,6 +247,7 @@ export const TOOLS = [
   tool("share_for_review", "Share for review", "Makes or updates the review link people watch and leave notes on: of an edit (exported first), a script or a thumbnail. get_status has the link when it's ready. The link works first with a small copy to watch; the full-quality video follows, and get_status's full_quality says when it can be downloaded there. Don't tell anyone the full-quality video is there until it's ready. A new video keeps the version's number while nobody has left a note on it: full_quality's shared_at says when the video there now went up.", { work: WORK, when_ready: { type: "boolean", description: "Scripts only. If this draft or revision is still running, share it once it succeeds. A stop, failure or question cancels the request. Only use when asked to share." }, reviewed: string("For edits only. After checking the flagged moments and confirming any deliberate exceptions with the person, send the review key returned by the check. Correct accidental issues first.") }, ["work"], "write"),
   tool("get_feedback", "Get feedback", "The notes people left on an edit's or script's review link, with where in it each is and whether it's been dealt with, and whether an edit's link has the full-quality video (full_quality).", { work: WORK }, ["work"], "read"),
   tool("move_work", "Move to another computer", "For work on the wrong computer: stops it there, brings it to another and carries on there. The computer it's on must be online.", { work: WORK, to: string("The computer to move it to. Leave out for the freest other one.") }, ["work"], "write"),
+  tool("change_channel", "Change its channel", "For an edit or script started on the wrong channel: puts it on another, whose lessons its agent goes by from then on. What's already made stays as it is: ask for changes with send_message. Refused while its agent is at work: stop it first (control_work).", { work: WORK, channel: string("The channel it should be on, by name.") }, ["work", "channel"], "write"),
   tool(
     "read_kanban",
     "Look at Kanban",
@@ -630,7 +631,10 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
       lines = [...(Array.isArray(read.lines) ? read.lines.filter((one): one is string => typeof one === "string") : []), ...videos];
       if (lines.length === 0) throw new Refused("That card has no video links on it.");
     }
-    const channel = await channelFor(ctx, computer, channels, said(given, "channel") ?? text(read, "channel"));
+    const named = said(given, "channel") ?? text(read, "channel");
+    // A card says whose it is, so the last one used is never guessed for it (#329).
+    if (read !== null && named === null && channels.length > 1) throw new Refused(`Nothing was started: ${cardPlace(read)} doesn't say which of their channels it's for. Ask the person unless you know, then give channel: ${channels.map((one) => one.title).join(", ")}.`);
+    const channel = await channelFor(ctx, computer, channels, named);
     const title = name ?? text(read, "name");
     const common: Row = { channel: channel.key, person: true, build: wants ?? "", ...(title === null ? {} : { title }), ...(card === null ? {} : { trello: read?.url ?? card }) };
     let script: Row;
@@ -745,6 +749,21 @@ const DOES: Record<string, (ctx: Ctx, given: Given) => Promise<unknown>> = {
     const base = work.kind === "edit" ? `/api/projects/${work.id}/agent/${action}` : work.kind === "script" ? `/api/script/scripts/${work.id}/stop` : `/api/${work.kind}s/${work.id}/stop`;
     await ask(ctx, seen.computer, "POST", base, {});
     return { work: nameOf(work), computer: seen.computer.name, now: { pause: "paused", resume: "going again", stop: "stopped" }[action] };
+  },
+
+  async change_channel(ctx, given) {
+    const work = workOf(must(given, "work"));
+    if (work.kind !== "edit" && work.kind !== "script") throw new Refused("Only an edit's or a script's channel can be changed.");
+    const { computer, row } = await bring(ctx, work, null);
+    const live = await look(ctx, computer);
+    if (typeof live === "string") throw new Refused(live);
+    if (live.moves_channels !== true) throw new Refused(`Edit on ${computer.name} is too old for this. Update it first (update_computer).`);
+    const channel = channelNamed(await channelsOn(ctx, computer), must(given, "channel"));
+    if (work.kind === "edit") await ask(ctx, computer, "POST", `/api/channels/${encodeURIComponent(channel.key)}/projects/${work.id}`, {});
+    else await ask(ctx, computer, "POST", `/api/script/scripts/${work.id}/channel`, { channel: channel.key });
+    await mine(ctx, work, computer);
+    const edit = work.kind === "script" ? editOf(row) : null;
+    return { work: nameOf(work), computer: computer.name, channel: channel.title, ...(edit === null ? {} : { next: `Its edit keeps its own channel. Change that too if it's wrong: ${edit}.` }) };
   },
 
   async get_frames(ctx, given) {
@@ -960,6 +979,12 @@ function channelNamed(channels: Channel[], named: string): Channel {
   const found = exact.length > 0 ? exact : channels.filter((one) => wanted !== "" && names(one).some((name) => name.includes(wanted)));
   if (found.length === 1) return found[0];
   throw new Refused(`${found.length === 0 ? `You have no channel called ${named}` : `More than one channel is called ${named}`}. Yours: ${channels.map((one) => one.title).join(", ") || "none"}.`);
+}
+
+/** A card by the board and list it's on, as far as the computer said. */
+function cardPlace(card: Row) {
+  const [board, list] = [text(card, "boardName"), text(card, "listName")];
+  return board === null ? "that card" : `that card (on the board ${board}${list === null ? "" : `, list ${list}`})`;
 }
 
 /** The channel named, their only one, or the one their latest edit is for. */

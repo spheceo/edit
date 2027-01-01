@@ -393,6 +393,16 @@ fn court_scripts(channel: &str) -> bool {
         .any(|one| one.name == "court-script" && one.on)
 }
 
+/// Puts a script on `channel`. A channel's script has no kind, unless its add-on makes its scripts courtroom cases.
+pub(crate) fn put_channel(fields: &mut Map<String, Value>, channel: &str) {
+    fields.put("channel", channel);
+    if court_scripts(channel) {
+        fields.put("kind", "courtroom");
+    } else {
+        fields.remove("kind");
+    }
+}
+
 /// Who a new script is by and for (routes.ts `madeOf`): a test one unless a person started it, the channel it's for
 /// when one's picked, and the Trello card it came from.
 struct Made {
@@ -494,14 +504,7 @@ async fn start(app: &Arc<App>, mut script: Value, body: &Value, made: Made) -> A
     }
     let compilation = script.boolean("compilation");
     if let Some(channel) = &made.channel {
-        // A channel's script has no kind, unless its add-on makes its scripts courtroom cases.
-        let fields = store::object(&mut script);
-        fields.put("channel", json!(channel));
-        if court_scripts(channel) {
-            fields.put("kind", "courtroom");
-        } else {
-            fields.remove("kind");
-        }
+        put_channel(store::object(&mut script), channel);
     } else if script.text("sourceKind") == "compilation" && compilation != Some(true) {
         let asked = body.string("kind");
         if asked.is_some_and(|kind| kind != "courtroom") {

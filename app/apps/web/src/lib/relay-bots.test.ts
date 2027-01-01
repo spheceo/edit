@@ -685,6 +685,39 @@ describe("its tools", () => {
     expect(posts.map((one) => one.body)).toEqual([{ url: "https://docs.google.com/document/d/abc" }, { name: "A Doc", channel: "ch-2" }, { url: "https://docs.google.com/document/d/abc" }, { text: "Start the editing workflow.\n\nKeep it short" }]);
   });
 
+  it("ask which channel a card is for when its board doesn't say, never the one used last, and change it afterwards", async () => {
+    const card = "https://trello.com/c/CaRd0001";
+    let read: Json = { url: card, name: "A case", lines: ["https://youtu.be/dQw4w9WgXcQ"], channel: null, boardName: "Bodycam", listName: "To do" };
+    answers["POST /api/script/trello/card"] = () => read;
+    answers["GET /api/host/scripts"] = () => ({ scripts: [] });
+    answers["POST /api/script/scripts/youtube"] = () => ({ id: "script-9" });
+    for (const kind of ["script", "edit"]) {
+      const { refused } = await use("start_work", { kind, links: [card] });
+      for (const said of ["Nothing was started", "on the board Bodycam, list To do", "Bodycam Files", "The Fear Factory"]) expect(refused).toContain(said);
+    }
+    const made = () => asked.filter((one) => one.path === "/api/script/scripts/youtube").map((one) => one.body.channel);
+    expect(made()).toEqual([]);
+    expect(await use("start_work", { kind: "script", links: [card], channel: "fear factory" })).toMatchObject({ channel: "The Fear Factory" });
+    // One the card does say is used.
+    read = { ...read, channel: "ch-2" };
+    expect(await use("start_work", { kind: "script", links: [card] })).toMatchObject({ channel: "Bodycam Files" });
+    expect(made()).toEqual([expect.not.stringMatching(/^ch-2$/u), "ch-2"]);
+
+    const work = "script:script-9";
+    answers["GET /api/script/scripts/script-9"] = () => ({ id: "script-9", status: "ready", edit: { project: PROJECT } });
+    answers["POST /api/script/scripts/script-9/channel"] = () => ({ channel: "ch-2" });
+    answers[`GET /api/host/projects/${PROJECT}/state`] = () => state({});
+    answers[`POST /api/channels/ch-2/projects/${PROJECT}`] = () => ({ project: { id: PROJECT } });
+    expect((await use("change_channel", { work, channel: "bodycam" })).refused).toContain("too old");
+    for (const host of [MINI, BOOK]) answers[`${host} GET /api/bots/computer`] = () => ({ ...live(20), moves_channels: true });
+    expect(await use("change_channel", { work, channel: "bodycam" })).toMatchObject({ work, channel: "Bodycam Files", next: expect.stringContaining(`edit:${PROJECT}`) });
+    expect(asked.find((one) => one.path.endsWith("/script-9/channel"))?.body).toEqual({ channel: "ch-2" });
+    expect(await use("change_channel", { work: `edit:${PROJECT}`, channel: "bodycam" })).toMatchObject({ channel: "Bodycam Files" });
+    expect(asked.some((one) => one.path === `/api/channels/ch-2/projects/${PROJECT}`)).toBe(true);
+    expect((await use("change_channel", { work, channel: "nobody's" })).refused).toContain("no channel called");
+    expect((await use("change_channel", { work: "idea:one", channel: "bodycam" })).refused).toContain("Only an edit's or a script's");
+  });
+
   it("make nothing from a document that can't be read", async () => {
     answers["POST /api/scripts/preview"] = () => Response.json({ error: "That Doc isn't shared." }, { status: 400 });
     expect((await use("start_work", { kind: "edit", links: ["https://docs.google.com/document/d/abc"] })).refused).toBe("That Doc isn't shared.");

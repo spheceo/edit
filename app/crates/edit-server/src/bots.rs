@@ -164,6 +164,8 @@ const ALLOWED: &[(&str, &str)] = &[
     ("POST", "/api/script/scripts/*/stop"),
     ("POST", "/api/script/scripts/*/share"),
     ("POST", "/api/script/scripts/*/auto-edit"),
+    ("POST", "/api/script/scripts/*/channel"),
+    ("POST", "/api/channels/*/projects/*"),
     ("POST", "/api/script/handoff/*/import"),
     ("POST", "/api/script/trello/card"),
     ("GET", "/api/ideas"),
@@ -537,6 +539,7 @@ async fn computer(State(app): State<Arc<App>>) -> Reply {
         "resolves": true,
         "plays_scripts": true,
         "reviews_edits": true,
+        "moves_channels": true,
         "working": working,
     }))
     .into_response())

@@ -5,6 +5,7 @@
 //!   GET    /api/script/scripts                         every script this person may see, newest first
 //!   GET    /api/script/scripts/{id} · DELETE           one script as the page reads it · deleted everywhere
 //!   POST   /api/script/scripts/{id}/prepare            {channel?}: an older script onto a channel
+//!   POST   /api/script/scripts/{id}/channel            {channel}: a script started on the wrong channel, onto another
 //!   POST   /api/script/scripts/{id}/open · close       {client}: the page has it open (its cloud lock) · closed it
 //!   POST   /api/script/scripts/{id}/takeover           the lock taken from another computer
 //!   PUT    /api/script/scripts/{id}/title · note       {title} · {note}
@@ -100,6 +101,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/script/window-sources", post(window_sources))
         .route("/api/script/scripts/{id}", get(read).delete(remove))
         .route("/api/script/scripts/{id}/prepare", post(prepare))
+        .route("/api/script/scripts/{id}/channel", post(change_channel))
         .route("/api/script/scripts/{id}/open", post(open))
         .route("/api/script/scripts/{id}/close", post(close))
         .route("/api/script/scripts/{id}/takeover", post(takeover))
@@ -348,35 +350,13 @@ async fn prepare(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> R
         return Ok(Json(json!({"state":"choose-channel"})));
     };
     let key = crate::channels::key_of(&channel).to_owned();
-    let busy = |app: &App| {
-        app.script.working(&id)
-            || app
-                .script
-                .share_state(&id)
-                .get("sharing")
-                .is_some_and(|one| !one.is_null())
-    };
+    let busy = |app: &App| app.script.working(&id) || sharing(app, &id);
     let conflict = |message: &str| Err(ApiError::conflict(message));
     if busy(&app) {
-        return conflict("Work is running on this script. Try again once it's finished.");
+        return conflict(BUSY);
     }
-    locks::reserve_channel_move(&app, &id, &cloud::lock_holder(&app)).await?;
-    // The background sync may still have a newer revision to bring down.
-    let row = match cloud::convex(&app, "query", "scripts:getScript", json!({"scriptId": id})).await
-    {
-        Ok(cloud::Answer::Ok(row)) => row,
-        _ => return conflict("Couldn't check the saved script. Try again in a moment."),
-    };
-    if row.get("deletedAt").is_some_and(|at| !at.is_null()) {
-        return Err(not_found("That script has been deleted."));
-    }
-    if row.get("archived").is_some_and(|one| !one.is_null()) {
+    if !reserve_move(&app, &id).await? {
         return Ok(Json(ready));
-    }
-    let remote = row.signed("rev");
-    if remote != app.script.sync.rev_of(&data, &id) {
-        app.script.sync.sync_soon();
-        return conflict("A newer copy of this script is syncing. Try again in a moment.");
     }
     let current = read_script(&app, &id).await?;
     let now = current.text("channel");
@@ -397,11 +377,85 @@ async fn prepare(Target(app, id): Target, headers: HeaderMap, bytes: Bytes) -> R
     }
     locks::require_channel_lease(&app, &id)?;
     if busy(&app) {
-        return conflict("Work is running on this script. Try again once it's finished.");
+        return conflict(BUSY);
     }
     app.script.assign_channel(&dir, &key)?;
     app.script.sync.sync_soon();
     Ok(Json(json!({"state": READY, "moved": true})))
+}
+
+const BUSY: &str = "Work is running on this script. Try again once it's finished.";
+
+fn sharing(app: &App, id: &str) -> bool {
+    app.script
+        .share_state(id)
+        .get("sharing")
+        .is_some_and(|one| !one.is_null())
+}
+
+/// Script `id`'s cloud lock taken and its newest copy here, so its channel may change. `false`: it's archived.
+async fn reserve_move(app: &Arc<App>, id: &str) -> ApiResult<bool> {
+    let conflict = |message: &str| Err(ApiError::conflict(message));
+    locks::reserve_channel_move(app, id, &cloud::lock_holder(app)).await?;
+    // The background sync may still have a newer revision to bring down.
+    let row = match cloud::convex(app, "query", "scripts:getScript", json!({"scriptId": id})).await
+    {
+        Ok(cloud::Answer::Ok(row)) => row,
+        _ => return conflict("Couldn't check the saved script. Try again in a moment."),
+    };
+    if row.get("deletedAt").is_some_and(|at| !at.is_null()) {
+        return Err(not_found("That script has been deleted."));
+    }
+    if row.get("archived").is_some_and(|one| !one.is_null()) {
+        return Ok(false);
+    }
+    if row.signed("rev") != app.script.sync.rev_of(&script::data_of(app), id) {
+        app.script.sync.sync_soon();
+        return conflict("A newer copy of this script is syncing. Try again in a moment.");
+    }
+    Ok(true)
+}
+
+/// Another channel for a script started on the wrong one (#329), by someone who has both: `{channel, was}`. Its import
+/// carries on: the channel's lessons are read when the writing starts. While it's being written it's refused, since
+/// Claude is then writing by the old channel's lessons. What's written already stays as it is.
+async fn change_channel(Target(app, id): Target, Given(body): Given) -> Reply {
+    checked(&app, &id).await?;
+    let choice = body.get("channel").cloned().unwrap_or(Value::Null);
+    let channel = crate::channels::destination(&app, Some(&choice), None)
+        .await?
+        .ok_or_else(|| bad("Choose a channel for this script."))?;
+    let key = crate::channels::key_of(&channel).to_owned();
+    let data = script::data_of(&app);
+    let dir = store::script_dir(&data, &id)?;
+    let put_away = "This script is archived. Open it in Edit to bring it back, then move it.";
+    bad_if(archive::archived(&data, &id), put_away)?;
+    let free = |app: &App| {
+        if app.script.jobs.running(&id) || sharing(app, &id) {
+            Err(ApiError::conflict("Work is running on this script. Stop it or let it finish, then change its channel."))
+        } else {
+            Ok(())
+        }
+    };
+    free(&app)?;
+    bad_if(!reserve_move(&app, &id).await?, put_away)?;
+    let was = read_script(&app, &id).await?.text("channel").to_owned();
+    if was != key {
+        locks::require_channel_lease(&app, &id)?;
+        free(&app)?;
+        let onto = key.clone();
+        run(&app, move |app, _| {
+            app.script.update(
+                &dir,
+                |script| script::imports::put_channel(store::object(script), &onto),
+                false,
+            )
+        })
+        .await?;
+        app.script.sync.sync_soon();
+        crate::diag::info!("script", "{id}: moved from channel {was} onto {key}");
+    }
+    Ok(Json(json!({"channel": key, "was": was})))
 }
 
 fn client_of(body: &Value) -> String {

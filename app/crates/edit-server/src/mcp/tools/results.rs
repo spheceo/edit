@@ -630,14 +630,25 @@ impl Recording {
         }
     }
 
-    /// Where `solo`, one of the sounds of `mix`, is in the file.
+    /// Where `solo`, one of the sounds of `mix`, is in the file. Anything wrong is believed only when the same look
+    /// at the mix itself finds the sound in its place: 0.7 s of quiet typing was "146 ms late" in a good export, as in
+    /// the edit's own mix, where the narration over it happens to match the keys better than they do (#327).
     fn find(&self, solo: &[f32], mix: &[f32]) -> Placed {
         if silent_there(&self.read, solo) {
-            Placed::Missing
+            return Placed::Missing;
+        }
+        let there = find(&self.read, solo, self.louder(mix));
+        if in_place(there) || in_place(find(mix, solo, 1.0)) {
+            there
         } else {
-            find(&self.read, solo, self.louder(mix))
+            Placed::Unsure
         }
     }
+}
+
+/// Whether a sound is whole and within 50 ms of its place.
+fn in_place(placed: Placed) -> bool {
+    matches!(placed, Placed::There { late, cut: false, .. } if late.unsigned_abs() <= RATE as u64 / 20)
 }
 
 /// How `review_typing`'s refusal starts. The same file shared again asks the person instead (`reviews::share`).
@@ -691,14 +702,20 @@ pub(crate) fn review_typing(
                 let mix = mixed(project, &segments, start, seconds, stop)?;
                 let recording = Recording::compare(path, start, seconds, &mix)?;
                 let wrong = match recording.find(&solo, &mix) {
-                    Placed::Unsure => false,
-                    Placed::Missing => true,
-                    Placed::There { late, cut, .. } => {
-                        cut || late.unsigned_abs() > u64::try_from(RATE / 20).unwrap_or(0)
+                    Placed::Unsure => None,
+                    Placed::Missing => Some("missing".to_owned()),
+                    found if in_place(found) => None,
+                    Placed::There { cut: true, .. } => Some("part of it missing".to_owned()),
+                    Placed::There { late, .. } => {
+                        let ms = late.unsigned_abs() * 1000 / RATE as u64;
+                        Some(format!(
+                            "{ms} ms {}",
+                            if late < 0 { "early" } else { "late" }
+                        ))
                     }
                 };
-                if wrong {
-                    missing.push(edit_formats::time::clock(start));
+                if let Some(wrong) = wrong {
+                    missing.push(format!("{} ({wrong})", edit_formats::time::clock(start)));
                 }
             }
             from = to;
@@ -1119,10 +1136,46 @@ mod tests {
         review_typing(&p, &early, &stop).unwrap();
         for path in [bed_path, partly] {
             let why = review_typing(&p, &path, &stop).unwrap_err();
-            assert!(why.contains("0:00"), "{why}");
+            assert!(
+                why.contains("starting at 0:00 (") && why.contains("missing). "),
+                "{why}"
+            );
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(review_typing(&p, &correct, &stop).unwrap_err(), "cancelled");
+    }
+
+    /// Quiet keys under a narration that matches them better 146 ms on than they do in place, as 0.7 s of typing did in
+    /// the edit's own mix: a good export was "out of time" there, and kept off its link (#327).
+    #[test]
+    fn a_file_isnt_blamed_for_what_its_own_mix_cant_tell() {
+        let keys = tone(1670., 0.01, 1., 0., 0.7);
+        let voice = |level: f32| -> Vec<f32> {
+            let loud: Vec<f32> = keys.iter().map(|one| one * level).collect();
+            moved(&loud, -7020, keys.len())
+        };
+        let placed = |file: &[f32], mix: &[f32]| {
+            let recording = Recording {
+                read: file.to_vec(),
+                samples: file.to_vec(),
+                gain: 1.,
+                alike: 1.,
+            };
+            recording.find(&keys, mix)
+        };
+        let mix = sum(&keys, &voice(4.));
+        assert!(!in_place(find(&mix, &keys, 1.)), "what the check went by");
+        assert_eq!(placed(&mix, &mix), Placed::Unsure);
+        // Where the mix tells, keys that are late or gone in the file still are.
+        let mix = sum(&keys, &voice(0.2));
+        assert!(in_place(placed(&mix, &mix)));
+        let late = sum(&moved(&keys, -4800, keys.len()), &voice(0.2));
+        assert!(matches!(
+            placed(&late, &mix),
+            Placed::There { late: 4800, .. }
+        ));
+        let gone = tone(230., 0.3, 1., 0., 1.);
+        assert_eq!(placed(&gone, &sum(&keys, &gone)), Placed::Missing);
     }
 
     #[test]

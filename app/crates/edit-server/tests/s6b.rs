@@ -480,6 +480,30 @@ async fn a_turn_sent_through_a_personal_tunnel_uses_only_that_computers_project_
             live.server.addr.port()
         )
     );
+    // Stopped through the tunnel: the chat says whether it was the person or their assistant.
+    live.app
+        .tunnel
+        .trust_bot_for_tests("bot-test", "person-test", false);
+    for (token, words) in [
+        ("personal-test", "Stopped by you."),
+        ("bot-test", "Stopped by Test bot, your connected assistant."),
+    ] {
+        live.say(&id, "[slow 30] go").await;
+        live.until_chat(&id, "the turn to run", running).await;
+        let request = Request::post(format!("/api/projects/{id}/agent/stop"))
+            .header("authorization", format!("Bearer {token}"))
+            .header("x-edit-device", machine.as_str())
+            .header("x-edit-from-afar", "1")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        assert_eq!(door.clone().oneshot(request).await.unwrap().status(), 200);
+        let chat = live.idle(&id).await;
+        assert_eq!(
+            chat["entries"].as_array().unwrap().last().unwrap()["text"],
+            words
+        );
+    }
     live.stop().await;
 }
 
@@ -939,6 +963,17 @@ async fn pause_resume_cancel_and_stop() {
         chat["queue"].as_array().is_none_or(Vec::is_empty),
         "{chat:#}"
     );
+    // The chat says who it was: the page's Stop, then the edit command's.
+    let said = |chat: &Value| chat["entries"].as_array().unwrap().last().unwrap()["text"].clone();
+    assert_eq!(said(&chat), "Stopped by you.");
+    live.say(&id, "[slow 30] once more").await;
+    live.until_chat(&id, "the next turn to run", running).await;
+    live.post(
+        &format!("/api/projects/{id}/agent/stop?from=command"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(said(&live.idle(&id).await), "Stopped by the edit command.");
     live.stop().await;
 }
 

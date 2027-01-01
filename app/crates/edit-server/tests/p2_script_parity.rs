@@ -2269,7 +2269,7 @@ async fn sharing_when_ready_follows_only_the_requested_successful_draft() {
             assert!(jobs.running(id));
         }
         if why == "stop" {
-            jobs.stop(id).unwrap();
+            jobs.stop(id, &edit_server::stop::By::Here).unwrap();
         }
         end.send(()).unwrap();
         until("the writing job and share both end", || {

@@ -43,6 +43,7 @@ use serde_json::{json, Value};
 
 use crate::http::error::{bad, bad_if, not_found, ApiError, ApiResult};
 use crate::script::{self, archive, can, chat, cloud, docs, edits, locks, store, trello, versions};
+use crate::stop::By;
 use crate::App;
 
 pub fn routes() -> Router<Arc<App>> {
@@ -664,9 +665,9 @@ async fn build(Target(app, id): Target) -> Reply {
     .await
 }
 
-async fn build_stop(Target(app, id): Target) -> Reply {
-    on_script(app, id, |app, _, id| {
-        plain(script::recovery::stop(app, id))?;
+async fn build_stop(Target(app, id): Target, by: By) -> Reply {
+    on_script(app, id, move |app, _, id| {
+        plain(script::recovery::stop(app, id, &by))?;
         Ok(json!({"ok": true}))
     })
     .await
@@ -925,9 +926,9 @@ async fn reuses(Target(app, id): Target, Given(body): Given) -> Reply {
 }
 
 /// Stops whatever runs on the script (its import, running or in line, and Claude) without deleting it (#202).
-async fn stop(Target(app, id): Target) -> Reply {
-    on_script(app, id, |app, data, id| {
-        script::imports::stop(app, data, id, "stopped from the script")
+async fn stop(Target(app, id): Target, by: By) -> Reply {
+    on_script(app, id, move |app, data, id| {
+        script::imports::stop(app, data, id, &by)
     })
     .await
 }

@@ -24,6 +24,7 @@ use crate::config::current_build;
 use crate::http::body::Body;
 use crate::http::error::bad;
 use crate::routes::{blocking, short_id};
+use crate::stop::By;
 use crate::App;
 
 pub fn routes() -> Router<Arc<App>> {
@@ -374,7 +375,7 @@ async fn cancel_job(State(app): State<Arc<App>>, body: Body) -> Reply {
         let (asked, script) = (key.clone(), id.clone());
         let stopped = blocking(move || {
             let data = crate::script::data_of(&worker);
-            crate::script::imports::stop(&worker, &data, &script, "cancelled from the edit command")
+            crate::script::imports::stop(&worker, &data, &script, &By::Command)
         })
         .await??;
         let ran = stopped.is_true("import") || stopped.is_true("claude");
@@ -403,7 +404,7 @@ async fn cancel_job(State(app): State<Arc<App>>, body: Body) -> Reply {
         if !app.agent.running(project) && app.jobs.get(&key).is_none() {
             return Err(bad(format!("no job {key} (edit jobs lists them)")));
         }
-        let dropped = crate::agent::stop(&app, project, true, false).await;
+        let dropped = crate::agent::stop(&app, project, true, false, &By::Command).await;
         app.jobs.note_person_cancel(&key);
         crate::diag::info!(
             "jobs",
@@ -440,7 +441,7 @@ async fn cancel_job(State(app): State<Arc<App>>, body: Body) -> Reply {
         // A turn is stopped as the chat's Stop stops it, its queued messages with it.
         "turn" => {
             let chat = job.args.nonempty("chat").unwrap_or(&job.project).to_owned();
-            let dropped = crate::agent::stop(&app, &chat, true, false).await;
+            let dropped = crate::agent::stop(&app, &chat, true, false, &By::Command).await;
             app.jobs.cancelled(&job.key);
             app.jobs.end(&job.key);
             app.jobs.note_person_cancel(&job.key);

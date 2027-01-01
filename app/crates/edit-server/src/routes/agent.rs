@@ -32,6 +32,7 @@ use serde_json::{json, Map, Value};
 use crate::agent::{self, chat, models::ModelChoice, pictures, slots};
 use crate::http::body::Body;
 use crate::http::error::{bad, bad_if, failed, not_found, ApiError, ApiResult};
+use crate::stop::By;
 use crate::App;
 
 pub fn routes() -> Router<Arc<App>> {
@@ -291,9 +292,9 @@ async fn picture(Target(app, (id, name)): Target<(String, String)>) -> Reply {
         .into_response())
 }
 
-async fn stop(Target(app, id): Target, uri: Uri) -> Reply {
+async fn stop(Target(app, id): Target, by: By, uri: Uri) -> Reply {
     let key = chat_key(&id, &uri)?;
-    let dropped = agent::stop(&app, &key, true, true).await;
+    let dropped = agent::stop(&app, &key, true, true, &by).await;
     Ok(Json(json!({ "ok": true, "dropped": dropped })).into_response())
 }
 

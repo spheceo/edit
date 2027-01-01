@@ -44,6 +44,7 @@ use serde_json::{json, Value};
 use crate::http::body::read_json;
 use crate::http::error::{bad, bad_if, not_found, ApiError, ApiResult};
 use crate::ideas::{by, may_ideas, workspaces_of};
+use crate::stop::By;
 use crate::team_docs::{now, Failure};
 use crate::team_pictures::{clean_name, Upload};
 use crate::thumbnails::design::{
@@ -377,7 +378,7 @@ async fn layers(Target(app, id): Target, request: Request) -> Reply {
 
 async fn remove(Target(app, id): Target) -> Reply {
     guard_id(&app, &id).await?;
-    app.thumbnails.runs.stop(&id);
+    app.thumbnails.runs.stop(&id, &By::Edit);
     app.thumbnails
         .docs
         .remove(&id, &by(&app))
@@ -524,9 +525,9 @@ async fn share(Target(app, id): Target) -> Reply {
     Ok(Json(json!({ "url": url })).into_response())
 }
 
-async fn stop(Target(app, id): Target) -> Reply {
+async fn stop(Target(app, id): Target, by: By) -> Reply {
     guard_id(&app, &id).await?;
-    Ok(Json(json!({ "stopped": app.thumbnails.runs.stop(&id) })).into_response())
+    Ok(Json(json!({ "stopped": app.thumbnails.runs.stop(&id, &by) })).into_response())
 }
 
 async fn add_image(Target(app, id): Target, request: Request) -> Reply {

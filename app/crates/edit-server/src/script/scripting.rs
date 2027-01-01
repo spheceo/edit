@@ -1032,7 +1032,7 @@ mod tests {
         let saved = disk();
         let stopped = save(&app, &job, &dir, &after, |current| {
             current["heading"] = json!("Cancelled");
-            jobs.stop(id)
+            jobs.stop(id, &crate::stop::By::Here)
         });
         assert_eq!(stopped, Err(STOPPED.into()));
         assert_eq!(disk(), saved);

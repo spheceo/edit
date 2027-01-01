@@ -7,7 +7,7 @@
 //! status is returned to clients. Stopping or finishing a job removes the restart data.
 
 use crate::fields::{Fields as _, WriteFields as _};
-use crate::stop::Stop;
+use crate::stop::{By, Stop};
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,11 @@ use crate::diag;
 use crate::files::{now_ms, write_compact_json};
 
 pub const STOPPED: &str = "Stopped by you. Completed work is saved.";
+
+/// `STOPPED`, saying who it was.
+pub(super) fn stopped_by(by: &By) -> String {
+    format!("{} Completed work is saved.", by.words())
+}
 pub(super) const INTERRUPTED: &str =
     "Edit closed while Claude was working on this script, so it stopped. What it saved is kept; start it again.";
 
@@ -81,6 +86,8 @@ struct Running {
     recovery: Option<Value>,
     title: String,
     stop: Stop,
+    /// What its chat says when it's stopped: who it was.
+    stopped: String,
     ended: watch::Receiver<bool>,
     turn: Arc<Mutex<Turn>>,
 }
@@ -93,7 +100,7 @@ impl Running {
         self.stop.stop();
         // A restart before the task has unwound must not revive a cancelled job.
         let mut stopped = interrupted(&self.status);
-        store::object(&mut stopped).put("error", json!(STOPPED));
+        store::object(&mut stopped).put("error", json!(self.stopped));
         if self.kept {
             keep(&self.data, id, &stopped);
         }
@@ -375,11 +382,14 @@ impl Jobs {
     }
 
     /// Stops a script's job: an error when it's already finishing.
-    pub fn stop(&self, id: &str) -> Result<(), String> {
+    pub fn stop(&self, id: &str, by: &By) -> Result<(), String> {
         let mut all = self.jobs.lock();
         let Some(job) = all.get_mut(id).filter(|job| job.status.is_true("running")) else {
             return Ok(());
         };
+        if !job.stop.stopped() {
+            job.stopped = stopped_by(by);
+        }
         job.stop_now(id)
     }
 
@@ -493,6 +503,7 @@ impl Jobs {
                     recovery,
                     title: title.to_owned(),
                     stop: stop.clone(),
+                    stopped: STOPPED.to_owned(),
                     ended,
                     turn: Arc::clone(&turn),
                 },
@@ -536,6 +547,7 @@ impl Jobs {
                             fields.put("costUsd", json!(cost));
                         }
                         Err(error) => {
+                            let error = if stop.stopped() { &job.stopped } else { error };
                             fields.put("error", json!(error));
                         }
                     }
@@ -771,7 +783,7 @@ mod tests {
             .unwrap()
             .get("resume")
             .is_none());
-        jobs.stop(id).unwrap();
+        jobs.stop(id, &By::Here).unwrap();
         assert_eq!(read()["error"], STOPPED);
         assert!(read().get("resume").is_none());
         let _ = send.send(());

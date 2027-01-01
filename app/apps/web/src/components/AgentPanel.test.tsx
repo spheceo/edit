@@ -70,6 +70,27 @@ describe("the editor's chat as a turn ends", () => {
     expect(errors).toEqual([]);
   });
 
+  it("says who stopped a turn on a line across the chat, and leaves a failure its own words", async () => {
+    const { useAgent } = await import("../lib/agent");
+    const { useEditor } = await import("../lib/store");
+    const { AgentPanel } = await import("./AgentPanel");
+    useEditor.setState({ project: { id: "p1", clips: [], media: [], tracks: [], settings: { fps: 30 } } as never });
+    const stops = ["Stopped.", "Stopped by you.", "Stopped by Claude, your connected assistant."];
+    const entries = stops.flatMap((text, turn) => [
+      { id: `u${turn}`, kind: "user", text: "go", at: turn * 10 + 1, updated: turn * 10 + 1 },
+      { id: `e${turn}`, kind: "error", text, at: turn * 10 + 2, updated: turn * 10 + 2 },
+    ]);
+    useAgent.setState({ project: "p1", loaded: true, running: false, entries: entries as never, status: { ready: true }, activityAt: Date.now() - 5_000 });
+    const container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container, { onUncaughtError: (error) => errors.push(error) });
+    act(() => root.render(<AgentPanel />));
+    await act(async () => void (await new Promise((done) => setTimeout(done, 50))));
+    const lines = [...container.querySelectorAll("span")].map((one) => one.textContent).filter((text) => text?.startsWith("Stopped"));
+    expect(lines).toEqual(["Stopped", "Stopped by you", "Stopped by Claude, your connected assistant"]);
+    expect(errors).toEqual([]);
+  });
+
   it("takes a backlog of streamed words and the turn's end without React giving up (#185)", async () => {
     const { useAgent, applyAgentEvent } = await import("../lib/agent");
     const { useEditor } = await import("../lib/store");

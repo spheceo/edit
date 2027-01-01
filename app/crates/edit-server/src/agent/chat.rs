@@ -10,6 +10,7 @@
 use crate::fields::js_number_opt as number_or_null;
 pub use crate::fields::json_number as js_number;
 use crate::fields::Fields as _;
+use crate::stop::By;
 use edit_formats::{ellipsize, one_line};
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -389,6 +390,8 @@ pub struct Chat {
     pub retries: u32,
     /// The person pressed stop: nothing restarts on its own until they send again.
     pub halted: bool,
+    /// What the chat says of that stop: who it was.
+    pub stopped: String,
     /// Identifies this work so retries can't revive an old turn.
     pub generation: u64,
     /// When the running turn last heard from its agent.
@@ -411,6 +414,7 @@ impl Default for Chat {
             started: None,
             retries: 0,
             halted: false,
+            stopped: By::Edit.words(),
             generation: 0,
             heard: Instant::now(),
             dropped: false,

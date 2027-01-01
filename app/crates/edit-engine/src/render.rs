@@ -3974,7 +3974,7 @@ fn chunk_settings(
     }
     key.push_str(&format!(
         "|{}",
-        settings.profile.key(settings.software_preset)
+        settings.profile.key(settings.software_args)
     ));
     key
 }
@@ -4678,7 +4678,7 @@ fn native_options(
     Ok(Some(WriterOptions {
         hevc: options.format == Format::Hevc,
         bitrate,
-        software_preset: options.software_preset(bitrate),
+        software_args: options.software_args(bitrate),
         key_interval: options.key_interval(f64::from(project.settings.fps)),
         finished: true,
         faststart: alone,

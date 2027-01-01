@@ -21,8 +21,8 @@ use crate::render::Order;
 pub struct WriterOptions {
     pub hevc: bool,
     pub bitrate: u64,
-    /// The preset named in this export's shared chunk key.
-    pub software_preset: &'static str,
+    /// The software encoder settings in this export's shared chunk key.
+    pub software_args: &'static [&'static str],
     pub key_interval: i32,
     /// A finished export (as on a Mac: kept for the same settings).
     pub finished: bool,
@@ -100,20 +100,14 @@ impl Writer {
             .map(str::to_owned)
             .to_vec(),
             EncoderProfile::SwX264 => {
-                let mut args: Vec<String> = [
-                    "-c:v",
-                    Self::encoder(options.profile, options.hevc),
-                    "-preset",
-                    options.software_preset,
-                    "-b:v",
-                    &rate,
-                    "-maxrate",
-                    &rate,
-                    "-bufsize",
-                    &buffer,
-                ]
-                .map(str::to_owned)
-                .to_vec();
+                let mut args = vec![
+                    "-c:v".to_owned(),
+                    Self::encoder(options.profile, options.hevc).to_owned(),
+                ];
+                args.extend(options.software_args.iter().copied().map(str::to_owned));
+                args.extend(
+                    ["-b:v", &rate, "-maxrate", &rate, "-bufsize", &buffer].map(str::to_owned),
+                );
                 if options.hevc {
                     args.extend(["-x265-params", "log-level=error"].map(str::to_owned));
                 } else {
@@ -291,6 +285,7 @@ impl Drop for Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::export::{ExportOptions, Format, Preset};
 
     /// Two chunks of the shared `sw-x264` profile, encoded by separate
     /// FFmpegs (as two machines of the farm do, with the same bundled FFmpeg)
@@ -298,13 +293,23 @@ mod tests {
     /// copy into a file that decodes whole, every frame there.
     #[test]
     fn two_sw_x264_chunks_encoded_apart_join_by_stream_copy() {
+        for (preset, bitrate) in [(Preset::House, 2_000_000), (Preset::Youtube, 8_709_120)] {
+            let export = ExportOptions {
+                preset,
+                ..ExportOptions::default()
+            };
+            check_join(bitrate, export.software_args(bitrate));
+        }
+    }
+
+    fn check_join(bitrate: u64, software_args: &'static [&'static str]) {
         let dir = std::env::temp_dir().join(format!("edit-sw-join-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (width, height, frames) = (320_u32, 180_u32, 45_i64);
         let options = WriterOptions {
             hevc: false,
-            bitrate: 2_000_000,
-            software_preset: "veryfast",
+            bitrate,
+            software_args,
             key_interval: 60,
             finished: true,
             faststart: false,
@@ -393,7 +398,10 @@ mod tests {
         );
         assert_eq!(Writer::encoder(EncoderProfile::SwX264, false), "libx264");
         assert_eq!(Writer::encoder(EncoderProfile::SwX264, true), "libx265");
-        use crate::export::{ExportOptions, Format, Preset};
+    }
+
+    #[test]
+    fn youtube_software_rate_control_is_in_the_chunk_key() {
         let share = ExportOptions {
             preset: Preset::Youtube,
             ..ExportOptions::default()
@@ -401,7 +409,7 @@ mod tests {
         let options = WriterOptions {
             hevc: false,
             bitrate: 8_709_120,
-            software_preset: share.software_preset(8_709_120),
+            software_args: share.software_args(8_709_120),
             key_interval: 60,
             finished: true,
             faststart: false,
@@ -409,26 +417,41 @@ mod tests {
             profile: EncoderProfile::SwX264,
         };
         let args = Writer::codec_args(options);
-        assert!(args.windows(2).any(|pair| pair == ["-preset", "superfast"]));
-        let small = share.software_preset(241_920);
-        assert_eq!(small, "veryfast");
+        for flag in [
+            ["-preset", "superfast"],
+            ["-rc-lookahead", "10"],
+            ["-mbtree", "1"],
+            ["-aq-strength", "0.8"],
+            ["-maxrate", "8709120"],
+            ["-bufsize", "17418240"],
+        ] {
+            assert!(args.windows(2).any(|pair| pair == flag), "{args:?}");
+        }
+        let standard = &["-preset", "veryfast"];
+        assert_eq!(share.software_args(7_999_999), standard);
+        assert_eq!(share.software_args(8_000_000), options.software_args);
+        assert_eq!(
+            ExportOptions::default().software_args(options.bitrate),
+            standard
+        );
         assert_ne!(
-            options.profile.key(options.software_preset),
-            options.profile.key(small)
+            options.profile.key(options.software_args),
+            options.profile.key(&["-preset", "superfast"])
         );
         let mut limited = share.clone();
         limited.target_mb = Some(100.);
-        assert_eq!(limited.software_preset(options.bitrate), "veryfast");
+        assert_eq!(limited.software_args(options.bitrate), standard);
         let hevc_share = ExportOptions {
             format: Format::Hevc,
             ..share
         };
         let hevc = Writer::codec_args(WriterOptions {
             hevc: true,
-            software_preset: hevc_share.software_preset(options.bitrate),
+            software_args: hevc_share.software_args(options.bitrate),
             ..options
         });
         assert!(hevc.windows(2).any(|pair| pair == ["-c:v", "libx265"]));
         assert!(hevc.windows(2).any(|pair| pair == ["-preset", "veryfast"]));
+        assert_eq!(hevc_share.software_args(options.bitrate), standard);
     }
 }

@@ -129,11 +129,13 @@ impl EncoderProfile {
     }
 
     /// What a chunk made with it is keyed by (chunks.rs): its name, and for
-    /// the shared one its preset and the x264 build that encodes it, so a
+    /// the shared one its rate control options and the x264 build, so a
     /// machine with another FFmpeg never joins its chunks with these.
-    pub fn key(self, software_preset: &str) -> String {
+    pub fn key(self, software_args: &[&str]) -> String {
         match self {
-            EncoderProfile::SwX264 => format!("sw-x264/{software_preset}/{}", x264_build()),
+            EncoderProfile::SwX264 => {
+                format!("sw-x264/{}/{}", software_args.join("/"), x264_build())
+            }
             other => other.name().to_owned(),
         }
     }
@@ -262,18 +264,28 @@ impl ExportOptions {
         self.preset == Preset::Youtube
     }
 
-    /// The two-thread 1080p30 YouTube encode at 8.7 Mbps ran at 119 vs 62 fps
-    /// with superfast, at 98.41 vs 99.01 VMAF. Below that bitrate chroma can
-    /// suffer. Keep the original preset for small pictures, size limits and HEVC.
-    pub(crate) fn software_preset(&self, bitrate: u64) -> &'static str {
+    /// On high-bitrate YouTube exports, keep the faster motion search but
+    /// look ten frames ahead to save bits for flashes and sudden cuts.
+    /// Plain superfast can run out of bits just as the detail returns.
+    /// The writer and the shared chunk key use these same options.
+    pub(crate) fn software_args(&self, bitrate: u64) -> &'static [&'static str] {
         if self.format == Format::H264
             && self.youtube()
             && self.target_mb.is_none()
             && bitrate >= 8_000_000
         {
-            "superfast"
+            &[
+                "-preset",
+                "superfast",
+                "-rc-lookahead",
+                "10",
+                "-mbtree",
+                "1",
+                "-aq-strength",
+                "0.8",
+            ]
         } else {
-            "veryfast"
+            &["-preset", "veryfast"]
         }
     }
 

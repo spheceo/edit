@@ -888,8 +888,8 @@ impl Renderer {
 
     /// `upload_video` for a frame as BT.709 TV-range 4:2:0 planes (Y, U, V,
     /// tight; an even `width` and `height`): turned into the video's RGBA on
-    /// the GPU (`shaders/yuv420_in.wgsl`) as FFmpeg would have on the CPU, so
-    /// a decoder pipes 1.5 bytes a pixel and converts nothing. FFmpeg's
+    /// the GPU (`shaders/yuv420_in.wgsl`) with the decoder's chroma sampling
+    /// (CoreVideo or FFmpeg). A decoder hands over 1.5 bytes a pixel. FFmpeg's
     /// conversion halved a 1080p decoder, 161 frames a second against 313
     /// (Nov 8).
     pub fn upload_video_yuv420(&mut self, media: &str, width: u32, height: u32, planes: &[u8]) {
@@ -927,7 +927,11 @@ impl Renderer {
                         },
                         fragment: Some(wgpu::FragmentState {
                             module: &module,
-                            entry_point: Some("fs"),
+                            entry_point: Some(if cfg!(target_os = "macos") {
+                                "fs_core_video"
+                            } else {
+                                "fs"
+                            }),
                             targets: &[Some(SOURCE_FORMAT.into())],
                             compilation_options: Default::default(),
                         }),

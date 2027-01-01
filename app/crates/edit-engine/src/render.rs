@@ -6461,9 +6461,9 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    /// Footage already in BT.709 TV-range 4:2:0 is decoded as it is and made
-    /// RGBA on the GPU, and comes out the picture FFmpeg's RGBA was; other
-    /// footage, and footage scaled to the frame, keeps FFmpeg's RGBA.
+    /// Native 4:2:0 carries the same planes as FFmpeg. The picture built from
+    /// them must match the platform's original BGRA decoder, including how
+    /// it places chroma at a coloured edge.
     #[test]
     fn footage_decoded_as_420_is_ffmpegs_picture() {
         let dir = temp_dir("decode420");
@@ -6561,7 +6561,7 @@ mod tests {
             let path = &bt709;
             let media = media(path, (w, h));
             assert_eq!(decode_order(&media, path, (w, h)), Order::Yuv420);
-            let mut picture = |order: Order, force_ffmpeg: bool| {
+            let decode = |order: Order, force_ffmpeg: bool| {
                 let source = Source::new(&media, path.clone(), (w, h), order);
                 let mut reader = VideoReader::open(source.clone());
                 #[cfg(target_os = "macos")]
@@ -6572,13 +6572,20 @@ mod tests {
                 let _ = force_ffmpeg;
                 let mut pixels = vec![0; source.bytes()];
                 reader.frame_into(0.5, &mut pixels, false).unwrap();
+                pixels
+            };
+            let mut picture = |order: Order| {
+                let pixels = decode(order, false);
+                #[cfg(target_os = "macos")]
+                if order == Order::Yuv420 {
+                    // Compare the planes before either decoder upsamples chroma.
+                    assert!(pixels == decode(order, true), "420v differed from FFmpeg");
+                }
                 upload(&mut renderer, "c", w, h, &pixels, order);
                 renderer.render(&scene);
                 renderer.read_output().unwrap()
             };
-            // Compare native 4:2:0 decode + GPU YUV->RGBA against FFmpeg's own BGRA reference
-            // (CoreVideo's BGRA path filters chroma across 2x2 edges, whereas 4:2:0 matches FFmpeg).
-            let (before, after) = (picture(Order::Bgra, true), picture(Order::Yuv420, false));
+            let (before, after) = (picture(Order::Bgra), picture(Order::Yuv420));
             let mut worst = 0;
             let mut off = 0;
             for (a, b) in before.iter().zip(&after) {

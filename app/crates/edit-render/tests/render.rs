@@ -1334,12 +1334,11 @@ fn the_output_reads_back_as_bt709_420() {
     assert!(planes[luma_bytes + chroma..].iter().all(|&v| v == 240));
 }
 
-/// A decoder's 4:2:0 (`upload_video_yuv420`) becomes the RGBA FFmpeg would
-/// have given: BT.709 TV range, each chroma sample over its 2x2 block, the
-/// values truncated; the standard's red (63, 102, 240) is red again.
+/// Check the decoder's chroma placement and byte conversion against the
+/// floating-point BT.709 equations, including the last row and column.
 #[test]
 #[allow(clippy::unwrap_used)]
-fn a_420_upload_is_ffmpegs_rgba() {
+fn a_420_upload_matches_the_decoders_rgba() {
     let (w, h) = (64u32, 6u32);
     let Some(mut r) = renderer(w, h) else {
         return;
@@ -1378,18 +1377,32 @@ fn a_420_upload_is_ffmpegs_rgba() {
     r.render(&scene);
     let rgba = r.read_output().unwrap();
     let (kr, kb) = (0.2126f64, 0.0722f64);
+    let core_video = cfg!(target_os = "macos");
     for y in 0..h {
         for x in 0..w {
-            let at = (y / 2 * (w / 2) + x / 2) as usize;
+            let sample = |offset: usize| {
+                let at = |dx: u32, dy: u32| {
+                    let col = ((x + dx) / 2).min(w / 2 - 1);
+                    let row = ((y + dy) / 2).min(h / 2 - 1);
+                    f64::from(planes[offset + (row * (w / 2) + col) as usize])
+                };
+                if core_video {
+                    let mean = (at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1)) / 4.0;
+                    (mean.floor() - 128.125) * (255.0 / 256.0) / 224.0
+                } else {
+                    (at(0, 0) - 128.0) / 224.0
+                }
+            };
             let luma_value = (f64::from(planes[(y * w + x) as usize]) - 16.0) / 219.0;
-            let cb = (f64::from(planes[luma + at]) - 128.0) / 224.0;
-            let cr = (f64::from(planes[luma + chroma + at]) - 128.0) / 224.0;
+            let cb = sample(luma);
+            let cr = sample(luma + chroma);
             let red = luma_value + 2.0 * (1.0 - kr) * cr;
             let blue = luma_value + 2.0 * (1.0 - kb) * cb;
             let green = (luma_value - kr * red - kb * blue) / (1.0 - kr - kb);
             let got = &rgba[((y * w + x) * 4) as usize..][..4];
             for (channel, want) in [red, green, blue].into_iter().enumerate() {
-                let want = (want.clamp(0.0, 1.0) * 255.0 + 0.001).floor();
+                let bias = if core_video { 0.5 } else { 0.001 };
+                let want = (want.clamp(0.0, 1.0) * 255.0 + bias).floor();
                 assert!(
                     (f64::from(got[channel]) - want).abs() <= 1.0,
                     "{x},{y} channel {channel}: {} for {want}",

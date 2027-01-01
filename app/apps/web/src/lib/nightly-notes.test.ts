@@ -1,7 +1,7 @@
 // A nightly's notes (scripts/nightly-notes.ts) are public: they name nobody on the team.
 import { describe, expect, it } from "vitest";
 
-import { notes, withoutNames } from "../../../../scripts/nightly-notes";
+import { changesIn, notes, withoutNames } from "../../../../scripts/nightly-notes";
 
 const team = ["Ann", "Bo", "", "Ann Lee"];
 
@@ -26,4 +26,8 @@ describe("a nightly's notes name nobody", () => {
     expect(text).toContain("- A teammate can sign in");
     expect(text).toContain("the nightly before: A teammate can't export*");
   });
+});
+
+it("a message with no blank line under its first line gives that line alone", () => {
+  expect(changesIn("Work stays put\nTwo edits were paused.\n\nFixes #1\n\0An export waits (#2)\n\nIt gave up.\n\0")).toEqual([{ subject: "Work stays put" }, { subject: "An export waits (#2)" }]);
 });

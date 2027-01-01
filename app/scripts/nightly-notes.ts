@@ -77,6 +77,11 @@ export interface Change {
   subject: string;
 }
 
+/** Each message's first line, from `git log -z --format=%B`. Git's own %s runs on into the body when no line is left blank. */
+export function changesIn(log: string): Change[] {
+  return log.split("\0").map((message) => ({ subject: message.trim().split("\n")[0]!.trim() })).filter(({ subject }) => subject !== "");
+}
+
 /**
  * The changes without those taken back in the same range: a commit and its `Revert "<subject>"` both go (Dec 19:
  * nightly-150's note listed the Home redesign beside its revert, as though it had shipped).
@@ -142,7 +147,6 @@ if (import.meta.main) {
   const root = join(import.meta.dirname, "../..");
   const names = (process.env.TEAM_NAMES ?? "").split("\n");
   const range = previous === "" ? ref : `${previous}..${ref}`;
-  const log = execFileSync("git", ["log", "--no-merges", "--format=%s", range], { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
-  const subjects = log.split("\n").filter((line) => line.trim() !== "");
-  console.log(notes(previous, subjects.map((subject) => ({ subject })), forced, names));
+  const log = execFileSync("git", ["log", "--no-merges", "-z", "--format=%B", range], { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  console.log(notes(previous, changesIn(log), forced, names));
 }

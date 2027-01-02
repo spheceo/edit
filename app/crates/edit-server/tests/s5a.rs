@@ -747,14 +747,23 @@ async fn until_within(what: &str, patience: Duration, mut check: impl FnMut() ->
     }
 }
 
-async fn until_async<F, Fut>(what: &str, mut check: F)
+async fn until_async<F, Fut>(what: &str, check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    until_async_within(what, PATIENCE, check).await;
+}
+
+/// `until_async`, for an export that draws its graphics first: twelve took a busy Mac runner past `PATIENCE`.
+async fn until_async_within<F, Fut>(what: &str, patience: Duration, mut check: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
     let began = std::time::Instant::now();
     while !check().await {
-        assert!(began.elapsed() < PATIENCE, "never happened: {what}");
+        assert!(began.elapsed() < patience, "never happened: {what}");
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
 }
@@ -1051,7 +1060,7 @@ async fn a_headless_export_places_the_graphic_before_encoding() {
         .post(&route, json!({"path": home.path().join("ck21.mp4")}))
         .await;
     assert_eq!(started.status, StatusCode::OK, "{}", started.text());
-    until_async("export finished", || async {
+    until_async_within("export finished", PATIENCE * 4, || async {
         let state = client.get(&route).await.json()["export"].clone();
         assert_ne!(state["state"], "failed", "{state}");
         state["state"] == "done"
@@ -1113,7 +1122,7 @@ async fn an_export_of_an_edit_held_here_asks_nothing_of_its_finished_graphics() 
         started
     };
     let finished = || {
-        until_async("export finished", || async {
+        until_async_within("export finished", PATIENCE * 4, || async {
             let state = client.get(&route).await.json()["export"].clone();
             assert_ne!(state["state"], "failed", "{state}");
             state["state"] == "done"

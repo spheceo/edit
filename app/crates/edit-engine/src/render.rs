@@ -263,46 +263,35 @@ pub enum Order {
     /// The video decoder's and encoder's own order: no conversion on the CPU
     /// (the renderer samples a BGRA texture the same as an RGBA one).
     Bgra,
-    /// BT.709 TV-range 4:2:0 planes, as the source holds them: an export's
-    /// decoder off a Mac, for footage already in it (`yuv420_source`), turned
-    /// into RGBA on the GPU (`Renderer::upload_video_yuv420`).
+    /// Native BT.709 TV-range planes for export. FFmpeg and the Mac reader
+    /// both supply these for matching footage (see `yuv420_source`).
     Yuv420,
 }
 
-/// Whether an export's decoder can hand over `path`'s frames as the 4:2:0
-/// they are (`Order::Yuv420`): off a Mac, video that is 8-bit 4:2:0 BT.709 TV
-/// range already, so FFmpeg converts nothing and the GPU's RGBA is what its
-/// own was. Anything else (BT.601 or untagged, full range, 10-bit or HDR)
-/// stays FFmpeg's to convert, as before: brought to BT.709 first it came out
-/// 34-50 dB from that. A cloud original is probed by its first excerpt (a
-/// stream copy of it); one with none isn't probed. Once per file.
-fn yuv420_source(path: &Path) -> bool {
-    if cfg!(target_os = "macos") {
-        return false;
-    }
-    static PROBED: std::sync::OnceLock<Mutex<HashMap<PathBuf, bool>>> = std::sync::OnceLock::new();
-    let probed = PROBED.get_or_init(Default::default);
-    if let Some(known) = probed.lock().get(path) {
-        return *known;
-    }
+/// Native dimensions if the first footage stream can pass through as
+/// limited-range BT.709. The export caches this decision in its sources,
+/// so replacing a file or downloading its first excerpt takes effect on
+/// the next export. Probe a stream-copied excerpt instead of a remote URL.
+fn yuv420_source(path: &Path) -> Option<(u32, u32)> {
+    let excerpt;
     let file = if crate::util::is_url(path) {
-        crate::excerpts::of(path)
-            .and_then(|excerpts| excerpts.first().map(|excerpt| excerpt.path.clone()))
-            .filter(|file| file.is_file())
+        excerpt = crate::excerpts::of(path)?;
+        &excerpt.first()?.path
     } else {
-        Some(path.to_path_buf())
+        path
     };
-    let fits = file.is_some_and(|file| {
-        crate::probe::info(&file).is_ok_and(|info| {
-            info.selected("v:0").is_some_and(|video| {
-                video.pix_fmt.as_deref() == Some("yuv420p")
-                    && video.color_space.as_deref() == Some("bt709")
-                    && matches!(video.color_range.as_deref(), Some("tv") | None)
-            })
-        })
-    });
-    probed.lock().insert(path.to_path_buf(), fits);
-    fits
+    let info = crate::probe::info(file).ok()?;
+    let video = info.first(crate::probe::Kind::Video)?;
+    let (width, height) = (video.width?, video.height?);
+    (width.is_multiple_of(2)
+        && height.is_multiple_of(2)
+        && video.pix_fmt.as_deref() == Some("yuv420p")
+        && video.color_space.as_deref() == Some("bt709")
+        && matches!(video.color_range.as_deref(), Some("tv") | None)
+        && matches!(video.color_transfer.as_deref(), Some("bt709") | None)
+        && matches!(video.color_primaries.as_deref(), Some("bt709") | None)
+        && video.rotation.unwrap_or(0) % 360 == 0)
+        .then_some((width, height))
 }
 
 /// How an export's decoder hands over `media` decoded at `size`: as the
@@ -311,9 +300,14 @@ fn yuv420_source(path: &Path) -> bool {
 /// resolution, not the source's: sharp coloured edges 10% of a frame off
 /// FFmpeg's RGBA, by as much as 197 (Nov 8, 720p into 360p).
 fn decode_order(media: &Media, path: &Path, size: (u32, u32)) -> Order {
+    let native_height = if media.stacked_alpha {
+        media.height.saturating_mul(2)
+    } else {
+        media.height
+    };
     if media.kind == edit_core::MediaKind::Video
-        && size == (media.width, media.height)
-        && yuv420_source(path)
+        && size == (media.width, native_height)
+        && yuv420_source(path) == Some(size)
     {
         Order::Yuv420
     } else {
@@ -564,6 +558,9 @@ pub(crate) struct VideoReader {
     next: Option<(PathBuf, std::thread::JoinHandle<Option<VideoReader>>)>,
     /// A read failed: never put back in a pool, so the next asks a fresh reader (`ReaderPool::put`).
     failed: bool,
+    /// Optional low-rate analysis grid (Hz, e.g. 1.0 for text or 2.0 for faces):
+    /// lets FFmpeg drop frames far from grid timestamps before scaling and BGRA conversion.
+    sample_rate: Option<f64>,
 }
 
 impl VideoReader {
@@ -586,6 +583,22 @@ impl VideoReader {
                 30.0
             },
         })
+    }
+
+    /// Select frames near each scan time before spending work on resizing
+    /// and BGRA conversion. Sparse footage retries without the filter.
+    pub(crate) fn analysis_sampled(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: f64,
+        sample_rate: f64,
+    ) -> Self {
+        let mut reader = Self::analysis_at(path, width, height, fps);
+        if sample_rate.is_finite() && sample_rate > 0.0 && sample_rate <= 5.0 {
+            reader.sample_rate = Some(sample_rate);
+        }
+        reader
     }
 
     pub(crate) fn open(source: Source) -> Self {
@@ -629,6 +642,7 @@ impl VideoReader {
             broken: Vec::new(),
             next: None,
             failed: false,
+            sample_rate: None,
         }
     }
 
@@ -859,11 +873,22 @@ impl VideoReader {
             )
             .arg("-i")
             .arg(&self.source.key.path)
+            .args(["-map", "0:V:0"])
+            // Order::Yuv420 is already verified to match the native dimensions and yuv420p format.
+            .args(if self.source.key.order == Order::Yuv420 {
+                Vec::new()
+            } else {
+                let scale = format!("scale={}:{}:flags=bicubic", self.width, self.height);
+                let vf = match self.sample_rate {
+                    Some(rate) => {
+                        // Keep the first picture even if every timestamp misses the grid.
+                        format!("select='not(n)+lte(abs(t-round(t*{rate})/{rate}),{SAMPLE_WINDOW})',{scale}")
+                    }
+                    None => scale,
+                };
+                vec!["-vf".to_owned(), vf]
+            })
             .args([
-                "-map",
-                "0:V:0",
-                "-vf",
-                &format!("scale={}:{}:flags=bicubic", self.width, self.height),
                 "-fps_mode",
                 "passthrough",
                 "-enc_time_base",
@@ -1129,8 +1154,12 @@ impl VideoReader {
             use decode_stats as stats;
             if self.native.is_none() {
                 let started = Instant::now();
-                let opened =
-                    crate::mac_media::Reader::open(&self.source.key.path, self.width, self.height);
+                let opened = crate::mac_media::Reader::open_order(
+                    &self.source.key.path,
+                    self.width,
+                    self.height,
+                    self.source.key.order,
+                );
                 if opened.is_err() {
                     refused::remember(&self.source.key.path);
                 }
@@ -1167,7 +1196,20 @@ impl VideoReader {
     }
 
     fn read_ffmpeg(&mut self, time: f64) -> Result<(), String> {
-        self.read_ffmpeg_with_limit(time, PICTURE_WAIT)
+        self.read_ffmpeg_with_limit(time, PICTURE_WAIT)?;
+        if let Some(rate) = self.sample_rate {
+            // A nearer picture cannot have been dropped if the whole
+            // interval of possible matches lies in the selection window.
+            let grid = (time * rate).round() / rate;
+            let radius =
+                (time - grid).abs() + (time - self.picture(time).pts.unwrap_or(time)).abs();
+            if radius >= SAMPLE_WINDOW - 1e-6 {
+                self.sample_rate = None;
+                self.stop();
+                self.read_ffmpeg_with_limit(time, PICTURE_WAIT)?;
+            }
+        }
+        Ok(())
     }
 
     fn read_ffmpeg_with_limit(&mut self, time: f64, limit: Duration) -> Result<(), String> {
@@ -1301,6 +1343,7 @@ impl VideoReader {
     }
 }
 
+const SAMPLE_WINDOW: f64 = 0.085;
 const PICTURE_WAIT: Duration = Duration::from_secs(10);
 
 // Report only the media id to the caller, never the reader address.
@@ -3929,7 +3972,10 @@ fn chunk_settings(
     if let Some(framed) = framing(project, options, plan) {
         key.push_str(&format!("|{:?}", framed.fill));
     }
-    key.push_str(&format!("|{}", settings.profile.key()));
+    key.push_str(&format!(
+        "|{}",
+        settings.profile.key(settings.software_args)
+    ));
     key
 }
 
@@ -4068,7 +4114,7 @@ fn join_chunks(
             Err(error) => crate::log::warn(
                 "export",
                 format!(
-                    "the chunks couldn't be joined a second at a time ({error}); joining them frame by frame"
+                    "the chunks couldn't be joined with a reserved index ({error}). Moving the index after joining"
                 ),
             ),
         }
@@ -4076,11 +4122,13 @@ fn join_chunks(
     join(options, list, sound, chapters, output, Join::Chunks(None))
 }
 
-/// Room for an MP4's index at the front, in bytes: per frame its size, its
-/// order and a keyframe mark (16), per second its sound packets and both
-/// tracks' chunk entries (256, ~2x what AAC at 48 kHz takes), and the rest.
+/// Space for an MP4 index. With Edit's FFmpeg, each second has a few chunks
+/// per track. In the fallback every picture can start a chunk on both tracks.
+/// Include 64-bit offsets and sample-to-chunk tables as well as the picture
+/// sizes, order and sync samples. Allow 256 bytes per second for 48 kHz AAC.
 pub fn index_room(frames: i64, seconds: f64) -> u64 {
-    frames.max(0) as u64 * 16 + (seconds.max(0.0) * 256.0) as u64 + 128 * 1024
+    let per_frame = if crate::util::bundled() { 16 } else { 64 };
+    frames.max(0) as u64 * per_frame + (seconds.max(0.0) * 256.0) as u64 + 128 * 1024
 }
 
 /// Audio that's heard (unmuted, from media with sound) and overlaps frames `[start, end)`.
@@ -4336,8 +4384,30 @@ pub fn sound_key(
 
 enum Join {
     Picture,
-    /// Keep room for the index while appending fragments, or do a plain concat.
+    /// Keep room for the index while appending samples, or do a plain concat.
     Chunks(Option<u64>),
+}
+
+/// Write media once, with room for its index up front and an edit list for
+/// B-frame lead and AAC priming. Only use one-second hybrid fragments with
+/// the FFmpeg we ship. System FFmpeg 7.1 can leave just the first readable.
+/// Keep its normal packet order: with -chunk_duration the concat reader on
+/// a later export can hit an audio packet past the cut before the last picture.
+pub fn growing_mp4_args(room: u64) -> Vec<String> {
+    let mut args = Vec::new();
+    if crate::util::bundled() {
+        args.extend(
+            [
+                "-movflags",
+                "+hybrid_fragmented",
+                "-frag_duration",
+                "1000000",
+            ]
+            .map(str::to_owned),
+        );
+    }
+    args.extend(["-moov_size", &room.to_string(), "-use_editlist", "1"].map(str::to_owned));
+    args
 }
 
 /// Copy picture, sound and chapters without re-encoding. A concat list can
@@ -4395,21 +4465,7 @@ fn join(
         command.args(["-tag:v", "hvc1"]);
     }
     if let Join::Chunks(Some(room)) = layout {
-        // Written as one-second fragments (each track's samples together in
-        // each), made one plain index at the end in the `room` kept at the
-        // front: `faststart` can't go with it. The edit list kept, as the
-        // plain join keeps it, or a picture with B-frames starts late against
-        // its sound (0.1 s, three frames).
-        command.args([
-            "-movflags",
-            "+hybrid_fragmented",
-            "-frag_duration",
-            "1000000",
-            "-moov_size",
-            &room.to_string(),
-            "-use_editlist",
-            "1",
-        ]);
+        command.args(growing_mp4_args(room));
     } else if chunks || matches!(options.format, Format::H264 | Format::Hevc) {
         command.args(["-movflags", "+faststart"]);
     }
@@ -4618,9 +4674,11 @@ fn native_options(
     {
         return Ok(None);
     }
+    let bitrate = crate::export::video_bitrate(options, plan, project.fps())?;
     Ok(Some(WriterOptions {
         hevc: options.format == Format::Hevc,
-        bitrate: crate::export::video_bitrate(options, plan, project.fps())?,
+        bitrate,
+        software_args: options.software_args(bitrate),
         key_interval: options.key_interval(f64::from(project.settings.fps)),
         finished: true,
         faststart: alone,
@@ -5046,6 +5104,7 @@ fn decoder(
     out: mpsc::SyncSender<Result<Decoded, String>>,
     recycle: mpsc::Receiver<Pixels>,
     device: wgpu::Device,
+    allow_staging: bool,
 ) {
     let mut current: Option<(String, VideoReader)> = None;
     let mut spare: Vec<Vec<u8>> = Vec::new();
@@ -5068,9 +5127,10 @@ fn decoder(
             }
         }
         let key = &job.source.key;
-        // BGRA only: a Mac's reader turns BGRA into RGBA in place, reading
-        // back what it wrote, and mapped memory is only ever written.
-        let stage = key.order == Order::Bgra && Renderer::staged_fits(key.width);
+        // BGRA only (and never in CPU compositor mode, which needs host-readable
+        // `Pixels::Bytes` for every clip): a Mac's reader turns BGRA into RGBA in
+        // place, reading back what it wrote, and mapped memory is only ever written.
+        let stage = allow_staging && key.order == Order::Bgra && Renderer::staged_fits(key.width);
         let decoded = if stage {
             let buffer = staging(&device, &mut staged, job.source.bytes() as u64);
             let changed = match buffer.slice(..).get_mapped_range_mut() {
@@ -5270,6 +5330,13 @@ struct Readback {
     slot: usize,
     submission: wgpu::SubmissionIndex,
     mapped: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+}
+
+/// A frame ready for the encoder thread: either an in-flight GPU readback or
+/// a CPU-composed/passthrough YUV420p frame.
+enum OutFrame {
+    Gpu(Readback),
+    Cpu(i64, Vec<u8>),
 }
 
 /// The next item from an export worker. Its sender closing ends the stream,
@@ -5492,6 +5559,8 @@ fn render_frames_watched(
     let device = renderer.device().clone();
     let row = renderer.output_row_bytes() as usize;
     let yuv420 = sink.take_yuv420(width, height);
+    let framed = sink.framing().is_some();
+    let cpu_mode = yuv420 && !framed && device.adapter_info().device_type == wgpu::DeviceType::Cpu;
     let buffers: Vec<wgpu::Buffer> = (0..READBACKS)
         .map(|_| {
             if yuv420 {
@@ -5517,7 +5586,9 @@ fn render_frames_watched(
             let decoders = crate::util::decoders();
             let device = device.clone();
             scope.spawn(move || {
-                crate::util::with_decoders(decoders, || decoder(job_rx, out_tx, recycle_rx, device))
+                crate::util::with_decoders(decoders, || {
+                    decoder(job_rx, out_tx, recycle_rx, device, !cpu_mode)
+                })
             });
             job_senders.push(job_tx);
             outputs.push(out_rx);
@@ -5534,45 +5605,57 @@ fn render_frames_watched(
         for slot in 0..READBACKS {
             let _ = free_tx.send(slot);
         }
-        let (readback_tx, readbacks) = mpsc::sync_channel::<Readback>(READBACKS);
+        let (readback_tx, readbacks) = mpsc::sync_channel::<OutFrame>(READBACKS);
+        let (cpu_free_tx, cpu_free) = mpsc::channel::<Vec<u8>>();
         let buffers = &buffers;
         // The writer and chunk closer share the render's Stop signal.
         let encoder = scope.spawn(move || {
             crate::util::with_decoders(decoders, || {
                 let mut written = 0;
-                while let Some(readback) = receive_frame(&readbacks, cancel)? {
-                    let buffer = buffers.get(readback.slot).ok_or("no readback buffer")?;
-                    let mapped = readback.mapped;
-                    loop {
-                        // A GPU map arrives after its submission or Stop ends the wait.
-                        crate::util::check_cancel()?;
-                        match mapped.try_recv() {
-                            Ok(result) => {
-                                result.map_err(|error| format!("GPU readback failed: {error}"))?;
+                while let Some(next) = receive_frame(&readbacks, cancel)? {
+                    match next {
+                        OutFrame::Gpu(readback) => {
+                            let buffer = buffers.get(readback.slot).ok_or("no readback buffer")?;
+                            let mapped = readback.mapped;
+                            loop {
+                                // A GPU map arrives after its submission or Stop ends the wait.
+                                crate::util::check_cancel_flag(cancel)?;
+                                match mapped.try_recv() {
+                                    Ok(result) => {
+                                        result.map_err(|error| {
+                                            format!("GPU readback failed: {error}")
+                                        })?;
+                                        break;
+                                    }
+                                    Err(mpsc::TryRecvError::Empty) => {
+                                        let _ = device.poll(wgpu::PollType::Wait {
+                                            submission_index: Some(readback.submission.clone()),
+                                            timeout: Some(Duration::from_secs(1)),
+                                        });
+                                    }
+                                    Err(mpsc::TryRecvError::Disconnected) => {
+                                        return Err("GPU readback was dropped".to_owned());
+                                    }
+                                }
+                            }
+                            let view = buffer
+                                .slice(..)
+                                .get_mapped_range()
+                                .map_err(|error| format!("GPU readback failed: {error}"))?;
+                            let wrote = sink.write(readback.frame, &view, row);
+                            drop(view);
+                            buffer.unmap();
+                            wrote?;
+                            written += 1;
+                            if free_tx.send(readback.slot).is_err() {
                                 break;
                             }
-                            Err(mpsc::TryRecvError::Empty) => {
-                                let _ = device.poll(wgpu::PollType::Wait {
-                                    submission_index: Some(readback.submission.clone()),
-                                    timeout: Some(Duration::from_secs(1)),
-                                });
-                            }
-                            Err(mpsc::TryRecvError::Disconnected) => {
-                                return Err("GPU readback was dropped".to_owned());
-                            }
                         }
-                    }
-                    let view = buffer
-                        .slice(..)
-                        .get_mapped_range()
-                        .map_err(|error| format!("GPU readback failed: {error}"))?;
-                    let wrote = sink.write(readback.frame, &view, row);
-                    drop(view);
-                    buffer.unmap();
-                    wrote?;
-                    written += 1;
-                    if free_tx.send(readback.slot).is_err() {
-                        break;
+                        OutFrame::Cpu(frame, pixels) => {
+                            sink.write(frame, &pixels, row)?;
+                            written += 1;
+                            let _ = cpu_free_tx.send(pixels);
+                        }
                     }
                 }
                 crate::util::check_cancel()?;
@@ -5583,6 +5666,12 @@ fn render_frames_watched(
             let mut inline_pool = ReaderPool::new(4, 2);
             let mut inline: HashMap<String, VideoReader> = HashMap::new();
             let mut scratch = Vec::new();
+            let mut cpu_clips: HashMap<String, crate::cpu_compose::CpuFrame> = HashMap::new();
+            let mut gpu_synced: HashSet<String> = HashSet::new();
+            let mut cpu_comp =
+                cpu_mode.then(|| crate::cpu_compose::CpuCompositor::new(width, height));
+            let mut gpu_reasons: HashMap<&'static str, u64> = HashMap::new();
+            let (mut cpu_frames, mut passthrough_frames, mut gpu_frames) = (0u64, 0u64, 0u64);
             let mut last_report = Instant::now();
             // Where the compositor waited: on the planner, the decoders, the encoder.
             let (mut on_plan, mut on_decode, mut on_encode) =
@@ -5641,7 +5730,12 @@ fn render_frames_watched(
                     chunk_frames += 1;
                 }
                 crate::util::check_cancel_flag(cancel)?;
-                feed_peaks(&mut renderer, project, &planned.scene, cache);
+                let passthrough = if yuv420 && !framed {
+                    crate::cpu_compose::passthrough_clip(&planned.scene)
+                } else {
+                    None
+                };
+                let hold_cpu = cpu_mode || passthrough.is_some();
                 for (clip, decode) in &planned.decodes {
                     match decode {
                         Decode::Worker(index) => {
@@ -5655,16 +5749,36 @@ fn render_frames_watched(
                             }
                             match decoded.pixels {
                                 Some(Pixels::Bytes(pixels)) => {
-                                    upload(
-                                        &mut renderer,
-                                        clip,
-                                        decoded.width,
-                                        decoded.height,
-                                        &pixels,
-                                        decoded.order,
-                                    );
-                                    if let Some(recycle) = recyclers.get(*index) {
-                                        let _ = recycle.send(Pixels::Bytes(pixels));
+                                    if hold_cpu {
+                                        let prev = cpu_clips.insert(
+                                            clip.clone(),
+                                            crate::cpu_compose::CpuFrame {
+                                                width: decoded.width,
+                                                height: decoded.height,
+                                                order: decoded.order,
+                                                pixels,
+                                            },
+                                        );
+                                        gpu_synced.remove(clip);
+                                        if let (Some(old), Some(recycle)) =
+                                            (prev, recyclers.get(*index))
+                                        {
+                                            let _ = recycle.send(Pixels::Bytes(old.pixels));
+                                        }
+                                    } else {
+                                        upload(
+                                            &mut renderer,
+                                            clip,
+                                            decoded.width,
+                                            decoded.height,
+                                            &pixels,
+                                            decoded.order,
+                                        );
+                                        cpu_clips.remove(clip);
+                                        gpu_synced.insert(clip.clone());
+                                        if let Some(recycle) = recyclers.get(*index) {
+                                            let _ = recycle.send(Pixels::Bytes(pixels));
+                                        }
                                     }
                                 }
                                 Some(Pixels::Staged(buffer)) => {
@@ -5675,6 +5789,8 @@ fn render_frames_watched(
                                         &buffer,
                                         decoded.order == Order::Bgra,
                                     );
+                                    cpu_clips.remove(clip);
+                                    gpu_synced.insert(clip.clone());
                                     // Mapped again once the GPU has copied it: back to its decoder.
                                     if let Some(recycle) = recyclers.get(*index).cloned() {
                                         let back = buffer.clone();
@@ -5695,16 +5811,36 @@ fn render_frames_watched(
                             let reader = inline
                                 .entry(clip.clone())
                                 .or_insert_with(|| inline_pool.take(source, *time));
-                            scratch.resize(source.bytes(), 0);
-                            reader.frame_into(*time, &mut scratch, false)?;
-                            upload(
-                                &mut renderer,
-                                clip,
-                                source.key.width,
-                                source.key.height,
-                                &scratch,
-                                source.key.order,
-                            );
+                            if hold_cpu {
+                                let mut buf = cpu_clips
+                                    .remove(clip)
+                                    .map_or_else(Vec::new, |old| old.pixels);
+                                buf.resize(source.bytes(), 0);
+                                reader.frame_into(*time, &mut buf, false)?;
+                                cpu_clips.insert(
+                                    clip.clone(),
+                                    crate::cpu_compose::CpuFrame {
+                                        width: source.key.width,
+                                        height: source.key.height,
+                                        order: source.key.order,
+                                        pixels: buf,
+                                    },
+                                );
+                                gpu_synced.remove(clip);
+                            } else {
+                                scratch.resize(source.bytes(), 0);
+                                reader.frame_into(*time, &mut scratch, false)?;
+                                upload(
+                                    &mut renderer,
+                                    clip,
+                                    source.key.width,
+                                    source.key.height,
+                                    &scratch,
+                                    source.key.order,
+                                );
+                                cpu_clips.remove(clip);
+                                gpu_synced.insert(clip.clone());
+                            }
                         }
                         Decode::Missing(error) => return Err(error.clone()),
                     }
@@ -5723,30 +5859,97 @@ fn render_frames_watched(
                         inline_pool.put(reader);
                     }
                 }
-                renderer.render(&planned.scene);
-                let waiting = Instant::now();
-                let slot = receive_frame(&free, cancel)?.ok_or("the encoder stopped")?;
-                on_encode += waiting.elapsed();
-                let buffer = buffers.get(slot).ok_or("no readback buffer")?;
-                let submission = if yuv420 {
-                    renderer.copy_output_yuv420_to(buffer)
+                if !cpu_clips.is_empty() {
+                    cpu_clips
+                        .retain(|clip, _| planned.decodes.iter().any(|(active, _)| active == clip));
+                }
+
+                // The encoder takes the same planes for an unchanged picture
+                // and a CPU composite. Keep the decoded bytes for repeated
+                // frames while the encoder owns its buffer.
+                let native = passthrough
+                    .and_then(|id| cpu_clips.get(id))
+                    .and_then(|src| src.native_planes(width, height));
+                let ready = if let Some(planes) = native {
+                    let mut buf = cpu_free.try_recv().unwrap_or_default();
+                    buf.clear();
+                    buf.extend_from_slice(planes);
+                    passthrough_frames += 1;
+                    Some(buf)
+                } else if let Some(comp) = cpu_comp.as_mut() {
+                    match crate::cpu_compose::fallback_reason(
+                        &planned.scene,
+                        &cpu_clips,
+                        width,
+                        height,
+                        framed,
+                    ) {
+                        None => {
+                            let mut buf = cpu_free.try_recv().unwrap_or_default();
+                            comp.compose(&planned.scene, &cpu_clips, &mut buf)?;
+                            cpu_frames += 1;
+                            Some(buf)
+                        }
+                        Some(reason) => {
+                            *gpu_reasons.entry(reason).or_insert(0) += 1;
+                            None
+                        }
+                    }
                 } else {
-                    renderer.copy_output_to(buffer)
+                    None
                 };
-                let (mapped_tx, mapped) = mpsc::channel();
-                buffer
-                    .slice(..)
-                    .map_async(wgpu::MapMode::Read, move |result| {
-                        let _ = mapped_tx.send(result);
-                    });
-                readback_tx
-                    .send(Readback {
-                        frame: planned.frame,
-                        slot,
-                        submission,
-                        mapped,
-                    })
-                    .map_err(|_| "the encoder stopped".to_owned())?;
+
+                if let Some(buf) = ready {
+                    let waiting = Instant::now();
+                    readback_tx
+                        .send(OutFrame::Cpu(planned.frame, buf))
+                        .map_err(|_| "the encoder stopped".to_owned())?;
+                    on_encode += waiting.elapsed();
+                } else {
+                    // Upload any pictures held on the CPU before rendering
+                    // the entire scene with the shared renderer.
+                    for (clip, _) in &planned.decodes {
+                        if !gpu_synced.contains(clip) {
+                            if let Some(src) = cpu_clips.get(clip) {
+                                upload(
+                                    &mut renderer,
+                                    clip,
+                                    src.width,
+                                    src.height,
+                                    &src.pixels,
+                                    src.order,
+                                );
+                                gpu_synced.insert(clip.clone());
+                            }
+                        }
+                    }
+                    feed_peaks(&mut renderer, project, &planned.scene, cache);
+                    renderer.render(&planned.scene);
+                    let waiting = Instant::now();
+                    let slot = receive_frame(&free, cancel)?.ok_or("the encoder stopped")?;
+                    on_encode += waiting.elapsed();
+                    let buffer = buffers.get(slot).ok_or("no readback buffer")?;
+                    let submission = if yuv420 {
+                        renderer.copy_output_yuv420_to(buffer)
+                    } else {
+                        renderer.copy_output_to(buffer)
+                    };
+                    let (mapped_tx, mapped) = mpsc::channel();
+                    buffer
+                        .slice(..)
+                        .map_async(wgpu::MapMode::Read, move |result| {
+                            let _ = mapped_tx.send(result);
+                        });
+                    readback_tx
+                        .send(OutFrame::Gpu(Readback {
+                            frame: planned.frame,
+                            slot,
+                            submission,
+                            mapped,
+                        }))
+                        .map_err(|_| "the encoder stopped".to_owned())?;
+                    gpu_frames += 1;
+                }
                 done += 1;
                 if last_report.elapsed() > Duration::from_millis(200) {
                     last_report = Instant::now();
@@ -5758,13 +5961,22 @@ fn render_frames_watched(
             crate::log::info(
                 "export",
                 format!(
-                    "{done} frames composited in {}; waited {} on planning, {} on decoding, {} on encoding",
+                    "{done} frames composited in {} (passthrough={passthrough_frames}, cpu={cpu_frames}, gpu={gpu_frames}); waited {} on planning, {} on decoding, {} on encoding",
                     crate::log::human(started.elapsed()),
                     crate::log::human(on_plan),
                     crate::log::human(on_decode),
                     crate::log::human(on_encode),
                 ),
             );
+            if let Some(comp) = cpu_comp.as_ref() {
+                crate::log::info(
+                    "export",
+                    format!(
+                        "cpu_compose breakdown: {} | gpu_fallbacks={gpu_reasons:?}",
+                        comp.stats.summary()
+                    ),
+                );
+            }
             Ok(())
         })();
         drop(readback_tx);
@@ -6249,10 +6461,9 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    /// Footage already in BT.709 TV-range 4:2:0 is decoded as it is and made
-    /// RGBA on the GPU, and comes out the picture FFmpeg's RGBA was; other
-    /// footage, and footage scaled to the frame, keeps FFmpeg's RGBA.
-    #[cfg(not(target_os = "macos"))]
+    /// Native 4:2:0 carries the same planes as FFmpeg. The picture built from
+    /// them must match the platform's original BGRA decoder, including how
+    /// it places chroma at a coloured edge.
     #[test]
     fn footage_decoded_as_420_is_ffmpegs_picture() {
         let dir = temp_dir("decode420");
@@ -6295,8 +6506,16 @@ mod tests {
             &tagged("bt709", "pc", "yuvj420p", "bt709"),
         );
         let bare = make("bare.mp4", "640x360", "format=yuv420p");
-        assert!(yuv420_source(&bt709) && yuv420_source(&big));
-        assert!(!yuv420_source(&bt601) && !yuv420_source(&full) && !yuv420_source(&bare));
+        let hdr = make(
+            "hdr.mp4",
+            "640x360",
+            "format=yuv420p,setparams=colorspace=bt709:range=tv:color_trc=smpte2084",
+        );
+        assert_eq!(yuv420_source(&bt709), Some((640, 360)));
+        assert_eq!(yuv420_source(&big), Some((1280, 720)));
+        for path in [&bt601, &full, &bare, &hdr] {
+            assert_eq!(yuv420_source(path), None, "{}", path.display());
+        }
         let (w, h) = (640, 360);
         let mut renderer = new_renderer(w, h).unwrap();
         let scene = Scene {
@@ -6329,15 +6548,39 @@ mod tests {
             decode_order(&scaled, &big, decode_size(&scaled, w, h)),
             Order::Bgra
         );
+        // An older project can refer to a replacement with different dimensions.
+        // In that case FFmpeg must still resize before the reader unpacks it.
+        assert_eq!(
+            decode_order(&media(&big, (w, h)), &big, (w, h)),
+            Order::Bgra
+        );
+        let mut stacked = media(&bt709, (w, h / 2));
+        stacked.stacked_alpha = true;
+        assert_eq!(decode_order(&stacked, &bt709, (w, h)), Order::Yuv420);
         {
             let path = &bt709;
             let media = media(path, (w, h));
             assert_eq!(decode_order(&media, path, (w, h)), Order::Yuv420);
-            let mut picture = |order: Order| {
+            let decode = |order: Order, force_ffmpeg: bool| {
                 let source = Source::new(&media, path.clone(), (w, h), order);
                 let mut reader = VideoReader::open(source.clone());
+                #[cfg(target_os = "macos")]
+                if force_ffmpeg {
+                    reader.native_failed = true;
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = force_ffmpeg;
                 let mut pixels = vec![0; source.bytes()];
                 reader.frame_into(0.5, &mut pixels, false).unwrap();
+                pixels
+            };
+            let mut picture = |order: Order| {
+                let pixels = decode(order, false);
+                #[cfg(target_os = "macos")]
+                if order == Order::Yuv420 {
+                    // Compare the planes before either decoder upsamples chroma.
+                    assert!(pixels == decode(order, true), "420v differed from FFmpeg");
+                }
                 upload(&mut renderer, "c", w, h, &pixels, order);
                 renderer.render(&scene);
                 renderer.read_output().unwrap()
@@ -7242,6 +7485,9 @@ mod tests {
             crate::chunks::frames_indexed(&beside).unwrap(),
             chunks * frames
         );
+        // A complete sample table alone doesn't prove a player can read the packets.
+        let packets = crate::probe::packets(&beside, "v:0", crate::probe::PROBE_LIMIT).unwrap();
+        assert_eq!(packets.len(), usize::try_from(chunks * frames).unwrap());
         // Most of it was there before the last chunk was, and none of that changed.
         let head = usize::try_from(room).unwrap() + 64 * 1024;
         assert!(
@@ -7423,14 +7669,19 @@ mod tests {
             "{}",
             duration(&two, "a:0")
         );
-        // Laid out a second at a time, its index at the front (`join_chunks`):
-        // ~a chunk a second a track (128 here: a few more where chunks join),
-        // where frame by frame the picture had 3000.
+        // Both layouts must be ready to play from the front. Edit's bundled
+        // FFmpeg groups a second at a time. The system fallback interleaves
+        // by frame, with one sound chunk per picture, give or take priming.
         let (front, chunks) = layout(&two);
         assert!(front, "the index is at the front");
         assert_eq!(chunks.len(), 2, "{chunks:?}");
+        let expected = if crate::util::bundled() {
+            90..200
+        } else {
+            2990..3010
+        };
         assert!(
-            chunks.iter().all(|&count| (90..200).contains(&count)),
+            chunks.iter().all(|count| expected.contains(count)),
             "{chunks:?}"
         );
         // Trim exactly the first chunk. Trimming only one cut can move an

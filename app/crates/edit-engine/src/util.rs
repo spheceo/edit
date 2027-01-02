@@ -275,7 +275,9 @@ fn chosen() -> Option<OsString> {
 
 /// Whether the FFmpeg in use is the one shipped with Edit.
 pub fn bundled() -> bool {
-    PathBuf::from(ffmpeg()).is_absolute()
+    // EDIT_FFMPEG can also name an absolute path to the system binary.
+    let path = Path::new(ffmpeg());
+    path.is_absolute() && path.file_stem().is_some_and(|name| name == "edit-ffmpeg")
 }
 
 /// The `edit` binary as installed: `EDIT_EXE` when this process is the same
@@ -634,6 +636,74 @@ pub fn with_decoders<T>(decoders: Option<std::sync::Arc<Decoders>>, work: impl F
     work()
 }
 
+/// Memory available to this process for sizing export and analysis workers.
+/// On Linux sysinfo can describe a much larger host than the worker sees.
+pub(crate) fn total_memory_bytes() -> Option<usize> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut bytes: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        let answer = unsafe {
+            libc::sysctlbyname(
+                c"hw.memsize".as_ptr(),
+                (&mut bytes as *mut u64).cast::<libc::c_void>(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        return (answer == 0).then_some(bytes as usize);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut info = std::mem::MaybeUninit::<libc::sysinfo>::uninit();
+        let answer = unsafe { libc::sysinfo(info.as_mut_ptr()) };
+        if answer != 0 {
+            return None;
+        }
+        let info = unsafe { info.assume_init() };
+        let host = info.totalram.saturating_mul(u64::from(info.mem_unit));
+        let membership = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+        let capacity = memory_limit(host, Path::new("/sys/fs/cgroup"), &membership, |_, _| {});
+        return usize::try_from(capacity).ok();
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// The smallest cgroup v2 limit from the worker to its visible root.
+/// The server also samples each group's current pressure on this walk.
+#[cfg(target_os = "linux")]
+pub fn memory_limit(
+    host: u64,
+    root: &Path,
+    membership: &str,
+    mut visit: impl FnMut(&Path, Option<u64>),
+) -> u64 {
+    let Some(path) = membership.lines().find_map(|s| s.strip_prefix("0::/")) else {
+        return host;
+    };
+    if !Path::new(path)
+        .components()
+        .all(|p| matches!(p, std::path::Component::Normal(_)))
+    {
+        return host;
+    }
+    let mut capacity = host;
+    let dir = root.join(path);
+    for ancestor in dir.ancestors().take_while(|a| a.starts_with(root)) {
+        let limit = std::fs::read_to_string(ancestor.join("memory.max"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .filter(|&limit| limit > 0);
+        visit(ancestor, limit);
+        if let Some(limit) = limit {
+            capacity = capacity.min(limit);
+        }
+    }
+    capacity
+}
+
 /// How the allocator the program chose gives freed memory back (`use_give_back`): Edit's addon sets mimalloc's on
 /// Linux (edit-native lib.rs), where `malloc_trim` alone reached none of Rust's memory (Sphe's prod Linux Edit held
 /// 9.5 GB after blurring, Nov 22).
@@ -815,35 +885,69 @@ impl Watched {
         }
     }
 
-    /// Drain both pipes while the child runs. Cancellation closes them by
-    /// killing the child, including when a worker is feeding its stdin.
+    /// Read both pipes until the child exits (including on cancellation) and
+    /// its buffered output is drained. A concurrent muxer can inherit a probe's
+    /// write end and wait for the mix that needs the probe, so EOF may never come.
     pub fn output(&mut self) -> std::io::Result<std::process::Output> {
-        let stdout = self.child.stdout.take();
-        let stderr = self.child.stderr.take();
+        use std::io::{self, ErrorKind};
+        use std::os::fd::{AsRawFd, OwnedFd};
+
         drop(self.child.stdin.take());
-        fn drain(pipe: Option<impl Read>) -> std::io::Result<Vec<u8>> {
-            let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
-                pipe.read_to_end(&mut bytes)?;
+        let mut streams = [
+            self.child.stdout.take().map(OwnedFd::from),
+            self.child.stderr.take().map(OwnedFd::from),
+        ]
+        .map(|fd| fd.map(io::PipeReader::from));
+        let mut pipes = streams.each_ref().map(|stream| libc::pollfd {
+            fd: stream.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let mut bytes = [Vec::new(), Vec::new()];
+        let mut buf = [0; 16 * 1024];
+        let status = loop {
+            if pipes.iter().all(|pipe| pipe.fd < 0) {
+                break self.wait()?;
             }
-            Ok(bytes)
-        }
-        std::thread::scope(|scope| {
-            let stdout = stdout.map(|pipe| scope.spawn(move || drain(Some(pipe))));
-            let stderr = drain(stderr);
-            let status = self.wait()?;
-            Ok(std::process::Output {
-                status,
-                stdout: stdout.map_or_else(
-                    || Ok(Vec::new()),
-                    |thread| {
-                        thread
-                            .join()
-                            .map_err(|_| std::io::Error::other("FFmpeg's output reader stopped"))?
-                    },
-                )?,
-                stderr: stderr?,
-            })
+            // Check for exit before polling so the final writes are visible.
+            let done = self.try_wait()?;
+            let ms = if done.is_some() { 0 } else { 100 };
+            // The streams own the descriptors throughout the wait. poll ignores -1.
+            match unsafe { libc::poll(pipes.as_mut_ptr(), pipes.len() as _, ms) } {
+                -1 => {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                0 => {
+                    if let Some(status) = done {
+                        break status;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            for ((pipe, stream), out) in pipes.iter_mut().zip(&mut streams).zip(&mut bytes) {
+                if pipe.revents == 0 {
+                    continue;
+                }
+                if let Some(stream) = stream {
+                    match stream.read(&mut buf) {
+                        Ok(0) => pipe.fd = -1,
+                        Ok(n) => out.extend_from_slice(buf.get(..n).unwrap_or_default()),
+                        Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+        };
+        let [stdout, stderr] = bytes;
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
         })
     }
 
@@ -989,6 +1093,14 @@ pub fn background_thread() {
 #[cfg(unix)]
 pub fn background_command(command: &mut std::process::Command) -> &mut std::process::Command {
     use std::os::unix::process::CommandExt;
+    // Linux children inherit the spawning thread's nice value. On a background
+    // reader, leave posix_spawn available: pre_exec forces fork, which can run
+    // the GPU driver's atfork handlers as the host is tearing the driver down.
+    #[cfg(target_os = "linux")]
+    // SAFETY: reads only the calling thread's priority. An error (-1) falls through.
+    if unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) } >= BACKGROUND_NICE {
+        return command;
+    }
     // SAFETY: setpriority is async-signal-safe, and nothing else runs between fork and exec.
     unsafe {
         command.pre_exec(|| {
@@ -1222,6 +1334,70 @@ pub fn ffmpeg_said(stderr: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// The muxer can inherit the probe's write end and wait for a mix that
+    /// cannot start until the probe returns. Hold those ends just as it did.
+    #[test]
+    fn a_finished_probe_returns_while_another_process_keeps_its_pipes_open() {
+        use std::os::fd::OwnedFd;
+        use std::process::{Command, Stdio};
+
+        let (stdout, out) = std::io::pipe().unwrap();
+        let (stderr, err) = std::io::pipe().unwrap();
+        let held = (out.try_clone().unwrap(), err.try_clone().unwrap());
+        let mut child = Command::new("sh")
+            .args(["-c", "printf aac_at; printf diagnostic >&2; exit 7"])
+            .stdin(Stdio::null())
+            .stdout(out)
+            .stderr(err)
+            .spawn()
+            .unwrap();
+        child.stdout = Some(OwnedFd::from(stdout).into());
+        child.stderr = Some(OwnedFd::from(stderr).into());
+        let (sent, received) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let _ = sent.send(Watched::new(child).output());
+        });
+        let result = received.recv_timeout(Duration::from_secs(5));
+        drop(held);
+        reader.join().unwrap();
+        let output = result.expect("the probe waited for the muxer").unwrap();
+        assert_eq!(output.status.code(), Some(7));
+        assert_eq!(output.stdout, b"aac_at");
+        assert_eq!(output.stderr, b"diagnostic");
+    }
+
+    #[test]
+    fn a_probe_can_fill_both_pipes_and_still_return_every_byte() {
+        let output = watched_output(std::process::Command::new("sh").args([
+            "-c",
+            "dd if=/dev/zero bs=4096 count=65 2>/dev/null &&
+             dd if=/dev/zero bs=4096 count=67 >&2 2>/dev/null",
+        ]))
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 4096 * 65);
+        assert_eq!(output.stderr.len(), 4096 * 67);
+        assert!(output.stdout.iter().chain(&output.stderr).all(|b| *b == 0));
+    }
+
+    #[test]
+    fn stop_reaps_a_quiet_probe_with_only_stderr_piped() {
+        let cancel = AtomicBool::new(false);
+        killed_on_cancel(&cancel, || {
+            let child = std::process::Command::new("sleep")
+                .arg("10")
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut probe = Watched::new(child);
+            cancel.store(true, Ordering::Release);
+            let output = probe.output().unwrap();
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty() && output.stderr.is_empty());
+            assert!(decoders().unwrap().pids.lock().is_empty());
+        });
+    }
 
     #[test]
     fn readers_preserve_binary_and_partial_output_without_waiting_on_missing_pipes() {
@@ -1484,7 +1660,9 @@ mod tests {
         {
             let from_thread = std::thread::spawn(move || {
                 background_thread();
-                niceness(&mut shell())
+                let inherited = niceness(&mut shell());
+                assert_eq!(niceness(background_command(&mut shell())), inherited);
+                inherited
             })
             .join()
             .unwrap();

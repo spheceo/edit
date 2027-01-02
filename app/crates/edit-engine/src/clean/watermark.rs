@@ -72,12 +72,10 @@ fn codec(cmd: &mut Command, encoder: EncoderProfile) {
         }
         EncoderProfile::SwX264 => {
             cmd.args([
-                "-c:v",
-                "libx264",
-                "-preset",
-                crate::export::SW_X264_PRESET,
-                "-crf",
-                "16",
+                "-c:v", "libx264", "-preset",
+                // Keep the original CRF 16 repair settings independent of
+                // the bitrate-limited share encoder.
+                "veryfast", "-crf", "16",
             ]);
         }
     }

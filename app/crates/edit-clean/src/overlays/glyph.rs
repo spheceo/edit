@@ -3,6 +3,9 @@
 //! dependence on a language, OCR service, transcription or font.
 
 use crate::{mask::Rect, Frame};
+
+mod scan;
+
 #[derive(Debug, Clone)]
 pub(super) struct Row {
     pub rect: Rect,
@@ -79,28 +82,26 @@ pub(super) fn rows(
     let (l, t, r, b) = guide.unwrap_or((margin, h / 4, w - margin, h - 2));
     let mut pts: [Vec<usize>; 6] = Default::default();
     let step = (h / 460).max(2);
-    for y in (t..b).step_by(step) {
-        for x in (l.max(margin)..r.min(w - margin)).step_by(step) {
-            let c = color(f, x, y);
-            // A moving white highlight can join two independent rows.
-            // Group only the letters that stay bright in the next sample.
-            if c == 1
-                && other.is_some_and(|s| {
-                    f.y[y * w + x].abs_diff(s.y[y * w + x]) > 24 || color(s, x, y) != 1
-                })
-            {
-                continue;
-            }
-            if c != 0
-                && (contrast(f, x, y, c) || (c == 1 && crossbar(x, y)))
-                && !exclude
-                    .iter()
-                    .any(|&(l, t, r, b)| x >= l && x < r && y >= t && y < b)
-            {
-                pts[c].push(y * w + x);
-            }
+    scan::visit(f, l.max(margin)..r.min(w - margin), t..b, step, |x, y| {
+        let c = color(f, x, y);
+        // A moving white highlight can join two independent rows.
+        // Group only the letters that stay bright in the next sample.
+        if c == 1
+            && other.is_some_and(|s| {
+                f.y[y * w + x].abs_diff(s.y[y * w + x]) > 24 || color(s, x, y) != 1
+            })
+        {
+            return;
         }
-    }
+        if c != 0
+            && (contrast(f, x, y, c) || (c == 1 && crossbar(x, y)))
+            && !exclude
+                .iter()
+                .any(|&(l, t, r, b)| x >= l && x < r && y >= t && y < b)
+        {
+            pts[c].push(y * w + x);
+        }
+    });
     let mut found = vec![];
     for (class, points) in pts.iter().enumerate().skip(1) {
         let mut i = 0;

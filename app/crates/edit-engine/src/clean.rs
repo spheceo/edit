@@ -1715,13 +1715,8 @@ struct MasterClock {
 
 impl MasterClock {
     fn chunk_duration(&self, i: usize) -> f64 {
-        // FFmpeg's concat clock is in microseconds. Round each absolute
-        // boundary once so the error cannot accumulate across an hour.
-        let boundary = |k: usize| {
-            let frame = k.saturating_mul(self.chunk_frames).min(self.total_frames);
-            (frame as f64 * 1_000_000. / self.fps).round()
-        };
-        (boundary(i + 1) - boundary(i)) / 1_000_000.
+        let frame = |k: usize| k.saturating_mul(self.chunk_frames).min(self.total_frames) as i64;
+        crate::chunks::concat_duration(frame(i), frame(i + 1), self.fps)
     }
 }
 
@@ -1747,9 +1742,9 @@ fn concat_chunks_with_audio(
     let list_guard = TempFileGuard::new(unique_tmp_path(&work_dir.join("concat-list"), "txt"));
     let mut list = String::new();
     for (i, p) in chunks.iter().enumerate() {
-        let escaped = p.to_string_lossy().replace('\'', "'\\''");
         list.push_str(&format!(
-            "file '{escaped}'\nduration {:.6}\n",
+            "file {}\nduration {:.6}\n",
+            crate::chunks::concat_path(p)?,
             clock.chunk_duration(i)
         ));
     }

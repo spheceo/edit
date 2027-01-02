@@ -1,6 +1,6 @@
 //! Space needed before a write, including the bytes claimed by concurrent
 //! preview fills. Cleanup always uses the normal project and retention rules.
-use super::{measured_free, Limits, KEEP_FREE_BYTES};
+use super::{measured_free, Limits};
 use crate::{
     export_bar::{device_of, room_line},
     files::now_ms,
@@ -20,16 +20,20 @@ pub(crate) fn work_floor(memory: u64) -> u64 {
 }
 
 pub(crate) fn cache_floor() -> u64 {
-    work_floor(crate::memory::total_memory()) + GB
+    cache_floor_for(crate::memory::total_memory())
+}
+
+fn cache_floor_for(memory: u64) -> u64 {
+    work_floor(memory) + GB
 }
 
 /// The minimum for this write, and the higher goal for the cleaner.
 /// The cleaner sees filesystem free space, before claims are subtracted.
-fn targets(bytes: u64, claimed: u64, memory: u64) -> (u64, u64) {
+fn targets(bytes: u64, claimed: u64, memory: u64, reserve: u64) -> (u64, u64) {
     let writing = bytes.saturating_add(claimed);
     (
         writing.saturating_add(work_floor(memory)),
-        writing.saturating_add(KEEP_FREE_BYTES),
+        writing.saturating_add(reserve),
     )
 }
 
@@ -63,14 +67,8 @@ fn clean(app: &App, wanted: u64) {
 /// Space a new foreground job can use after unfinished downloads and the swap reserve.
 /// The larger cleanup target only governs how much old cache to let go.
 pub(crate) fn usable(app: &App, free: u64) -> u64 {
-    free.saturating_sub(
-        targets(
-            0,
-            crate::cloud_media::claimed_bytes(app),
-            crate::memory::total_memory(),
-        )
-        .0,
-    )
+    free.saturating_sub(crate::cloud_media::claimed_bytes(app))
+        .saturating_sub(work_floor(crate::memory::total_memory()))
 }
 
 pub(crate) fn import_room(app: &App, needed: u64) -> Result<(), String> {
@@ -80,8 +78,8 @@ pub(crate) fn import_room(app: &App, needed: u64) -> Result<(), String> {
         .cloud_media
         .keep_free
         .load(std::sync::atomic::Ordering::Relaxed);
-    let (minimum, wanted) = if floor == KEEP_FREE_BYTES {
-        targets(needed, claimed, crate::memory::total_memory())
+    let (minimum, wanted) = if floor == app.cloud_media.default_keep_free {
+        targets(needed, claimed, crate::memory::total_memory(), floor)
     } else {
         // An explicit limit (also used to simulate a full disk in the integration tests).
         let minimum = needed.saturating_add(claimed).saturating_add(floor);
@@ -90,7 +88,7 @@ pub(crate) fn import_room(app: &App, needed: u64) -> Result<(), String> {
     if free >= minimum {
         return Ok(());
     }
-    if floor == KEEP_FREE_BYTES {
+    if floor == app.cloud_media.default_keep_free {
         ask_for_room(app, wanted);
     }
     let mb = |bytes: u64| bytes.div_ceil(1_000_000);
@@ -107,6 +105,7 @@ pub(crate) fn prepare_import(app: &App, bytes: u64) {
         bytes,
         crate::cloud_media::claimed_bytes(app),
         crate::memory::total_memory(),
+        app.cloud_media.default_keep_free,
     );
     if let Some(free) = measured_free(&dir).filter(|free| *free < wanted) {
         if free >= minimum {
@@ -158,6 +157,7 @@ pub(crate) fn room_to_go_on(app: &App, bytes: u64) -> bool {
         bytes,
         crate::cloud_media::claimed_bytes(app),
         crate::memory::total_memory(),
+        app.cloud_media.default_keep_free,
     );
     if free >= minimum {
         return true;
@@ -176,7 +176,7 @@ pub(crate) fn with_room_for(app: &App, short: u64) -> u64 {
         .saturating_sub(work_floor(crate::memory::total_memory()))
 }
 
-/// If the write fits, cleaning towards 15 GB can continue in the background.
+/// If the write fits, cleaning towards the disk reserve can run in the background.
 /// If it does not, wait for a pass and recheck both claims and free space.
 pub(crate) fn admit(
     app: &App,
@@ -227,12 +227,12 @@ fn check_write(
     if bytes == 0 {
         return Ok(());
     }
-    let Some(free) = measured_free(dir) else {
+    let Some((free, capacity)) = super::disk_space(dir) else {
         return Ok(());
     };
     let claimed = crate::cloud_media::claimed_bytes(app);
     let memory = crate::memory::total_memory();
-    let (minimum, wanted) = targets(bytes, claimed, memory);
+    let (minimum, wanted) = targets(bytes, claimed, memory, super::reserve(capacity));
     if free >= wanted || (!background && free >= minimum) {
         return Ok(());
     }
@@ -260,8 +260,54 @@ fn check_write(
 
 #[cfg(test)]
 mod tests {
-    use super::super::retention_floor;
+    use super::super::{reserve, retention_floor, KEEP_FREE_BYTES};
     use super::*;
+
+    const DISKS: [(&str, u64); 6] = [
+        ("JJ", 41 * GB),
+        ("Marc", 113 * GB),
+        ("Sphe", 17 * GB),
+        ("kenobi", 24 * GB),
+        ("report 299", 14_900_000_000),
+        ("worker", 5_540_000_000),
+    ];
+
+    #[test]
+    fn growing_indexes_fit_with_two_hours_of_video_and_review() {
+        // Both 30 fps files are open together, with a GB claimed by other jobs.
+        // The 3 Mbps review and the full export each carry their own AAC.
+        let indexes = 2 * edit_engine::render::index_room(216_000, 7_200.0);
+        assert!(indexes <= 32_000_000);
+        for (machine, free) in DISKS {
+            for ram in [8, 16] {
+                let fits = [8_000_u64, 16_000].map(|kbps| {
+                    let bytes = (kbps + 192 + 3_000 + 128) * 1_000 * 7_200 / 8 + indexes;
+                    may_fit(
+                        free,
+                        targets(bytes, GB, ram << 30, KEEP_FREE_BYTES).0,
+                        Some(0),
+                    )
+                });
+                assert_eq!(fits, [free >= 14_900_000_000, free >= 24 * GB], "{machine}");
+                eprintln!("{machine} · {ram} GiB · {indexes} index bytes · 8/16 Mbps {fits:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_map_fits_above_the_active_cache_floor_on_the_disk_profiles() {
+        let tiles = crate::map_tiles::MOST_BYTES;
+        for (machine, free) in DISKS {
+            for (ram, reserve) in [(8, 4 * GB), (16, 3 * GB)] {
+                assert_eq!(cache_floor_for(ram << 30), reserve);
+                assert!(free - tiles >= reserve, "{machine}");
+                eprintln!(
+                    "{machine} · {ram} GiB RAM · {free} free · {} above reserve after tiles",
+                    free - tiles - reserve
+                );
+            }
+        }
+    }
 
     #[test]
     fn resumable_jobs_keep_their_exact_size_even_when_displayed_gigabytes_are_rounded() {
@@ -298,13 +344,46 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_starts_making_room_at_ten_percent_free_with_a_bounded_reserve() {
-        let gb = 1_000_000_000;
-        for (capacity, target) in [(0, 15), (128, 15), (245, 24), (512, 30), (1000, 30)] {
-            assert_eq!(retention_floor(capacity * gb) / gb, target);
+    fn the_cache_reserve_scales_with_disk_capacity() {
+        for (capacity, target) in [
+            (0, 15 * GB),
+            (32, 6_400_000_000),
+            (64, 12_800_000_000),
+            (75, 15 * GB),
+            (128, 15 * GB),
+            (245, 24_500_000_000),
+            (512, 30 * GB),
+            (1000, 30 * GB),
+        ] {
+            assert_eq!(retention_floor(capacity * GB), target);
+            assert_eq!(reserve(capacity * GB), target.min(KEEP_FREE_BYTES));
         }
         assert_eq!(retention_floor(245_100_000_000), 24_510_000_000);
-        assert!(24 * gb < retention_floor(245_100_000_000));
+        assert!(24 * GB < retention_floor(245_100_000_000));
+    }
+
+    #[test]
+    fn small_disk_keeps_the_work_floor_and_scales_background_cleanup() {
+        let keep = reserve(32 * GB);
+        let media = crate::cloud_media::CloudMedia::with_reserve(keep);
+        assert!(media.uses_disk_reserve());
+        assert_eq!(
+            media.keep_free.load(std::sync::atomic::Ordering::Relaxed),
+            6_400_000_000
+        );
+        media
+            .keep_free
+            .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+        assert!(!media.uses_disk_reserve());
+        // A foreground write can go below the cleanup goal, never into
+        // the swap reserve. Both account for the GB already claimed.
+        for (ram, minimum) in [(8, 12 * GB), (16, 11 * GB)] {
+            let (need, goal) = targets(8 * GB, GB, ram << 30, keep);
+            assert_eq!(need, minimum);
+            assert_eq!(goal, 15_400_000_000);
+            assert!(!may_fit(need - 1, need, Some(0)));
+            assert!(may_fit(need, need, Some(0)));
+        }
     }
 
     #[test]
@@ -315,7 +394,7 @@ mod tests {
             ((8 << 30) + 1, 2 * GB),
             (24 << 30, 2 * GB),
         ] {
-            let (minimum, target) = targets(11 * GB, 3 * GB, ram);
+            let (minimum, target) = targets(11 * GB, 3 * GB, ram, KEEP_FREE_BYTES);
             assert_eq!(minimum, 14 * GB + floor);
             assert_eq!(target, 29 * GB);
             assert!(!may_fit(minimum - GB - 1, minimum, Some(GB)));
@@ -339,13 +418,19 @@ mod tests {
             ("kenobi", 24 * GB, [3, 3]),
             ("report 299", 14_900_000_000, [2, 2]),
         ] {
-            for (ram, want) in [8, 16].into_iter().zip(expected) {
+            // Include a 4 GiB cloud worker on a larger host and a 32 GiB workstation.
+            for (ram, want) in [
+                (4, expected[0]),
+                (8, expected[0]),
+                (16, expected[1]),
+                (32, expected[1]),
+            ] {
                 let memory = ram << 30;
                 let claimed = GB;
-                let usable = available - targets(0, claimed, memory).0;
+                let usable = available - targets(0, claimed, memory, KEEP_FREE_BYTES).0;
                 let mut accepted = 0;
                 for bytes in work {
-                    let (minimum, goal) = targets(bytes, claimed, memory);
+                    let (minimum, goal) = targets(bytes, claimed, memory, KEEP_FREE_BYTES);
                     assert_eq!(available >= minimum, usable >= bytes, "{machine}");
                     assert!(goal >= minimum);
                     assert_eq!(goal, claimed + bytes + KEEP_FREE_BYTES);
@@ -353,7 +438,8 @@ mod tests {
                         accepted += 1;
                         for written in [0, bytes / 3, bytes] {
                             assert!(
-                                targets(bytes - written, claimed, memory).0 <= available - written
+                                targets(bytes - written, claimed, memory, KEEP_FREE_BYTES).0
+                                    <= available - written
                             );
                         }
                     } else {
@@ -385,7 +471,7 @@ mod tests {
                 let kept = work
                     .iter()
                     .filter(|&&bytes| {
-                        let (minimum, wanted) = targets(bytes, 0, memory);
+                        let (minimum, wanted) = targets(bytes, 0, memory, KEEP_FREE_BYTES);
                         assert_eq!(minimum, bytes + floor, "{machine}");
                         assert_eq!(
                             may_fit(free * GB, minimum, Some(0)),
@@ -400,7 +486,7 @@ mod tests {
         }
         for bytes in work {
             for memory in [8 << 30, 16 << 30] {
-                let (minimum, wanted) = targets(bytes, 0, memory);
+                let (minimum, wanted) = targets(bytes, 0, memory, KEEP_FREE_BYTES);
                 assert!(minimum <= wanted);
                 for free in 0..=80 {
                     assert_eq!(may_fit(free * GB, minimum, Some(0)), free * GB >= minimum);
@@ -489,21 +575,22 @@ mod tests {
                 let mut fit = 0;
                 for size in files {
                     let available = free * GB;
-                    let (minimum, _) = targets(size, 0, ram);
+                    let (minimum, _) = targets(size, 0, ram, KEEP_FREE_BYTES);
                     if !may_fit(available, minimum, Some(0)) {
                         continue;
                     }
                     fit += 1;
                     let last = (size - 1) / part * part;
                     for written in [0, last] {
-                        let (next, _) = targets((size - written).min(part), 0, ram);
+                        let (next, _) =
+                            targets((size - written).min(part), 0, ram, KEEP_FREE_BYTES);
                         assert!(available - written >= next, "{machine}");
                     }
                     assert!(available - size >= work_floor(ram), "{machine}");
                     assert!(
                         !may_fit(
                             available,
-                            targets(size, available - minimum + 1, ram).0,
+                            targets(size, available - minimum + 1, ram, KEEP_FREE_BYTES).0,
                             Some(0)
                         ),
                         "{machine}"

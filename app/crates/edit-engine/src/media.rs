@@ -6,6 +6,8 @@
 //! keyframe every half second and no B-frames, so the browser decodes at most
 //! a few frames to land anywhere and plays forward on one decoder. Sound is a
 //! separate AAC file, so decoding it never downloads the picture.
+//! On a Linux CPU, an import with headroom can make both previews from
+//! the same decode. The main preview still works if the light one fails.
 
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -340,8 +342,23 @@ pub struct CachePaths {
     pub thumbs_meta: PathBuf,
     pub peaks: PathBuf,
     pub transcript: PathBuf,
-    /// The light preview picture, made from the preview once it's done.
+    /// The light preview picture, made with the main preview or from it.
     pub light: PathBuf,
+}
+
+impl CachePaths {
+    pub fn in_dir(dir: &Path) -> Self {
+        Self {
+            proxy: dir.join("preview.mp4"),
+            audio: dir.join("preview.m4a"),
+            proxy_done: dir.join("preview.done"),
+            thumbs: dir.join("thumbs.jpg"),
+            thumbs_meta: dir.join("thumbs.json"),
+            peaks: dir.join("peaks.bin"),
+            transcript: dir.join("transcript.json"),
+            light: dir.join("preview-light.mp4"),
+        }
+    }
 }
 
 /// Runs FFmpeg to the end: its output, or its last line of complaint.
@@ -552,10 +569,14 @@ pub fn make_light(source: &Path, paths: &CachePaths, probe: &Probe) -> Result<()
         return std::fs::rename(&partial, &paths.light).map_err(|error| error.to_string());
     }
     // NVENC and CUDA's decode with a slot of the machine's card (gpu.rs), held while FFmpeg runs; else libx264.
-    let card = crate::gpu::take("a light preview");
+    let card = if preview_fits_nvenc(probe.width, probe.height) {
+        crate::gpu::take("a light preview")
+    } else {
+        None
+    };
     let nvenc = card.is_some();
-    let gop = (probe.fps / 2.0).round().max(1.0).to_string();
-    let output = crate::util::quiet_ffmpeg()
+    let mut command = crate::util::quiet_ffmpeg();
+    command
         .args([
             "-y",
             "-threads",
@@ -565,7 +586,25 @@ pub fn make_light(source: &Path, paths: &CachePaths, probe: &Probe) -> Result<()
         ])
         .args(hardware_decode(nvenc))
         .arg("-i")
-        .arg(input)
+        .arg(input);
+    light_output(&mut command, probe, nvenc, &partial);
+    let output = command
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("ffmpeg: {error}"))?;
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&partial);
+        return Err(format!(
+            "light preview: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    std::fs::rename(&partial, &paths.light).map_err(|error| error.to_string())
+}
+
+fn light_output(command: &mut Command, probe: &Probe, nvenc: bool, partial: &Path) {
+    let gop = (probe.fps / 2.0).round().max(1.0).to_string();
+    command
         .args([
             "-map",
             "0:v:0",
@@ -585,18 +624,15 @@ pub fn make_light(source: &Path, paths: &CachePaths, probe: &Probe) -> Result<()
         ])
         .args(preview_encoder(nvenc, "26", None, "1500k", "3000k"))
         .args(["-g", &gop, "-bf", "0", "-an", "-movflags", "+faststart"])
-        .arg(&partial)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("ffmpeg: {error}"))?;
-    if !output.status.success() {
-        let _ = std::fs::remove_file(&partial);
-        return Err(format!(
-            "light preview: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    std::fs::rename(&partial, &paths.light).map_err(|error| error.to_string())
+        .arg(partial);
+}
+
+/// H.264 NVENC on the RTX 4060 rejects pictures below 146×50, even
+/// when the card probe succeeded. Check the displayed dimensions after
+/// fitting the previews too, including very tall and very wide sources.
+fn preview_fits_nvenc(width: u32, height: u32) -> bool {
+    let (w, h) = (u64::from(width), u64::from(height));
+    w >= 146 && h >= 50 && w * 720 >= h * 146 && h * u64::from(PROXY_MAX_WIDTH) >= w * 50
 }
 
 /// A preview's or proxy's encoder off the Mac's native paths: NVENC where an
@@ -668,12 +704,16 @@ pub fn make_proxy(
     source: &Path,
     probe: &Probe,
     paths: &CachePaths,
+    also_light: bool,
+    stopped: impl Fn() -> bool,
     mut progress: impl FnMut(f32),
 ) -> Result<(), String> {
     let _ = std::fs::remove_file(&paths.proxy_done);
     let video = probe.kind == MediaKind::Video;
     let video_tmp = crate::util::partial(&paths.proxy, "mp4");
     let audio_tmp = crate::util::partial(&paths.audio, "m4a");
+    let _video = crate::util::TempFileGuard::new(video_tmp.clone());
+    let _audio = crate::util::TempFileGuard::new(audio_tmp.clone());
     // The picture in VideoToolbox from end to end first (`hardware_video`),
     // then the native BGRA path, then libx264 below.
     #[cfg(target_os = "macos")]
@@ -706,16 +746,16 @@ pub fn make_proxy(
         return std::fs::write(&paths.proxy_done, b"").map_err(|error| error.to_string());
     }
     // NVENC and CUDA's decode with a slot of the machine's card (gpu.rs), held while FFmpeg runs; else libx264.
-    let card = if video && !native {
+    let fits = preview_fits_nvenc(probe.width, probe.height);
+    let card = if video && !native && fits {
         crate::gpu::take("a proxy")
     } else {
         None
     };
     let nvenc = card.is_some();
-    let mut command = crate::util::ffmpeg_command();
+    let mut command = crate::util::quiet_ffmpeg();
     command
         .args([
-            "-hide_banner",
             "-nostats",
             "-threads",
             "2",
@@ -791,6 +831,73 @@ pub fn make_proxy(
             .arg(&audio_tmp);
     }
     edit_formats::reject_if(!video && !probe.has_audio, "proxy: nothing to encode")?;
+    // A second encoder costs some RAM but avoids decoding the whole main
+    // preview again. Only combine when the main picture keeps its dimensions.
+    // Never turn a missed GPU slot or an ongoing export into extra CPU work.
+    let together = also_light
+        && cfg!(target_os = "linux")
+        && video
+        && !nvenc
+        && (1..=PROXY_MAX_WIDTH).contains(&probe.width)
+        && (1..=PROXY_MAX_HEIGHT).contains(&probe.height)
+        && probe.width.is_multiple_of(2)
+        && probe.height.is_multiple_of(2)
+        && !paths.light.exists()
+        && !exporting()
+        && (!fits || !crate::gpu::nvenc());
+    let light = encode_previews(
+        &mut command,
+        probe,
+        together.then_some(paths.light.as_path()),
+        stopped,
+        &mut progress,
+    )?;
+    for (tmp, out, wanted) in [
+        (&video_tmp, &paths.proxy, video),
+        (&audio_tmp, &paths.audio, probe.has_audio),
+    ] {
+        if wanted {
+            std::fs::rename(tmp, out).map_err(|error| error.to_string())?;
+        }
+    }
+    std::fs::write(&paths.proxy_done, b"").map_err(|error| error.to_string())?;
+    if let Some(draft) = light {
+        // A failed rename leaves the primary usable and the light copy due.
+        let _ = std::fs::rename(draft.path(), &paths.light);
+    }
+    Ok(())
+}
+
+fn encode_previews(
+    command: &mut Command,
+    probe: &Probe,
+    light: Option<&Path>,
+    stopped: impl Fn() -> bool,
+    progress: &mut impl FnMut(f32),
+) -> Result<Option<crate::util::TempFileGuard>, String> {
+    if let Some(path) = light {
+        let draft = crate::util::TempFileGuard::new(crate::util::partial(path, "mp4"));
+        let mut both = crate::util::ffmpeg_command();
+        both.args(command.get_args());
+        light_output(&mut both, probe, false, draft.path());
+        if encode_preview(&mut both, probe, progress).is_ok() {
+            return Ok(Some(draft));
+        }
+        // The plain command overwrites any incomplete outputs from a failed
+        // pair. The caller can still make the light file in its own slot.
+        if stopped() {
+            return Err("cancelled".to_owned());
+        }
+    }
+    encode_preview(command, probe, progress)?;
+    Ok(None)
+}
+
+fn encode_preview(
+    command: &mut Command,
+    probe: &Probe,
+    progress: &mut impl FnMut(f32),
+) -> Result<(), String> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -815,20 +922,10 @@ pub fn make_proxy(
     let status = child.wait().map_err(|error| error.to_string())?;
     let stderr = crate::util::drained(stderr_thread);
     if !status.success() {
-        let _ = std::fs::remove_file(&video_tmp);
-        let _ = std::fs::remove_file(&audio_tmp);
-        let last = crate::util::last_line(&stderr, "proxy encode failed");
-        return Err(format!("proxy: {last}"));
+        let reason =
+            crate::util::ffmpeg_said(&stderr).unwrap_or_else(|| "encode failed".to_owned());
+        return Err(format!("proxy: {reason}"));
     }
-    for (tmp, out, wanted) in [
-        (&video_tmp, &paths.proxy, video),
-        (&audio_tmp, &paths.audio, probe.has_audio),
-    ] {
-        if wanted {
-            std::fs::rename(tmp, out).map_err(|error| error.to_string())?;
-        }
-    }
-    std::fs::write(&paths.proxy_done, b"").map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -906,7 +1003,7 @@ pub fn make_cloud_proxy(source: &Path, probe: &Probe, out: &Path) -> Result<(), 
     #[cfg(not(target_os = "macos"))]
     let native = false;
     // NVENC and CUDA's decode with a slot of the machine's card (gpu.rs), held while FFmpeg runs; else libx264.
-    let card = if native {
+    let card = if native || !preview_fits_nvenc(probe.width, probe.height) {
         None
     } else {
         crate::gpu::take("a proxy")
@@ -1385,6 +1482,116 @@ pub fn make_peaks(source: &Path, out: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod background_tests {
     use super::*;
+
+    #[test]
+    fn tiny_or_thin_previews_use_software_even_with_a_working_card() {
+        for (w, h) in [(128, 72), (144, 256), (256, 48), (256, 1440), (4096, 100)] {
+            assert!(!preview_fits_nvenc(w, h), "{w}×{h}");
+        }
+        for (w, h) in [(146, 50), (256, 144), (1080, 1920), (3840, 2160)] {
+            assert!(preview_fits_nvenc(w, h), "{w}×{h}");
+        }
+    }
+
+    #[test]
+    fn a_light_preview_can_share_the_input_and_fail_without_losing_the_main_picture() {
+        let dir = std::env::temp_dir().join(format!("edit-paired-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = CachePaths::in_dir(&dir);
+        let info = Probe {
+            kind: MediaKind::Video,
+            duration: 0.5,
+            width: 320,
+            height: 180,
+            fps: 30.,
+            has_audio: false,
+        };
+        let mut command = crate::util::ffmpeg_command();
+        command
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=30:duration=0.5",
+                "-map",
+                "0:v:0",
+                "-c:v",
+                "libx264",
+                "-threads",
+                "1",
+            ])
+            .arg(&paths.proxy);
+        let mut pair = |path: &Path, stop| {
+            encode_previews(&mut command, &info, Some(path), || stop, &mut |_| {})
+        };
+        let light = pair(&paths.light, false).unwrap().unwrap();
+        assert_eq!(probe(light.path()).unwrap(), info);
+        assert_eq!(probe(&paths.proxy).unwrap(), info);
+        let draft = light.path().to_owned();
+        drop(light);
+        assert!(!draft.exists());
+        // The second output has no parent. Still make the main preview
+        // unless the server stopped in between.
+        let missing = dir.join("absent/light.mp4");
+        std::fs::remove_file(&paths.proxy).unwrap();
+        assert!(pair(&missing, false).unwrap().is_none());
+        assert_eq!(probe(&paths.proxy).unwrap(), info);
+        assert_eq!(pair(&missing, true).err().as_deref(), Some("cancelled"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn existing_light_picture_survives_a_rebuilt_main_preview_and_a_failed_source() {
+        let dir = std::env::temp_dir().join(format!("edit-reuse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = CachePaths::in_dir(&dir);
+        let source = dir.join("source.mp4");
+        assert!(crate::util::ffmpeg_command()
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=30:duration=0.5",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=0.5:sample_rate=48000",
+                "-c:v",
+                "libx264",
+                "-threads",
+                "1",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success());
+        let info = probe(&source).unwrap();
+        std::fs::write(&paths.light, b"already here").unwrap();
+        let make = || make_proxy(&source, &info, &paths, true, || false, |_| {});
+        make().unwrap();
+        assert!(paths.proxy_done.is_file());
+        assert!(probe(&paths.audio).unwrap().has_audio);
+        assert!(!probe(&paths.proxy).unwrap().has_audio);
+        std::fs::remove_file(&source).unwrap();
+        assert!(make().is_err());
+        assert!(!paths.proxy_done.exists());
+        assert_eq!(std::fs::read(&paths.light).unwrap(), b"already here");
+        assert!(std::fs::read_dir(&dir).unwrap().all(|f| !f
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".partial.")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn repeated_frames_do_not_extend_the_deadline_but_pauses_do() {

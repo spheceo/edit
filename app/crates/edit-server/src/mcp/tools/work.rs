@@ -104,25 +104,30 @@ pub async fn export(call: ToolCall) -> Answer {
 }
 
 /// The project's export under way, in words.
-fn exporting(app: &App, project: &str) -> Option<String> {
-    if app.exports.running_for(project).is_none() {
-        let now = app.exports.now(project);
-        let waits = now.filter(|now| now.state == "queued")?.waiting?;
-        return Some(format!("the export into its file ({waits})"));
+fn exporting(app: &App, project: &str) -> Option<(String, Option<u64>)> {
+    let active = app.exports.running_for(project).is_some();
+    let now = app.exports.now(project);
+    if !active {
+        let queued = now.filter(|now| now.state == "queued")?;
+        let waits = queued.waiting?;
+        return Some((format!("the export into its file ({waits})"), queued.eta_s));
     }
-    let share = app
-        .exports
-        .now(project)
+    let share = now
+        .as_ref()
         .filter(|now| now.state == "running")
         .map(|now| now.progress);
-    Some(match share {
+    let eta = now
+        .filter(|now| matches!(now.state, "running" | "queued"))
+        .and_then(|now| now.eta_s);
+    let line = match share {
         #[allow(clippy::cast_possible_truncation)]
         Some(share) if share > 0.0 => format!(
             "the export into its file ({}%)",
             (share * 100.0).round() as i64
         ),
         _ => "the export into its file".to_owned(),
-    })
+    };
+    Some((line, eta))
 }
 
 /// The project's scan for or removal of burned-in text under way (its `clean` job), in words (edit_tools.ts `cleaningLine`).
@@ -155,7 +160,7 @@ fn cleaning(app: &App, project: &str) -> Option<(String, Option<u64>)> {
         )),
         eta.map_or_else(String::new, |eta| format!(
             ", {} left",
-            crate::waits::about(eta * 1000)
+            crate::waits::about(eta.saturating_mul(1000))
         ))
     );
     Some((said, eta))
@@ -228,61 +233,35 @@ fn cleaned(app: &App, project: &str) -> Option<String> {
     Some(said.join("\n"))
 }
 
-/// The project's effects being rendered, in words.
-fn rendering(app: &App, project: &str) -> Option<String> {
-    let names: Vec<String> = crate::effects::render::under_way(app)
-        .into_iter()
-        .filter(|one| one.string("project") == Some(project))
-        .map(|one| {
-            let name = one.string("effect").unwrap_or("an effect").to_owned();
-            let drawn = one.unsigned("drawn").unwrap_or(0);
-            let left = one.unsigned("eta_s");
-            let left = left.map_or_else(String::new, |s| {
+/// Only read this project's progress. Polling a single render shouldn't
+/// build the status JSON for every project on the machine four times a second.
+fn rendering(app: &App, project: &str) -> Option<(String, Option<u64>)> {
+    let mut names = Vec::new();
+    let mut eta = None;
+    for one in app
+        .effects
+        .renders
+        .all()
+        .iter()
+        .filter(|one| one.project == project)
+    {
+        let Some((pace, drawn)) = one.visible_progress(app) else {
+            continue;
+        };
+        if one.at_work() {
+            eta = eta.max(pace.left_s);
+        }
+        let name = &one.name;
+        names.push(if pace.frames > 0 {
+            let left = pace.left_s.map_or_else(String::new, |s| {
                 format!(", {} left", crate::waits::about(s.saturating_mul(1000)))
             });
-            match one.unsigned("frames") {
-                Some(frames) if frames > 0 => format!("{name} ({drawn}/{frames} frames{left})"),
-                _ => name,
-            }
-        })
-        .collect();
-    (!names.is_empty()).then(|| format!("rendering {}", names.join(", ")))
-}
-
-/// Jobs run in parallel, except smoothing, whose estimate already
-/// includes the other projects in its queue.
-fn remaining_ms(app: &App, project: &str, kinds: &[&str]) -> Option<u64> {
-    let mut remaining = crate::coming::remaining_ms(app, project, kinds);
-    if kinds.contains(&"watch") {
-        remaining = remaining.max(app.pace.windows(project).map(|(_, _, left)| left));
+            format!("{name} ({drawn}/{} frames{left})", pace.frames)
+        } else {
+            name.clone()
+        });
     }
-    if kinds.contains(&"smooth") && super::footage::smoothing_count(app, project) > 0 {
-        remaining = remaining.max(app.pace.queue(Instant::now()));
-    }
-    if kinds.contains(&"render") {
-        let left = app
-            .effects
-            .renders
-            .all()
-            .iter()
-            .filter(|one| one.project == project && one.at_work())
-            .filter_map(|one| one.pace().left_s)
-            .max();
-        remaining = remaining.max(left.map(|s| s.saturating_mul(1000)));
-    }
-    if kinds.contains(&"export") {
-        let left = app
-            .exports
-            .now(project)
-            .filter(|now| matches!(now.state, "running" | "queued"))
-            .and_then(|now| now.eta_s);
-        remaining = remaining.max(left.map(|s| s.saturating_mul(1000)));
-    }
-    if kinds.contains(&"clean") {
-        let left = cleaning(app, project).and_then(|(_, eta)| eta);
-        remaining = remaining.max(left.map(|s| s.saturating_mul(1000)));
-    }
-    remaining
+    (!names.is_empty()).then(|| (format!("rendering {}", names.join(", ")), eta))
 }
 
 /// How `kinds` came out, for a turn that starts as they end.
@@ -298,33 +277,48 @@ pub(crate) fn ended_lines(app: &App, project: &str, kinds: &[&str]) -> String {
 }
 
 pub(crate) fn running_line(app: &App, project: &str, kinds: &[&str]) -> Option<String> {
+    running(app, project, kinds).map(|(line, _)| line)
+}
+
+/// Take the estimate along with the words on each poll. Jobs overlap, so the
+/// longest remaining time wins. Smoothing already counts its queue.
+fn running(app: &App, project: &str, kinds: &[&str]) -> Option<(String, Option<u64>)> {
     let mut said = Vec::new();
+    let mut left_ms = None;
     if kinds.contains(&"watch") && crate::watch::watching(app, project) {
         said.push(app.pace.windows(project).map_or_else(
             || "the watcher".to_owned(),
-            |(done, total, _)| format!("the watcher ({done} of {total} windows)"),
+            |(done, total, left)| {
+                left_ms = Some(left);
+                format!("the watcher ({done} of {total} windows)")
+            },
         ));
     }
     if kinds.contains(&"smooth") {
         let smoothing = super::footage::smoothing_count(app, project);
         if smoothing > 0 {
+            left_ms = left_ms.max(app.pace.queue(Instant::now()));
             said.push(format!(
                 "smoothing {smoothing} slowed clip{}",
                 if smoothing == 1 { "" } else { "s" }
             ));
         }
     }
-    if kinds.contains(&"export") {
-        said.extend(exporting(app, project));
-    }
-    let renders = kinds
-        .contains(&"render")
-        .then(|| rendering(app, project))
-        .flatten();
-    let has_renders = renders.is_some();
-    said.extend(renders);
-    if kinds.contains(&"clean") {
-        said.extend(cleaning(app, project).map(|(line, _)| line));
+    let mut has_renders = false;
+    for kind in ["export", "render", "clean"] {
+        if !kinds.contains(&kind) {
+            continue;
+        }
+        let job = match kind {
+            "export" => exporting(app, project),
+            "render" => rendering(app, project),
+            _ => cleaning(app, project),
+        };
+        if let Some((line, eta)) = job {
+            has_renders |= kind == "render";
+            left_ms = left_ms.max(eta.map(|s| s.saturating_mul(1000)));
+            said.push(line);
+        }
     }
     let coming: Vec<crate::coming::Kind> = kinds
         .iter()
@@ -335,15 +329,14 @@ pub(crate) fn running_line(app: &App, project: &str, kinds: &[&str]) -> Option<S
         return None;
     }
     let mut line = said.join("; ");
-    if !has_renders {
-        if let Some(left) = remaining_ms(app, project, kinds) {
-            if !line.contains(" left") {
-                line.push_str(": done in ");
-                line.push_str(&crate::waits::about(left));
-            }
-        }
+    if !coming.is_empty() {
+        left_ms = left_ms.max(crate::coming::remaining_ms(app, project, kinds));
     }
-    Some(line)
+    if let Some(left) = left_ms.filter(|_| !has_renders && !line.contains(" left")) {
+        line.push_str(": done in ");
+        line.push_str(&crate::waits::about(left));
+    }
+    Some((line, left_ms))
 }
 
 /// Keep project reads and plan/review responses aligned with what wait
@@ -373,8 +366,8 @@ pub async fn wait(call: ToolCall) -> Answer {
     };
     let (app, project) = (&call.app, call.project.as_str());
     let own_chat = call.caller.in_app && call.scope.as_deref() == Some(project);
-    let running = || running_line(app, project, &kinds);
-    let Some(before) = running() else {
+    let poll = || running(app, project, &kinds);
+    let Some((before, left_ms)) = poll() else {
         if own_chat {
             crate::agent::wake::forget(app, project, &kinds);
         }
@@ -397,7 +390,7 @@ pub async fn wait(call: ToolCall) -> Answer {
             .jobs
             .get(&key_of("clean", project, ""))
             .is_some_and(|row| row.live());
-    let estimate = remaining_ms(app, project, &kinds).map(|ms| ms.div_ceil(1000));
+    let estimate = left_ms.map(|ms| ms.div_ceil(1000));
     // While a pasted link downloads the person gets an update every minute,
     // even if the same call is also waiting on a long render.
     let linking = kinds.contains(&"link") && crate::coming::linking(app, project);
@@ -408,7 +401,7 @@ pub async fn wait(call: ToolCall) -> Answer {
             && crate::agent::wake::set(app, project, &kinds, line)
         {
             Some(text(format!(
-                "still running: {line}. Don't wait for it. Do what can be done without it, then end your turn and tell the person in a line what's still running. Edit starts you again by itself once it's over, and you finish the task then."
+                "still running: {line}. Finish everything you can do without it. Only when the remaining work depends on it, say what's still running and what's left to do. Edit starts you again by itself once it's over. Check the result then and finish the task before calling it done."
             )))
         } else {
             None
@@ -434,18 +427,15 @@ pub async fn wait(call: ToolCall) -> Answer {
     };
     let most = Duration::from_secs(asked.clamp(1, MOST_S));
     let started = Instant::now();
-    let mut last = Some(before.clone());
+    let mut last = Some((before.clone(), left_ms));
     let resumed = crate::agent::while_waiting(app, project, async {
         while started.elapsed() < most {
             tokio::time::sleep(Duration::from_millis(250)).await;
-            last = running();
-            let line = last.as_deref()?;
-            // Some jobs only have an estimate after the first few frames.
-            if can_resume && estimate.is_none() {
-                let left = remaining_ms(app, project, &kinds).map(|ms| ms.div_ceil(1000));
-                if let Some(answer) = resume(left, line) {
-                    return Some(answer);
-                }
+            last = poll();
+            let (line, left) = last.as_ref()?;
+            // A job can get its first estimate or outgrow a short one.
+            if let Some(answer) = resume(left.map(|ms| ms.div_ceil(1000)), line) {
+                return Some(answer);
             }
         }
         None
@@ -466,31 +456,26 @@ pub async fn wait(call: ToolCall) -> Answer {
                 "done (waited {waited}; it was {before}){ended}"
             )))
         }
-        Some(still) if kinds.contains(&"link") && crate::coming::linking(app, project) => {
+        Some((still, _)) if kinds.contains(&"link") && crate::coming::linking(app, project) => {
             Ok(text(format!(
                 "still running after {waited}: {still}. {}",
                 crate::coming::LINK_WAIT
             )))
         }
-        Some(still) => Ok(text(format!(
+        Some((still, left)) => Ok(text(format!(
             "still running after {waited}: {still}. {}",
-            what_next(remaining_ms(app, project, &kinds))
+            what_next(left)
         ))),
     }
 }
 
-/// Work with longer left than this isn't watched: the agent held its turn for hours beside one render (#233).
-const NOT_WATCHED_MS: u64 = 20 * 60_000;
-
-/// What the agent does while work with `left` (ms) to go runs on.
+/// No continuation was registered. Even a long ETA must not leave an
+/// unfinished edit waiting for the person to ask again.
 fn what_next(left: Option<u64>) -> String {
-    match left.filter(|left| *left > NOT_WATCHED_MS) {
-        Some(left) => format!(
-            "It has {} left: don't watch it. Edit carries on with it by itself, after your turn and after a restart, starts a render that stopped again, and a share waits for its graphics. Do what doesn't need it, then end your turn saying what's still being made.",
-            crate::waits::about(left)
-        ),
-        None => "Go on with other work, or wait once more for that long.".to_owned(),
-    }
+    let eta = left.map_or_else(String::new, |ms| {
+        format!("It has {} left. ", crate::waits::about(ms))
+    });
+    format!("{eta}Go on with other work. When you need the result, wait once more and check it before finishing.")
 }
 
 /// Seconds as the agent reads them.
@@ -517,14 +502,14 @@ mod tests {
     }
 
     #[test]
-    fn hours_of_work_arent_watched() {
-        assert!(what_next(None).contains("wait once more"));
-        assert!(what_next(Some(NOT_WATCHED_MS)).contains("wait once more"));
-        let said = what_next(Some(5 * 3_600_000));
-        assert!(
-            said.contains("about 300 min left") && said.contains("end your turn"),
-            "{said}"
-        );
+    fn a_long_estimate_without_a_continuation_keeps_the_agent_working() {
+        for left in [None, Some(60_000), Some(5 * 3_600_000)] {
+            let said = what_next(left);
+            assert!(said.contains("wait once more"), "{said}");
+            assert!(!said.contains("end your turn"), "{said}");
+            assert!(!said.contains("Edit starts you again"), "{said}");
+        }
+        assert!(what_next(Some(5 * 3_600_000)).contains("about 300 min left"));
     }
 
     #[test]

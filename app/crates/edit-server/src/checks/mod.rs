@@ -563,7 +563,7 @@ fn missing_sounds(project: &Project, intros: &[(i64, i64)], required: &[Value]) 
 
 /// File readers outlive the call. Reuse the live audit as soon as its short cache expires, stopping
 /// when the caller has its evidence, the edit is cancelled, or the caller's time budget runs out.
-pub(crate) async fn wait_for_readings(
+pub async fn wait_for_readings(
     app: &Arc<App>,
     live: &Live,
     budget: Duration,

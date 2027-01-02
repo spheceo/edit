@@ -186,12 +186,7 @@ pub(super) fn room(app: &App, needed: u64) -> Result<(), String> {
 fn snapshot(app: &App, source: &Path, at: &Path, hex: &str, working: u64) -> Result<(), String> {
     let admit = |extra: u64| {
         let needed = working.saturating_add(extra);
-        if app
-            .cloud_media
-            .keep_free
-            .load(std::sync::atomic::Ordering::Relaxed)
-            == crate::cache_cleanup::KEEP_FREE_BYTES
-        {
+        if app.cloud_media.uses_disk_reserve() {
             crate::cache_cleanup::prepare_import(app, needed);
         }
         room(app, needed)
@@ -304,11 +299,7 @@ fn video(
     let began = std::time::Instant::now();
     let cache = app.store.cache_dir();
     let input = PathBuf::from(&item.path);
-    let make_room = app
-        .cloud_media
-        .keep_free
-        .load(std::sync::atomic::Ordering::Relaxed)
-        == crate::cache_cleanup::KEEP_FREE_BYTES;
+    let make_room = app.cloud_media.uses_disk_reserve();
     if !make_room
         || app
             .cloud_media

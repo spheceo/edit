@@ -49,9 +49,6 @@ const LONGEST_S: u64 = 24 * 60 * 60;
 /// The tileset's root, held in memory as the shared session.
 const ROOT: &str = "/v1/3dtiles/root.json";
 pub const SHARED_SESSION_MS: u64 = 2 * 60 * 60_000;
-/// Free space a kept tile must leave on its disk (storage.ts `cacheFloor`).
-const CACHE_FLOOR_BYTES: u64 = 15_000_000_000;
-
 /// Tiles asked of Google are this far apart: 6,000 a minute, where one map opening asked for them all at once.
 const SPACED: Duration = Duration::from_millis(10);
 /// And this far for `CAREFUL` after Google said they were too many.
@@ -162,11 +159,19 @@ pub struct Tiles {
     sizes: Mutex<HashMap<PathBuf, u64>>,
     pub retry: Mutex<TileRetry>,
     pace: Mutex<Pace>,
-    /// The free space kept on the disk (`CACHE_FLOOR_BYTES` when unset; tests set it).
+    /// Override the active cache reserve in tests.
     floor: Option<u64>,
 }
 
 impl Tiles {
+    fn has_room(&self, free: Option<u64>, bytes: u64) -> bool {
+        // An active map can need thousands of tiles before the first frame.
+        // Leave the same reserve as an open preview. Using the background
+        // cleanup target here lost the entire view on a browser retry.
+        let floor = self.floor.unwrap_or_else(crate::cache_cleanup::cache_floor);
+        bytes <= MOST_BYTES && free.is_none_or(|left| left >= floor.saturating_add(bytes))
+    }
+
     /// Forgets the shared map session (tests).
     pub fn forget_session(&self) {
         *self.shared.lock() = None;
@@ -235,33 +240,6 @@ fn set_used(path: &Path, at_ms: u64) {
     }
 }
 
-/// Free bytes on `dir`'s disk (its nearest folder that's there); `None` when it can't be told.
-fn free_bytes(dir: &Path) -> Option<u64> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let mut at = Some(dir);
-        while let Some(here) = at {
-            let path = std::ffi::CString::new(here.as_os_str().as_bytes()).ok()?;
-            let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-            // SAFETY: `path` is a valid C string and `stats` is written by statvfs before it's read.
-            if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } == 0 {
-                // SAFETY: statvfs answered 0, so it filled `stats`.
-                let stats = unsafe { stats.assume_init() };
-                #[allow(clippy::useless_conversion)]
-                return Some(u64::from(stats.f_bavail).saturating_mul(u64::from(stats.f_frsize)));
-            }
-            at = here.parent();
-        }
-        None
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-        None
-    }
-}
-
 /// A kept tile still good, else `None` (one past its time removed). Blocking: run it off the async workers.
 pub fn read(dir: &Path, path: &str, query: &str, now: u64) -> Option<Tile> {
     let file = dir.join(name_of(path, query));
@@ -306,13 +284,7 @@ pub fn keep(
         return;
     }
     let length = u64::try_from(body.len()).unwrap_or(u64::MAX);
-    let floor = tiles.floor.unwrap_or(CACHE_FLOOR_BYTES);
-    if free_bytes(dir).is_some_and(|free| free < floor.saturating_add(length)) {
-        return;
-    }
     let kept = (|| -> std::io::Result<()> {
-        std::fs::create_dir_all(dir)?;
-        let used = size_of(tiles, dir, now);
         let head = format!(
             "{}\n",
             json!({
@@ -321,10 +293,16 @@ pub fn keep(
                 "expires": now + age * 1000,
             })
         );
+        let head_len = u64::try_from(head.len()).unwrap_or(u64::MAX);
+        let free = crate::cache_cleanup::disk_space(dir).map(|(free, _)| free);
+        if !tiles.has_room(free, length.saturating_add(head_len)) {
+            return Ok(());
+        }
+        std::fs::create_dir_all(dir)?;
+        let used = size_of(tiles, dir, now);
         let file = dir.join(name_of(path, query));
         let before = std::fs::metadata(&file).map_or(0, |meta| meta.len());
         let mut bytes = head.into_bytes();
-        let head_len = u64::try_from(bytes.len()).unwrap_or(0);
         bytes.extend_from_slice(body);
         edit_engine::util::write_with(&file, &mut std::fs::File::options(), |out| {
             use std::io::Write;
@@ -721,6 +699,17 @@ pub async fn forward_tiles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_active_map_can_finish_on_a_small_disk_without_spending_the_cache_reserve() {
+        let tiles = Tiles::default();
+        let floor = crate::cache_cleanup::cache_floor();
+        let tile = 25_000;
+        assert!(tiles.has_room(Some(5_540_000_000), MOST_BYTES));
+        assert!(tiles.has_room(Some(floor + tile), tile));
+        assert!(!tiles.has_room(Some(floor + tile - 1), tile));
+        assert!(!tiles.has_room(Some(u64::MAX), MOST_BYTES + 1));
+    }
 
     #[test]
     fn only_transient_tile_statuses_retry_and_quota_refusals_do_not() {

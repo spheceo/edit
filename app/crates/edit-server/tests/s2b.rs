@@ -396,10 +396,15 @@ async fn the_cache_is_counted_and_cleaned_of_half_written_files() {
         "{view}"
     );
     assert!(view["projects"].is_array());
-    // A tenth of the disk, kept between 15 and 30 GB (cache_cleanup.rs `retention_floor`).
+    // Retention can exceed the working reserve only on a large disk.
+    let working = client
+        .app
+        .cloud_media
+        .keep_free
+        .load(std::sync::atomic::Ordering::Relaxed);
     let keep_free = view["keepFree"].as_u64().unwrap();
     assert!(
-        (15_000_000_000..=30_000_000_000).contains(&keep_free),
+        keep_free.min(15_000_000_000) == working && keep_free <= 30_000_000_000,
         "{view}"
     );
 

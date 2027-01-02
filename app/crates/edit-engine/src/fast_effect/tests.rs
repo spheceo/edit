@@ -65,6 +65,93 @@ fn frames(effect: &FastEffect) -> Vec<Vec<u8>> {
 }
 
 #[test]
+fn transparent_titles_match_the_whole_frame_including_shadow_and_rotated_edges() {
+    let effect = lower_third(960, 540, 2.0, None);
+    let mut renderer = renderer(&effect);
+    renderer.set_see_through(true);
+    for (frame, angle, x) in [
+        (22, 0.0, 0.0),
+        (4, 30.0, -145.5),
+        (38, -71.0, 635.0),
+        (0, 0.0, 0.0),
+    ] {
+        let mut scene = effect.scene_at(frame);
+        for layer in &mut scene.layers {
+            if let Layer::Text { transform, .. } = layer {
+                transform.rotation = angle;
+                transform.x += x;
+            }
+        }
+        let ([left, top, width, height], pixels) =
+            renderer.render_sprite(&scene).expect("a title sprite");
+        assert_eq!((left | top | width | height) % 2, 0);
+        assert_eq!(pixels.len(), (width * height * 4) as usize);
+        if frame == 22 {
+            assert!(width * height < scene.width * scene.height);
+        }
+        let mut title = vec![0; (scene.width * scene.height * 4) as usize];
+        for (y, row) in pixels.chunks_exact(width as usize * 4).enumerate() {
+            let first = ((top as usize + y) * scene.width as usize + left as usize) * 4;
+            title[first..first + row.len()].copy_from_slice(row);
+        }
+        // A transparent solid makes the normal full-canvas path draw
+        // precisely the same picture, including the unpainted margins.
+        scene.layers.push(Layer::Solid {
+            color: Rgba([0.0; 4]),
+            gradient: None,
+            opacity: 0.0,
+        });
+        renderer.render(&scene);
+        let full = renderer.read_output().expect("a full frame");
+        assert!(title == full, "different pixels on frame {frame}");
+    }
+}
+
+#[test]
+fn a_zero_duration_callout_does_not_freeze_on_its_hidden_first_frame() {
+    let effect = FastEffect::parse(
+        r#"{"width":320,"height":180,"fps":30,"duration":0.2,
+            "layers":[{"kind":"text","text":"A","style":{"leader":{"draw":0,"fade":0}}}]}"#,
+    )
+    .expect("a callout");
+    let drawn = frames(&effect);
+    assert_ne!(drawn[0], drawn[1]);
+    assert!(drawn[1..].iter().all(|frame| frame == &drawn[1]));
+}
+
+#[test]
+fn a_hold_after_a_cut_uses_the_new_picture_with_or_without_row_padding() {
+    for width in [64, 66] {
+        let effect = FastEffect::parse(
+            &serde_json::json!({
+                "width": width, "height": 36, "fps": 30, "duration": 0.4,
+                "layers": [
+                    {"kind":"solid", "color":[1.0,0.0,0.0,1.0], "to":0.1},
+                    {"kind":"solid", "color":[0.0,1.0,0.0,1.0], "from":0.1, "to":0.2},
+                    {"kind":"solid", "color":[0.0,0.0,1.0,1.0], "from":0.3}
+                ]
+            })
+            .to_string(),
+        )
+        .expect("three cuts");
+        let output = frames(&effect);
+        assert_eq!(output.len(), 12);
+        let expected = [[255, 0, 0, 255], [0, 255, 0, 255], [0; 4], [0, 0, 255, 255]];
+        for (i, frame) in output.iter().enumerate() {
+            assert_eq!(frame.len(), width * 36 * 4);
+            assert!(
+                frame
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| *pixel == expected[i / 3]),
+                "frame {i}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_half_clear_solid_is_premultiplied_exactly() {
     let effect = FastEffect::parse(
         r#"{"width": 64, "height": 36, "fps": 30, "duration": 0.1,

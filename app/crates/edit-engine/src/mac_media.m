@@ -428,6 +428,7 @@ int edit_scale(const uint8_t *source, uint32_t sw, uint32_t sh, size_t sstride,
 @property double end;
 @property uint32_t width;
 @property uint32_t height;
+@property BOOL planar;
 @property unsigned rotation;
 @property NSMutableData *rotated;
 // The track's empty edits (movie seconds): AVFoundation fills each with a
@@ -457,11 +458,14 @@ int edit_scale(const uint8_t *source, uint32_t sw, uint32_t sh, size_t sstride,
     _ptsStuck = NO;
     _reader = [[AVAssetReader alloc] initWithAsset:_asset error:error];
     if (!_reader) return NO;
-    // Decode at the required size, avoiding a 4K copy for a 1080p export. BGRA
-    // is the decoder's own order: the renderer samples it without a swizzle.
+    // Decode at the required size, avoiding a 4K copy for a 1080p export.
+    // For native-size non-rotated BT.709 4:2:0 sources (`planar`), ask VideoToolbox
+    // for its native 420v (NV12) output so there is no YUV->BGRA conversion and
+    // unmodified export frames can bypass Metal compositing altogether.
     BOOL quarter = _rotation % 2;
+    OSType format = _planar ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA;
     NSDictionary *settings = @{
-        (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+        (id)kCVPixelBufferPixelFormatTypeKey: @(format),
         (id)kCVPixelBufferWidthKey: @(quarter ? _height : _width),
         (id)kCVPixelBufferHeightKey: @(quarter ? _width : _height),
         (id)kCVPixelBufferIOSurfacePropertiesKey: @{}
@@ -527,7 +531,7 @@ int edit_scale(const uint8_t *source, uint32_t sw, uint32_t sh, size_t sstride,
 }
 @end
 
-static void *edit_reader_open_unguarded(const char *path, uint32_t width, uint32_t height,
+static void *edit_reader_open_unguarded(const char *path, uint32_t width, uint32_t height, int planar,
                        char *error, size_t capacity) {
     @autoreleasepool {
         EditReader *r = [EditReader new];
@@ -536,6 +540,7 @@ static void *edit_reader_open_unguarded(const char *path, uint32_t width, uint32
         if (!r.track) { fail(error, capacity, @"No native video track"); return NULL; }
         r.width = width;
         r.height = height;
+        r.planar = planar != 0;
         r.requested = -1;
         r.step = 1.0 / MAX(1, r.track.nominalFrameRate);
         CMTimeRange range = r.track.timeRange;
@@ -558,22 +563,29 @@ static void *edit_reader_open_unguarded(const char *path, uint32_t width, uint32
             fail(error, capacity, @"Mirrored track requires the compatibility decoder");
             return NULL;
         }
+        if (r.planar && (r.rotation != 0 || (width & 1) != 0 || (height & 1) != 0)) {
+            fail(error, capacity, @"Rotated or odd-sized track requires BGRA");
+            return NULL;
+        }
         return (__bridge_retained void *)r;
     }
 }
-void *edit_reader_open(const char *path, uint32_t width, uint32_t height,
+void *edit_reader_open(const char *path, uint32_t width, uint32_t height, int planar,
                        char *error, size_t capacity) {
-    @try { return edit_reader_open_unguarded(path, width, height, error, capacity); } @catch (NSException *exception) { caught(exception, "edit_reader_open", error, capacity); return NULL; }
+    @try { return edit_reader_open_unguarded(path, width, height, planar, error, capacity); } @catch (NSException *exception) { caught(exception, "edit_reader_open", error, capacity); return NULL; }
 }
 
-// Copies the frame nearest `time` into `out` (BGRA, or RGBA with `rgba`).
+// Copies the frame nearest `time` into `out` (planar 4:2:0, BGRA, or RGBA with `rgba`).
 // Returns 1, or 2 without copying when `if_changed` and it is the picture the
 // last call copied, 0 on failure or -1 when incoming PTS are stuck.
 static int edit_reader_frame_unguarded(void *handle, double time, uint8_t *out, size_t length, int rgba,
                       int if_changed, int restart, double *pts, int *awaiting, char *error, size_t capacity) {
     @autoreleasepool {
         EditReader *r = (__bridge EditReader *)handle;
-        if (length != (size_t)r.width * r.height * 4) {
+        size_t expected = r.planar
+            ? (size_t)r.width * r.height * 3 / 2
+            : (size_t)r.width * r.height * 4;
+        if (length != expected) {
             fail(error, capacity, [NSString stringWithFormat:@"Frame buffer of %zu bytes doesn't fit the %ux%u reader",
                                    length, r.width, r.height]);
             return 0;
@@ -631,6 +643,50 @@ static int edit_reader_frame_unguarded(void *handle, double time, uint8_t *out, 
         CVPixelBufferRef pixel = CMSampleBufferGetImageBuffer(chosen);
         if (!pixel || CVPixelBufferLockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
             fail(error, capacity, @"Cannot lock decoded pixel buffer"); return 0;
+        }
+        if (r.planar) {
+            OSType fmt = CVPixelBufferGetPixelFormatType(pixel);
+            size_t w = r.width, h = r.height;
+            if (fmt != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                CVPixelBufferGetPlaneCount(pixel) < 2 ||
+                CVPixelBufferGetWidthOfPlane(pixel, 0) != w ||
+                CVPixelBufferGetHeightOfPlane(pixel, 0) != h ||
+                CVPixelBufferGetWidthOfPlane(pixel, 1) != w / 2 ||
+                CVPixelBufferGetHeightOfPlane(pixel, 1) != h / 2) {
+                CVPixelBufferUnlockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly);
+                fail(error, capacity, @"Decoded planar pixel buffer geometry mismatch");
+                return 0;
+            }
+            const uint8_t *y_src = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pixel, 0);
+            size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pixel, 0);
+            const uint8_t *uv_src = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pixel, 1);
+            size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pixel, 1);
+            if (!y_src || !uv_src || y_stride < w || uv_stride < w) {
+                CVPixelBufferUnlockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly);
+                fail(error, capacity, @"Cannot read the decoded planar pixel buffer");
+                return 0;
+            }
+            for (size_t row = 0; row < h; row++) {
+                memcpy(out + row * w, y_src + row * y_stride, w);
+            }
+            size_t cw = w / 2, ch = h / 2;
+            uint8_t *u_dst = out + w * h;
+            uint8_t *v_dst = u_dst + cw * ch;
+            for (size_t row = 0; row < ch; row++) {
+                const uint8_t *pairs = uv_src + row * uv_stride;
+                uint8_t *u_row = u_dst + row * cw;
+                uint8_t *v_row = v_dst + row * cw;
+                for (size_t i = 0; i < cw; i++) {
+                    u_row[i] = pairs[2 * i];
+                    v_row[i] = pairs[2 * i + 1];
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly);
+            if (r.shown != chosen) {
+                if (r.shown) CFRelease(r.shown);
+                r.shown = (CMSampleBufferRef)CFRetain(chosen);
+            }
+            return 1;
         }
         vImage_Buffer source = {CVPixelBufferGetBaseAddress(pixel), CVPixelBufferGetHeight(pixel),
             CVPixelBufferGetWidth(pixel), CVPixelBufferGetBytesPerRow(pixel)};
@@ -698,6 +754,7 @@ void edit_reader_close(void *handle) {
 @interface EditSound : NSObject
 @property AVURLAsset *asset;
 @property AVAssetTrack *track;
+@property BOOL primeAAC;
 @end
 @implementation EditSound
 @end
@@ -735,6 +792,9 @@ static void *edit_sound_open_unguarded(const char *path, char *error, size_t cap
             if (!format || format->mChannelsPerFrame > 2) {
                 fail(error, capacity, @"Sound has more than two channels"); return NULL;
             }
+            if (format->mFormatID == kAudioFormatMPEG4AAC && format->mSampleRate == 44100) {
+                s.primeAAC = YES;
+            }
         }
         return (__bridge_retained void *)s;
     }
@@ -766,9 +826,18 @@ static void *edit_sound_reader_open_unguarded(void *sound, double start, double 
         [r.reader addOutput:r.output];
         start = MAX(0, start);
         r.start = start;
-        // A little extra either side: the stretch is cut to the sample here.
-        r.reader.timeRange = CMTimeRangeMake(CMTimeMakeWithSeconds(start, 48000),
-                                             CMTimeMakeWithSeconds(MAX(0, duration) + 0.05, 48000));
+        CMTime from = CMTimeMakeWithSeconds(start, 48000);
+        CMTime length = CMTimeMakeWithSeconds(MAX(0, duration) + 0.05, 48000);
+        if (s.primeAAC && CMTIME_IS_NUMERIC(from)) {
+            // Seeking straight into 44.1 kHz AAC can silence the first samples
+            // and briefly drop the voice again about 43 ms in. Warm the resampler
+            // for 100 ms, starting on a 10 ms boundary (441 input / 480 output
+            // frames). The first buffer's PTS below trims back to the exact cut.
+            CMTime seek = CMTimeMake(MAX(0, from.value - 4800) / 480 * 480, 48000);
+            length = CMTimeAdd(length, CMTimeSubtract(from, seek));
+            from = seek;
+        }
+        r.reader.timeRange = CMTimeRangeMake(from, length);
         if (![r.reader startReading]) {
             fail(error, capacity, r.reader.error.localizedDescription ?: @"Native sound reader would not start"); return NULL;
         }

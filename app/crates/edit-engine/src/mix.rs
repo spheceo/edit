@@ -1018,7 +1018,7 @@ const AT_PRIMING: usize = 2112;
 const AT_CONTEXT: usize = 3008;
 /// What drawing a mix means for its kept blocks and the export's sound key: bump it by hand when a change makes
 /// an export sound different (the mixer, fades, mutes, the limiter, the loudness). See chunks.rs's `RENDER_VERSION`.
-pub const SOUND_VERSION: u32 = 4;
+pub const SOUND_VERSION: u32 = 5;
 /// A gating block of the loudness measure (BS.1770: 400 ms), and the step between them (100 ms).
 const GATE: usize = RATE * 2 / 5;
 const HOP: usize = RATE / 10;
@@ -1396,10 +1396,18 @@ fn integrated(energies: &[f64]) -> f64 {
 /// `window` (stereo, starting `pre` frames before a block at `from` of
 /// `frames`) measured as [`Measured`]: each gating block ending in the block
 /// (on the mix's 100 ms grid), read from the meter as it's fed.
-fn measure(window: &[f32], pre: usize, from: usize, frames: usize) -> Result<Measured, String> {
-    let mut meter =
-        ebur128::EbuR128::new(2, RATE as u32, ebur128::Mode::M | ebur128::Mode::TRUE_PEAK)
-            .map_err(|error| format!("loudness meter: {error}"))?;
+fn measure(window: &[f32], block: &Block, true_peak: bool) -> Result<Measured, String> {
+    // The first pass needs the true peak. After the limiter only the gating
+    // energies feed the correction, so don't oversample the whole mix again.
+    let mut mode = ebur128::Mode::M;
+    if true_peak {
+        mode |= ebur128::Mode::TRUE_PEAK;
+    }
+    let mut meter = ebur128::EbuR128::new(2, RATE as u32, mode)
+        .map_err(|error| format!("loudness meter: {error}"))?;
+    let Block {
+        pre, from, frames, ..
+    } = *block;
     let start = from - pre;
     let mut fed = start;
     let mut out = Measured::default();
@@ -1429,9 +1437,11 @@ fn measure(window: &[f32], pre: usize, from: usize, frames: usize) -> Result<Mea
             .add_frames_f32(rest)
             .map_err(|error| format!("loudness meter: {error}"))?;
     }
-    out.peak = (0..2)
-        .filter_map(|channel| meter.true_peak(channel).ok())
-        .fold(0.0_f64, f64::max);
+    if true_peak {
+        out.peak = (0..2)
+            .filter_map(|channel| meter.true_peak(channel).ok())
+            .fold(0.0_f64, f64::max);
+    }
     Ok(out)
 }
 
@@ -1461,6 +1471,11 @@ fn write_samples(path: &Path, samples: &[f32]) -> Result<(), String> {
 /// back behind what's read.
 fn limit_in_place(window: &mut [f32]) {
     let mut limiter = Limiter::default();
+    // Each block starts at unity. With no peak over the threshold anywhere
+    // (including both overlaps), every sample's gain remains exactly one.
+    if window.iter().all(|sample| sample.abs() <= limiter.ceiling) {
+        return;
+    }
     let mut out = Vec::with_capacity(RATE * 2 + LIMIT_LOOK * 2);
     let mut written = 0;
     let mut read = 0;
@@ -1484,6 +1499,8 @@ fn limit_in_place(window: &mut [f32]) {
 
 #[cfg(test)]
 static TEST_MADE: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::new());
+#[cfg(test)]
+static TEST_ENCODED: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::new());
 #[cfg(test)]
 static TEST_PANIC_IN: parking_lot::Mutex<Option<PathBuf>> = parking_lot::Mutex::new(None);
 
@@ -1655,9 +1672,17 @@ fn render_kept_in(
     let mut held_at = f64::NAN;
     let mut peak = 0.0_f64;
     let last_file = blocks.join("gain.json");
+    // The float mixes are local to this run (23 MB per minute). Keep the
+    // measurements and finished AAC for resume, release the mixes even if
+    // cancelled or the encoder fails before a successful join.
+    let mut scratch = Vec::new();
     if let Some(target) = loud {
         let todo = unique(&|one| read_json::<Measured>(&one.measure_path(blocks)).is_none());
         measured_now = todo.len();
+        scratch.extend(
+            todo.iter()
+                .map(|one| crate::util::TempFileGuard::new(one.scratch_path(blocks))),
+        );
         let share = if todo.is_empty() { 0.0 } else { 0.5 };
         each_block(
             &todo,
@@ -1666,11 +1691,15 @@ fn render_kept_in(
             &mut |done| progress(done * share),
             &|one| {
                 let window = mix_block(one)?;
-                let found = measure(&window, one.pre, one.from, one.frames)?;
+                let found = measure(&window, one, true)?;
                 write_samples(&one.scratch_path(blocks), &window)?;
                 save_measurement(&one.measure_path(blocks), &found)
             },
         )?;
+        if measured_now > 0 {
+            progress(share);
+            crate::util::check_cancel_flag(cancel)?;
+        }
         let mut energies = Vec::new();
         for one in &plan {
             let found: Measured = read_json(&one.measure_path(blocks))
@@ -1694,17 +1723,43 @@ fn render_kept_in(
         }
     }
     let from_share = if measured_now > 0 { 0.5 } else { 0.0 };
-    // Each minute encoded at the gain (through the limiter), its limited measure beside it for the check below.
+    // A fresh foreground export already has every mix on disk. For
+    // Linux software AAC, settle the limiter's gain before encoding a minute
+    // that a correction would throw away. Keep incremental edits and
+    // hardware encoding on their existing single-trip path.
+    let fresh = cfg!(target_os = "linux")
+        && !how.audiotoolbox
+        && !how.background
+        && measured_now > 0
+        && !held
+        && !last_file.exists()
+        && measured_now == unique(&|_| true).len();
     let mut tries = 0;
+    let mut settled = false;
+    let mut progress_start = from_share;
     loop {
+        let can_correct = !settled
+            && !held
+            && tries < 2
+            && gain.is_some_and(|now| {
+                20.0 * peak.max(1e-9).log10() + now > f64::from(LIMIT_CEILING_DB)
+            });
+        let checking = fresh && can_correct;
+        let progress_end = if checking {
+            progress_start + 0.05
+        } else {
+            0.95
+        };
         let todo = unique(&|one| !one.encoded_path(blocks, how, gain).exists());
-        made_now += todo.len();
+        if !checking {
+            made_now += todo.len();
+        }
         let factor = gain.map(|gain| 10_f64.powf(gain / 20.0) as f32);
         each_block(
             &todo,
             blocks,
             cancel,
-            &mut |done| progress(from_share + done * (0.95 - from_share)),
+            &mut |done| progress(progress_start + done * (progress_end - progress_start)),
             &|one| {
                 let mut window = mix_block(one)?;
                 let path = one.encoded_path(blocks, how, gain);
@@ -1713,12 +1768,20 @@ fn render_kept_in(
                         *sample *= factor;
                     }
                     limit_in_place(&mut window);
-                    let found = measure(&window, one.pre, one.from, one.frames)?;
-                    save_measurement(&path.with_extension("lim"), &found)?;
+                    // A settled gain was just measured with this exact limiter.
+                    if !settled {
+                        let found = measure(&window, one, false)?;
+                        save_measurement(&path.with_extension("lim"), &found)?;
+                    }
+                }
+                if checking {
+                    return Ok(());
                 }
                 // The encode's own context before the block (less than the measure's).
                 let before = context.min(one.from);
                 let skip = (one.pre - before) * 2;
+                #[cfg(test)]
+                TEST_ENCODED.lock().push(path.clone());
                 let aac = encode_block(
                     window.get(skip..).unwrap_or_default(),
                     before,
@@ -1734,9 +1797,11 @@ fn render_kept_in(
         let (Some(target), Some(now)) = (loud, gain) else {
             break;
         };
-        let untouched = 20.0 * peak.max(1e-9).log10() + now <= f64::from(LIMIT_CEILING_DB);
-        if untouched || held || tries >= 2 {
+        if !can_correct {
             break;
+        }
+        if checking {
+            progress_start = progress_end;
         }
         tries += 1;
         let mut energies = Vec::new();
@@ -1748,10 +1813,15 @@ fn render_kept_in(
         }
         let after = integrated(&energies);
         if !after.is_finite() || (target - after).abs() < 0.2 {
+            if checking {
+                settled = true;
+                continue;
+            }
             break;
         }
         gain = Some((now + (target - after)).clamp(-30.0, 40.0));
     }
+    drop(scratch);
     if let (Some(target), Some(gain)) = (loud, gain) {
         let last = LastGain {
             target,
@@ -2900,6 +2970,36 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    #[test]
+    fn a_quiet_block_keeps_every_sample_and_its_exact_gating_energies() {
+        let ceiling = Limiter::default().ceiling;
+        let mut window: Vec<f32> = (0..RATE * 3)
+            .map(|i| ceiling * (i as f32 * 0.027).sin())
+            .collect();
+        window[0] = ceiling;
+        window[1] = -ceiling;
+        let mut limiter = Limiter::default();
+        let mut expected = Vec::new();
+        limiter.process(&window, &mut expected);
+        limiter.finish(&mut expected);
+        limit_in_place(&mut window);
+        assert_eq!(window, expected);
+        let block = Block {
+            from: BLOCK_FRAMES,
+            pre: LOUD_BEFORE,
+            after: CONTEXT,
+            frames: window.len() / 2 - LOUD_BEFORE - CONTEXT,
+            window_frames: window.len() / 2,
+            window: Vec::new(),
+            key: String::new(),
+        };
+        let first = measure(&window, &block, true).unwrap();
+        let limited = measure(&window, &block, false).unwrap();
+        assert!(first.peak > 0. && limited.peak == 0.);
+        assert!(!first.energies.is_empty());
+        assert_eq!(first.energies, limited.energies);
+    }
+
     /// A minute limited in its own place is what the limiter makes of it into a new one.
     #[test]
     fn a_window_limited_in_place_is_the_limiters_output() {
@@ -3042,6 +3142,138 @@ mod tests {
             before.len() - 1,
             "{before:?} then {after:?}"
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn cancelling_or_failing_a_normalized_mix_keeps_only_resumable_work() {
+        let dir = temp_dir("kept-resume");
+        let blocks = dir.join("blocks");
+        let how = Kept {
+            loudness: Some(-14.),
+            ..Kept::plain(128_000)
+        };
+        let has = |ext: &str| {
+            std::fs::read_dir(&blocks)
+                .unwrap()
+                .flatten()
+                .any(|p| p.path().extension().is_some_and(|v| v == ext))
+        };
+        let run = |output: &Path, stop: bool| {
+            let cancel = AtomicBool::new(false);
+            render_kept_in(
+                45 * AAC_FRAME,
+                &[],
+                2 * RATE,
+                &how,
+                output,
+                &blocks,
+                &cancel,
+                |done| {
+                    if stop && done >= 0.5 {
+                        cancel.store(true, Ordering::Release);
+                    }
+                },
+            )
+        };
+        let output = dir.join("sound.m4a");
+        assert!(run(&output, true).is_err());
+        assert!(has("loud") && !has("mix") && !output.exists());
+        // The blocks are ready but the join's directory is missing.
+        assert!(run(&dir.join("missing/sound.m4a"), false).is_err());
+        assert!(has("aac") && !has("mix"));
+        run(&output, false).unwrap();
+        assert!(output.is_file() && !has("mix"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fresh_loud_mix_compresses_only_the_final_gain() {
+        let dir = temp_dir("first-gain");
+        let tone = dir.join("sound.wav");
+        assert!(crate::util::ffmpeg_command()
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=6",
+                "-ac",
+                "2",
+                "-c:a",
+                "pcm_f32le"
+            ])
+            .arg(&tone)
+            .status()
+            .unwrap()
+            .success());
+        // A quiet bed with brief loud peaks, enough to need correction.
+        let mut low = segment(0.0, 4.0, 0.0);
+        low.volume_db = -18.0;
+        let mut parts = vec![part(&tone, low)];
+        for i in 0..4 {
+            let mut burst = segment(i as f64 + 0.5, 0.025, 0.0);
+            burst.volume_db = 12.0;
+            parts.push(part(&tone, burst));
+        }
+        let how = Kept {
+            bitrate: 128_000,
+            loudness: Some(-14.0),
+            audiotoolbox: false,
+            background: false,
+        };
+        let run = |name: &str, prior: bool| {
+            let blocks = dir.join(name);
+            std::fs::create_dir_all(&blocks).unwrap();
+            let gain = blocks.join("gain.json");
+            if prior {
+                // A mismatched target forces the original incremental path
+                // to compute the gain from scratch without holding it.
+                let old = LastGain {
+                    target: -18.0,
+                    measured: -20.0,
+                    gain: 2.0,
+                };
+                save_measurement(&gain, &old).unwrap();
+            }
+            let file = dir.join(format!("{name}.m4a"));
+            render_kept_in(
+                45 * AAC_FRAME,
+                &parts,
+                4 * RATE,
+                &how,
+                &file,
+                &blocks,
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .unwrap();
+            let encoded = TEST_ENCODED
+                .lock()
+                .iter()
+                .filter(|path| path.starts_with(&blocks))
+                .count();
+            let kept = std::fs::read_dir(&blocks)
+                .unwrap()
+                .flatten()
+                .filter(|p| p.path().extension().is_some_and(|s| s == "aac"))
+                .count();
+            (
+                encoded,
+                kept,
+                read_json::<LastGain>(&gain).unwrap(),
+                std::fs::read(file).unwrap(),
+            )
+        };
+        let (before, n, old, expected) = run("prior", true);
+        let (after, m, now, actual) = run("cold", false);
+        assert!(before > n);
+        assert_eq!(after, n);
+        assert_eq!(n, m);
+        assert_eq!(old, now);
+        assert!(actual == expected);
         std::fs::remove_dir_all(dir).ok();
     }
 

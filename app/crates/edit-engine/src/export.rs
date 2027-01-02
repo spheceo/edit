@@ -107,8 +107,8 @@ pub enum Preset {
 /// Every chunk of one export comes from one profile, so they join without
 /// re-encoding. The two hardware ones are this machine's own (a Mac's media
 /// engine, an NVIDIA card): their chunks stay on the machine that made them.
-/// `SwX264` is Edit's bundled FFmpeg's libx264 at fixed settings
-/// ([`SW_X264_PRESET`], two threads), the same on every machine, so chunks made
+/// `SwX264` is Edit's bundled FFmpeg's libx264 at fixed settings for each
+/// export (its software preset and two threads), the same on every machine, so chunks made
 /// on any mix of machines join into one file.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
@@ -118,14 +118,6 @@ pub enum EncoderProfile {
     HwNvenc,
     SwX264,
 }
-
-/// libx264's preset for [`EncoderProfile::SwX264`]: measured on boat (Nov 30)
-/// at 42 s against `medium`'s 62 s per 60 s of 1080p, the same size. On real
-/// footage (Dec 3, 60 s of 1080p30 bodycam, two threads, at High, Balanced and
-/// Small's bitrates) it was 2.7–3.1x faster than `medium`, within 3% of its
-/// size, and 0.1–0.16 dB of its SSIM (0.9873 against 0.9877 at High): kept.
-/// Changing it is changing every sw chunk (it's in their key).
-pub const SW_X264_PRESET: &str = "veryfast";
 
 impl EncoderProfile {
     pub fn name(self) -> &'static str {
@@ -137,11 +129,13 @@ impl EncoderProfile {
     }
 
     /// What a chunk made with it is keyed by (chunks.rs): its name, and for
-    /// the shared one its preset and the x264 build that encodes it, so a
+    /// the shared one its rate control options and the x264 build, so a
     /// machine with another FFmpeg never joins its chunks with these.
-    pub fn key(self) -> String {
+    pub fn key(self, software_args: &[&str]) -> String {
         match self {
-            EncoderProfile::SwX264 => format!("sw-x264/{SW_X264_PRESET}/{}", x264_build()),
+            EncoderProfile::SwX264 => {
+                format!("sw-x264/{}/{}", software_args.join("/"), x264_build())
+            }
             other => other.name().to_owned(),
         }
     }
@@ -268,6 +262,31 @@ pub struct ExportOptions {
 impl ExportOptions {
     pub(crate) fn youtube(&self) -> bool {
         self.preset == Preset::Youtube
+    }
+
+    /// On high-bitrate YouTube exports, keep the faster motion search but
+    /// look ten frames ahead to save bits for flashes and sudden cuts.
+    /// Plain superfast can run out of bits just as the detail returns.
+    /// The writer and the shared chunk key use these same options.
+    pub(crate) fn software_args(&self, bitrate: u64) -> &'static [&'static str] {
+        if self.format == Format::H264
+            && self.youtube()
+            && self.target_mb.is_none()
+            && bitrate >= 8_000_000
+        {
+            &[
+                "-preset",
+                "superfast",
+                "-rc-lookahead",
+                "10",
+                "-mbtree",
+                "1",
+                "-aq-strength",
+                "0.8",
+            ]
+        } else {
+            &["-preset", "veryfast"]
+        }
     }
 
     /// The quality the picture is encoded at: always High for YouTube.

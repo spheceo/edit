@@ -1,7 +1,7 @@
 //! Whether this machine is short of memory (memory.ts), as macOS judges it:
 //! its own pressure level (normal, warn, critical: what Activity Monitor
 //! colours), never the free-pages count. On Linux the kernel's measures stand
-//! in for it (`linux_pressure`: MemAvailable's share and PSI's stalls). The
+//! in for it (MemAvailable, the worker's cgroup v2 limits and PSI stalls). The
 //! window shows a quiet "Low memory" chip while it's low, naming the app
 //! (other than Edit) using the most.
 //!
@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::files::now_ms;
 
 /// macOS's `kern.memorystatus_vm_pressure_level`: 1 normal, 2 warn, 4 critical.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Pressure {
     Normal,
     Warn,
@@ -145,8 +145,8 @@ fn pressure(reading: Option<(u64, u64)>, psi: &str) -> Pressure {
 
 /// Linux's /proc/meminfo and /proc/pressure/memory as a reading (`None` without MemAvailable).
 pub fn linux_reading(meminfo: &str, psi: &str) -> Option<Reading> {
-    let available = meminfo_kb(meminfo, "MemAvailable")? * 1024;
-    let total = meminfo_kb(meminfo, "MemTotal")? * 1024;
+    let available = meminfo_kb(meminfo, "MemAvailable")?.checked_mul(1024)?;
+    let total = meminfo_kb(meminfo, "MemTotal")?.checked_mul(1024)?;
     if total == 0 {
         return None;
     }
@@ -155,6 +155,80 @@ pub fn linux_reading(meminfo: &str, psi: &str) -> Option<Reading> {
         available_bytes: available,
         total_bytes: total,
     })
+}
+
+// A worker can be the only process in its group and still share a tighter
+// parent with other workers. Both the smallest capacity and the least room
+// remaining matter. Keep host pressure even if the group's own pages are free.
+#[cfg(target_os = "linux")]
+mod cgroup {
+    use super::{linux_reading, pressure, Reading};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // App::open sizes the scheduler on the blocking pool. Refresh the capacity
+    // on the normal headroom samples so a slot check never needs to poll procfs.
+    static CAPACITY: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn total() -> Option<u64> {
+        match CAPACITY.load(Ordering::Relaxed) {
+            0 => read().map(|r| r.total_bytes),
+            bytes => Some(bytes),
+        }
+    }
+
+    fn file(path: impl AsRef<Path>) -> String {
+        std::fs::read_to_string(path).unwrap_or_default()
+    }
+
+    pub(super) fn read() -> Option<Reading> {
+        let host = linux_reading(&file("/proc/meminfo"), &file("/proc/pressure/memory"))?;
+        let result = bounded(
+            host,
+            Path::new("/sys/fs/cgroup"),
+            &file("/proc/self/cgroup"),
+        );
+        CAPACITY.store(result.total_bytes, Ordering::Relaxed);
+        Some(result)
+    }
+
+    fn apply(r: &mut Reading, dir: &Path, limit: Option<u64>) {
+        // Groups without a hard cap can still be throttled at memory.high.
+        // Trust their measured stalls, not a guessed amount of free memory.
+        r.pressure = r
+            .pressure
+            .max(pressure(None, &file(dir.join("memory.pressure"))));
+        let Some(limit) = limit else {
+            return;
+        };
+        r.available_bytes = r.available_bytes.min(limit);
+        let Ok(used) = file(dir.join("memory.current")).trim().parse::<u64>() else {
+            return;
+        };
+        // Streaming footage fills the file cache. Only count clean inactive
+        // file pages as reclaimable, never active pages or tmpfs.
+        let stats = file(dir.join("memory.stat"));
+        let bytes = |key: &str| {
+            stats
+                .lines()
+                .find_map(|s| s.strip_prefix(key)?.trim().parse::<u64>().ok())
+                .unwrap_or_default()
+        };
+        let cold = bytes("inactive_file ")
+            .saturating_sub(bytes("file_dirty "))
+            .saturating_sub(bytes("file_writeback "));
+        let room = limit.saturating_sub(used.saturating_sub(cold));
+        r.available_bytes = r.available_bytes.min(room);
+        r.pressure = r.pressure.max(pressure(Some((room, limit)), ""));
+    }
+
+    pub(super) fn bounded(mut r: Reading, root: &Path, membership: &str) -> Reading {
+        r.total_bytes =
+            edit_engine::util::memory_limit(r.total_bytes, root, membership, |dir, limit| {
+                apply(&mut r, dir, limit);
+            });
+        r
+    }
 }
 
 /// Linux reports resident pages and may include more fields after that.
@@ -174,6 +248,10 @@ pub(crate) fn resident_bytes() -> Option<u64> {
 
 /// All of this machine's memory.
 pub fn total_memory() -> u64 {
+    #[cfg(target_os = "linux")]
+    if let Some(bytes) = cgroup::total() {
+        return bytes;
+    }
     #[cfg(unix)]
     {
         // SAFETY: sysconf only reads constants of the system.
@@ -192,12 +270,12 @@ pub fn total_memory() -> u64 {
 
 /// This machine's memory now (blocking: a file or a program); `None` where it can't be read.
 pub fn read_memory() -> Option<Reading> {
-    if cfg!(target_os = "linux") {
-        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-        let psi = std::fs::read_to_string("/proc/pressure/memory").unwrap_or_default();
-        return linux_reading(&meminfo, &psi);
+    #[cfg(target_os = "linux")]
+    {
+        cgroup::read()
     }
-    if cfg!(target_os = "macos") {
+    #[cfg(target_os = "macos")]
+    {
         let said = crate::process::output_of(
             &[
                 "sysctl",
@@ -207,8 +285,9 @@ pub fn read_memory() -> Option<Reading> {
             ],
             Duration::from_secs(5),
         )?;
-        return mac_reading(&said, total_memory());
+        mac_reading(&said, total_memory())
     }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     None
 }
 
@@ -598,6 +677,81 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_worker_sees_tight_ancestors_and_recovers_after_their_work_finishes() {
+        const GIB: u64 = 1 << 30;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let parent = root.join("pool");
+        let worker = parent.join("editor");
+        std::fs::create_dir_all(&worker).unwrap();
+        let host = Reading {
+            pressure: Pressure::Normal,
+            available_bytes: 28 * GIB,
+            total_bytes: 32 * GIB,
+        };
+        let read = |host| cgroup::bounded(host, root, "2:cpu:/pool\n0::/pool/editor\n");
+        std::fs::write(root.join("memory.max"), "max\n").unwrap();
+        assert_eq!(read(host), host);
+        let parent_load = parent.join("memory.current");
+        std::fs::write(parent.join("memory.max"), (8 * GIB).to_string()).unwrap();
+        std::fs::write(&parent_load, (8 * GIB - 1).to_string()).unwrap();
+        std::fs::write(worker.join("memory.max"), (4 * GIB).to_string()).unwrap();
+        std::fs::write(worker.join("memory.current"), GIB.to_string()).unwrap();
+        let tight = read(host);
+        assert_eq!(tight.total_bytes, 4 * GIB);
+        assert_eq!(tight.available_bytes, 1);
+        assert_eq!(tight.pressure, Pressure::Critical);
+        assert_eq!(level_of(MemoryState::default(), &tight), Level::Tight);
+        std::fs::write(parent_load, (3 * GIB).to_string()).unwrap();
+        let good = read(host);
+        assert_eq!(good.available_bytes, 3 * GIB);
+        assert_eq!(good.pressure, Pressure::Normal);
+        assert_eq!(crate::agent::slots::agent_cap(good.total_bytes), 1);
+        assert_eq!(crate::browser::slots::budget_for(32, good.total_bytes), 2);
+        assert_eq!(crate::scheduler::heavy_budget(32, good.total_bytes), 1);
+        let busy = Reading {
+            pressure: Pressure::Warn,
+            available_bytes: GIB,
+            ..host
+        };
+        assert_eq!(read(busy).available_bytes, GIB);
+        assert_eq!(read(busy).pressure, Pressure::Warn);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_worker_counts_clean_inactive_pages_and_stalls_at_the_container_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let host = Reading {
+            pressure: Pressure::Normal,
+            available_bytes: 8000,
+            total_bytes: 16000,
+        };
+        let read = || cgroup::bounded(host, root, "0::/\n");
+        std::fs::write(root.join("memory.max"), "4000\n").unwrap();
+        std::fs::write(root.join("memory.current"), "4100\n").unwrap();
+        assert_eq!(read().available_bytes, 0);
+        std::fs::write(
+            root.join("memory.stat"),
+            "active_file 900\nshmem 100\ninactive_file 2100\nfile_dirty 300\nfile_writeback 100\n",
+        )
+        .unwrap();
+        assert_eq!(read().available_bytes, 1600);
+        assert_eq!(read().pressure, Pressure::Normal);
+        std::fs::write(root.join("memory.pressure"), "full avg10=12.0 avg60=1.0\n").unwrap();
+        assert_eq!(read().pressure, Pressure::Critical);
+        assert_eq!(cgroup::bounded(host, root, "0::/../elsewhere"), host);
+        assert_eq!(cgroup::bounded(host, root, "1:memory:/"), host);
+        std::fs::write(root.join("memory.max"), "max").unwrap();
+        assert_eq!(read().total_bytes, host.total_bytes);
+        assert_eq!(read().pressure, Pressure::Critical);
+        std::fs::write(root.join("memory.pressure"), "full avg10=0\n").unwrap();
+        assert_eq!(read(), host);
+    }
 
     #[test]
     fn pressure_is_judged_with_holds() {

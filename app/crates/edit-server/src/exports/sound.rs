@@ -110,8 +110,8 @@ fn ensure(
         return Some(path.clone());
     }
     let runtime = runtime.filter(|_| app.cloud.enabled() && !stop.load(Ordering::Acquire))?;
-    let free = cache_cleanup::free_bytes(path.ancestors().find(|p| p.is_dir())?)
-        .saturating_sub(cache_cleanup::KEEP_FREE_BYTES);
+    let dir = path.ancestors().find(|p| p.is_dir())?;
+    let free = cache_cleanup::free_bytes(dir).saturating_sub(cache_cleanup::reserve_for(dir));
     if free == 0 {
         return None;
     }

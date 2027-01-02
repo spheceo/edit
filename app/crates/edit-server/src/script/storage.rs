@@ -1,6 +1,6 @@
 //! A script's footage is kept in the cloud, and on this Mac only as much as its room allows (script/storage.ts): the
 //! same rule as Edit's own footage. Footage goes only while the disk holding Edit's cache has less free than Edit keeps
-//! (cloud_media's `keep_free`, 15 GB), the scripts left alone longest first. A script that goes has every footage file
+//! (cloud_media's `keep_free`), the scripts left alone longest first. A script that goes has every footage file
 //! the cloud holds deleted here: one the script's own sync keeps on R2 at the same size and time (its ledger), or one
 //! in Edit's originals (`edit-shared.json`). The preview then plays from the cloud (cloud.rs `stream`); work that
 //! needs it brings it back first (`preview_here`), from the cloud, else made again from where it came from: a YouTube link, or

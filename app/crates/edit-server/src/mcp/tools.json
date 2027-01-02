@@ -118,6 +118,10 @@
           "type": "boolean",
           "description": "Run finish_edit with stereo and house-word passes before the final visual review."
         },
+        "defer_previews": {
+          "type": "boolean",
+          "description": "With finish enabled on an unattended export, leave local video previews to the first viewer. The review frames and audit still run."
+        },
         "review_frames": {
           "type": "array",
           "minItems": 1,
@@ -141,6 +145,10 @@
     "description": "Run Edit's end-of-turn polish passes on the project (route one-sided speech to both ears, mute house words in footage/narration and star them on screen, warm local previews) and return the final mechanical audit. Call once when finishing an editing session from an external MCP client or CLI.",
     "inputSchema": {
       "properties": {
+        "defer_previews": {
+          "type": "boolean",
+          "description": "For an unattended export, leave local video previews to the first viewer. All polish passes and the audit still run."
+        },
         "project_id": {
           "description": "Defaults to the project open in the UI.",
           "type": "string"
@@ -155,6 +163,19 @@
     "description": "Start here, once per stage: the revision (base_rev), sections, tracks, media, cut-ins' narration with word timings (word@seconds), footage blocks with notes, script_comments (each at a frame), speaker line counts, mechanical issues, and the clips a line each (id, track, type, [start,end) frames, media@source seconds, text, keyframed params). Subtitles are only counted. section (intro, story = between intro and outro, outro) or start/end (seconds) narrow everything to that span; clip_ids returns those clips in full (keyframes too). Never needs get_project. Issues alike but for where they are come as one row with their count. To an outside MCP client, agent_running {since, why} says Edit's own agent is working on the project now (its other tools' answers end with it too).",
     "inputSchema": {
       "properties": {
+        "clip_page": {
+          "description": "Pass next_clip_page from the previous response unchanged to get just the remaining clip rows in that span, a page at a time. Omit other filters. Read a fresh context after edits.",
+          "type": "object",
+          "properties": {
+            "id": { "type": "string" },
+            "rev": { "type": "integer", "minimum": 0 },
+            "offset": { "type": "integer", "minimum": 0 },
+            "from": { "type": "integer" },
+            "to": { "type": "integer" }
+          },
+          "required": ["id", "rev", "offset"],
+          "additionalProperties": false
+        },
         "clip_ids": {
           "items": {
             "type": "string"

@@ -39,7 +39,7 @@ fn tools() -> &'static [J] {
 
 const TOOL_USAGE: &str = "usage: edit tool <name> ['<json>'] [--project <id>] [-o <file>], edit tool <name> --help, or edit tool --list";
 const BRIEF_USAGE: &str = "usage: edit brief <project> [--skills] [--json]";
-const FINISH_USAGE: &str = "usage: edit finish <project> [--json]";
+const FINISH_USAGE: &str = "usage: edit finish <project> [--defer-previews] [--json]";
 const FRAME_USAGE: &str = "usage: edit frame <project> <time> [--watermark] [-o <file>] (time: 12.5 seconds, 1:02.5, or 300f for a frame)";
 const SHEET_USAGE: &str =
     "usage: edit sheet <project> <start> <end> [-n 12] [-o <file>] (seconds, or 1:02.5)";
@@ -576,11 +576,14 @@ pub fn format_finish(project: &str, finish: &J) -> String {
 }
 
 async fn finish(client: &Client, given: &Flags) -> Res<()> {
-    check_flags!(given, FINISH_USAGE, &[]);
+    check_flags!(given, FINISH_USAGE, &["defer-previews"]);
     let query = given.rest.first().ok_or(FINISH_USAGE)?;
     let id = client.resolve_project(query).await?.id;
-    let (data, extra) =
-        call_json(client, "finish_edit", obj! { "project_id" => id.as_str() }).await?;
+    let mut args = obj! { "project_id" => id.as_str() };
+    if given.has("defer-previews") {
+        args.set("defer_previews", J::from(true));
+    }
+    let (data, extra) = call_json(client, "finish_edit", args).await?;
     say!(
         given.json,
         data,

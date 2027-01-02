@@ -1390,9 +1390,16 @@ async fn a_soft_upscaled_source_is_capped_near_fill_and_the_audit_says_so() {
             Ok(())
         })
         .unwrap();
-    let audit = edit_server::checks::audited(&client.app, &client.app.store.get(&id).unwrap())
-        .await
-        .unwrap();
+    // Keep both files and the GPU alive until the audit's readers have finished.
+    let audit = edit_server::checks::wait_for_readings(
+        &client.app,
+        &client.app.store.get(&id).unwrap(),
+        PATIENCE,
+        edit_server::checks::is_pending,
+    )
+    .await
+    .unwrap();
+    assert!(!edit_server::checks::is_pending(&audit), "{audit}");
     let flagged: Vec<&Value> = audit["issues"]
         .as_array()
         .unwrap()

@@ -35,8 +35,7 @@ pub fn budget_for(cores: usize, memory_bytes: u64) -> usize {
 pub fn total_memory() -> u64 {
     #[cfg(target_os = "linux")]
     {
-        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-        crate::memory::meminfo_kb(&meminfo, "MemTotal").unwrap_or_default() * 1024
+        crate::memory::total_memory()
     }
     #[cfg(target_os = "macos")]
     {

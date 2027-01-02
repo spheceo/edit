@@ -9,7 +9,8 @@
 //! wouldn't help or would get in the way:
 //! - a Mac: one lane already keeps its media engine full. An M4 Air exported four minutes of 1080p in 32.4, 32.5 and
 //!   32.6 s with one, two and three lanes, 222 frames a second, and FFmpeg alone, only decoding and encoding, gets 226;
-//! - under 16 cores or 12 GB: a lane keeps some eight threads busy and holds under 1.5 GB;
+//! - hardware encoding under 16 cores or 12 GB. Software encoding uses two
+//!   encoder threads per lane and budgets three GiB per pipeline instead.
 //! - smooth playback's render, which stays behind the person's work;
 //! - a card with a small window to the computer (`gpu::small_window`): mandalorian's RTX 4060 has 256 MiB of it, and its
 //!   driver ran out of room there with a single lane beside other work (Dec 25), which can hang the card;
@@ -20,8 +21,10 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// The most at once: past it the encoder is what they wait on.
+/// The most GPU lanes at once: past it the hardware encoder is what they wait on.
 const MOST: usize = 4;
+/// Software libx264 lanes cap on high-core CPU-only Linux machines (2 x264 threads/lane).
+const MOST_SW: usize = 8;
 const GB: usize = 1 << 30;
 
 std::thread_local! {
@@ -56,11 +59,14 @@ fn wanted(on: Computer) -> usize {
     if on.mac {
         return 1;
     }
-    let memory = on.memory.map_or(1, |bytes| bytes / (6 * GB));
-    MOST.min(on.cores / 8)
-        .min(memory)
-        .min(on.card.unwrap_or(MOST))
-        .max(1)
+    if let Some(card) = on.card {
+        let memory = on.memory.map_or(1, |bytes| bytes / (6 * GB));
+        return MOST.min(on.cores / 8).min(memory).min(card).max(1);
+    }
+    // Software chunks use 2 libx264 threads each and ~500 MB–1 GB RAM: let a 4-core / 16 GB
+    // Linux box run 2 lanes side by side, and let 16+ core workstations scale up to 8 lanes.
+    let memory = on.memory.map_or(1, |bytes| bytes / (3 * GB));
+    MOST_SW.min(on.cores / 2).min(memory).max(1)
 }
 
 /// How many of `chunks` chunks are drawn at once, encoded on the card or not.
@@ -74,7 +80,7 @@ pub(crate) fn of(chunks: usize, on_card: bool) -> usize {
         wanted(Computer {
             mac: cfg!(target_os = "macos"),
             cores: std::thread::available_parallelism().map_or(1, usize::from),
-            memory: crate::loudness::total_memory_bytes(),
+            memory: crate::util::total_memory_bytes(),
             card: on_card.then(|| {
                 if crate::gpu::small_window() {
                     1
@@ -141,11 +147,12 @@ mod tests {
         // The same with a card that has places free.
         assert_eq!(on(false, 32, 30, Some(3)), 3);
         assert_eq!(on(false, 32, 30, Some(0)), 1);
-        assert_eq!(on(false, 32, 30, None), 4);
-        // A small cloud machine, and one of 16 threads.
-        assert_eq!(on(false, 4, 16, None), 1);
-        assert_eq!(on(false, 16, 32, None), 2);
-        assert_eq!(on(false, 32, 8, None), 1);
+        assert_eq!(on(false, 32, 30, None), 8);
+        // A small 4-core / 16 GB Linux box runs 2 software lanes (4 x264 threads total).
+        assert_eq!(on(false, 4, 16, None), 2);
+        assert_eq!(on(false, 8, 16, None), 4);
+        assert_eq!(on(false, 16, 32, None), 8);
+        assert_eq!(on(false, 32, 8, None), 2);
     }
 
     #[test]

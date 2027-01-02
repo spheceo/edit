@@ -1,9 +1,12 @@
 //! Exports a project the ways the team does and says what each took: wall seconds, CPU
 //! seconds (this process and the FFmpegs it ran) and peak memory. A measurement for the
-//! resource climb, not a test: `cargo run -p edit-engine --release --example export_bench --
+//! resource climb, not a test: `cargo run -p edit-engine --profile nightly --example export_bench --
 //! <project.json> <out dir> [case…]`. Media paths in the project are relative to its folder.
 //! Every case starts with no chunks kept, as a first export does. `BENCH_LANES=2` draws two chunks at once whatever
-//! the computer (`edit_engine::lanes`).
+//! the computer (`edit_engine::lanes`). `BENCH_SECONDS=5` measures the first five seconds,
+//! or `BENCH_SECONDS=90+5` measures five seconds starting at 90 for a matched reference.
+//! `BENCH_LOG` prints the renderer and timings. `BENCH_CPU` requests software H.264.
+//! To measure a machine without a GPU, also select a software Vulkan driver.
 
 // A measurement run by hand or by the climb: a bad input should stop it loudly.
 #![allow(
@@ -20,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-fn options(case: &str) -> ExportOptions {
+fn options(case: &str, fps: f64) -> ExportOptions {
     let mut options = ExportOptions {
         size: Some(1080),
         hardware: true,
@@ -48,6 +51,22 @@ fn options(case: &str) -> ExportOptions {
     // The yardstick a case's output is held to: the same picture as ProRes 422 HQ.
     if std::env::var_os("BENCH_REFERENCE").is_some() {
         options.format = edit_engine::export::Format::Prores;
+    }
+    if std::env::var_os("BENCH_CPU").is_some() {
+        options.hardware = false;
+        options.encoder = Some(edit_engine::export::EncoderProfile::SwX264);
+    }
+    if let Ok(sec) = std::env::var("BENCH_SECONDS") {
+        let (start, length) = sec.split_once('+').unwrap_or(("0", &sec));
+        let start: f64 = start.parse().expect("invalid start in BENCH_SECONDS");
+        let seconds: f64 = length.parse().expect("invalid duration in BENCH_SECONDS");
+        assert!(
+            start.is_finite() && start >= 0.0 && seconds.is_finite() && seconds > 0.0,
+            "BENCH_SECONDS needs a nonnegative start and a positive duration"
+        );
+        let first = (start * fps).round() as i64;
+        let frames = (seconds * fps).round().max(1.0) as i64;
+        options.range = Some([first, first.saturating_add(frames)]);
     }
     options
 }
@@ -81,7 +100,47 @@ fn peak_bytes(who: i32) -> f64 {
     }
 }
 
+struct BenchLog;
+
+impl edit_engine::log::Sink for BenchLog {
+    fn log(&self, level: edit_engine::log::Level, area: &str, message: String) {
+        eprintln!("[{}:{}] {message}", level.name(), area);
+    }
+
+    fn record(&self, area: &str, name: &str, took: std::time::Duration, failure: Option<&str>) {
+        match failure {
+            Some(why) => eprintln!(
+                "[span:{area}] {name} failed in {:.3}s: {why}",
+                took.as_secs_f64()
+            ),
+            None => eprintln!("[span:{area}] {name} {:.3}s", took.as_secs_f64()),
+        }
+    }
+
+    fn span(
+        &self,
+        area: &str,
+        name: &str,
+        _subject: &str,
+        took: std::time::Duration,
+        failure: Option<&str>,
+        attrs: Option<String>,
+    ) {
+        match (failure, attrs) {
+            (Some(why), _) => eprintln!(
+                "[span:{area}] {name} failed in {:.3}s: {why}",
+                took.as_secs_f64()
+            ),
+            (None, Some(a)) => eprintln!("[span:{area}] {name} {:.3}s {a}", took.as_secs_f64()),
+            (None, None) => eprintln!("[span:{area}] {name} {:.3}s", took.as_secs_f64()),
+        }
+    }
+}
+
 fn main() {
+    if std::env::var_os("BENCH_LOG").is_some() {
+        edit_engine::log::use_sink(Box::new(BenchLog));
+    }
     let mut args = std::env::args().skip(1);
     let project_path = PathBuf::from(args.next().expect("project.json"));
     let out = PathBuf::from(args.next().expect("out dir"));
@@ -102,7 +161,7 @@ fn main() {
     let out = out.canonicalize().unwrap();
     let cache = out.join("cache");
     for case in &cases {
-        let options = options(case);
+        let options = options(case, project.fps());
         let plan = edit_engine::export::plan(&options, &project, true).unwrap();
         std::fs::remove_dir_all(&cache).ok();
         std::fs::create_dir_all(&cache).unwrap();

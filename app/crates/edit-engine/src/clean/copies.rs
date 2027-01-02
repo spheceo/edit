@@ -39,6 +39,7 @@ impl Encoder<'_> {
         let size = copies.div_ceil(workers).clamp(1, 6);
         let together = !self.separate.load(Ordering::Relaxed)
             && (self.can_pass_cuda
+                || self.profile == ChunkEncoder::Libx265
                 || (self.profile == ChunkEncoder::VideoToolbox && self.use_hw_decode));
         chunks
             .chunk_by(|a, b| {
@@ -124,7 +125,7 @@ impl Encoder<'_> {
                 .map(|i| (i * frames).to_string())
                 .collect::<Vec<_>>()
                 .join(",");
-            if self.profile != ChunkEncoder::VideoToolbox {
+            if self.profile == ChunkEncoder::Nvenc {
                 cmd.args(["-forced-idr", "1"]);
             }
             // A segment with B frames may have negative decode timestamps.
@@ -246,7 +247,16 @@ mod tests {
         chunks[13].f_end -= 1;
         chunks.remove(9);
         let mut enc = encoder(dir);
+        // Software Libx265 batches consecutive untouched chunks too (6x fewer FFmpeg seeks/starts).
+        let sw_lengths = enc
+            .jobs(&chunks, 2)
+            .iter()
+            .map(|g| g.len())
+            .collect::<Vec<_>>();
+        assert_eq!(sw_lengths, [2, 1, 3, 1, 2, 3, 1]);
+        enc.separate.store(true, Ordering::Relaxed);
         assert!(enc.jobs(&chunks, 2).iter().all(|g| g.len() == 1));
+        enc.separate.store(false, Ordering::Relaxed);
         enc.profile = ChunkEncoder::Nvenc;
         enc.use_hw_decode = true;
         enc.can_pass_cuda = true;

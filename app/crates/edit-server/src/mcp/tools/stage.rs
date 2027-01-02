@@ -19,7 +19,7 @@ use serde_json::{json, Map, Value};
 use super::plan::Section;
 use crate::mcp::registry::{Answer, Content, Failure, ToolCall};
 
-const FIELDS: [&str; 11] = [
+const FIELDS: [&str; 12] = [
     "section",
     "base_rev",
     "operations",
@@ -30,14 +30,16 @@ const FIELDS: [&str; 11] = [
     "sounds",
     "review_frames",
     "finish",
+    "defer_previews",
     "project_id",
 ];
-const REVIEW_ONLY: [&str; 5] = [
+const REVIEW_ONLY: [&str; 6] = [
     "project_id",
     "base_rev",
     "section",
     "review_frames",
     "finish",
+    "defer_previews",
 ];
 
 /// The stages running: their edits, and the section each is for.
@@ -331,6 +333,10 @@ pub async fn build_edit_stage(mut call: ToolCall) -> Answer {
     if finish && section.is_some() {
         return Err("finish is the whole edit's, once every section is in it.".into());
     }
+    let defer = super::review::defer_previews(&call.args)?;
+    if defer && !finish {
+        return Err("defer_previews needs finish: true.".into());
+    }
     // What a pass is told of the section, when the stage has one.
     let of_section = |mut args: Value| {
         if let (Some(section), Some(fields)) = (section, args.as_object_mut()) {
@@ -371,10 +377,11 @@ pub async fn build_edit_stage(mut call: ToolCall) -> Answer {
     for sound in sounds {
         steps.push(("add_from_library", Value::Object(sound)));
     }
-    steps.push((
-        if finish { "finish_edit" } else { "review_edit" },
-        of_section(json!({})),
-    ));
+    if finish {
+        steps.push(("finish_edit", json!({"defer_previews": defer})));
+    } else {
+        steps.push(("review_edit", of_section(json!({}))));
+    }
 
     let mut output: Vec<Content> = Vec::new();
     if section.is_none() && Some(before) != base_rev {
@@ -533,6 +540,10 @@ mod tests {
 
     #[test]
     fn malformed_stage_inputs_are_refused_before_running_any_pass() {
+        use crate::mcp::tools::review::defer_previews;
+        assert_eq!(defer_previews(&json!({})), Ok(false));
+        assert_eq!(defer_previews(&json!({"defer_previews":true})), Ok(true));
+        assert!(defer_previews(&json!({"defer_previews":"yes"})).is_err());
         assert!(list(None, "operations").unwrap().is_empty());
         assert!(list(Some(&Value::Null), "operations").is_err());
         assert!(list(Some(&json!([{"project_id": "other"}])), "masks").is_err());

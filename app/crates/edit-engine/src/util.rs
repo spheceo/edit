@@ -885,35 +885,69 @@ impl Watched {
         }
     }
 
-    /// Drain both pipes while the child runs. Cancellation closes them by
-    /// killing the child, including when a worker is feeding its stdin.
+    /// Read both pipes until the child exits (including on cancellation) and
+    /// its buffered output is drained. A concurrent muxer can inherit a probe's
+    /// write end and wait for the mix that needs the probe, so EOF may never come.
     pub fn output(&mut self) -> std::io::Result<std::process::Output> {
-        let stdout = self.child.stdout.take();
-        let stderr = self.child.stderr.take();
+        use std::io::{self, ErrorKind};
+        use std::os::fd::{AsRawFd, OwnedFd};
+
         drop(self.child.stdin.take());
-        fn drain(pipe: Option<impl Read>) -> std::io::Result<Vec<u8>> {
-            let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
-                pipe.read_to_end(&mut bytes)?;
+        let mut streams = [
+            self.child.stdout.take().map(OwnedFd::from),
+            self.child.stderr.take().map(OwnedFd::from),
+        ]
+        .map(|fd| fd.map(io::PipeReader::from));
+        let mut pipes = streams.each_ref().map(|stream| libc::pollfd {
+            fd: stream.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let mut bytes = [Vec::new(), Vec::new()];
+        let mut buf = [0; 16 * 1024];
+        let status = loop {
+            if pipes.iter().all(|pipe| pipe.fd < 0) {
+                break self.wait()?;
             }
-            Ok(bytes)
-        }
-        std::thread::scope(|scope| {
-            let stdout = stdout.map(|pipe| scope.spawn(move || drain(Some(pipe))));
-            let stderr = drain(stderr);
-            let status = self.wait()?;
-            Ok(std::process::Output {
-                status,
-                stdout: stdout.map_or_else(
-                    || Ok(Vec::new()),
-                    |thread| {
-                        thread
-                            .join()
-                            .map_err(|_| std::io::Error::other("FFmpeg's output reader stopped"))?
-                    },
-                )?,
-                stderr: stderr?,
-            })
+            // Check for exit before polling so the final writes are visible.
+            let done = self.try_wait()?;
+            let ms = if done.is_some() { 0 } else { 100 };
+            // The streams own the descriptors throughout the wait. poll ignores -1.
+            match unsafe { libc::poll(pipes.as_mut_ptr(), pipes.len() as _, ms) } {
+                -1 => {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                0 => {
+                    if let Some(status) = done {
+                        break status;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            for ((pipe, stream), out) in pipes.iter_mut().zip(&mut streams).zip(&mut bytes) {
+                if pipe.revents == 0 {
+                    continue;
+                }
+                if let Some(stream) = stream {
+                    match stream.read(&mut buf) {
+                        Ok(0) => pipe.fd = -1,
+                        Ok(n) => out.extend_from_slice(buf.get(..n).unwrap_or_default()),
+                        Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+        };
+        let [stdout, stderr] = bytes;
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
         })
     }
 
@@ -1300,6 +1334,70 @@ pub fn ffmpeg_said(stderr: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// The muxer can inherit the probe's write end and wait for a mix that
+    /// cannot start until the probe returns. Hold those ends just as it did.
+    #[test]
+    fn a_finished_probe_returns_while_another_process_keeps_its_pipes_open() {
+        use std::os::fd::OwnedFd;
+        use std::process::{Command, Stdio};
+
+        let (stdout, out) = std::io::pipe().unwrap();
+        let (stderr, err) = std::io::pipe().unwrap();
+        let held = (out.try_clone().unwrap(), err.try_clone().unwrap());
+        let mut child = Command::new("sh")
+            .args(["-c", "printf aac_at; printf diagnostic >&2; exit 7"])
+            .stdin(Stdio::null())
+            .stdout(out)
+            .stderr(err)
+            .spawn()
+            .unwrap();
+        child.stdout = Some(OwnedFd::from(stdout).into());
+        child.stderr = Some(OwnedFd::from(stderr).into());
+        let (sent, received) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let _ = sent.send(Watched::new(child).output());
+        });
+        let result = received.recv_timeout(Duration::from_secs(5));
+        drop(held);
+        reader.join().unwrap();
+        let output = result.expect("the probe waited for the muxer").unwrap();
+        assert_eq!(output.status.code(), Some(7));
+        assert_eq!(output.stdout, b"aac_at");
+        assert_eq!(output.stderr, b"diagnostic");
+    }
+
+    #[test]
+    fn a_probe_can_fill_both_pipes_and_still_return_every_byte() {
+        let output = watched_output(std::process::Command::new("sh").args([
+            "-c",
+            "dd if=/dev/zero bs=4096 count=65 2>/dev/null &&
+             dd if=/dev/zero bs=4096 count=67 >&2 2>/dev/null",
+        ]))
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 4096 * 65);
+        assert_eq!(output.stderr.len(), 4096 * 67);
+        assert!(output.stdout.iter().chain(&output.stderr).all(|b| *b == 0));
+    }
+
+    #[test]
+    fn stop_reaps_a_quiet_probe_with_only_stderr_piped() {
+        let cancel = AtomicBool::new(false);
+        killed_on_cancel(&cancel, || {
+            let child = std::process::Command::new("sleep")
+                .arg("10")
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut probe = Watched::new(child);
+            cancel.store(true, Ordering::Release);
+            let output = probe.output().unwrap();
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty() && output.stderr.is_empty());
+            assert!(decoders().unwrap().pids.lock().is_empty());
+        });
+    }
 
     #[test]
     fn readers_preserve_binary_and_partial_output_without_waiting_on_missing_pipes() {

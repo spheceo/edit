@@ -754,6 +754,7 @@ void edit_reader_close(void *handle) {
 @interface EditSound : NSObject
 @property AVURLAsset *asset;
 @property AVAssetTrack *track;
+@property BOOL primeAAC;
 @end
 @implementation EditSound
 @end
@@ -791,6 +792,9 @@ static void *edit_sound_open_unguarded(const char *path, char *error, size_t cap
             if (!format || format->mChannelsPerFrame > 2) {
                 fail(error, capacity, @"Sound has more than two channels"); return NULL;
             }
+            if (format->mFormatID == kAudioFormatMPEG4AAC && format->mSampleRate == 44100) {
+                s.primeAAC = YES;
+            }
         }
         return (__bridge_retained void *)s;
     }
@@ -822,9 +826,18 @@ static void *edit_sound_reader_open_unguarded(void *sound, double start, double 
         [r.reader addOutput:r.output];
         start = MAX(0, start);
         r.start = start;
-        // A little extra either side: the stretch is cut to the sample here.
-        r.reader.timeRange = CMTimeRangeMake(CMTimeMakeWithSeconds(start, 48000),
-                                             CMTimeMakeWithSeconds(MAX(0, duration) + 0.05, 48000));
+        CMTime from = CMTimeMakeWithSeconds(start, 48000);
+        CMTime length = CMTimeMakeWithSeconds(MAX(0, duration) + 0.05, 48000);
+        if (s.primeAAC && CMTIME_IS_NUMERIC(from)) {
+            // Seeking straight into 44.1 kHz AAC can silence the first samples
+            // and briefly drop the voice again about 43 ms in. Warm the resampler
+            // for 100 ms, starting on a 10 ms boundary (441 input / 480 output
+            // frames). The first buffer's PTS below trims back to the exact cut.
+            CMTime seek = CMTimeMake(MAX(0, from.value - 4800) / 480 * 480, 48000);
+            length = CMTimeAdd(length, CMTimeSubtract(from, seek));
+            from = seek;
+        }
+        r.reader.timeRange = CMTimeRangeMake(from, length);
         if (![r.reader startReading]) {
             fail(error, capacity, r.reader.error.localizedDescription ?: @"Native sound reader would not start"); return NULL;
         }

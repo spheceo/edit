@@ -1018,7 +1018,7 @@ const AT_PRIMING: usize = 2112;
 const AT_CONTEXT: usize = 3008;
 /// What drawing a mix means for its kept blocks and the export's sound key: bump it by hand when a change makes
 /// an export sound different (the mixer, fades, mutes, the limiter, the loudness). See chunks.rs's `RENDER_VERSION`.
-pub const SOUND_VERSION: u32 = 4;
+pub const SOUND_VERSION: u32 = 5;
 /// A gating block of the loudness measure (BS.1770: 400 ms), and the step between them (100 ms).
 const GATE: usize = RATE * 2 / 5;
 const HOP: usize = RATE / 10;

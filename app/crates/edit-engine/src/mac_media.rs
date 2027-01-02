@@ -1560,6 +1560,51 @@ mod tests {
     }
 
     #[test]
+    fn a_resampled_aac_cut_keeps_the_sound_at_and_after_the_seek() {
+        let dir = temp_dir("sound-preroll");
+        // Sine on the left and cosine on the right give a constant stereo
+        // magnitude. A short dropout can hide in either channel on its own.
+        for rate in [44100, 48000] {
+            let path = dir.join(format!("tone-{rate}.m4a"));
+            let made = crate::util::ffmpeg_command()
+                .args(["-v", "error", "-f", "lavfi", "-i"])
+                .arg(format!(
+                    "aevalsrc=0.4*sin(2*PI*997*t)|0.4*cos(2*PI*997*t):s={rate}:d=4"
+                ))
+                .args(["-c:a", "aac", "-b:a", "256k"])
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(made.success());
+            let sound = Sound::open(&path).unwrap();
+            let mut continuous = vec![0.0; 3 * 48000 * 2];
+            let mut whole = sound.stretch(0.0, 3.0).unwrap();
+            assert_eq!(whole.read(&mut continuous).unwrap(), 3 * 48000);
+            for ms in [80, 1263, 1863, 2438] {
+                let start = ms as f64 / 1000.0;
+                let mut reader = sound.stretch(start, 0.15).unwrap();
+                let mut samples = vec![0.0; 7200 * 2];
+                assert_eq!(reader.read(&mut samples).unwrap(), 7200);
+                let reference = &continuous[ms * 48 * 2..];
+                for (at, ([l, r], [x, y])) in samples
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(reference.as_chunks::<2>().0)
+                    .enumerate()
+                {
+                    assert!(l.hypot(*r) > 0.30, "dropout at {rate} Hz, {start} s + {at}");
+                    assert!(
+                        (l - x).hypot(r - y) < 0.04,
+                        "misaligned at {rate} Hz, {start} s + {at}"
+                    );
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     #[ignore]
     fn probe_timings() {
         use std::time::Instant;

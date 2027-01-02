@@ -188,6 +188,17 @@ impl Scaling {
     }
 }
 
+/// Each 4:2:0 sample covers four pixels. Transparent and uncovered pixels
+/// contribute zero premultiplied colour and leave their share of the background.
+#[inline]
+fn blend_chroma([u, v]: [&mut u8; 2], [r, g, b]: [i32; 3], coverage: i32) {
+    let (_, cb, cr) = premult_rgb_to_yuv_off(r, g, b);
+    for (dst, offset) in [(u, cb), (v, cr)] {
+        let bg = (i32::from(*dst) * (1020 - coverage) + 128 * coverage + 510) / 1020;
+        *dst = (bg + i32::from(offset)).clamp(0, 255) as u8;
+    }
+}
+
 /// Convert one pair of rows to BT.709. Most footage is fully opaque. On
 /// edges, weight each pixel's colour by its coverage before subsampling UV,
 /// so hidden RGB in transparent pixels cannot leak into their neighbours.
@@ -247,12 +258,8 @@ pub(super) fn blend_rgb_rows<const BGRA: bool>(
             coverage += alpha;
         }
         if coverage > 0 {
-            let premult = |sum| (sum + 510) / 1020;
-            let (_, cb, cr) = premult_rgb_to_yuv_off(premult(red), premult(green), premult(blue));
-            for (dst, offset) in [(u, cb), (v, cr)] {
-                let bg = (i32::from(*dst) * (1020 - coverage) + 128 * coverage + 510) / 1020;
-                *dst = (bg + i32::from(offset)).clamp(0, 255) as u8;
-            }
+            let rgb = [red, green, blue].map(|sum| (sum + 510) / 1020);
+            blend_chroma([u, v], rgb, coverage);
         }
     }
 }
@@ -592,7 +599,7 @@ pub(super) fn blend_stacked_video(
         for cdx in cdx0..cdx1 {
             let dx0 = cdx * 2;
             let dx1 = dx0 + 1;
-            let (mut sr, mut sg, mut sb, mut sa, mut cnt) = (0i32, 0i32, 0i32, 0i32, 0i32);
+            let (mut sr, mut sg, mut sb, mut sa) = (0i32, 0i32, 0i32, 0i32);
             for dy in [dy0, dy1] {
                 if dy < pl.dy0 || dy >= pl.dy1 {
                     continue;
@@ -638,23 +645,15 @@ pub(super) fn blend_stacked_video(
                     sg += g;
                     sb += b;
                     sa += eff_a;
-                    cnt += 1;
                 }
             }
-            if cnt > 0 && sa > 0 {
-                let (_, uo, vo) = premult_rgb_to_yuv_off(sr / cnt, sg / cnt, sb / cnt);
-                let eff_a = sa / cnt;
-                let inv = 255 - eff_a;
+            if sa > 0 {
                 let uvi = cdy * uvw + cdx;
-                if let Some(slot) = u_out.get_mut(uvi) {
-                    let bg = i32::from(*slot) - 128;
-                    *slot =
-                        (128 + ((i32::from(uo) * op_i + bg * inv + 127) / 255)).clamp(0, 255) as u8;
-                }
-                if let Some(slot) = v_out.get_mut(uvi) {
-                    let bg = i32::from(*slot) - 128;
-                    *slot =
-                        (128 + ((i32::from(vo) * op_i + bg * inv + 127) / 255)).clamp(0, 255) as u8;
+                if let (Some(u), Some(v)) = (u_out.get_mut(uvi), v_out.get_mut(uvi)) {
+                    // The graphic is already premultiplied. Average the whole
+                    // cell and apply layer opacity (0..=256) in one rounding.
+                    let rgb = [sr, sg, sb].map(|sum| (sum * op_i + 512) >> 10);
+                    blend_chroma([u, v], rgb, sa);
                 }
             }
         }

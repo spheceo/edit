@@ -635,6 +635,43 @@ fn cpu_compositor_matches_gpu_renderer_across_video_grade_blur_and_text() {
 }
 
 #[test]
+fn stacked_rgb_chroma_counts_transparent_and_uncovered_pixels() {
+    for order in [Order::Bgra, Order::Rgba] {
+        let red = if order == Order::Bgra {
+            [0, 0, 255, 255]
+        } else {
+            [255, 0, 0, 255]
+        };
+        // Either mask out three pixels or move them off the canvas.
+        for shift in [0.0, 1.0] {
+            let mut pixels = red.repeat(4);
+            pixels.extend([255; 4]);
+            pixels.extend([if shift == 0.0 { 0 } else { 255 }; 12]);
+            let src = CpuFrame {
+                width: 2,
+                height: 4,
+                order,
+                pixels,
+            };
+            let transform = Transform {
+                x: shift,
+                y: shift,
+                ..Transform::default()
+            };
+            for (opacity, bg, expected) in [
+                (1.0, [128, 128], [122, 156]),
+                (1.0, [88, 160], [92, 180]),
+                (0.5, [88, 160], [90, 170]),
+            ] {
+                let mut out = [96, 96, 96, 96, bg[0], bg[1]];
+                blend_stacked_video(&mut out, 2, 2, &src, &transform, opacity, &Crop::default());
+                assert_eq!(out[4..], expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn cpu_compositor_matches_gpu_renderer_on_stacked_alpha_graphics() {
     let (w, h) = (320u32, 180u32);
     let (uw, uh) = (w as usize, h as usize);

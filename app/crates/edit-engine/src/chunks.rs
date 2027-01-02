@@ -67,7 +67,7 @@ pub const CUT_EVERY: u64 = 4;
 /// makes an export look different (the compositor, effects, text, colour,
 /// encoder settings): every chunk is made again. A change that doesn't leaves
 /// every kept chunk good, whatever the build.
-pub const RENDER_VERSION: u32 = 6;
+pub const RENDER_VERSION: u32 = 7;
 /// A new layout of the manifest or the keys is a new version.
 const VERSION: u32 = 1;
 pub const MANIFEST: &str = "manifest-v1.json";
@@ -1362,7 +1362,7 @@ mod tests {
     /// effect, text, colour, the encoders' settings), bump `RENDER_VERSION`
     /// (and `mix::SOUND_VERSION` for the sound) so no chunk made before is
     /// reused; either way, set these to the hashes said.
-    const RENDER_SOURCE_SEEN: &str = "318c4ff5f2056b43";
+    const RENDER_SOURCE_SEEN: &str = "57435c341a71d51c";
     const SOUND_SOURCE_SEEN: &str = "e8e32397aa5baf3d";
 
     #[test]
